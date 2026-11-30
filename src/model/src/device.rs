@@ -210,15 +210,20 @@ pub(crate) mod api {
                     crate::chip::ChipVariant::Wifi(crate::wifi::Wifi::from(wifi))
                 }
                 ChipCreateVariant::Uwb(uwb) => crate::chip::ChipVariant::Uwb(Uwb::from(uwb)),
-                ChipCreateVariant::Cell(cell) => {
-                    crate::chip::ChipVariant::Cell(crate::cell::Cell {
-                        sim_type: cell.sim_type,
-                        sim_profile: cell.sim_profile,
-                        timezone_override: cell.timezone_override,
-                        network_configs: cell.network_configs,
-                        ..Default::default()
-                    })
-                }
+                ChipCreateVariant::Cell(CellCreate {
+                    sim_type,
+                    sim_profile,
+                    phone_number,
+                    timezone_override,
+                    network_configs,
+                }) => crate::chip::ChipVariant::Cell(crate::cell::Cell {
+                    sim_type,
+                    sim_profile,
+                    phone_number,
+                    timezone_override,
+                    network_configs,
+                    ..Default::default()
+                }),
                 ChipCreateVariant::CellularData(cell_data) => {
                     crate::chip::ChipVariant::CellularData(
                         crate::cellular_data::CellularData::from(cell_data),
@@ -276,6 +281,7 @@ pub(crate) mod api {
                         ChipCreateVariant::Cell(crate::chip::CellCreate {
                             sim_type: cell.sim_type,
                             sim_profile: cell.sim_profile,
+                            phone_number: cell.phone_number,
                             timezone_override: cell.timezone_override,
                             network_configs: cell.network_configs,
                         })
@@ -396,7 +402,7 @@ impl fmt::Debug for DeviceAddChip {
 #[cfg(test)]
 mod tests {
     use super::{
-        api::{ChipCreateVariant, DeviceCreate, DeviceUpdate},
+        api::{ChipCreateVariant, DeviceChipCreate, DeviceCreate, DeviceUpdate},
         *,
     };
 
@@ -792,5 +798,28 @@ mod tests {
         };
         let model_info = DeviceInfo::from(types_info);
         assert_eq!(model_info.adb_serial, "emulator-5554");
+    }
+
+    #[test]
+    fn test_device_chip_create_cell_round_trips_phone_number() {
+        let chip = crate::chip::Chip {
+            variant: Some(crate::chip::ChipVariant::Cell(crate::cell::Cell {
+                phone_number: Some("15551234567".to_string()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+
+        let create = DeviceChipCreate::from(chip);
+        let ChipCreateVariant::Cell(cell_create) = &create.chip else {
+            panic!("expected CellCreate variant");
+        };
+        assert_eq!(cell_create.phone_number.as_deref(), Some("15551234567"));
+
+        let round_tripped = crate::chip::Chip::from(create);
+        let Some(crate::chip::ChipVariant::Cell(cell)) = &round_tripped.variant else {
+            panic!("expected Cell variant");
+        };
+        assert_eq!(cell.phone_number.as_deref(), Some("15551234567"));
     }
 }

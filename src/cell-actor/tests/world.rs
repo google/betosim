@@ -63,6 +63,7 @@ pub(crate) struct World {
     server_handle: JoinHandle<()>,
     slirp_handle: JoinHandle<()>,
     last_error: Option<ClientError>,
+    last_create_stream_closed: Option<bool>,
     last_reset_chip: Option<Chip>,
 }
 
@@ -109,6 +110,7 @@ impl World {
             server_handle,
             slirp_handle,
             last_error: None,
+            last_create_stream_closed: None,
             last_reset_chip: None,
         }
     }
@@ -151,17 +153,59 @@ impl World {
         self.given_cell_chip_with_quirks(id, Quirks::default(), configs).await;
     }
 
+    async fn try_create_chip(
+        &mut self,
+        id: u32,
+        with_stream: bool,
+        with_sink: bool,
+        quirks: Quirks,
+        configs: Vec<CellNetworkConfig>,
+        phone_number: Option<&str>,
+    ) -> Result<(), ClientError> {
+        self.last_create_stream_closed = None;
+        let chip_id = ChipId(id);
+        let (stream, sink, stream_tx, sink_rx) = create_dummy_stream_sink();
+        let mut params = create_params(
+            chip_id,
+            with_stream.then_some(stream),
+            with_sink.then_some(sink),
+            quirks,
+            configs,
+        );
+        if let Some(ChipVariant::Cell(ref mut cell)) = params.chip.variant {
+            cell.phone_number = phone_number.map(ToString::to_string);
+        }
+        match self.client.create(chip_id, params).await {
+            Ok(()) => {
+                self.guests.insert(chip_id, GuestChannel { stream_tx, sink_rx });
+                Ok(())
+            }
+            Err(e) => {
+                self.last_create_stream_closed = Some(stream_tx.is_closed());
+                Err(e)
+            }
+        }
+    }
+
     pub(crate) async fn given_cell_chip_with_quirks(
         &mut self,
         id: u32,
         quirks: Quirks,
         configs: Vec<CellNetworkConfig>,
     ) {
-        let chip_id = ChipId(id);
-        let (stream, sink, stream_tx, sink_rx) = create_dummy_stream_sink();
-        let params = create_params(chip_id, Some(stream), Some(sink), quirks, configs);
-        self.client.create(chip_id, params).await.expect("given_cell_chip create");
-        self.guests.insert(chip_id, GuestChannel { stream_tx, sink_rx });
+        self.try_create_chip(id, true, true, quirks, configs, None)
+            .await
+            .expect("given_cell_chip create");
+    }
+
+    pub(crate) async fn given_cell_chip_with_phone_number(
+        &mut self,
+        id: u32,
+        phone_number: Option<&str>,
+    ) {
+        self.try_create_chip(id, true, true, Quirks::default(), Vec::new(), phone_number)
+            .await
+            .expect("given_cell_chip_with_phone_number create");
     }
 
     pub(crate) async fn given_cell_chip_with_enabled_and_radio_state(
@@ -432,16 +476,22 @@ impl World {
         with_stream: bool,
         with_sink: bool,
     ) {
-        let chip_id = ChipId(id);
-        let (stream, sink, _, _) = create_dummy_stream_sink();
-        let params = create_params(
-            chip_id,
-            with_stream.then_some(stream),
-            with_sink.then_some(sink),
-            Quirks::default(),
-            Vec::new(),
-        );
-        self.last_error = self.client.create(chip_id, params).await.err();
+        self.last_error = self
+            .try_create_chip(id, with_stream, with_sink, Quirks::default(), Vec::new(), None)
+            .await
+            .err();
+    }
+
+    pub(crate) async fn when_try_create_chip_with_phone_number(
+        &mut self,
+        id: u32,
+        quirks: Quirks,
+        phone_number: &str,
+    ) {
+        self.last_error = self
+            .try_create_chip(id, true, true, quirks, Vec::new(), Some(phone_number))
+            .await
+            .err();
     }
 
     pub(crate) async fn when_try_action_on_chip(&mut self, id: u32, action: CellAction) {
@@ -473,6 +523,28 @@ impl World {
             Some(NetsimChipError::InvalidArguments(_)) => {}
             other => panic!("expected InvalidArguments, got {other:?}"),
         }
+    }
+
+    pub(crate) fn then_last_error_is_invalid_config(&self) {
+        let err = self.last_error.as_ref().expect("expected error, got Ok");
+        let Some(modem_err) =
+            std::iter::successors(Some(err as &(dyn std::error::Error + 'static)), |e| e.source())
+                .find_map(|e| e.downcast_ref::<hayes::ModemError>())
+        else {
+            panic!("could not find hayes::ModemError in error chain: {err:?}");
+        };
+        assert!(
+            matches!(modem_err, hayes::ModemError::InvalidConfig(_)),
+            "expected InvalidConfig, got {err:?}"
+        );
+    }
+
+    pub(crate) fn then_failed_create_closed_guest_stream(&self) {
+        assert_eq!(
+            self.last_create_stream_closed,
+            Some(true),
+            "stream_tx should be closed after failed create"
+        );
     }
 
     pub(crate) async fn then_device_notified_chip_removed(&mut self, expected_id: u32) {

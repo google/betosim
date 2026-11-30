@@ -65,6 +65,7 @@ impl CellActor {
                 },
                 sim_type: None,
                 sim_profile: None,
+                phone_number: None,
                 timezone_override: None,
                 quirks: info.quirks,
                 sms_count: info.sms_count,
@@ -103,18 +104,26 @@ impl ActorService for CellActor {
             return Err(CellError::Chip(ChipError::ChipExists(chip_id.0)));
         }
 
-        let (sim_type, sim_profile, timezone_override, quirks, mut network_configs, radio_state) =
-            match params.chip.variant.as_ref() {
-                Some(ChipVariant::Cell(cell)) => (
-                    cell.sim_type,
-                    cell.sim_profile.clone(),
-                    cell.timezone_override.clone(),
-                    cell.quirks,
-                    cell.network_configs.clone(),
-                    cell.radio.state,
-                ),
-                _ => Default::default(),
-            };
+        let (
+            sim_type,
+            sim_profile,
+            phone_number,
+            timezone_override,
+            quirks,
+            mut network_configs,
+            radio_state,
+        ) = match params.chip.variant.take() {
+            Some(ChipVariant::Cell(cell)) => (
+                cell.sim_type,
+                cell.sim_profile,
+                cell.phone_number,
+                cell.timezone_override,
+                cell.quirks,
+                cell.network_configs,
+                cell.radio.state,
+            ),
+            _ => Default::default(),
+        };
 
         let mut sink = params.packet_sink.take().ok_or(CellError::MissingStreamSink)?;
         let stream = params.packet_stream.take().ok_or(CellError::MissingStreamSink)?;
@@ -143,41 +152,17 @@ impl ActorService for CellActor {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<bytes::Bytes>();
         let modem_sink = ModemSink::new(move |b| tx.send(b).map_err(|e| e.to_string()));
 
-        // Spawn forwarder task
-        ctx.spawn(
-            chip_id,
-            Box::pin(async move {
-                while let Some(packet) = rx.recv().await {
-                    debug!(
-                        "CellActor forwarder: raw packet for chip {}: {:?}",
-                        chip_id,
-                        std::str::from_utf8(&packet)
-                    );
-                    // Note: If the underlying transport is a PTY, ensure ONLCR processing
-                    // is disabled on the PTY descriptor (e.g. at PTY creation site when opened
-                    // via openpty/tcsetattr for Casimir or emulator bridge) to prevent '\n' to
-                    // '\r\n' expansion which corrupts the packet framing.
-                    if let Err(error) = sink.send(packet).await {
-                        error!(%error, "PacketSink send error");
-                    }
-                }
-                chip_id
-            }),
-        );
-
-        // 1. Add Stream
-        ctx.add_stream(chip_id, Box::pin(stream));
-
         let initial_network_configs = network_configs.clone();
 
-        // 2. Add to Controller directly (Sync)
+        // Register modem before spawning stream/forwarder so invalid options
+        // cannot leak tasks (and SLIRP lease rollback stays clean).
         if let Err(e) = self.controller.add_modem_with_options(
             chip_id.0,
             modem_sink,
             hayes::modem_network::ModemOptions {
                 sim_type,
                 sim_profile,
-                phone_number: None,
+                phone_number,
                 timezone_override,
                 quirks,
                 network_configs,
@@ -193,6 +178,25 @@ impl ActorService for CellActor {
         if !enabled {
             self.controller.set_host_radio_enabled(chip_id.0, false)?;
         }
+
+        ctx.spawn(
+            chip_id,
+            Box::pin(async move {
+                while let Some(packet) = rx.recv().await {
+                    debug!(
+                        "CellActor forwarder: raw packet for chip {}: {:?}",
+                        chip_id,
+                        std::str::from_utf8(&packet)
+                    );
+                    if let Err(error) = sink.send(packet).await {
+                        error!(%error, "PacketSink send error");
+                    }
+                }
+                chip_id
+            }),
+        );
+
+        ctx.add_stream(chip_id, Box::pin(stream));
 
         self.active_chips
             .insert(chip_id, ChipState { device_id, enabled, initial_network_configs });

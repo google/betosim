@@ -114,10 +114,12 @@ fn cellular_chip_variant(
     let cell_props = chip.cellular_properties.as_ref();
     let sim_type = cell_props.and_then(|p| p.sim_type);
     let sim_profile = non_empty_trimmed(cell_props.and_then(|p| p.sim_profile.as_deref()));
+    let phone_number = non_empty_trimmed(cell_props.and_then(|p| p.phone_number.as_deref()));
     let timezone_override = non_empty_trimmed(device_info.and_then(|d| d.timezone.as_deref()));
     netsim_model::ChipVariant::Cell(netsim_model::Cell {
         sim_type,
         sim_profile,
+        phone_number,
         timezone_override,
         quirks,
         network_configs,
@@ -1521,7 +1523,7 @@ mod tests {
         chip.cellular_properties = Some(packet_stream::CellularProperties {
             sim_type: Some(2),
             sim_profile: Some("  <p/>  ".to_string()),
-            phone_number: None,
+            phone_number: Some("  15551234567  ".to_string()),
         });
         let device_info = packet_stream::DeviceInfo {
             timezone: Some("  UTC  ".to_string()),
@@ -1537,6 +1539,7 @@ mod tests {
         };
         assert_eq!(cell.sim_type, Some(2));
         assert_eq!(cell.sim_profile.as_deref(), Some("<p/>"));
+        assert_eq!(cell.phone_number.as_deref(), Some("15551234567"));
         assert_eq!(cell.timezone_override.as_deref(), Some("UTC"));
     }
 }

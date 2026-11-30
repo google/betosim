@@ -36,6 +36,8 @@ pub struct CellCreate {
     pub sim_type: Option<i32>,
     pub sim_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone_override: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network_configs: Vec<CellNetworkConfig>,
@@ -97,6 +99,9 @@ pub struct Cell {
     /// XML SIM ICC profile content.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sim_profile: Option<String>,
+    /// Phone number (MSISDN) override for cellular chip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone_number: Option<String>,
     /// Per-device IANA timezone override for the cellular modem (e.g. "America/Los_Angeles").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone_override: Option<String>,
@@ -126,6 +131,7 @@ impl Default for Cell {
             state: "idle".to_string(),
             sim_type: None,
             sim_profile: None,
+            phone_number: None,
             timezone_override: None,
             quirks: Quirks::default(),
             network_configs: Vec::new(),
