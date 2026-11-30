@@ -31,7 +31,7 @@ use netsim_model::{
 };
 use netsim_proto::protobuf::Message;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, instrument::WithSubscriber, warn};
 
 use crate::{
     device_actor::DeviceActor,
@@ -186,29 +186,37 @@ impl DeviceActor {
         let path = self.stats.stats_path.clone();
 
         let previous_task = self.stats_write_task.take();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let task_dispatch = dispatch.clone();
 
         // Spawn a background async task to prevent the actor from blocking on disk I/O.
         // It awaits the previous write task to ensure sequential writes without race
         // conditions.
-        let task = tokio::spawn(async move {
-            if let Some(t) = previous_task
-                && let Err(error) = t.await
-            {
-                warn!(%error, "DeviceActor: Previous stats write failed");
-            }
-
-            // Spawn blocking write for disk I/O
-            let res = tokio::task::spawn_blocking(move || {
-                if let Err(error) = crate::stats::write_combined_stats(combined_stats, path) {
-                    error!(%error, "Failed to write stats");
+        let task = tokio::spawn(
+            async move {
+                if let Some(t) = previous_task
+                    && let Err(error) = t.await
+                {
+                    warn!(%error, "DeviceActor: Previous stats write failed");
                 }
-            })
-            .await;
 
-            if let Err(error) = res {
-                error!(%error, "DeviceActor: Stats write task panicked");
+                // Spawn blocking write for disk I/O
+                let res = tokio::task::spawn_blocking(move || {
+                    tracing::dispatcher::with_default(&dispatch, || {
+                        if let Err(error) = crate::stats::write_combined_stats(combined_stats, path)
+                        {
+                            error!(%error, "Failed to write stats");
+                        }
+                    });
+                })
+                .await;
+
+                if let Err(error) = res {
+                    error!(%error, "DeviceActor: Stats write task panicked");
+                }
             }
-        });
+            .with_subscriber(task_dispatch),
+        );
 
         self.stats_write_task = Some(task);
     }
@@ -941,16 +949,19 @@ impl DeviceActor {
         self.shutting_down = true;
         let stats_task = self.stats_write_task.take();
         if let Some(client) = self.self_client.clone() {
-            tokio::spawn(async move {
-                if let Some(t) = stats_task
-                    && let Err(error) = t.await
-                {
-                    warn!(%error, "DeviceActor: Stats write failed during shutdown flush");
+            tokio::spawn(
+                async move {
+                    if let Some(t) = stats_task
+                        && let Err(error) = t.await
+                    {
+                        warn!(%error, "DeviceActor: Stats write failed during shutdown flush");
+                    }
+                    if let Err(error) = client.shutdown().await {
+                        error!(%error, "DeviceActor: Failed to shutdown");
+                    }
                 }
-                if let Err(error) = client.shutdown().await {
-                    error!(%error, "DeviceActor: Failed to shutdown");
-                }
-            });
+                .with_current_subscriber(),
+            );
         } else {
             warn!("DeviceActor: No self_client, forcing immediate shutdown");
             ctx.shutdown();
@@ -1980,5 +1991,15 @@ mod tests {
             res,
             Err(DeviceError::NotFound(msg)) if msg == "AddChip requires a device ID"
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_trigger_shutdown_records_error_across_spawn() {
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+        let mut actor = test_actor();
+        actor.set_self_client(crate::test_utils::closed_client_mock(None));
+        actor.on_startup_timeout(&mut DummyContext);
+        let snap = crate::test_utils::wait_for_error_stats(&table, |s| !s.is_empty()).await;
+        assert_eq!(snap, vec![(common::util::netsim_logger::err_bases::DEVICE_ACTOR, 1)]);
     }
 }

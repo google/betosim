@@ -28,6 +28,7 @@ netsim_rust_library(
         "//src/testing",
         "@mockall",
         "@serde_json",
+        "@tempfile",
         "@tokio-stream",
     ],
     deps = [

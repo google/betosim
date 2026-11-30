@@ -47,10 +47,12 @@ testing = ["actor-framework/testing", "dep:mockall"]
 [dev-dependencies]
 actor-framework = { path = "../actor-framework", features = ["testing"] }
 capture-api = { path = "../capture-api", features = ["testing"] }
+common = { package = "netsim-common", path = "../common", features = ["testing"] }
 device-actor = { path = ".", features = ["testing"] }
 device-api = { path = "../device-api", features = ["testing"] }
 link-api = { path = "../link-api", features = ["testing"] }
 mockall = "0.14.0"
 netsim-model = { path = "../model", features = ["testing"] }
 netsim-testing = { path = "../testing", features = ["testing"] }
+tempfile = "3"
 tokio-stream = "0.1"

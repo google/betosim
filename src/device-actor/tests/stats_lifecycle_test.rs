@@ -633,3 +633,38 @@ async fn test_error_stats_persisted_on_shutdown() {
     );
     let _ = std::fs::remove_file(&path);
 }
+
+// Scenario: Clean device lifecycle records zero error stats
+#[tokio::test(flavor = "current_thread")]
+async fn test_clean_device_lifecycle_records_zero_error_stats() {
+    // Given a device with a Wifi chip on a running Device Actor with isolated error stats
+    let (table, _guard) = World::given_isolated_error_stats();
+    let world = World::builder().spawn().await;
+    let id = world.given_device_created("clean-dev").await;
+    let chip = world.given_chip_added_to_device(id, "clean-wifi", World::wifi_variant()).await;
+    // When I delete the chip and device and shut down the actor
+    world.when_delete_chip(chip).await;
+    world.when_delete_device(id).await;
+    world.when_shutdown_actor().await;
+    // Then the stats file is written and zero error stats are recorded
+    world.then_stats_file_written().await;
+    World::then_error_stats_recorded(&table, &[]);
+}
+
+// Scenario: Isolated error stats capture spawn_blocking write failures on multi-thread runtime
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_stats_write_error_captured_by_isolated_error_stats_on_multi_thread() {
+    // Given isolated error stats and a non-empty directory at the target stats path
+    let (table, _guard) = World::given_isolated_error_stats();
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let stats_path = dir.path().join("stats_dir");
+    std::fs::create_dir_all(stats_path.join("nested")).unwrap();
+    let world = World::builder().stats_path(stats_path).spawn().await;
+    // When the actor shuts down and flushes stats on a blocking worker thread
+    world.when_shutdown_actor().await;
+    // Then the isolated error stats table records the device-actor write failure
+    World::then_error_stats_recorded(
+        &table,
+        &[common::util::netsim_logger::err_bases::DEVICE_ACTOR],
+    );
+}
