@@ -72,6 +72,7 @@ rust_test_host {
     rustlibs: [
         "libfutures",
         "libnetsim_next_actor_framework_testing",
+        "libnetsim_next_common_testing",
         "libnetsim_next_link_api_testing",
         "libnetsim_next_model_testing",
         "libtokio",
@@ -107,6 +108,7 @@ rust_test_host {
     rustlibs: [
         "libfutures",
         "libnetsim_next_actor_framework_testing",
+        "libnetsim_next_common_testing",
         "libnetsim_next_link_actor_testing",
         "libnetsim_next_link_api_testing",
         "libnetsim_next_model_testing",

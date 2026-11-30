@@ -32,6 +32,7 @@ tracing = "0.1"
 
 [dev-dependencies]
 actor-framework = { path = "../actor-framework", features = ["testing"] }
+common = { package = "netsim-common", path = "../common", features = ["testing"] }
 link-actor = { path = ".", features = ["testing"] }
 link-api = { path = "../link-api", features = ["testing"] }
 netsim-model = { path = "../model", features = ["testing"] }

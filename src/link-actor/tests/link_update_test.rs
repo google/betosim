@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use link_actor::err::Code;
 use link_api::LinkId;
 use netsim_model::ChipId;
 
@@ -62,4 +63,104 @@ async fn test_update_missing_link_fails() {
 
     // Then
     assert!(result.is_err());
+}
+
+// Scenario: Chip client update failure records LinkUpdateFailed
+//
+//   Given a Link Actor with a mock chip client failing on update
+//   And an isolated ErrorStatsTable attached to the current thread
+//   And default chips are added
+//   When a link is created triggering propagation updates to the chips
+//   Then link creation succeeds and LinkUpdateFailed (26800) is recorded
+#[tokio::test(flavor = "current_thread")]
+async fn test_link_update_failure_records_error_code() {
+    // Given
+    let world = World::new_with_failing_update().await;
+    let (table, _guard) = world.given_isolated_error_stats();
+    world.given_default_chips().await;
+
+    // When
+    let create_result = world.when_create_link(ChipId(1), ChipId(2), -50).await;
+
+    // Then
+    world.then_link_created(create_result);
+    world.then_error_stats_recorded_once(&table, Code::LinkUpdateFailed as u32);
+    world.teardown().await;
+}
+
+// Scenario: Disconnect race with ChipNotFound records no error stats
+//
+//   Given a Link Actor with a mock chip client returning
+//     ServiceError(MockChipServiceError(ChipNotFound))
+//   And an isolated ErrorStatsTable attached to the current thread
+//   And default chips and a link from ChipId(1) to ChipId(2) exist
+//   When NotifyChipRemoved is dispatched for receiver ChipId(2)
+//   Then ChipId(1) link update is attempted and 0 error stats are recorded
+#[tokio::test(flavor = "current_thread")]
+async fn test_link_update_disconnect_race_records_no_error_stats() {
+    // Given
+    let world = World::new_with_disconnect_update().await;
+    let (table, _guard) = world.given_isolated_error_stats();
+    world.given_default_chips().await;
+    world.given_link(ChipId(1), ChipId(2), -50).await;
+
+    // When
+    world.when_notify_chip_removed(ChipId(2)).await;
+
+    // Then
+    world.then_update_attempted();
+    world.then_no_error_stats_recorded(&table);
+    world.teardown().await;
+}
+
+// Scenario: Mid-session ActorClosed without shutdown records LinkUpdateFailed
+//
+//   Given a Link Actor with a mock chip client returning ActorClosed
+//   And an isolated ErrorStatsTable attached to the current thread
+//   And default chips are added
+//   When a link is created while the actor is running (not shutting down)
+//   Then link creation succeeds, update is attempted, and LinkUpdateFailed
+//     (26800) is recorded
+#[tokio::test(flavor = "current_thread")]
+async fn test_link_update_mid_session_actor_closed_records_error_code() {
+    // Given
+    let world = World::new_with_actor_closed_update().await;
+    let (table, _guard) = world.given_isolated_error_stats();
+    world.given_default_chips().await;
+
+    // When
+    let create_result = world.when_create_link(ChipId(1), ChipId(2), -50).await;
+
+    // Then
+    world.then_link_created(create_result);
+    world.then_update_attempted();
+    world.then_error_stats_recorded_once(&table, Code::LinkUpdateFailed as u32);
+    world.teardown().await;
+}
+
+// Scenario: Shutdown race with ActorClosed records no error stats
+//
+//   Given a Link Actor whose chip update waits for shutdown and returns
+//     ActorClosed
+//   And an isolated ErrorStatsTable attached to the current thread
+//   And default chips are added
+//   When a link is created and LinkClient::shutdown() starts during the chip
+//     update
+//   Then link creation succeeds, update is attempted, and 0 error stats are
+//     recorded
+#[tokio::test(flavor = "current_thread")]
+async fn test_link_update_shutdown_race_records_no_error_stats() {
+    // Given
+    let world = World::new_with_blocking_shutdown_update().await;
+    let (table, _guard) = world.given_isolated_error_stats();
+    world.given_default_chips().await;
+
+    // When
+    let create_result = world.when_create_link_during_shutdown(ChipId(1), ChipId(2), -50).await;
+
+    // Then
+    world.then_link_created(create_result);
+    world.then_update_attempted();
+    world.then_no_error_stats_recorded(&table);
+    world.await_actor_exit().await;
 }

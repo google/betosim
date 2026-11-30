@@ -12,13 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use link_api::{Link, LinkId};
-use netsim_model::{ChipClient, ChipId, ChipKind, ChipUpdate};
-use tracing::error;
+use netsim_model::{ChipClient, ChipError, ChipId, ChipKind, ChipUpdate, ClientError};
+use tracing::{debug, error};
 
-use crate::error::LinkError;
+use crate::{err, error::LinkError};
 
 /// Context for LinkActor.
 ///
@@ -32,6 +38,7 @@ pub struct LinkActor {
     chip_clients: HashMap<ChipKind, Box<dyn ChipClient>>,
     links: HashMap<LinkId, Link>,
     next_id: u32,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl Default for LinkActor {
@@ -50,7 +57,16 @@ impl LinkActor {
             chip_clients,
             links: HashMap::new(),
             next_id: Self::INITIAL_LINK_ID,
+            shutting_down: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) fn set_shutting_down(&mut self, shutting_down: Arc<AtomicBool>) {
+        self.shutting_down = shutting_down;
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
     }
 
     fn wrapping_next_id(id: u32) -> u32 {
@@ -154,14 +170,52 @@ impl LinkActor {
         let update = ChipUpdate { links: Some(links), ..Default::default() };
 
         if let Err(error) = client.update(chip_id, update).await {
-            error!(%error, %chip_id, "Failed to update links for chip");
+            if is_expected_chip_update_error(&error, chip_id, self.is_shutting_down()) {
+                debug!(
+                    %error,
+                    %chip_id,
+                    "Expected chip disconnect or shutdown during link update; skipping telemetry"
+                );
+            } else {
+                error!(
+                    code = err::Code::LinkUpdateFailed as u32,
+                    %error,
+                    %chip_id,
+                    "Failed to update links for chip"
+                );
+            }
+        }
+    }
+}
+
+const ACTOR_CLOSED_MSG: &str = "Actor send channel closed";
+const ACTOR_DROPPED_MSG: &str = "Actor dropped response channel";
+
+fn is_actor_shutdown_message(msg: &str) -> bool {
+    matches!(msg, ACTOR_CLOSED_MSG | ACTOR_DROPPED_MSG)
+}
+
+fn is_expected_chip_update_error(err: &ClientError, chip_id: ChipId, shutting_down: bool) -> bool {
+    if matches!(err.as_chip_error(), Some(ChipError::ChipNotFound(id)) if *id == chip_id) {
+        return true;
+    }
+    match err {
+        ClientError::Chip(_) | ClientError::Recv(_) => false,
+        ClientError::Framework(fw) => shutting_down && is_actor_shutdown_message(&fw.to_string()),
+        ClientError::Send(msg) => {
+            (shutting_down && is_actor_shutdown_message(msg))
+                || msg.ends_with(&format!("Chip {chip_id} not found"))
+                || msg.ends_with(&ChipError::ChipNotFound(chip_id).to_string())
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use actor_framework::FrameworkError;
+
     use super::*;
+    use crate::testing::MockChipServiceError;
 
     fn link(id: u32, sender: u32, receiver: u32, rssi: i8) -> Link {
         Link {
@@ -238,5 +292,135 @@ mod tests {
         assert_eq!(removed.map(|l| l.id), Some(link_id));
         assert!(!actor.has_link_pair(ChipId(10), ChipId(20)));
         assert_eq!(actor.get_link(link_id), None);
+    }
+
+    fn actor_closed_and_dropped_errors() -> Vec<ClientError> {
+        let closed_err = FrameworkError::<ChipError>::ActorClosed(Box::new(std::io::Error::other(
+            "channel closed",
+        )));
+        let closed_msg = closed_err.to_string();
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        drop(tx);
+        let recv_err = futures::FutureExt::now_or_never(rx)
+            .expect("dropped sender resolves immediately")
+            .expect_err("dropped sender yields RecvError");
+        let dropped_err = FrameworkError::<ChipError>::ActorDropped(recv_err);
+        let dropped_msg = dropped_err.to_string();
+
+        vec![
+            ClientError::Framework(Box::new(closed_err)),
+            ClientError::Send(closed_msg),
+            ClientError::Framework(Box::new(dropped_err)),
+            ClientError::Send(dropped_msg),
+        ]
+    }
+
+    #[test]
+    fn test_is_expected_chip_update_error_target_chip_not_found() {
+        let chip_id = ChipId(1);
+
+        assert!(is_expected_chip_update_error(
+            &ClientError::Chip(ChipError::ChipNotFound(chip_id)),
+            chip_id,
+            false,
+        ));
+        let fw_chip_not_found = ClientError::Framework(Box::new(FrameworkError::ServiceError(
+            MockChipServiceError(ChipError::ChipNotFound(chip_id)),
+        )));
+        assert!(is_expected_chip_update_error(&fw_chip_not_found, chip_id, false));
+        assert!(is_expected_chip_update_error(
+            &ClientError::Send(format!("Service error: Internal error: Chip {chip_id} not found")),
+            chip_id,
+            false,
+        ));
+        assert!(is_expected_chip_update_error(
+            &ClientError::Send(ChipError::ChipNotFound(chip_id).to_string()),
+            chip_id,
+            false,
+        ));
+    }
+
+    #[test]
+    fn test_is_expected_chip_update_error_actor_shutdown_when_shutting_down() {
+        let chip_id = ChipId(1);
+        for err in actor_closed_and_dropped_errors() {
+            assert!(is_expected_chip_update_error(&err, chip_id, true), "expected {err:?}");
+        }
+    }
+
+    #[test]
+    fn test_is_expected_chip_update_error_actor_closed_unexpected_when_running() {
+        let chip_id = ChipId(1);
+        for err in actor_closed_and_dropped_errors() {
+            assert!(!is_expected_chip_update_error(&err, chip_id, false), "unexpected {err:?}");
+        }
+    }
+
+    #[test]
+    fn test_is_expected_chip_update_error_rejects_non_shutdown_errors_when_shutting_down() {
+        let chip_id = ChipId(1);
+        let fw_unexpected = ClientError::Framework(Box::new(FrameworkError::ServiceError(
+            ChipError::WrongVariantError,
+        )));
+        let send_unexpected =
+            ClientError::Send("transport write error: connection broken".to_string());
+
+        assert!(!is_expected_chip_update_error(&fw_unexpected, chip_id, true));
+        assert!(!is_expected_chip_update_error(&send_unexpected, chip_id, true));
+    }
+
+    #[test]
+    fn test_is_expected_chip_update_error_rejects_unexpected_errors() {
+        let chip_id = ChipId(1);
+
+        assert!(!is_expected_chip_update_error(
+            &ClientError::Chip(ChipError::WrongVariantError),
+            chip_id,
+            false,
+        ));
+        let fw_io_not_found = ClientError::Framework(Box::new(FrameworkError::ServiceError(
+            ChipError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "entity not found")),
+        )));
+        assert!(!is_expected_chip_update_error(&fw_io_not_found, chip_id, false));
+        let fw_unexpected =
+            ClientError::Framework(Box::new(std::io::Error::other("unexpected framework error")));
+        assert!(!is_expected_chip_update_error(&fw_unexpected, chip_id, false));
+        assert!(!is_expected_chip_update_error(
+            &ClientError::Send(
+                "Service error: Internal error: Station not found for address".to_string()
+            ),
+            chip_id,
+            false,
+        ));
+        assert!(!is_expected_chip_update_error(
+            &ClientError::Chip(ChipError::ChipNotFound(ChipId(2))),
+            chip_id,
+            false,
+        ));
+        let fw_mismatched_chip = ClientError::Framework(Box::new(FrameworkError::ServiceError(
+            MockChipServiceError(ChipError::ChipNotFound(ChipId(2))),
+        )));
+        assert!(!is_expected_chip_update_error(&fw_mismatched_chip, chip_id, false));
+        assert!(!is_expected_chip_update_error(
+            &ClientError::Send("Service error: Internal error: Chip 10 not found".to_string()),
+            chip_id,
+            false,
+        ));
+        assert!(!is_expected_chip_update_error(
+            &ClientError::Send(ChipError::ChipNotFound(ChipId(10)).to_string()),
+            chip_id,
+            false,
+        ));
+        assert!(!is_expected_chip_update_error(
+            &ClientError::Send("transport write error: connection broken".to_string()),
+            chip_id,
+            false,
+        ));
+        assert!(!is_expected_chip_update_error(
+            &ClientError::Recv("channel closed".to_string()),
+            chip_id,
+            false,
+        ));
     }
 }

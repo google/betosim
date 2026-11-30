@@ -18,7 +18,13 @@
 //! around the generic [`ResourceClient`]. It provides a convenient API for
 //! interacting with Link actors.
 
-use std::ops::Deref;
+use std::{
+    ops::Deref,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use actor_framework::ResourceClient;
 use futures::TryFutureExt;
@@ -59,11 +65,41 @@ use crate::LinkActor;
 #[derive(Clone, Debug)]
 pub struct LinkClient {
     inner: ResourceClient<LinkActor>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl LinkClient {
+    /// Wraps a raw [`ResourceClient`] without a paired [`crate::LinkRunner`].
+    ///
+    /// Production callers should construct paired actor and client instances
+    /// via [`crate::new`] so [`Self::shutdown`] shares its shutdown flag with
+    /// the running [`LinkActor`].
     pub fn new(inner: ResourceClient<LinkActor>) -> Self {
-        Self { inner }
+        Self::with_shutting_down(inner, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub(crate) fn with_shutting_down(
+        inner: ResourceClient<LinkActor>,
+        shutting_down: Arc<AtomicBool>,
+    ) -> Self {
+        Self { inner, shutting_down }
+    }
+
+    /// Marks this client's shutdown flag (shared with [`LinkActor`] when
+    /// created via [`crate::new`]) so in-flight chip updates suppress
+    /// expected shutdown errors, then stops the actor task.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] if sending the shutdown request or waiting for
+    /// acknowledgment fails.
+    pub async fn shutdown(&self) -> Result<(), ClientError> {
+        self.shutting_down.store(true, Ordering::Release);
+        self.inner.shutdown().err_into().await
+    }
+
+    /// Returns true once a normal [`Self::shutdown`] has been initiated.
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
     }
 }
 
@@ -102,7 +138,7 @@ impl link_api::LinkClient for LinkClient {
     }
 
     async fn shutdown(&self) -> Result<(), ClientError> {
-        self.inner.shutdown().err_into().await
+        Self::shutdown(self).await
     }
 }
 
@@ -111,5 +147,48 @@ impl Deref for LinkClient {
 
     fn deref(&self) -> &Self::Target {
         &self.inner
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_new_initializes_not_shutting_down() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let client = LinkClient::new(ResourceClient::new(tx));
+        assert!(!client.is_shutting_down());
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_sets_is_shutting_down_across_clones() {
+        let (runner, client) = crate::new();
+        let actor_task = tokio::spawn(runner.run(LinkActor::default()));
+        let cloned = client.clone();
+
+        assert!(!client.is_shutting_down());
+        assert!(!cloned.is_shutting_down());
+
+        client.shutdown().await.expect("link actor shutdown should succeed");
+        assert!(client.is_shutting_down());
+        assert!(cloned.is_shutting_down());
+
+        actor_task.await.expect("link actor task should not panic");
+    }
+
+    #[tokio::test]
+    async fn test_trait_shutdown_sets_is_shutting_down_across_clones() {
+        let (runner, client) = crate::new();
+        let actor_task = tokio::spawn(runner.run(LinkActor::default()));
+        let cloned = client.clone();
+
+        link_api::LinkClient::shutdown(&client)
+            .await
+            .expect("trait link actor shutdown should succeed");
+        assert!(client.is_shutting_down());
+        assert!(cloned.is_shutting_down());
+
+        actor_task.await.expect("link actor task should not panic");
     }
 }

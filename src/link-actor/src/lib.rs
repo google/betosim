@@ -12,10 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod err;
 mod error;
 mod lifecycle;
 mod link_actor;
 mod service;
+
+use std::sync::{Arc, atomic::AtomicBool};
 
 use actor_framework::ResourceActor;
 pub use link_actor::LinkActor;
@@ -88,10 +91,48 @@ pub use client::LinkClient;
 
 const DEFAULT_ACTOR_CHANNEL_CAPACITY: usize = 32;
 
+/// Runner for driving a [`LinkActor`] with shared shutdown signaling.
+#[must_use]
+pub struct LinkRunner {
+    inner: ResourceActor<LinkActor>,
+    shutting_down: Arc<AtomicBool>,
+}
+
+impl LinkRunner {
+    /// Drives the [`LinkActor`] event loop until shutdown or channel closure.
+    pub async fn run(self, mut actor: LinkActor) {
+        actor.set_shutting_down(self.shutting_down);
+        self.inner.run(actor).await;
+    }
+}
+
 /// Creates a new LinkActor and returns the runner and a client.
 ///
 /// The runner must be spawned on a runtime.
-pub fn new() -> (ResourceActor<LinkActor>, LinkClient) {
-    let (runner, client) = ResourceActor::new(DEFAULT_ACTOR_CHANNEL_CAPACITY);
-    (runner, LinkClient::new(client))
+pub fn new() -> (LinkRunner, LinkClient) {
+    let (inner, client) = ResourceActor::new(DEFAULT_ACTOR_CHANNEL_CAPACITY);
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    (
+        LinkRunner { inner, shutting_down: Arc::clone(&shutting_down) },
+        LinkClient::with_shutting_down(client, shutting_down),
+    )
+}
+
+#[cfg(any(test, feature = "testing"))]
+pub mod testing {
+    /// Non-`ChipError` service-error wrapper for testing 2-hop source chains.
+    #[derive(Debug)]
+    pub struct MockChipServiceError(pub netsim_model::ChipError);
+
+    impl std::fmt::Display for MockChipServiceError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Chip service error: {}", self.0)
+        }
+    }
+
+    impl std::error::Error for MockChipServiceError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
 }

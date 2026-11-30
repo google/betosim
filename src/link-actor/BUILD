@@ -36,6 +36,7 @@ netsim_rust_library(
         "@async-trait",
     ],
     test_deps = [
+        "//src/common",
         "@tokio",
     ],
     deps = DEPS,
