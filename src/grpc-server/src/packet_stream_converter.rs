@@ -65,6 +65,7 @@ fn proto_to_device_info(proto: proto_startup::DeviceInfo) -> DeviceInfo {
         id: String::new(), // Not available in proto DeviceInfo
         avd_path: proto.avd_path,
         adb_serial: proto.adb_serial,
+        adb_port: proto.adb_port,
         kind: proto.kind,
         version: proto.version,
         sdk_version: proto.sdk_version,
@@ -249,10 +250,12 @@ mod tests {
         let mut proto = proto_startup::DeviceInfo::new();
         proto.name = "Pixel_6".to_string();
         proto.adb_serial = "emulator-5554".to_string();
+        proto.adb_port = 5555;
 
         let info = proto_to_device_info(proto);
         assert_eq!(info.name, "Pixel_6");
         assert_eq!(info.adb_serial, "emulator-5554");
+        assert_eq!(info.adb_port, 5555);
         assert_eq!(info.id, "");
     }
 
@@ -262,6 +265,7 @@ mod tests {
         unset_proto.name = "Pixel_6".to_string();
         let unset_info = proto_to_device_info(unset_proto);
         assert_eq!(unset_info.adb_serial, "");
+        assert_eq!(unset_info.adb_port, 0);
     }
 
     const SIM_TYPE_NO_SIM: i32 = 0;

@@ -337,8 +337,28 @@ pub struct DeviceInfo {
     pub adb_serial: String,
 }
 
+// ADB computes `emulator-<adb_port - 1>` from the emulator's ADB TCP port
+// (`packages/modules/adb/client/transport_emulator.cpp`). Valid emulator ADB
+// TCP ports start at 2 (yielding `emulator-1`) through `u16::MAX` (`65535`).
+const MIN_VALID_ADB_PORT: i32 = 2;
+const MAX_VALID_ADB_PORT: i32 = u16::MAX as i32;
+const EMULATOR_DEVICE_KIND: &str = "EMULATOR";
+
+fn resolve_adb_serial(kind: &str, adb_serial: String, adb_port: i32) -> String {
+    if !adb_serial.is_empty() {
+        return adb_serial;
+    }
+    if kind.eq_ignore_ascii_case(EMULATOR_DEVICE_KIND)
+        && (MIN_VALID_ADB_PORT..=MAX_VALID_ADB_PORT).contains(&adb_port)
+    {
+        return format!("emulator-{}", adb_port - 1);
+    }
+    String::new()
+}
+
 impl From<netsim_types::DeviceInfo> for DeviceInfo {
     fn from(info: netsim_types::DeviceInfo) -> Self {
+        let adb_serial = resolve_adb_serial(&info.kind, info.adb_serial, info.adb_port);
         Self {
             name: info.name,
             kind: info.kind,
@@ -349,7 +369,7 @@ impl From<netsim_types::DeviceInfo> for DeviceInfo {
             arch: info.arch,
             avd_path: info.avd_path,
             timezone: info.timezone,
-            adb_serial: info.adb_serial,
+            adb_serial,
         }
     }
 }
@@ -821,5 +841,30 @@ mod tests {
             panic!("expected Cell variant");
         };
         assert_eq!(cell.phone_number.as_deref(), Some("15551234567"));
+    }
+
+    #[test]
+    fn test_device_info_from_types_resolves_adb_serial_from_adb_port() {
+        for (kind, adb_serial, adb_port, expected) in [
+            ("EMULATOR", "", 5555, "emulator-5554"),
+            ("emulator", "", 5567, "emulator-5566"),
+            ("EMULATOR", "emulator-5558", 5555, "emulator-5558"),
+            ("EMULATOR", "", 2, "emulator-1"),
+            ("EMULATOR", "", 65535, "emulator-65534"),
+            ("CUTTLEFISH", "", 6520, ""),
+            ("", "", 5555, ""),
+            ("EMULATOR", "", -1, ""),
+            ("EMULATOR", "", 0, ""),
+            ("EMULATOR", "", 1, ""),
+            ("EMULATOR", "", 65536, ""),
+        ] {
+            let info = DeviceInfo::from(netsim_types::DeviceInfo {
+                kind: kind.to_string(),
+                adb_serial: adb_serial.to_string(),
+                adb_port,
+                ..Default::default()
+            });
+            assert_eq!(info.adb_serial, expected, "kind={kind:?}, port={adb_port}");
+        }
     }
 }

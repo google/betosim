@@ -92,6 +92,8 @@ message DeviceInfo {
   optional string timezone = 9;
   // ADB device serial e.g. emulator-5554, 0.0.0.0:6520, etc
   string adb_serial = 10;
+  // ADB TCP port used by the emulator (e.g. 5555 -> emulator-5554)
+  int32 adb_port = 11;
 }
 
 message Chip {

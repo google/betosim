@@ -166,6 +166,8 @@ pub struct DeviceInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
     pub adb_serial: String,
+    /// ADB TCP port reported by an emulator (e.g. 5555 -> emulator-5554).
+    pub adb_port: i32,
 }
 
 impl DeviceInfo {
