@@ -119,7 +119,12 @@ impl Medium {
         acked: bool,
         out_queue: &mut Vec<(u32, Bytes)>,
     ) -> WifiResult<()> {
-        if !acked && let Some(client) = self.clients.get_mut(&client_id) {
+        if !acked
+            && frame.attrs.freq.is_some()
+            && self.clients.get(&client_id).is_some_and(|c| c.has_p2p_action())
+            && matches!(self.classify_tx_activity(&frame.ieee80211), TxActivity::P2pAction)
+            && let Some(client) = self.clients.get_mut(&client_id)
+        {
             client.on_tx_nack();
         }
         let tx_info = build_tx_info(&frame.hwsim_msg, acked)?;
@@ -717,6 +722,7 @@ mod tests {
     const FC_SUBTYPE_SHIFT: u16 = 4;
     const FC_TO_DS_BIT: u16 = 0x0100;
     const FC_PROTECTED_BIT: u16 = 0x4000;
+    const TX_TEST_CLOCK_BASE_MS: u64 = 1_000;
     const SRC_MAC: [u8; 6] = [0x02, 0x15, 0xb2, 0x00, 0x01, 0x00];
     const PEER_MAC: [u8; 6] = [0x02, 0x15, 0xb2, 0x00, 0x02, 0x00];
     const HOSTED_BSSID: [u8; 6] = [0x00, 0x13, 0x10, 0x85, 0xfe, 0x01];
@@ -778,6 +784,43 @@ mod tests {
         let mut fixed_params = [0u8; MGMT_FIXED_PARAMS_LEN];
         fixed_params[1] = 0xFF;
         mgmt_frame(subtype, &[fixed_params.as_slice(), ies].concat())
+    }
+
+    fn public_action_hwsim_frame(
+        fc_flags: u16,
+        addr1: MacAddress,
+        addr3: MacAddress,
+        src: MacAddress,
+        freq: u32,
+    ) -> HwsimFrame {
+        use netsim_packets::{category, public_action};
+
+        let fc = (u16::from(management_subtype::ACTION) << FC_SUBTYPE_SHIFT) | fc_flags;
+        let header = MacHeader3Addr {
+            frame_control: FrameControl::new(fc),
+            duration_id: zerocopy::U16::new(0),
+            addr1: MacAddr::new(addr1.bytes),
+            addr2: MacAddr::new(src.bytes),
+            addr3: MacAddr::new(addr3.bytes),
+            sequence_control: SequenceControl::new(0),
+        };
+        let mut raw = header.as_bytes().to_vec();
+        raw.extend_from_slice(&[category::PUBLIC, public_action::VENDOR_SPECIFIC]);
+        let ieee80211 = Ieee80211::decode(&raw).unwrap();
+        let msg = create_hwsim_msg_from_frame(&ieee80211, &addr1, freq, Some(&src)).unwrap();
+        HwsimFrame::parse(&msg).unwrap()
+    }
+
+    fn setup_medium_with_p2p_action(hosted_bssid: Option<MacAddress>) -> Medium {
+        let mut medium = test_medium();
+        medium.add(1);
+        if let Some(bssid) = hosted_bssid {
+            medium.key_store.add_bssid(bssid);
+        }
+        let client = medium.clients.get_mut(&1).unwrap();
+        client.record_tx(TxActivity::Other, FREQ_2412, TX_TEST_CLOCK_BASE_MS);
+        client.record_tx(TxActivity::P2pAction, FREQ_2462, TX_TEST_CLOCK_BASE_MS);
+        medium
     }
 
     fn wfa_ie(oui_type: u8, attrs: &[u8]) -> Vec<u8> {
@@ -1198,5 +1241,35 @@ mod tests {
         for (label, frame, expected) in cases {
             assert_eq!(medium.classify_tx_activity(&frame), expected, "{label}");
         }
+    }
+
+    #[test]
+    fn test_ack_frame_hosted_ap_tods_nack_preserves_p2p_action() {
+        let src = MacAddress::new(SRC_MAC);
+        let hosted_bssid = MacAddress::new(HOSTED_BSSID);
+        let peer_dst = MacAddress::new(PEER_MAC);
+        let mut medium = setup_medium_with_p2p_action(Some(hosted_bssid));
+
+        let frame = public_action_hwsim_frame(FC_TO_DS_BIT, hosted_bssid, peer_dst, src, FREQ_2412);
+        let mut out_queue = Vec::new();
+        medium.ack_frame(1, &frame, false, &mut out_queue).unwrap();
+
+        assert!(medium.clients[&1].is_reachable_on_freq(Some(FREQ_2462), TX_TEST_CLOCK_BASE_MS));
+        assert!(!medium.clients[&1].is_reachable_on_freq(Some(FREQ_2412), TX_TEST_CLOCK_BASE_MS));
+    }
+
+    #[test]
+    fn test_ack_frame_nack_without_freq_preserves_p2p_action() {
+        let src = MacAddress::new(SRC_MAC);
+        let peer_dst = MacAddress::new(PEER_MAC);
+        let mut medium = setup_medium_with_p2p_action(None);
+
+        let mut frame = public_action_hwsim_frame(0, peer_dst, peer_dst, src, FREQ_2412);
+        frame.attrs.freq = None;
+        let mut out_queue = Vec::new();
+        medium.ack_frame(1, &frame, false, &mut out_queue).unwrap();
+
+        assert!(medium.clients[&1].is_reachable_on_freq(Some(FREQ_2462), TX_TEST_CLOCK_BASE_MS));
+        assert!(!medium.clients[&1].is_reachable_on_freq(Some(FREQ_2412), TX_TEST_CLOCK_BASE_MS));
     }
 }

@@ -192,6 +192,10 @@ impl Client {
         self.p2p_action = None;
     }
 
+    pub(super) fn has_p2p_action(&self) -> bool {
+        self.p2p_action.is_some()
+    }
+
     pub(super) fn is_reachable_on_freq(&self, tx_freq: Option<u32>, now_ms: u64) -> bool {
         let Some(tx_freq) = tx_freq else {
             return true;
