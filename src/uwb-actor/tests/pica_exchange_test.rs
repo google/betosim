@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::{Duration, Instant};
+
 use pdl_runtime::Packet;
 use pica::packets::uci;
 
@@ -72,4 +74,40 @@ async fn test_uci_reset_exchange() {
 
     assert!(has_reset_rsp, "Missing CORE_DEVICE_RESET_RSP or decode failed");
     assert!(has_status_ntf, "Missing CORE_DEVICE_STATUS_NTF or decode failed");
+}
+
+// Scenario: CORE_QUERY_UWBS_TIMESTAMP_CMD reflects elapsed monotonic time since reset
+#[tokio::test]
+async fn test_uci_query_timestamp_tracks_elapsed_time_since_reset() {
+    const SLEEP_DURATION: Duration = Duration::from_millis(10);
+
+    // Given a reset UWB chip with an initial timestamp reading
+    let mut world = World::new().await;
+    let chip_id = world.given_initialized_chip("uwb_timestamp").await;
+    world.when_uci_is_reset(chip_id.0).await;
+
+    let query_bytes = uci::CoreQueryTimeStampCmd {}.encode_to_vec().unwrap();
+    world.when_packet_is_sent(chip_id.0, &query_bytes).await;
+    let pkt1 = world.then_packet_is_received(chip_id.0).await;
+    let (rsp1, _) = uci::CoreQueryTimeStampRsp::decode(&pkt1).expect("first timestamp response");
+    assert_eq!(rsp1.status, uci::Status::Ok);
+
+    // When monotonic time advances between the two queries
+    let sleep_start = Instant::now();
+    tokio::time::sleep(SLEEP_DURATION).await;
+    let min_elapsed_us = u64::try_from(sleep_start.elapsed().as_micros()).unwrap();
+    assert!(min_elapsed_us > 0);
+    world.when_packet_is_sent(chip_id.0, &query_bytes).await;
+
+    // Then the second timestamp increases by at least the elapsed interval
+    let pkt2 = world.then_packet_is_received(chip_id.0).await;
+    let (rsp2, _) = uci::CoreQueryTimeStampRsp::decode(&pkt2).expect("second timestamp response");
+    assert_eq!(rsp2.status, uci::Status::Ok);
+    assert!(
+        rsp2.timeStamp.saturating_sub(rsp1.timeStamp) >= min_elapsed_us,
+        "expected delta >= {min_elapsed_us}us, got {}us ({} -> {})",
+        rsp2.timeStamp.saturating_sub(rsp1.timeStamp),
+        rsp1.timeStamp,
+        rsp2.timeStamp,
+    );
 }

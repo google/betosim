@@ -16,6 +16,7 @@ use std::{
     error::Error as StdError,
     io,
     sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
 };
 
 use actor_framework::{ActorService, DynContext, FrameworkError};
@@ -27,7 +28,7 @@ use netsim_model::{
 };
 use pdl_runtime::Packet;
 use pica::{Handle, MacAddress, packets::uci};
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time::Instant as TokioInstant};
 use tracing::{instrument::WithSubscriber, warn};
 
 use crate::{
@@ -37,6 +38,10 @@ use crate::{
 };
 
 const BROADCAST_SHORT_MAC: u16 = u16::MAX;
+
+fn current_instant() -> Instant {
+    TokioInstant::now().into_std()
+}
 
 fn leaf_io_error_kind(err: &io::Error) -> io::ErrorKind {
     let mut kind = err.kind();
@@ -126,14 +131,14 @@ impl UwbActor {
     }
 
     pub(crate) fn inject_uci(&mut self, handle: Handle, packet: &[u8], ctx: &mut DynContext<Self>) {
-        self.pica.handle_packet(handle, packet);
+        self.pica.handle_packet(handle, packet, current_instant());
         self.drain_packets();
         self.reschedule_tick(ctx);
     }
 
     fn on_ranging_tick(&mut self, ctx: &mut DynContext<Self>) {
         self.ranging_timer = None;
-        self.pica.tick();
+        self.pica.tick(current_instant());
         self.drain_packets();
         self.reschedule_tick(ctx);
     }
@@ -142,7 +147,8 @@ impl UwbActor {
         if let Some(key) = self.ranging_timer.take() {
             ctx.cancel_timer(key);
         }
-        if let Some(delay) = self.pica.next_tick() {
+        if let Some(deadline) = self.pica.next_deadline() {
+            let delay = deadline.saturating_duration_since(current_instant());
             self.ranging_timer =
                 Some(ctx.run_later(delay, Box::new(|actor, ctx| actor.on_ranging_tick(ctx))));
         }
