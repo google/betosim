@@ -263,6 +263,9 @@ impl CellService for CellServiceImpl {
                 Some(netsim_proto::cell::execute_cell_request::Action::SetOperator(o)) => {
                     CellAction::SetOperator { operator: o.operator.clone() }
                 }
+                Some(netsim_proto::cell::execute_cell_request::Action::SetPhoneNumber(p)) => {
+                    CellAction::SetPhoneNumber { number: p.number }
+                }
                 Some(_) => {
                     let _ = sink
                         .fail(grpcio::RpcStatus::with_message(

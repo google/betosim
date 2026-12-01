@@ -32,6 +32,7 @@ pub enum CellAction {
     SetSimStatus { present: bool },
     SetNetworkTechnology { tech: RadioTechnology },
     SetOperator { operator: String },
+    SetPhoneNumber { number: String },
 }
 
 impl CellAction {

@@ -167,7 +167,13 @@ impl ModemNetworkInterface for ModemNetworkSimulator {
     }
 
     fn perform_action(&mut self, action: ModemAction) -> Result<Vec<NetworkEvent>, ModemError> {
-        Ok(self.dispatch(action))
+        match action {
+            ModemAction::SetPhoneNumber { id, number } => {
+                self.set_phone_number(id.0, &number)?;
+                Ok(Vec::new())
+            }
+            other => Ok(self.dispatch(other)),
+        }
     }
 
     fn set_host_radio_enabled(

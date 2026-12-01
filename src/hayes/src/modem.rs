@@ -291,6 +291,10 @@ impl ModemImpl {
         self.sim_service.get_msisdn()
     }
 
+    pub(crate) fn is_sim_provisioned(&self) -> bool {
+        self.sim_service.is_provisioned()
+    }
+
     /// Updates network configs for future data calls.
     ///
     /// Active calls retain their existing addresses until reactivated.

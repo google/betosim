@@ -1099,3 +1099,68 @@ async fn test_create_chip_with_invalid_phone_number_releases_slirp_lease() {
     world.then_chip_count_is(0).await;
     world.then_slirp_allocates_ipv4_lease(CHIP_2, SLIRP_FIRST_V4).await;
 }
+
+/// Scenario: Runtime SetPhoneNumber routes peer voice calls to the updated
+/// number
+#[tokio::test]
+async fn test_runtime_set_phone_number_routes_peer_calls() {
+    let mut world = World::new().await;
+
+    // Given two registered cellular chips with initial phone numbers
+    world.given_cell_chip_with_phone_number(CHIP_1, Some("15551234567")).await;
+    world.given_cell_chip_with_phone_number(CHIP_2, Some("15550000002")).await;
+    world.given_voice_registered_home(CHIP_1).await;
+    world.given_voice_registered_home(CHIP_2).await;
+
+    // When SetPhoneNumber updates chip 1 to "+44 7911 123456" and chip 2 dials
+    // "+447911123456"
+    world.when_set_phone_number(CHIP_1, "+44 7911 123456").await;
+    world.when_guest_dials(CHIP_2, "+447911123456").await;
+
+    // Then chip 2 receives OK and chip 1 receives RING
+    world.then_guest_receives_exact_packet(CHIP_2, OK_RESP).await;
+    world.then_guest_receives_exact_packet(CHIP_1, RING_URC).await;
+}
+
+/// Scenario: Rejecting a SetPhoneNumber action when the phone number is invalid
+#[tokio::test]
+async fn test_set_phone_number_invalid_number() {
+    let mut world = World::new().await;
+
+    // Given an active cellular chip 1
+    world.given_cell_chip(CHIP_1).await;
+
+    // When SetPhoneNumber is called with alphabetic characters in the number
+    world
+        .when_try_action_on_chip(CHIP_1, CellAction::SetPhoneNumber { number: "123abc".into() })
+        .await;
+
+    // Then the action fails with an invalid phone number error
+    world.then_last_error_contains("invalid phone number");
+    world.then_last_error_is_invalid_arguments();
+}
+
+/// Scenario: Rejecting a SetPhoneNumber action when another chip uses the
+/// number
+#[tokio::test]
+async fn test_set_phone_number_duplicate_number() {
+    let mut world = World::new().await;
+
+    // Given two active cellular chips with distinct phone numbers
+    world.given_cell_chip_with_phone_number(CHIP_1, Some("15550000002")).await;
+    world.given_cell_chip_with_phone_number(CHIP_2, Some("15551234567")).await;
+
+    // When SetPhoneNumber assigns chip 1's number to chip 2
+    world
+        .when_try_action_on_chip(
+            CHIP_2,
+            CellAction::SetPhoneNumber { number: "+1 555-000-0002".into() },
+        )
+        .await;
+
+    // Then the action fails with InvalidArguments and chip 2 keeps its number
+    world.then_last_error_contains("already assigned");
+    world.then_last_error_is_invalid_arguments();
+    world.when_guest_sends(CHIP_2, AT_CRSM_READ_MSISDN_CMD).await;
+    world.then_guest_receives_exact_packet(CHIP_2, EXPECTED_NANP_MSISDN_CRSM_RESP).await;
+}

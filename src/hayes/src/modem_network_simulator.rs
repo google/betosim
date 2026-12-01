@@ -234,7 +234,28 @@ impl ModemNetworkSimulator {
                 self.set_network_technology(id.0, tech)
             }
             ModemAction::SetOperator { id, operator } => self.set_operator(id.0, &operator),
+            ModemAction::SetPhoneNumber { id, number } => {
+                if let Err(error) = self.set_phone_number(id.0, &number) {
+                    warn!(id = id.0, number, %error, "Ignoring failed SetPhoneNumber");
+                }
+                Vec::new()
+            }
         }
+    }
+
+    pub fn set_phone_number(&mut self, id: ModemId, number: &str) -> Result<(), ModemError> {
+        let modem = self.modems.get(&id).ok_or(ModemError::UnknownModemId(id))?;
+        if !modem.is_sim_provisioned() {
+            return Err(ModemError::InvalidConfig(
+                "cannot set phone number: no SIM card provisioned".to_string(),
+            ));
+        }
+        let parsed = validate_msisdn(number)?;
+        self.ensure_unique_msisdn(id, &parsed)?;
+        if let Some(modem) = self.modems.get_mut(&id) {
+            modem.set_phone_number(parsed);
+        }
+        Ok(())
     }
 
     pub fn set_sim_status(&mut self, id: ModemId, present: bool) -> Vec<NetworkEvent> {
@@ -359,6 +380,29 @@ impl ModemNetworkSimulator {
         )
     }
 
+    fn ensure_unique_msisdn(
+        &self,
+        modem_id: ModemId,
+        phone_number: &PhoneNumber,
+    ) -> Result<(), ModemError> {
+        let normalized = phone_number.normalized();
+        if let Some(existing_id) = self
+            .modems
+            .values()
+            .filter(|m| {
+                m.id != modem_id && m.phone_number().is_some_and(|n| n.normalized() == normalized)
+            })
+            .map(|m| m.id)
+            .min()
+        {
+            return Err(ModemError::InvalidConfig(format!(
+                "phone number '{}' is already assigned to modem {existing_id}",
+                phone_number.as_str()
+            )));
+        }
+        Ok(())
+    }
+
     fn new_modem_internal(
         &mut self,
         id: ModemId,
@@ -381,21 +425,7 @@ impl ModemNetworkSimulator {
         let explicit_phone_number = phone_number.as_deref().map(validate_msisdn).transpose()?;
         let has_explicit_phone_number = explicit_phone_number.is_some();
         let target_msisdn = if let Some(parsed) = explicit_phone_number {
-            let normalized = parsed.normalized();
-            if let Some(existing_id) = self
-                .modems
-                .iter()
-                .filter(|(_, m)| m.phone_number().is_some_and(|n| n.normalized() == normalized))
-                .map(|(&other_id, _)| other_id)
-                .min()
-            {
-                warn!(
-                    modem_id = id,
-                    existing_id,
-                    phone_number = parsed.as_str(),
-                    "Duplicate phone number configured; routing uses lowest matching ModemId"
-                );
-            }
+            self.ensure_unique_msisdn(id, &parsed)?;
             parsed
         } else {
             match profile.msisdn.clone() {
@@ -637,8 +667,8 @@ impl ModemNetworkSimulator {
         self.process_effects(effects)
     }
 
-    // Helper to find peer ID (picks the lowest matching ModemId so duplicate
-    // configured MSISDNs route deterministically rather than in HashMap order).
+    // Helper to find peer ID (picks the lowest matching ModemId so routing is
+    // deterministic instead of depending on HashMap iteration order).
     fn find_peer_id<P>(&self, source_id: ModemId, predicate: P) -> Option<ModemId>
     where
         P: Fn(&ModemImpl) -> bool,
@@ -1741,34 +1771,130 @@ mod tests {
     }
 
     #[test]
-    fn test_duplicate_startup_phone_number_allows_both_modems() {
+    fn test_new_modem_rejects_duplicate_startup_phone_number() {
         let mut sim = ModemNetworkSimulator::new(tokio::sync::mpsc::unbounded_channel().0);
         add_modem_with_phone(&mut sim, 1, None, Some("+1 555-521-1099"));
-        add_modem_with_phone(&mut sim, 2, None, Some("15555211099"));
+        let (_handler, sink) = MockModemHandler::new(false);
+        let res = sim.new_modem_with_options(
+            2,
+            sink,
+            ModemOptions { phone_number: Some("15555211099".to_string()), ..Default::default() },
+        );
 
+        assert!(matches!(res, Err(ModemError::InvalidConfig(_))));
+        assert_eq!(sim.get_modem_count(), 1);
+        assert!(sim.get_modem(2).is_none());
         assert_eq!(
             sim.get_modem(1).unwrap().phone_number().as_ref().map(PhoneNumber::as_str),
-            Some("+15555211099")
-        );
-        assert_eq!(
-            sim.get_modem(2).unwrap().phone_number().as_ref().map(PhoneNumber::as_str),
             Some("+15555211099")
         );
     }
 
     #[test]
-    fn test_duplicate_startup_phone_number_routes_to_lowest_non_self_modem_id() {
+    fn test_set_phone_number_updates_active_sim_ef_msisdn() {
         let mut sim = ModemNetworkSimulator::new(tokio::sync::mpsc::unbounded_channel().0);
-        for id in [9, 8, 7, 6, 5, 4, 3, 2] {
-            add_modem_with_phone(&mut sim, id, None, Some("15550199999"));
-            sim.set_voice_registration(id, RegistrationStatus::RegisteredHome);
-        }
+        let (mut handler, sink) = MockModemHandler::new(false);
+        sim.new_modem(1, sink, Some(1), None, Quirks::default(), Vec::new()).unwrap();
+        ModemNetworkInterface::perform_action(
+            &mut sim,
+            ModemAction::SetPhoneNumber { id: ChipId(1), number: "+44 7911 123456".into() },
+        )
+        .unwrap();
+        sim.send_at_command(1, b"AT+CRSM=178,28480,1,4,28\r\n");
+        assert_eq!(
+            handler.wait_for_response(),
+            b"+CRSM: 144,0,FFFFFFFFFFFFFFFFFFFFFFFFFFFF0791449711214365FFFFFFFFFFFF\r\n"
+        );
+        assert_eq!(handler.wait_for_response(), b"OK\r\n");
+    }
 
-        ModemNetworkInterface::send_data(&mut sim, 2, b"ATD15550199999;\r\n").unwrap();
+    #[test]
+    fn test_set_phone_number_survives_reset() {
+        let mut sim = ModemNetworkSimulator::new(tokio::sync::mpsc::unbounded_channel().0);
+        add_modem_with_phone(&mut sim, 1, None, Some("15550000001"));
+        sim.dispatch(ModemAction::SetPhoneNumber {
+            id: ChipId(1),
+            number: "+44 7911 123456".into(),
+        });
+        sim.reset_modem(1).unwrap();
+        assert_eq!(
+            sim.get_modem(1).unwrap().phone_number().as_ref().map(PhoneNumber::as_str),
+            Some("+447911123456")
+        );
+    }
 
-        assert!(sim.get_modem_info(3).unwrap().ringing);
-        for id in [2, 4, 5, 6, 7, 8, 9] {
-            assert!(!sim.get_modem_info(id).unwrap().ringing, "unexpected ring on modem {id}");
-        }
+    #[test]
+    fn test_set_phone_number_updates_ejected_sim_through_reinsert() {
+        let mut sim = ModemNetworkSimulator::new(tokio::sync::mpsc::unbounded_channel().0);
+        let (_handler, sink) = MockModemHandler::new(false);
+        let opts = ModemOptions { sim_type: Some(0), ..Default::default() };
+        sim.new_modem_with_options(1, sink, opts).unwrap();
+        sim.set_phone_number(1, "15550000002").unwrap();
+        assert!(sim.get_sim_metadata(1).is_none());
+        sim.reinsert_sim(1).unwrap();
+        assert_eq!(
+            sim.get_sim_metadata(1).and_then(|m| m.msisdn).as_ref().map(PhoneNumber::as_str),
+            Some("+15550000002")
+        );
+    }
+
+    #[test]
+    fn test_set_phone_number_rejects_invalid_msisdn() {
+        let mut sim = ModemNetworkSimulator::new(tokio::sync::mpsc::unbounded_channel().0);
+        add_modem_with_phone(&mut sim, 1, None, Some("15550000001"));
+        let res = sim.set_phone_number(1, "bad#num");
+        assert!(matches!(res, Err(ModemError::InvalidConfig(_))));
+        assert_eq!(
+            sim.get_modem(1).unwrap().phone_number().as_ref().map(PhoneNumber::as_str),
+            Some("+15550000001")
+        );
+    }
+
+    #[test]
+    fn test_set_phone_number_rejects_duplicate_msisdn() {
+        let mut sim = ModemNetworkSimulator::new(tokio::sync::mpsc::unbounded_channel().0);
+        add_modem_with_phone(&mut sim, 1, None, Some("+1 555-521-1099"));
+        add_modem_with_phone(&mut sim, 2, None, Some("15550000002"));
+        let res = ModemNetworkInterface::perform_action(
+            &mut sim,
+            ModemAction::SetPhoneNumber { id: ChipId(2), number: "15555211099".into() },
+        );
+        assert!(matches!(res, Err(ModemError::InvalidConfig(_))));
+        assert_eq!(
+            sim.get_modem(2).unwrap().phone_number().as_ref().map(PhoneNumber::as_str),
+            Some("+15550000002")
+        );
+    }
+
+    #[test]
+    fn test_set_phone_number_allows_same_modem_msisdn() {
+        let mut sim = ModemNetworkSimulator::new(tokio::sync::mpsc::unbounded_channel().0);
+        add_modem_with_phone(&mut sim, 1, None, Some("15555211099"));
+        sim.set_phone_number(1, "+1 555-521-1099").unwrap();
+        assert_eq!(
+            sim.get_modem(1).unwrap().phone_number().as_ref().map(PhoneNumber::as_str),
+            Some("+15555211099")
+        );
+    }
+
+    #[test]
+    fn test_set_phone_number_rejects_unknown_modem() {
+        let mut sim = ModemNetworkSimulator::new(tokio::sync::mpsc::unbounded_channel().0);
+        let res = sim.set_phone_number(99, "15550000001");
+        assert!(matches!(res, Err(ModemError::UnknownModemId(99))));
+    }
+
+    #[test]
+    fn test_set_phone_number_rejects_unprovisioned_sim() {
+        let mut sim = ModemNetworkSimulator::new(tokio::sync::mpsc::unbounded_channel().0);
+        add_modem_with_phone(&mut sim, 1, None, Some("15550000001"));
+        sim.remove_sim(1).unwrap();
+        let res = sim.set_phone_number(1, "15550000002");
+        assert!(matches!(res, Err(ModemError::InvalidConfig(_))));
+        sim.reset_modem(1).unwrap();
+        assert_eq!(
+            sim.get_modem(1).unwrap().phone_number().as_ref().map(PhoneNumber::as_str),
+            Some("+15550000001")
+        );
     }
 }

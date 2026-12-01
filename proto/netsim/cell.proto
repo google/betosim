@@ -58,6 +58,7 @@ message ExecuteCellRequest {
     SetNetworkTimezone set_network_timezone = 13;
     ReceivePdu receive_pdu = 14;
     SetOperator set_operator = 15;
+    SetPhoneNumber set_phone_number = 16;
   }
 }
 
@@ -173,4 +174,14 @@ message SetNetworkTechnology {
 
 message SetNetworkTimezone {
   string timezone = 1;
+}
+
+// Update the SIM phone number (MSISDN) for this cellular chip.
+//
+// Updating EF_MSISDN does not emit an unsolicited SIM REFRESH because the
+// simulated modem does not support STK REFRESH. Pair SetPhoneNumber with
+// SetSimStatus (ABSENT then PRESENT) when an already-booted guest RIL needs to
+// reload its cached line1 number.
+message SetPhoneNumber {
+  string number = 1;
 }

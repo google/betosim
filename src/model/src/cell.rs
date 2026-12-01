@@ -227,6 +227,7 @@ pub enum ModemAction {
     SetSimStatus { id: ChipId, present: bool },
     SetNetworkTechnology { id: ChipId, tech: RadioTechnology },
     SetOperator { id: ChipId, operator: String },
+    SetPhoneNumber { id: ChipId, number: String },
 }
 
 /// Cellular specific chip updates.

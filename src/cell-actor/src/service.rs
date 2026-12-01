@@ -14,7 +14,7 @@
 
 use actor_framework::{ActorService, DynContext};
 use futures::SinkExt;
-use hayes::ModemSink;
+use hayes::{ModemError, ModemSink};
 use netsim_model::{
     Cell, CellNetworkConfig, Chip, ChipCreate, ChipError, ChipId, ChipKind, ChipUpdate,
     ChipVariant, ChipVariantUpdate, MODEM_STATE_DOWN, MODEM_STATE_IDLE, MODEM_STATE_RINGING,
@@ -343,9 +343,17 @@ impl ActorService for CellActor {
             CellAction::SetOperator { operator } => {
                 ModemAction::SetOperator { id: chip_id, operator }
             }
+            CellAction::SetPhoneNumber { number } => {
+                ModemAction::SetPhoneNumber { id: chip_id, number }
+            }
         };
 
-        self.controller.perform_action(modem_action)?;
+        self.controller.perform_action(modem_action).map_err(|error| match error {
+            ModemError::InvalidConfig(msg) => {
+                CellError::Chip(ChipError::InvalidArguments(msg.into()))
+            }
+            other => CellError::ModemError(other),
+        })?;
 
         Ok(CellActionResult::Success)
     }

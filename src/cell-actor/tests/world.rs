@@ -394,6 +394,15 @@ impl World {
         self.perform_cell_action(id, CellAction::SetSimStatus { present }).await;
     }
 
+    pub(crate) async fn when_set_phone_number(&self, id: u32, number: &str) {
+        self.perform_cell_action(id, CellAction::SetPhoneNumber { number: number.to_string() })
+            .await;
+    }
+
+    pub(crate) async fn when_guest_dials(&mut self, id: u32, number: &str) {
+        self.when_guest_sends(id, &format!("ATD{number};\r\n")).await;
+    }
+
     pub(crate) async fn when_set_chip_enabled(&self, id: u32, enabled: bool) {
         let update = ChipUpdate { enabled: Some(enabled), ..Default::default() };
         self.client.update(ChipId(id), update).await.expect("update chip enabled");
