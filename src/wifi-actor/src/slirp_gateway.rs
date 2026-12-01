@@ -237,9 +237,10 @@ mod tests {
             tracing_subscriber::registry().with(ErrorStatsLayer::with_table(Arc::clone(&table)));
 
         let key_store = Arc::new(SharedKeyStore::new());
-        let wifi_stats = WifiStats::new(Arc::new(MockClock::new()));
+        let clock = Arc::new(MockClock::new());
+        let wifi_stats = WifiStats::new(Arc::clone(&clock) as Arc<dyn crate::Clock>);
         let debug = Arc::new(DebugArgs::default());
-        let mut medium = Medium::new(Arc::clone(&key_store), wifi_stats, debug);
+        let mut medium = Medium::new(Arc::clone(&key_store), wifi_stats, clock, debug);
         let gateway = SlirpGateway::new(None);
         let mut out_queue = Vec::new();
 

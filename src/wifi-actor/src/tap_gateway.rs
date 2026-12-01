@@ -697,9 +697,10 @@ mod tests {
 
         let gw = TapGateway::new("test-tap".to_string());
         let key_store = Arc::new(SharedKeyStore::new());
-        let wifi_stats = WifiStats::new(Arc::new(MockClock::new()));
+        let clock = Arc::new(MockClock::new());
+        let wifi_stats = WifiStats::new(Arc::clone(&clock) as Arc<dyn crate::Clock>);
         let mut medium =
-            Medium::new(Arc::clone(&key_store), wifi_stats, Arc::new(DebugArgs::default()));
+            Medium::new(Arc::clone(&key_store), wifi_stats, clock, Arc::new(DebugArgs::default()));
         let mut out_queue = Vec::new();
 
         let _multi_dispatch_guard = tracing::Dispatch::new(tracing_subscriber::registry());

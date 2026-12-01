@@ -131,7 +131,8 @@ impl WifiActor {
     ) -> Self {
         let medium = Medium::new(
             shared_keys.clone(),
-            crate::stats::WifiStats::new(clock),
+            crate::stats::WifiStats::new(Arc::clone(&clock)),
+            clock,
             Arc::new(crate::DebugArgs::default()),
         );
 

@@ -29,7 +29,7 @@ use netsim_packets::{
     FineTimingMeasurement, FrameControl, FrameDirection, FrameType, HwsimCmd, HwsimFrame, HwsimMsg,
     IP_P_UDP, IeIterator, Ieee80211, Ieee80211ToAp, Ipv4Header, MacAddr, MacAddress,
     MacHeader3Addr, NlMsgHdr, PacketBuilder, SequenceControl, UdpHeader, category, ether_type,
-    management_subtype, public_action, tags, write_ie,
+    management_subtype, p2p, public_action, tags, write_ie,
 };
 use slirp_actor::SlirpActor;
 use tokio::sync::mpsc;
@@ -129,11 +129,53 @@ pub struct World {
     pub gateway_downlink_tx: Option<mpsc::UnboundedSender<Bytes>>,
 }
 
-const WIFI_CHANNEL_1_FREQ_MHZ: u32 = 2412;
+pub const WIFI_CHANNEL_1_FREQ_MHZ: u32 = 2412;
+pub const WIFI_CHANNEL_6_FREQ_MHZ: u32 = 2437;
+pub const WIFI_CHANNEL_11_FREQ_MHZ: u32 = 2462;
+pub const BROADCAST_MAC: [u8; 6] = [0xFF; 6];
+pub const P2P_GROUP_CAP_NONE: u8 = 0x00;
+pub const P2P_GROUP_CAP_GO: u8 = 0x01;
+const P2P_ATTR_CAPABILITY: u8 = 2;
+const P2P_CAP_ATTR_LEN: u8 = 2;
+const P2P_DEV_CAP_NONE: u8 = 0x00;
+const P2P_ATTR_LISTEN_CHANNEL: u8 = 6;
+const P2P_LISTEN_CH_ATTR_LEN: u8 = 5;
+const P2P_LISTEN_COUNTRY: [u8; 3] = [b'X', b'X', 0x04];
+const P2P_OPERATING_CLASS_24GHZ: u8 = 81;
+const P2P_TEST_BSSID: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
 const FTM_TRIGGER_START: u8 = 1;
 const FC_TYPE_SHIFT: u16 = 2;
 const FC_SUBTYPE_SHIFT: u16 = 4;
 const RTM_NEWLINK: u16 = 16;
+
+fn build_p2p_mgmt_frame(
+    subtype: u8,
+    dst: [u8; 6],
+    src: [u8; 6],
+    bssid: [u8; 6],
+    body: &[u8],
+) -> Ieee80211 {
+    let header = MacHeader3Addr::new(
+        FrameControl::new(u16::from(subtype) << FC_SUBTYPE_SHIFT),
+        0,
+        MacAddress::new(dst),
+        MacAddress::new(src),
+        MacAddress::new(bssid),
+        SequenceControl::new(0),
+    );
+    let raw = [header.as_bytes(), body].concat();
+    Ieee80211::decode(&raw).unwrap()
+}
+
+fn build_p2p_ie(attrs: &[u8]) -> Vec<u8> {
+    let len = u8::try_from(p2p::OUI.len() + 1 + attrs.len()).unwrap();
+    [&[tags::VENDOR_SPECIFIC, len][..], &p2p::OUI, &[p2p::OUI_TYPE], attrs].concat()
+}
+
+fn build_p2p_mgmt_with_fixed_params_body(group_cap: u8) -> Vec<u8> {
+    let cap_attr = [P2P_ATTR_CAPABILITY, P2P_CAP_ATTR_LEN, 0, P2P_DEV_CAP_NONE, group_cap];
+    [&[0u8; size_of::<BeaconFixedFields>()][..], &build_p2p_ie(&cap_attr)].concat()
+}
 
 impl World {
     pub async fn new() -> Self {
@@ -1310,8 +1352,20 @@ impl World {
         assert_eq!(self.error_stats.snapshot(), &[]);
     }
 
+    pub async fn given_two_chips_with_drained_rx(&mut self) {
+        let _ = self.given_a_chip(1).await;
+        let _ = self.given_a_chip(2).await;
+        self.when_chip_rx_is_drained(0).await;
+        self.when_chip_rx_is_drained(1).await;
+    }
+
     pub async fn when_chip_rx_is_drained(&mut self, chip_idx: usize) {
         while self.chips[chip_idx].stream_rx.try_recv().is_ok() {}
+    }
+
+    pub async fn then_chip_receives_tx_ack(&mut self, chip_idx: usize) {
+        let acked = recv_next_tx_info_ack(&mut self.chips[chip_idx]).await;
+        assert!(acked, "Expected TxInfoFrame ACK (HWSIM_TX_STAT_ACK set), but frame was NACKed");
     }
 
     pub async fn then_chip_receives_tx_nack(&mut self, chip_idx: usize) {
@@ -1320,6 +1374,130 @@ impl World {
             !acked,
             "Expected TxInfoFrame NACK (HWSIM_TX_STAT_ACK cleared), but frame was ACKed"
         );
+    }
+
+    async fn when_chip_sends_hwsim_bytes(&mut self, sender_idx: usize, bytes: Vec<u8>) {
+        self.chips[sender_idx].sink_tx.send(Bytes::from(bytes)).await.unwrap();
+    }
+
+    async fn when_chip_sends_ieee80211(
+        &mut self,
+        sender_idx: usize,
+        ieee: &Ieee80211,
+        dst_hwsim: [u8; 6],
+        freq: u32,
+    ) {
+        let src_mac = self.chips[sender_idx].mac;
+        let msg = wifi_actor::create_hwsim_msg_from_frame(
+            ieee,
+            &MacAddress::new(dst_hwsim),
+            freq,
+            Some(&MacAddress::new(src_mac)),
+        )
+        .unwrap();
+        self.when_chip_sends_hwsim_bytes(sender_idx, msg.encode_to_vec().unwrap()).await;
+    }
+
+    pub async fn when_chip_sends_beacon(&mut self, chip_idx: usize, freq: u32) {
+        let mac = self.chips[chip_idx].mac;
+        let beacon = build_p2p_mgmt_frame(management_subtype::BEACON, BROADCAST_MAC, mac, mac, &[]);
+        self.when_chip_sends_ieee80211(chip_idx, &beacon, BROADCAST_MAC, freq).await;
+    }
+
+    pub async fn when_chip_sends_p2p_listen_probe_ch11(&mut self, chip_idx: usize, listen_ch: u8) {
+        let mac = self.chips[chip_idx].mac;
+        let [c0, c1, c2] = P2P_LISTEN_COUNTRY;
+        let body = build_p2p_ie(&[
+            P2P_ATTR_LISTEN_CHANNEL,
+            P2P_LISTEN_CH_ATTR_LEN,
+            0,
+            c0,
+            c1,
+            c2,
+            P2P_OPERATING_CLASS_24GHZ,
+            listen_ch,
+        ]);
+        let listen_probe = build_p2p_mgmt_frame(
+            management_subtype::PROBE_REQUEST,
+            BROADCAST_MAC,
+            mac,
+            BROADCAST_MAC,
+            &body,
+        );
+        self.when_chip_sends_ieee80211(
+            chip_idx,
+            &listen_probe,
+            BROADCAST_MAC,
+            WIFI_CHANNEL_11_FREQ_MHZ,
+        )
+        .await;
+    }
+
+    pub async fn when_chip_sends_scan_probe_request(
+        &mut self,
+        chip_idx: usize,
+        ssid: &[u8],
+        freq: u32,
+    ) {
+        let mac = self.chips[chip_idx].mac;
+        let ssid_body = [&[tags::SSID, u8::try_from(ssid.len()).unwrap()][..], ssid].concat();
+        let scan_probe = build_p2p_mgmt_frame(
+            management_subtype::PROBE_REQUEST,
+            BROADCAST_MAC,
+            mac,
+            BROADCAST_MAC,
+            &ssid_body,
+        );
+        self.when_chip_sends_ieee80211(chip_idx, &scan_probe, BROADCAST_MAC, freq).await;
+    }
+
+    pub async fn when_chip_sends_p2p_probe_response(
+        &mut self,
+        chip_idx: usize,
+        dst: [u8; 6],
+        group_cap: u8,
+        freq: u32,
+    ) {
+        let mac = self.chips[chip_idx].mac;
+        let body = build_p2p_mgmt_with_fixed_params_body(group_cap);
+        let probe_resp =
+            build_p2p_mgmt_frame(management_subtype::PROBE_RESPONSE, dst, mac, mac, &body);
+        self.when_chip_sends_ieee80211(chip_idx, &probe_resp, dst, freq).await;
+    }
+
+    pub async fn when_chip_sends_p2p_public_action(
+        &mut self,
+        sender_idx: usize,
+        dst: [u8; 6],
+        p2p_action_subtype: u8,
+        freq: u32,
+    ) {
+        let src = self.chips[sender_idx].mac;
+        let body = [
+            &[category::PUBLIC, public_action::VENDOR_SPECIFIC][..],
+            &p2p::OUI,
+            &[p2p::OUI_TYPE, p2p_action_subtype],
+        ]
+        .concat();
+        let action = build_p2p_mgmt_frame(management_subtype::ACTION, dst, src, dst, &body);
+        self.when_chip_sends_ieee80211(sender_idx, &action, dst, freq).await;
+    }
+
+    pub async fn then_chip_reachability_at(
+        &mut self,
+        sender_idx: usize,
+        dst_mac: [u8; 6],
+        now_ms: u64,
+        freq: u32,
+        expected_ack: bool,
+    ) {
+        self.given_mock_clock_millis(now_ms);
+        let src_mac = self.chips[sender_idx].mac;
+        let eth = Self::create_ethernet_frame(&src_mac, &dst_mac, b"Probe");
+        let msg = wrap_ethernet_in_hwsim(&eth, &P2P_TEST_BSSID, &dst_mac, &src_mac, freq).unwrap();
+        self.when_chip_sends_hwsim_bytes(sender_idx, msg).await;
+        let acked = recv_next_tx_info_ack(&mut self.chips[sender_idx]).await;
+        assert_eq!(acked, expected_ack, "t={now_ms}ms freq={freq}MHz");
     }
 
     pub async fn then_other_errors_increased_by(&mut self, expected_increase: i32) {
@@ -1688,7 +1866,6 @@ impl World {
         );
     }
 
-    #[cfg(target_os = "linux")]
     pub fn given_mock_clock_millis(&self, millis: u64) {
         self.mock_clock.store(millis);
     }
@@ -1801,6 +1978,7 @@ impl World {
         let mut medium = wifi_actor::Medium::new(
             self.shared_keys.clone(),
             wifi_actor::WifiStats::new(self.mock_clock.clone()),
+            self.mock_clock.clone(),
             Arc::new(wifi_actor::DebugArgs::default()),
         );
         medium.add(chip_id);

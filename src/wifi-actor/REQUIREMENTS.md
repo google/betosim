@@ -208,11 +208,31 @@ WiFi-Actor sits at the center of the Wi-Fi simulation subsystem inside `netsim`:
   `HWSIM_ATTR_RX_RATE`, `HWSIM_ATTR_SIGNAL`, `HWSIM_ATTR_COOKIE`,
   `HWSIM_ATTR_TX_INFO`, `HWSIM_ATTR_TX_INFO_FLAGS`) and decoding the embedded
   IEEE 802.11 header (`Ieee80211`).
-- **RQ-HWSIM-02 (Immediate TX Info Acknowledgment)**: For every valid incoming
+- **RQ-HWSIM-02 (Conditional TX Info Acknowledgment)**: For every valid incoming
   `HwsimMsg` frame, the system shall construct and enqueue an immediate
   `HwsimCmd::TxInfoFrame` acknowledgment (`ack_frame`) back to the transmitting
-  chip with `HWSIM_TX_STAT_ACK` set and the first TX rate count populated, and
-  increment the sender's TX counter.
+  chip with the first TX rate count populated and increment the sender's TX
+  counter. `HWSIM_TX_STAT_ACK` shall be set only when one of the following
+  conditions holds:
+  - The frame is routed to an AP or Slirp gateway (`InfraTarget::Ap` or
+    `InfraTarget::Slirp`) or is a hosted-AP `ToDS` NoData frame from an enabled
+    client.
+  - The frame is multicast/broadcast from an enabled client.
+  - The frame is a non-flooded (or single-target) unicast frame delivered to an
+    enabled peer whose active frequency matches `HWSIM_ATTR_FREQ`.
+
+  Peer reachability evaluates timed frequency windows in priority order
+  (`scan > p2p_action > p2p_listen > radio_freq`) with bounded TTLs:
+  - `80` ms for scan and non-channel-11 P2P search probes.
+  - `308` ms for `p2p_find` channel-11 (`2462` MHz) Search probes.
+  - `500` ms for Public Action frames (P2P, GAS, FTM, NAN, DPP) and unicast
+    P2P Probe Requests.
+  - `1,000` ms for standalone non-GO P2P Probe Responses.
+
+  Once an unassociated client records any timed activity without a home
+  `radio_freq`, expired timed windows fall back to unreachable (`Idle`) rather
+  than wildcard-ACKing. A NACKed transmission clears `p2p_action` so any
+  unexpired `p2p_listen` window remains active.
 - **RQ-HWSIM-03 (Outbound `HwsimMsg` Encapsulation)**: When delivering an IEEE
   802.11 frame to a target station, the system shall encapsulate it into a
   `HwsimCmd::Frame` message populated with `HWSIM_ATTR_ADDR_RECEIVER` (set to
@@ -417,7 +437,7 @@ Unit and integration tests are located in `src/wifi-actor/src/` and
 | **RQ-LIFE-04** | Chip Reset | `src/medium/core.rs::test_p2p_telemetry_counters` (`Medium::reset`) | `bdd/wifi/WifiManager/wifi_state.feature` | **Partial** (`Medium::reset` tested; `WifiClient::reset` actor path untested) |
 | **RQ-LIFE-05** | Chip Deletion & Disconnect Notification | `lifecycle_test.rs::test_delete_chip`, `lifecycle_test.rs::test_sink_closure_notification`, `lifecycle_test.rs::test_broken_sink_map_err_disconnect_removes_chip_without_panic`, `mod.rs::test_full_lifecycle_and_messaging` | `bdd/wifi/WifiManager/wifi_state.feature` | **Full** |
 | **RQ-HWSIM-01** | `HwsimMsg` Validation & Parsing | `stats_test.rs::test_client_error_stat`, `packet_routing_test.rs::test_p2p_wifi_direct_flow` | `epics/wifi.md` | **Full** |
-| **RQ-HWSIM-02** | Immediate `TxInfoFrame` Ack | `packet_routing_test.rs::test_p2p_wifi_direct_flow`, `stats_test.rs::test_tx_error_stat` | `epics/wifi.md` | **Full** |
+| **RQ-HWSIM-02** | Conditional `TxInfoFrame` Ack | `packet_routing_test.rs::test_hwsim_tx_stat_ack_conditional`, `packet_routing_test.rs::test_non_p2p_hw_scan_clears_listen_and_expires_to_radio_freq`, `packet_routing_test.rs::test_non_go_p2p_probe_response_listen_expires_after_1000ms`, `packet_routing_test.rs::test_nacked_p2p_action_restores_unexpired_listen_then_expires`, `packet_routing_test.rs::test_p2p_go_probe_response_clears_listen`, `src/medium/tx.rs::test_classify_tx_activity_branches`, `src/medium/types.rs::test_unassociated_client_is_unreachable_after_timed_window_expires`, `packet_routing_test.rs::test_p2p_wifi_direct_flow`, `stats_test.rs::test_tx_error_stat` | `epics/wifi.md` | **Full** |
 | **RQ-HWSIM-03** | Outbound `HwsimMsg` Encapsulation | `packet_routing_test.rs::test_p2p_wifi_direct_flow`, `packet_routing_test.rs::test_infra_flow_real` | `epics/wifi.md` | **Full** |
 | **RQ-MED-01** | Station Learning & Dual MAC Mapping | `slirp_dual_mapping_test.rs::test_slirp_does_not_drop_with_dual_mapping` | `bdd/wifi/WifiManager/wifi_ap.feature` | **Full** |
 | **RQ-MED-02** | WPA2/WPA3 Decryption & Re-Encryption | `packet_routing_test.rs::test_secure_network_dhcp_broadcast`, `packet_routing_test.rs::test_dhcp_m2u_race_condition`, `packet_routing_test.rs::test_secure_ap_beacons_remain_plaintext`, `packet_routing_test.rs::test_secure_ap_probe_responses_remain_plaintext` | `bdd/wifi/WifiManager/wifi_auth.feature` (`REQ-WIFI-03`, `REQ-WIFI-04`) | **Full** |

@@ -25,7 +25,7 @@ use crate::{
     DebugArgs,
     error::WifiError,
     medium::types::{Client, Station, WifiResult},
-    stats::WifiStats,
+    stats::{Clock, WifiStats},
 };
 
 pub struct Medium {
@@ -37,6 +37,7 @@ pub struct Medium {
     pub(crate) simulate_ap_reflection: bool,
     pub(crate) key_store: Arc<SharedKeyStore>,
     pub wifi_stats: WifiStats,
+    pub(super) clock: Arc<dyn Clock>,
     pub(crate) debug: Arc<DebugArgs>,
     pub(crate) seq: std::sync::atomic::AtomicU16,
     pub(crate) active_p2p_groups: HashSet<MacAddress>,
@@ -50,6 +51,7 @@ impl std::fmt::Debug for Medium {
             .field("simulate_ap_reflection", &self.simulate_ap_reflection)
             .field("key_store", &self.key_store)
             .field("wifi_stats", &self.wifi_stats)
+            .field("clock", &self.clock)
             .field("debug", &self.debug)
             .finish()
     }
@@ -61,6 +63,7 @@ impl Medium {
     pub fn new(
         key_store: Arc<SharedKeyStore>,
         wifi_stats: WifiStats,
+        clock: Arc<dyn Clock>,
         debug: Arc<DebugArgs>,
     ) -> Medium {
         Self {
@@ -69,6 +72,7 @@ impl Medium {
             simulate_ap_reflection: true,
             key_store,
             wifi_stats,
+            clock,
             debug,
             seq: std::sync::atomic::AtomicU16::new(100),
             active_p2p_groups: HashSet::new(),
@@ -233,10 +237,10 @@ mod tests {
 
         let key_store = Arc::new(SharedKeyStore::new());
         let clock = Arc::new(SystemClock);
-        let wifi_stats = WifiStats::new(clock);
+        let wifi_stats = WifiStats::new(Arc::clone(&clock) as Arc<dyn Clock>);
         let debug = Arc::new(DebugArgs::default());
 
-        let mut medium = Medium::new(key_store, wifi_stats, debug);
+        let mut medium = Medium::new(key_store, wifi_stats, clock, debug);
         let client_id = 1;
         medium.add(client_id);
 
@@ -271,10 +275,10 @@ mod tests {
 
         let key_store = Arc::new(ap_actor::SharedKeyStore::new());
         let clock = Arc::new(SystemClock);
-        let wifi_stats = WifiStats::new(clock);
+        let wifi_stats = WifiStats::new(Arc::clone(&clock) as Arc<dyn Clock>);
         let debug = Arc::new(DebugArgs::default());
 
-        let mut medium = Medium::new(key_store, wifi_stats, debug);
+        let mut medium = Medium::new(key_store, wifi_stats, clock, debug);
         let client_id = 1;
         let src_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
         let unknown_dest = MacAddress::new([0x00, 0x00, 0x00, 0x00, 0x00, 0xFE]);
@@ -329,10 +333,10 @@ mod tests {
 
         let key_store = Arc::new(ap_actor::SharedKeyStore::new());
         let clock = Arc::new(SystemClock);
-        let wifi_stats = WifiStats::new(clock);
+        let wifi_stats = WifiStats::new(Arc::clone(&clock) as Arc<dyn Clock>);
         let debug = Arc::new(DebugArgs::default());
 
-        let mut medium = Medium::new(key_store, wifi_stats, debug);
+        let mut medium = Medium::new(key_store, wifi_stats, clock, debug);
 
         // Construct FTM Request Frame (Public Action 32)
         let mut req_frame = Vec::new();
@@ -374,9 +378,10 @@ mod tests {
         use crate::stats::SystemClock;
 
         let key_store = Arc::new(SharedKeyStore::new());
-        let wifi_stats = WifiStats::new(Arc::new(SystemClock));
+        let clock = Arc::new(SystemClock);
+        let wifi_stats = WifiStats::new(Arc::clone(&clock) as Arc<dyn Clock>);
         let debug = Arc::new(DebugArgs::default());
-        Medium::new(key_store, wifi_stats, debug)
+        Medium::new(key_store, wifi_stats, clock, debug)
     }
 
     fn record_error_stats(f: impl FnOnce()) -> Vec<(u32, u32)> {

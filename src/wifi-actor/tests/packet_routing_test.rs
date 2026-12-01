@@ -17,7 +17,10 @@ use netsim_model::ChipId;
 use netsim_packets::FrameDirection;
 use tracing::info;
 
-use crate::world::{AP_BSSID, World, recv_next_tx_info_ack};
+use crate::world::{
+    AP_BSSID, BROADCAST_MAC, P2P_GROUP_CAP_GO, P2P_GROUP_CAP_NONE, WIFI_CHANNEL_1_FREQ_MHZ,
+    WIFI_CHANNEL_6_FREQ_MHZ, WIFI_CHANNEL_11_FREQ_MHZ, World, recv_next_tx_info_ack,
+};
 
 // ============================================================================
 // Feature: Wi-Fi Direct (Peer-to-Peer)
@@ -1087,7 +1090,7 @@ async fn test_p2p_action_nack_recovery_non_p2p_scan_and_hosted_ap_nullfunc() {
     p2p_probe_bytes.extend_from_slice(&p2p_ie);
     let p2p_probe_ieee = Ieee80211::decode(&p2p_probe_bytes).unwrap();
 
-    // First advertise listen_freq = 2437 MHz via P2P Probe Request on 2412 MHz.
+    // Send an off-channel-11 P2P Probe Request on 2412 MHz (opens an 80 ms scan window without setting P2P Listen).
     let p2p_probe_2412 = wifi_actor::create_hwsim_msg_from_frame(
         &p2p_probe_ieee,
         &MacAddress::new([0xFF; 6]),
@@ -1139,7 +1142,7 @@ async fn test_p2p_action_nack_recovery_non_p2p_scan_and_hosted_ap_nullfunc() {
         "Expected no ACK on 2437 MHz after regular non-P2P Probe Request on 2462 MHz"
     );
 
-    // 3. Category 3 (Block Ack) vs Category 4 (Public Action) on `in_p2p_action` and NACK recovery:
+    // 3. Category 3 (Block Ack) vs Category 4 (Public Action) on `p2p_action` and NACK recovery:
     // First put receiver into P2P Listen on 2437 MHz (end of scan on 2462 MHz).
     let p2p_probe_2462 = wifi_actor::create_hwsim_msg_from_frame(
         &p2p_probe_ieee,
@@ -1157,7 +1160,7 @@ async fn test_p2p_action_nack_recovery_non_p2p_scan_and_hosted_ap_nullfunc() {
     while world.chips[0].stream_rx.try_recv().is_ok() {}
 
     // Receiver sends an off-channel Category 3 (Block Ack) Action frame on 2412 MHz to unknown_p2p_mac (NACKed).
-    // Because Category 3 does NOT set `in_p2p_action`, receiver stays on 2412 MHz and does NOT return to 2437 MHz.
+    // Because Category 3 clears `p2p_listen` as `TxActivity::Other`, receiver stays on 2412 MHz and does NOT return to 2437 MHz.
     let action_to_unknown_hdr = MacHeader3Addr {
         frame_control: FrameControl::new(0x00D0), // Management: Action (stype=13)
         duration_id: zerocopy::U16::new(0),
@@ -1188,7 +1191,7 @@ async fn test_p2p_action_nack_recovery_non_p2p_scan_and_hosted_ap_nullfunc() {
     );
     while world.chips[0].stream_rx.try_recv().is_ok() {}
 
-    // Because Category 3 did NOT set `in_p2p_action`, receiver is ONLY on 2412 MHz, NOT on 2437 MHz.
+    // Because Category 3 cleared `p2p_listen` as `TxActivity::Other`, receiver is ONLY on 2412 MHz, NOT on 2437 MHz.
     world.chips[0].sink_tx.send(Bytes::from(msg_2437_unicast.clone())).await.unwrap();
     assert!(
         !recv_next_tx_info_ack(&mut world.chips[0]).await,
@@ -1196,8 +1199,8 @@ async fn test_p2p_action_nack_recovery_non_p2p_scan_and_hosted_ap_nullfunc() {
     );
 
     // 4. Now re-enter P2P Listen on 2437 MHz and send an off-channel Category 4 (Public Action) frame
-    // on 2412 MHz to `unknown_p2p_mac` (NACKed). Because Category 4 sets `in_p2p_action = true`,
-    // `ack_frame` with `!acked` restores `in_p2p_listen = true` on `listen_freq` (2437 MHz).
+    // on 2412 MHz to `unknown_p2p_mac` (NACKed). Because Category 4 sets `p2p_action` while preserving `p2p_listen`,
+    // `ack_frame` with `!acked` clears `p2p_action` so the unexpired `p2p_listen` (2437 MHz) applies.
     world.chips[1]
         .sink_tx
         .send(Bytes::from(p2p_probe_2462.encode_to_vec().unwrap()))
@@ -1228,8 +1231,8 @@ async fn test_p2p_action_nack_recovery_non_p2p_scan_and_hosted_ap_nullfunc() {
     );
     while world.chips[0].stream_rx.try_recv().is_ok() {}
 
-    // Because `ack_frame` with `!acked` transitioned receiver from `in_p2p_action` to `in_p2p_listen`,
-    // receiver is reachable on `listen_freq` (2437 MHz) and NOT reachable on failed TX channel 2412 MHz.
+    // Because `ack_frame` with `!acked` cleared `p2p_action` while preserving `p2p_listen`,
+    // receiver is reachable on `p2p_listen` (2437 MHz) and NOT reachable on failed TX channel 2412 MHz.
     world.chips[0].sink_tx.send(Bytes::from(msg_2437_unicast)).await.unwrap();
     assert!(
         recv_next_tx_info_ack(&mut world.chips[0]).await,
@@ -1423,4 +1426,131 @@ async fn test_host_mdns_forwarded_to_wpa2_station_encrypted_with_ptk() {
         )
         .await;
     world.then_host_mdns_stats_clean().await;
+}
+
+const UNLEARNED_P2P_MAC: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x88];
+const P2P_LISTEN_CH_1: u8 = 1;
+const P2P_LISTEN_CH_6: u8 = 6;
+
+/// Scenario: A non-P2P hardware scan probe clears an active P2P Listen window and falls back to
+/// `radio_freq` once the scan dwell expires.
+#[tokio::test]
+async fn test_non_p2p_hw_scan_clears_listen_and_expires_to_radio_freq() {
+    // Given: Two chips on a medium with chip 0's home radio on channel 6 and P2P Listen on ch 1.
+    let mut world = World::new().await;
+    world.given_two_chips_with_drained_rx().await;
+    world.given_mock_clock_millis(1_000);
+    let scanner_mac = world.chips[0].mac;
+
+    world.when_chip_sends_beacon(0, WIFI_CHANNEL_6_FREQ_MHZ).await;
+    world.then_chip_receives_tx_ack(0).await;
+    world.when_chip_sends_p2p_listen_probe_ch11(0, P2P_LISTEN_CH_1).await;
+    world.then_chip_receives_tx_ack(0).await;
+
+    // When: At 1,010 ms chip 0 transmits a regular non-P2P scan Probe Request on channel 11.
+    world.given_mock_clock_millis(1_010);
+    world.when_chip_sends_scan_probe_request(0, b"ScanNet", WIFI_CHANNEL_11_FREQ_MHZ).await;
+    world.then_chip_receives_tx_ack(0).await;
+
+    // Then: During the 80 ms scan dwell chip 0 is reachable only on channel 11, and after expiry
+    // it falls back to radio_freq (channel 6) without restoring channel 1.
+    world.then_chip_reachability_at(1, scanner_mac, 1_050, WIFI_CHANNEL_1_FREQ_MHZ, false).await;
+    world.then_chip_reachability_at(1, scanner_mac, 1_050, WIFI_CHANNEL_11_FREQ_MHZ, true).await;
+    world.then_chip_reachability_at(1, scanner_mac, 1_090, WIFI_CHANNEL_11_FREQ_MHZ, false).await;
+    world.then_chip_reachability_at(1, scanner_mac, 1_090, WIFI_CHANNEL_6_FREQ_MHZ, true).await;
+}
+
+/// Scenario: A non-GO P2P Probe Response opens a 1,000 ms Listen window and falls back to
+/// `radio_freq` after expiration.
+#[tokio::test]
+async fn test_non_go_p2p_probe_response_listen_expires_after_1000ms() {
+    // Given: Chip 0's home radio is on channel 6 at 1,000 ms.
+    let mut world = World::new().await;
+    world.given_two_chips_with_drained_rx().await;
+    world.given_mock_clock_millis(1_000);
+    let responder_mac = world.chips[0].mac;
+    let peer_mac = world.chips[1].mac;
+
+    world.when_chip_sends_beacon(0, WIFI_CHANNEL_6_FREQ_MHZ).await;
+    world.then_chip_receives_tx_ack(0).await;
+
+    // When: Chip 0 sends a standalone non-GO P2P Probe Response on channel 1.
+    world
+        .when_chip_sends_p2p_probe_response(
+            0,
+            peer_mac,
+            P2P_GROUP_CAP_NONE,
+            WIFI_CHANNEL_1_FREQ_MHZ,
+        )
+        .await;
+    world.then_chip_receives_tx_ack(0).await;
+
+    // Then: Peer frames on channel 1 ACK within the 1,000 ms window and NACK after expiry.
+    world.then_chip_reachability_at(1, responder_mac, 1_500, WIFI_CHANNEL_1_FREQ_MHZ, true).await;
+    world.then_chip_reachability_at(1, responder_mac, 2_050, WIFI_CHANNEL_1_FREQ_MHZ, false).await;
+    world.then_chip_reachability_at(1, responder_mac, 2_050, WIFI_CHANNEL_6_FREQ_MHZ, true).await;
+}
+
+/// Scenario: A NACKed P2P Public Action clears only `p2p_action` so an unexpired `p2p_listen`
+/// window stays reachable until its TTL expires.
+#[tokio::test]
+async fn test_nacked_p2p_action_restores_unexpired_listen_then_expires() {
+    use netsim_packets::p2p;
+
+    // Given: Chip 1 is off channel 1 and chip 0 opens a 308 ms P2P Listen window on channel 6 at 1,000 ms.
+    let mut world = World::new().await;
+    world.given_two_chips_with_drained_rx().await;
+    world.given_mock_clock_millis(1_000);
+    let initiator_mac = world.chips[0].mac;
+
+    world.when_chip_sends_beacon(1, WIFI_CHANNEL_11_FREQ_MHZ).await;
+    world.then_chip_receives_tx_ack(1).await;
+    world.when_chip_sends_p2p_listen_probe_ch11(0, P2P_LISTEN_CH_6).await;
+    world.then_chip_receives_tx_ack(0).await;
+
+    // When: At 1,050 ms chip 0 sends an off-channel GO Negotiation Request to an unlearned peer on channel 1.
+    world.given_mock_clock_millis(1_050);
+    world
+        .when_chip_sends_p2p_public_action(
+            0,
+            UNLEARNED_P2P_MAC,
+            p2p::action_type::GO_NEG_REQ,
+            WIFI_CHANNEL_1_FREQ_MHZ,
+        )
+        .await;
+    world.then_chip_receives_tx_nack(0).await;
+
+    // Then: Chip 0 remains reachable on channel 6 within the Listen window and becomes unreachable after expiry.
+    world.then_chip_reachability_at(1, initiator_mac, 1_200, WIFI_CHANNEL_6_FREQ_MHZ, true).await;
+    world.then_chip_reachability_at(1, initiator_mac, 1_350, WIFI_CHANNEL_6_FREQ_MHZ, false).await;
+}
+
+/// Scenario: A P2P Group Owner Probe Response clears any prior P2P Listen window and updates
+/// `radio_freq`.
+#[tokio::test]
+async fn test_p2p_go_probe_response_clears_listen() {
+    // Given: Chip 0 opens an active P2P Listen window on channel 1 at 1,000 ms.
+    let mut world = World::new().await;
+    world.given_two_chips_with_drained_rx().await;
+    world.given_mock_clock_millis(1_000);
+    let go_mac = world.chips[0].mac;
+
+    world.when_chip_sends_p2p_listen_probe_ch11(0, P2P_LISTEN_CH_1).await;
+    world.then_chip_receives_tx_ack(0).await;
+
+    // When: At 1,050 ms chip 0 transmits a P2P Group Owner Probe Response on channel 6.
+    world.given_mock_clock_millis(1_050);
+    world
+        .when_chip_sends_p2p_probe_response(
+            0,
+            BROADCAST_MAC,
+            P2P_GROUP_CAP_GO,
+            WIFI_CHANNEL_6_FREQ_MHZ,
+        )
+        .await;
+    world.then_chip_receives_tx_ack(0).await;
+
+    // Then: Chip 0 is no longer reachable on channel 1 and is reachable on channel 6.
+    world.then_chip_reachability_at(1, go_mac, 1_100, WIFI_CHANNEL_1_FREQ_MHZ, false).await;
+    world.then_chip_reachability_at(1, go_mac, 1_100, WIFI_CHANNEL_6_FREQ_MHZ, true).await;
 }

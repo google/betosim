@@ -72,27 +72,11 @@ impl Medium {
                 .map(|sta| sta.update_freq(freq))
                 .map_err(|e| self.wifi_stats.log_and_incr_err_count(&e))
                 .ok();
-        }
-        let has_p2p_ie = frame.ieee80211.is_mgmt()
-            && frame.ieee80211.stype() == netsim_packets::management_subtype::PROBE_REQUEST
-            && frame.ieee80211.get_destination().is_multicast()
-            && frame.attrs.freq == Some(2462)
-            && self.has_p2p_ie(&frame.ieee80211);
-        if let Some(client) = self.clients.get_mut(&client_id) {
-            if let Some(freq) = frame.attrs.freq {
-                client.radio_freq = freq;
+            let activity = self.classify_tx_activity(&frame.ieee80211);
+            let now_ms = self.clock.now_millis();
+            if let Some(client) = self.clients.get_mut(&client_id) {
+                client.record_tx(activity, freq, now_ms);
             }
-            let is_mgmt = frame.ieee80211.is_mgmt();
-            let stype = frame.ieee80211.stype();
-            let is_multicast = frame.ieee80211.get_destination().is_multicast();
-            client.in_p2p_listen = has_p2p_ie;
-            client.in_p2p_action = is_mgmt
-                && ((stype == netsim_packets::management_subtype::ACTION
-                    && frame.ieee80211.get_payload().first()
-                        == Some(&netsim_packets::category::PUBLIC))
-                    || ((stype == netsim_packets::management_subtype::PROBE_REQUEST
-                        || stype == netsim_packets::management_subtype::PROBE_RESPONSE)
-                        && !is_multicast));
         }
 
         // 3. Decryption
@@ -257,15 +241,16 @@ mod tests {
     use crate::{
         DebugArgs,
         medium::{core::Medium, utils::create_hwsim_msg_from_frame},
-        stats::{SystemClock, WifiStats},
+        stats::{Clock, SystemClock, WifiStats},
     };
 
     const FREQ_2412: u32 = 2412;
 
     fn test_medium_with_debug(debug: DebugArgs) -> (Medium, Arc<SharedKeyStore>) {
         let key_store = Arc::new(SharedKeyStore::new());
-        let wifi_stats = WifiStats::new(Arc::new(SystemClock));
-        let medium = Medium::new(key_store.clone(), wifi_stats, Arc::new(debug));
+        let clock = Arc::new(SystemClock);
+        let wifi_stats = WifiStats::new(Arc::clone(&clock) as Arc<dyn Clock>);
+        let medium = Medium::new(key_store.clone(), wifi_stats, clock, Arc::new(debug));
         (medium, key_store)
     }
 
