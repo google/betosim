@@ -42,6 +42,7 @@ netsim_rust_library(
         "@async-trait",
     ],
     test_deps = [
+        "//src/testing",
         "@tracing-subscriber",
     ],
     deps = DEPS,

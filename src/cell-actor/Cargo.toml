@@ -40,6 +40,7 @@ tracing = "0.1"
 
 [dev-dependencies]
 cell-actor = { path = ".", features = ["testing"] }
+netsim-testing = { path = "../testing", features = ["testing"] }
 tracing-subscriber = "0.3"
 
 [features]

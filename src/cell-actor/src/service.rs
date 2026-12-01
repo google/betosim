@@ -18,7 +18,7 @@ use hayes::{ModemError, ModemSink};
 use netsim_model::{
     Cell, CellNetworkConfig, Chip, ChipCreate, ChipError, ChipId, ChipKind, ChipUpdate,
     ChipVariant, ChipVariantUpdate, MODEM_STATE_DOWN, MODEM_STATE_IDLE, MODEM_STATE_RINGING,
-    ModemAction, Radio,
+    ModemAction, PacketSink, Radio,
 };
 use tracing::{debug, error, info};
 
@@ -125,7 +125,7 @@ impl ActorService for CellActor {
             _ => Default::default(),
         };
 
-        let mut sink = params.packet_sink.take().ok_or(CellError::MissingStreamSink)?;
+        let sink = params.packet_sink.take().ok_or(CellError::MissingStreamSink)?;
         let stream = params.packet_stream.take().ok_or(CellError::MissingStreamSink)?;
 
         let mut slirp_allocated = false;
@@ -149,8 +149,11 @@ impl ActorService for CellActor {
         }
 
         // Bridge Async PacketSink to Sync ModemSink
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<bytes::Bytes>();
-        let modem_sink = ModemSink::new(move |b| tx.send(b).map_err(|e| e.to_string()));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<bytes::Bytes>();
+        let modem_sink = ModemSink::new(move |b| {
+            let _ = tx.send(b);
+            Ok(())
+        });
 
         let initial_network_configs = network_configs.clone();
 
@@ -179,22 +182,7 @@ impl ActorService for CellActor {
             self.controller.set_host_radio_enabled(chip_id.0, false)?;
         }
 
-        ctx.spawn(
-            chip_id,
-            Box::pin(async move {
-                while let Some(packet) = rx.recv().await {
-                    debug!(
-                        "CellActor forwarder: raw packet for chip {}: {:?}",
-                        chip_id,
-                        std::str::from_utf8(&packet)
-                    );
-                    if let Err(error) = sink.send(packet).await {
-                        error!(%error, "PacketSink send error");
-                    }
-                }
-                chip_id
-            }),
-        );
+        ctx.spawn(chip_id, Box::pin(forward_packets(chip_id, rx, sink)));
 
         ctx.add_stream(chip_id, Box::pin(stream));
 
@@ -207,10 +195,12 @@ impl ActorService for CellActor {
     async fn handle_delete(
         &mut self,
         id: Self::Id,
-        _ctx: &mut DynContext<Self>,
+        ctx: &mut DynContext<Self>,
     ) -> Result<(), Self::Error> {
         // Remove from local state
         if let Some(state) = self.active_chips.remove(&id) {
+            ctx.abort(id);
+            ctx.remove_stream(id);
             info!("Deleting chip {}", id);
             let _ = self.slirp_client.release_lease(id).await;
             // Remove from controller
@@ -367,5 +357,147 @@ impl ActorService for CellActor {
             .iter()
             .filter_map(|(id, state)| self.get_chip_for_modem(id.0, state.enabled))
             .collect())
+    }
+}
+
+async fn forward_packets(
+    chip_id: ChipId,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<bytes::Bytes>,
+    mut sink: PacketSink,
+) -> ChipId {
+    while let Some(packet) = rx.recv().await {
+        debug!(
+            "CellActor forwarder: raw packet for chip {}: {:?}",
+            chip_id,
+            std::str::from_utf8(&packet)
+        );
+        if let Err(error) = sink.send(packet).await {
+            error!(%error, "PacketSink send error");
+            // Exit on first send error: SinkMapErr panics if a later send returns a second error.
+            break;
+        }
+    }
+    chip_id
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, time::Duration};
+
+    use actor_framework::{BoxStream, BoxTypedStream, Context, TimerCallback, TimerKey};
+    use bytes::Bytes;
+    use futures::future::BoxFuture;
+
+    use super::*;
+
+    struct TestContext {
+        spawned: Option<BoxFuture<'static, ChipId>>,
+    }
+
+    impl Context<CellActor> for TestContext {
+        fn set_interval(&mut self, _duration: Duration) {}
+
+        fn add_stream(&mut self, _id: ChipId, _stream: BoxStream) {}
+
+        fn remove_stream(&mut self, _id: ChipId) {}
+
+        fn add_typed_stream(&mut self, _id: usize, _stream: BoxTypedStream<hayes::HostEvent>) {}
+
+        fn remove_typed_stream(&mut self, _id: usize) {}
+
+        fn spawn(&mut self, _id: ChipId, task: BoxFuture<'static, ChipId>) {
+            self.spawned = Some(task);
+        }
+
+        fn abort(&mut self, _id: ChipId) {}
+
+        fn shutdown(&mut self) {}
+
+        fn run_later(&mut self, _duration: Duration, _f: TimerCallback<CellActor>) -> TimerKey {
+            unreachable!("timer not used in test")
+        }
+
+        fn cancel_timer(&mut self, _key: TimerKey) {}
+    }
+
+    fn test_chip_create(
+        id: ChipId,
+        sink: PacketSink,
+    ) -> (ChipCreate, futures::channel::mpsc::Sender<Bytes>) {
+        let (stream_tx, stream_rx) = futures::channel::mpsc::channel::<Bytes>(8);
+        let params = ChipCreate {
+            packet_stream: Some(Box::new(stream_rx)),
+            packet_sink: Some(sink),
+            chip: Chip {
+                kind: ChipKind::CELLULAR,
+                id: id.0,
+                name: format!("cell-{}", id.0),
+                enabled: true,
+                ..Default::default()
+            },
+        };
+        (params, stream_tx)
+    }
+
+    #[tokio::test]
+    async fn test_forward_packets_broken_pipe_map_err_exits_on_first_error() {
+        let chip_id = ChipId(42);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(Bytes::from_static(b"OK\r\n")).expect("queue packet 1");
+        tx.send(Bytes::from_static(b"RING\r\n")).expect("queue packet 2");
+
+        let returned = tokio::time::timeout(
+            Duration::from_secs(5),
+            forward_packets(chip_id, rx, netsim_testing::mock_broken_sink()),
+        )
+        .await
+        .expect("forward_packets should exit on first send error without hanging");
+
+        assert_eq!(returned, chip_id);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_modem_sink_send_after_forwarder_exit_emits_no_sink_error() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let chip_id = ChipId(1);
+            let (_, device_client) = device_actor::new();
+            let (_, slirp_client) = slirp_actor::new();
+            let (event_tx, mut event_rx) =
+                tokio::sync::mpsc::unbounded_channel::<hayes::HostEvent>();
+            let controller = Box::new(hayes::ModemNetworkSimulator::new(event_tx));
+            let mut actor = CellActor {
+                device_client,
+                slirp_client,
+                controller,
+                active_chips: HashMap::new(),
+                event_receiver: None,
+            };
+            let mut ctx = TestContext { spawned: None };
+
+            let (bad_sink_params, _bad_stream_tx) =
+                test_chip_create(chip_id, netsim_testing::mock_broken_sink());
+            actor
+                .handle_create(Some(chip_id), bad_sink_params, &mut ctx)
+                .await
+                .expect("create chip with broken sink");
+
+            actor.controller.send_data(chip_id.0, b"AT\r").expect("send first AT command");
+            let forwarder = ctx.spawned.take().expect("forward_packets task spawned");
+            forwarder.await;
+
+            actor
+                .controller
+                .send_data(chip_id.0, b"AT\r")
+                .expect("send AT command after forwarder exit");
+
+            while let Ok(ev) = event_rx.try_recv() {
+                assert!(
+                    !matches!(ev, hayes::HostEvent::SinkError(_)),
+                    "unexpected HostEvent::SinkError after forwarder exit"
+                );
+            }
+        })
+        .await
+        .expect("test should not time out");
     }
 }

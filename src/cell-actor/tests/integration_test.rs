@@ -101,9 +101,9 @@ async fn test_stream_error_triggers_delete() {
     world.then_device_notified_chip_removed(3).await;
 }
 
-/// Scenario: A host sink error event removes the cellular chip and notifies the device actor
+/// Scenario: A host sink error event logs a warning without deleting the cellular chip
 #[tokio::test]
-async fn test_sink_error_triggers_delete() {
+async fn test_sink_error_event_does_not_delete_chip() {
     let mut world = World::new().await;
 
     // Given an active cellular chip 4 in the idle state
@@ -113,9 +113,27 @@ async fn test_sink_error_triggers_delete() {
     // When the modem simulator emits a sink error for chip 4
     world.when_host_emits_sink_error(4);
 
-    // Then the device actor is notified and chip 4 is no longer found
-    world.then_device_notified_chip_removed(4).await;
-    world.then_chip_not_found(4).await;
+    // Then the guest sink stays open and chip 4 remains idle and responsive to AT commands
+    world.then_guest_receives_no_packet(4).await;
+    world.then_cell_state_is(4, "idle").await;
+    world.when_guest_sends(4, AT_CMD).await;
+    world.then_guest_receives_exact_packet(4, OK_RESP).await;
+}
+
+/// Scenario: A packet sink send error exits the forwarder and removes the cellular chip
+#[tokio::test]
+async fn test_packet_sink_send_error_deletes_chip() {
+    let mut world = World::new().await;
+
+    // Given an active cellular chip backed by a SinkMapErr-wrapped broken sink
+    world.given_cell_chip_with_broken_sink(CHIP_1).await;
+
+    // When the guest sends a single-response AT command so the forwarder writes to the sink
+    world.when_guest_sends(CHIP_1, AT_CMD).await;
+
+    // Then the device actor is notified and the chip is removed
+    world.then_device_notified_chip_removed(CHIP_1).await;
+    world.then_chip_not_found(CHIP_1).await;
 }
 
 /// Scenario: Sending an AT command over the guest packet stream returns the modem response on the guest sink
