@@ -36,6 +36,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, unix::AsyncFd};
 use tokio_util::codec::FramedRead;
 
 use crate::{
+    err,
     error::{PacketStreamError, Result},
     transport::{
         H4Codec, ModemCodec, NciCodec, UciCodec,
@@ -445,22 +446,54 @@ fn create_stream_and_sink(
     Ok((stream, sink, chip_info, guid))
 }
 
-#[async_trait]
-impl TransportListener for DualFdListener {
-    async fn accept(&mut self) -> Result<(PacketStream, PacketSink, ChipInfo, String)> {
+trait SocketAcceptor: Send {
+    fn accept_connection<'a>(
+        &mut self,
+        async_fd: &'a AsyncFd<OwnedFd>,
+    ) -> impl std::future::Future<Output = Result<(OwnedFd, OwnedFd)>> + Send + use<'a, Self>;
+}
+
+struct OsSocketAcceptor;
+
+impl SocketAcceptor for OsSocketAcceptor {
+    fn accept_connection<'a>(
+        &mut self,
+        async_fd: &'a AsyncFd<OwnedFd>,
+    ) -> impl std::future::Future<Output = Result<(OwnedFd, OwnedFd)>> + Send + use<'a> {
+        accept_one_connection(async_fd)
+    }
+}
+
+impl DualFdListener {
+    async fn accept_with<A>(
+        &mut self,
+        mut acceptor: A,
+    ) -> Result<(PacketStream, PacketSink, ChipInfo, String)>
+    where
+        A: SocketAcceptor,
+    {
         while let Some((device, chip_kind, cellular_properties, (in_fd, out_fd))) =
             self.pending_static_streams.pop_front()
         {
             match create_stream_and_sink(device, chip_kind, cellular_properties, in_fd, out_fd) {
                 Ok(res) => return Ok(res),
                 Err(error) => {
-                    tracing::warn!(%error, "Failed to create transport for static FD, skipping");
+                    let code = if matches!(error, PacketStreamError::InvalidConfig(_)) {
+                        err::Code::DualFdInvalidConfig
+                    } else {
+                        err::Code::StaticFdTransportCreateFailed
+                    };
+                    tracing::warn!(
+                        code = code as u32,
+                        %error,
+                        "Failed to create transport for static FD, skipping"
+                    );
                 }
             }
         }
 
         if self.listening_sockets.is_empty() {
-            std::future::pending().await
+            std::future::pending::<()>().await;
         }
 
         // Recreating and boxing futures on every loop iteration is fine because we only
@@ -468,8 +501,9 @@ impl TransportListener for DualFdListener {
         loop {
             let mut accept_futures = Vec::new();
             for (device, chip_kind, cellular_properties, async_fd) in &self.listening_sockets {
+                let fut = acceptor.accept_connection(async_fd);
                 accept_futures.push(Box::pin(async move {
-                    let res = accept_one_connection(async_fd).await;
+                    let res = fut.await;
                     (device, chip_kind, cellular_properties, res)
                 }));
             }
@@ -488,18 +522,40 @@ impl TransportListener for DualFdListener {
                     ) {
                         Ok(res) => return Ok(res),
                         Err(error) => {
+                            let code = if matches!(error, PacketStreamError::InvalidConfig(_)) {
+                                err::Code::DualFdInvalidConfig
+                            } else {
+                                err::Code::AcceptedFdTransportCreateFailed
+                            };
                             tracing::warn!(
+                                code = code as u32,
                                 %error,
                                 "Failed to create transport for accepted connection, continuing"
                             );
                         }
                     }
                 }
+                Err(PacketStreamError::Io(error))
+                    if super::adapters::is_transient_accept_error(&error) =>
+                {
+                    tracing::debug!(%error, "Transient accept4 error, continuing");
+                }
                 Err(error) => {
-                    tracing::warn!(%error, "accept4 failed, continuing");
+                    tracing::warn!(
+                        code = err::Code::DualFdAccept4Failed as u32,
+                        %error,
+                        "accept4 failed, continuing"
+                    );
                 }
             }
         }
+    }
+}
+
+#[async_trait]
+impl TransportListener for DualFdListener {
+    async fn accept(&mut self) -> Result<(PacketStream, PacketSink, ChipInfo, String)> {
+        self.accept_with(OsSocketAcceptor).await
     }
 
     fn local_addr(&self) -> Result<StreamAddress> {
@@ -1205,5 +1261,142 @@ mod tests {
         let (_stream, _sink, chip_info, _guid) = listener.accept().await.unwrap();
         let chip = chip_info.chip.unwrap();
         assert_eq!(chip.cellular_properties, None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_static_fd_invalid_config_records_error_code() {
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+
+        let (_bad_guest, bad_host) = UnixStream::pair().unwrap();
+        let (_good_guest, good_host) = UnixStream::pair().unwrap();
+        let mut listener = static_fd_listener(&[
+            ("WIFI", bad_host.into_raw_fd(), None),
+            ("CELLULAR", good_host.into_raw_fd(), None),
+        ]);
+
+        let (_stream, _sink, chip_info, _guid) = listener.accept().await.unwrap();
+        assert_eq!(chip_info.chip.unwrap().name, "CELLULAR");
+        assert_eq!(table.snapshot(), vec![(err::Code::DualFdInvalidConfig as u32, 1)]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_static_fd_transport_create_failed_records_error_code() {
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+
+        // /dev/null rejects epoll_ctl(EPOLL_CTL_ADD) with EPERM on Linux,
+        // exercising the OS FD setup failure branch in create_stream_and_sink.
+        let unepollable_fd = std::fs::File::open("/dev/null").unwrap().into_raw_fd();
+        let (_good_guest, good_host) = UnixStream::pair().unwrap();
+        let mut listener = static_fd_listener(&[
+            ("CELLULAR", unepollable_fd, None),
+            ("BLUETOOTH", good_host.into_raw_fd(), None),
+        ]);
+
+        let (_stream, _sink, chip_info, _guid) = listener.accept().await.unwrap();
+        assert_eq!(chip_info.chip.unwrap().name, "BLUETOOTH");
+        assert_eq!(table.snapshot(), vec![(err::Code::StaticFdTransportCreateFailed as u32, 1)]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_accepted_fd_invalid_config_records_error_code() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+
+        let pid = std::process::id();
+        let bad_sock_path = std::env::temp_dir().join(format!("test_dualfd_bad_{pid}.sock"));
+        let good_sock_path = std::env::temp_dir().join(format!("test_dualfd_good_{pid}.sock"));
+        let bad_listener = prepare_test_socket(&bad_sock_path);
+        let _bad_guard = SocketGuard(&bad_sock_path);
+        let good_listener = prepare_test_socket(&good_sock_path);
+        let _good_guard = SocketGuard(&good_sock_path);
+
+        let mut listener = static_fd_listener(&[
+            ("WIFI", bad_listener.into_raw_fd(), None),
+            ("CELLULAR", good_listener.into_raw_fd(), None),
+        ]);
+
+        let accept_fut = listener.accept();
+        let client_fut = async {
+            let mut bad_client = tokio::net::UnixStream::connect(&bad_sock_path).await.unwrap();
+            let mut eof_buf = [0u8; 1];
+            assert_eq!(bad_client.read(&mut eof_buf).await.unwrap(), 0);
+            tokio::net::UnixStream::connect(&good_sock_path).await.unwrap()
+        };
+        let (accept_res, _good_client) = tokio::join!(accept_fut, client_fut);
+        let (_stream, _sink, chip_info, _guid) = accept_res.unwrap();
+        assert_eq!(chip_info.chip.unwrap().name, "CELLULAR");
+        assert_eq!(table.snapshot(), vec![(err::Code::DualFdInvalidConfig as u32, 1)]);
+    }
+
+    struct QueuedAcceptor(VecDeque<Result<(OwnedFd, OwnedFd)>>);
+
+    impl SocketAcceptor for QueuedAcceptor {
+        fn accept_connection<'a>(
+            &mut self,
+            _async_fd: &'a AsyncFd<OwnedFd>,
+        ) -> impl std::future::Future<Output = Result<(OwnedFd, OwnedFd)>> + Send + use<'a>
+        {
+            let res = self.0.pop_front().expect("queued accept result");
+            std::future::ready(res)
+        }
+    }
+
+    async fn assert_accept_with_first_result_stats(
+        sock_name: &str,
+        first: Result<(OwnedFd, OwnedFd)>,
+        expected: Option<err::Code>,
+    ) {
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+
+        let sock_path =
+            std::env::temp_dir().join(format!("{sock_name}_{}.sock", std::process::id()));
+        let raw_listener = prepare_test_socket(&sock_path);
+        let _sock_guard = SocketGuard(&sock_path);
+
+        let mut listener = static_fd_listener(&[("CELLULAR", raw_listener.into_raw_fd(), None)]);
+
+        let (_good_guest, good_host) = UnixStream::pair().unwrap();
+        let good_in = OwnedFd::from(good_host);
+        let good_out = good_in.try_clone().unwrap();
+        let acceptor = QueuedAcceptor(VecDeque::from([first, Ok((good_in, good_out))]));
+
+        let (_stream, _sink, chip_info, _guid) = listener.accept_with(acceptor).await.unwrap();
+        assert_eq!(chip_info.chip.unwrap().name, "CELLULAR");
+        let expected_stats: Vec<(u32, u32)> =
+            expected.into_iter().map(|code| (code as u32, 1)).collect();
+        assert_eq!(table.snapshot(), expected_stats);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_accepted_fd_transport_create_failed_records_error_code() {
+        let bad_in = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let bad_out = bad_in.try_clone().unwrap();
+        assert_accept_with_first_result_stats(
+            "test_dualfd_accepted_os",
+            Ok((bad_in, bad_out)),
+            Some(err::Code::AcceptedFdTransportCreateFailed),
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_dual_fd_accept4_failed_records_error_code() {
+        assert_accept_with_first_result_stats(
+            "test_dualfd_accept4",
+            Err(PacketStreamError::Io(io::Error::other("injected accept4 failure"))),
+            Some(err::Code::DualFdAccept4Failed),
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_dual_fd_accept4_transient_error_skips_error_code() {
+        assert_accept_with_first_result_stats(
+            "test_dualfd_accept4_transient",
+            Err(PacketStreamError::Io(io::Error::from(io::ErrorKind::ConnectionAborted))),
+            None,
+        )
+        .await;
     }
 }

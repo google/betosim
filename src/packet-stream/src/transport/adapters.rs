@@ -36,7 +36,19 @@ where
     let (mut stream, sink) = into_packet_stream_sink(stream);
 
     // Perform the init_info handshake
-    let first_message = stream.next().await.ok_or(PacketStreamError::ConnectionClosed)??;
+    let first_message = match stream.next().await {
+        Some(Ok(msg)) => msg,
+        Some(Err(PacketStreamError::Io(e))) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return Err(PacketStreamError::Protocol(crate::error::ProtocolError::InvalidFormat(
+                format!("Invalid init_info frame: {e}"),
+            )));
+        }
+        Some(Err(error)) => {
+            tracing::debug!(%error, "Failed to read init_info handshake frame");
+            return Err(PacketStreamError::ConnectionClosed);
+        }
+        None => return Err(PacketStreamError::ConnectionClosed),
+    };
     let init_info: InitInfo = serde_json::from_slice(&first_message).map_err(|e| {
         PacketStreamError::Protocol(crate::error::ProtocolError::InvalidFormat(format!(
             "Failed to parse init_info: {e}"
@@ -44,6 +56,44 @@ where
     })?;
 
     Ok((stream, sink, init_info.chip_info))
+}
+
+pub(super) fn is_transient_accept_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+    )
+}
+
+async fn accept_next_handshaked_stream<S, A, F, Fut>(
+    mut accept_raw: F,
+) -> Result<(PacketStream, PacketSink, ChipInfo, A)>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+    A: Send,
+    F: FnMut() -> Fut + Send,
+    Fut: std::future::Future<Output = std::io::Result<(S, A)>> + Send,
+{
+    loop {
+        let (stream, addr) = match accept_raw().await {
+            Ok(accepted) => accepted,
+            Err(error) if is_transient_accept_error(&error) => {
+                tracing::debug!(%error, "Transient listener accept error, retrying");
+                continue;
+            }
+            Err(error) => return Err(PacketStreamError::Io(error)),
+        };
+
+        match accept_framed_stream(stream).await {
+            Ok((stream, sink, chip_info)) => return Ok((stream, sink, chip_info, addr)),
+            Err(PacketStreamError::ConnectionClosed) => {
+                tracing::debug!("Peer disconnected before completing init_info handshake");
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// TCP listener adapter
@@ -65,11 +115,10 @@ impl TcpTransportListener {
 #[async_trait]
 impl TransportListener for TcpTransportListener {
     async fn accept(&mut self) -> Result<(PacketStream, PacketSink, ChipInfo, String)> {
-        let (stream, peer_addr) = self.inner.accept().await?;
-        let guid = peer_addr.to_string();
-        let (stream, sink, chip_info) = accept_framed_stream(stream).await?;
+        let (stream, sink, chip_info, peer_addr) =
+            accept_next_handshaked_stream(|| self.inner.accept()).await?;
 
-        Ok((stream, sink, chip_info, guid))
+        Ok((stream, sink, chip_info, peer_addr.to_string()))
     }
 
     fn local_addr(&self) -> Result<StreamAddress> {
@@ -109,8 +158,8 @@ impl UdsTransportListener {
 #[async_trait]
 impl TransportListener for UdsTransportListener {
     async fn accept(&mut self) -> Result<(PacketStream, PacketSink, ChipInfo, String)> {
-        let (stream, _) = self.inner.accept().await?;
-        let (stream, sink, chip_info) = accept_framed_stream(stream).await?;
+        let (stream, sink, chip_info, _) =
+            accept_next_handshaked_stream(|| self.inner.accept()).await?;
 
         let mut count = self.conn_counter.lock().unwrap();
         let guid = format!("uds-{}", *count);
@@ -128,5 +177,68 @@ impl TransportListener for UdsTransportListener {
             let _ = std::fs::remove_file(&self.path);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use bytes::Bytes;
+    use futures::SinkExt;
+
+    use super::*;
+    use crate::types::DeviceInfo;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_accept_next_handshaked_stream_retries_transient_accept_errors() {
+        let (client_stream, server_stream) = tokio::io::duplex(1024);
+        let (_, mut client_sink) = into_packet_stream_sink(client_stream);
+        let init_info = InitInfo {
+            chip_info: ChipInfo {
+                device_info: Some(DeviceInfo {
+                    name: "cvd-transient".to_string(),
+                    kind: "CUTTLEFISH".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            transport_type: "TCP".to_string(),
+        };
+        client_sink.send(Bytes::from(serde_json::to_vec(&init_info).unwrap())).await.unwrap();
+
+        let mut attempts: VecDeque<std::io::Result<(tokio::io::DuplexStream, u16)>> =
+            VecDeque::from([
+                Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+                Err(std::io::Error::from(std::io::ErrorKind::ConnectionAborted)),
+                Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+                Ok((server_stream, 4242)),
+            ]);
+
+        let (_stream, _sink, chip_info, peer_port) = accept_next_handshaked_stream(|| {
+            let res = attempts.pop_front().unwrap();
+            std::future::ready(res)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(chip_info.device_info.unwrap().name, "cvd-transient");
+        assert_eq!(peer_port, 4242);
+        assert!(attempts.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_accept_next_handshaked_stream_propagates_fatal_accept_error() {
+        let result = accept_next_handshaked_stream(|| {
+            std::future::ready(Err::<(tokio::io::DuplexStream, ()), _>(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "bind lost",
+            )))
+        })
+        .await;
+
+        assert!(
+            matches!(result, Err(PacketStreamError::Io(err)) if err.kind() == std::io::ErrorKind::PermissionDenied)
+        );
     }
 }

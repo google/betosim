@@ -16,6 +16,8 @@ use bytes::{Buf, Bytes, BytesMut};
 use tokio_util::codec::Decoder;
 use tracing::{info, warn};
 
+use crate::err;
+
 /* H4 message type */
 const H4_CMD_TYPE: u8 = 1;
 const H4_ACL_TYPE: u8 = 2;
@@ -105,7 +107,10 @@ impl H4Codec {
         const RESET_COMMAND: [u8; 4] = [0x01, 0x03, 0x0c, 0x00];
 
         let h4_type = src.first().copied().unwrap_or(0);
-        warn!("Invalid H4 type {h4_type}, entering recovery");
+        warn!(
+            code = err::Code::H4InvalidType as u32,
+            "Invalid H4 type {h4_type}, entering recovery"
+        );
 
         if let Some(pos) =
             src.windows(RESET_COMMAND.len()).position(|window| window == RESET_COMMAND)
@@ -256,5 +261,16 @@ mod tests {
         let recovered = codec.decode(&mut buf).unwrap().unwrap();
         assert_eq!(recovered.as_ref(), RESET_COMMAND);
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn test_decode_invalid_type_records_error_code() {
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+
+        let mut codec = H4Codec;
+        let mut buf = BytesMut::from(&[0xff, 0xaa, 0xbb, H4_CMD_TYPE, 0x03, 0x0c, 0x00][..]);
+        assert!(codec.decode(&mut buf).unwrap().is_none());
+
+        assert_eq!(table.snapshot(), vec![(err::Code::H4InvalidType as u32, 1)]);
     }
 }

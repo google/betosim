@@ -24,9 +24,10 @@ use tokio::{
     sync::{broadcast, mpsc},
     task::JoinHandle,
 };
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{
+    err,
     error::{PacketStreamError, Result},
     transport::{
         ListenerConfig, TransportType,
@@ -34,6 +35,8 @@ use crate::{
     },
     types::{ChipInfo, StreamAddress},
 };
+
+const LISTENER_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Init info message for transport handshake.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,8 +138,30 @@ impl Streams {
                                     break;
                                 }
                             }
-                            Err(error) => {
-                                error!(%error, "Listener {listener_name} accept error");
+                            Err(PacketStreamError::ConnectionClosed) => {
+                                debug!("Listener {listener_name} closed");
+                                let _ = listener.shutdown().await;
+                                break;
+                            }
+                            Err(PacketStreamError::Timeout) => {
+                                debug!("Listener {listener_name} accept timed out");
+                            }
+                            Err(
+                                error @ (PacketStreamError::Protocol(_)
+                                | PacketStreamError::InvalidConfig(_)),
+                            ) => {
+                                error!(
+                                    code = err::Code::ListenerHandshakeInvalid as u32,
+                                    %error,
+                                    "Listener {listener_name} accept error"
+                                );
+                            }
+                            Err(error @ (PacketStreamError::Socket(_) | PacketStreamError::Io(_))) => {
+                                error!(
+                                    code = err::Code::ListenerAcceptFailed as u32,
+                                    %error,
+                                    "Listener {listener_name} accept error"
+                                );
                             }
                         }
                     }
@@ -181,14 +206,21 @@ impl Streams {
     }
 
     pub async fn shutdown_all(&mut self) -> Result<()> {
+        self.shutdown_all_with_timeout(LISTENER_SHUTDOWN_TIMEOUT).await
+    }
+
+    async fn shutdown_all_with_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
         info!("Shutting down all listeners...");
         let _ = self.shutdown_tx.send(());
         let tasks: Vec<_> = self.listener_tasks.drain().collect();
         for (name, task) in tasks {
-            match tokio::time::timeout(std::time::Duration::from_secs(5), task).await {
+            match tokio::time::timeout(timeout, task).await {
                 Ok(_) => info!("Listener {name} shutdown complete"),
                 Err(_) => {
-                    warn!("Listener {name} shutdown timed out, aborting");
+                    warn!(
+                        code = err::Code::ListenerShutdownTimeout as u32,
+                        "Listener {name} shutdown timed out, aborting"
+                    );
                 }
             }
         }
@@ -227,6 +259,14 @@ impl Drop for Streams {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use async_trait::async_trait;
+    use tokio::sync::Notify;
+
     use super::*;
 
     #[tokio::test]
@@ -234,5 +274,190 @@ mod tests {
         let streams = Streams::new();
         assert_eq!(streams.listener_names().len(), 0);
         assert!(!streams.is_listener_running("tcp"));
+    }
+
+    struct MockListener {
+        accept_error: Option<PacketStreamError>,
+        hang_shutdown: bool,
+        accept_notified: Option<Arc<Notify>>,
+        shutdown_calls: Option<Arc<AtomicUsize>>,
+    }
+
+    #[async_trait]
+    impl TransportListener for MockListener {
+        async fn accept(&mut self) -> Result<(PacketStream, PacketSink, ChipInfo, String)> {
+            if let Some(err) = self.accept_error.take() {
+                return Err(err);
+            }
+            if let Some(notified) = &self.accept_notified {
+                notified.notify_one();
+            }
+            std::future::pending().await
+        }
+
+        fn local_addr(&self) -> Result<StreamAddress> {
+            Ok(StreamAddress::Fd { in_fd: 0, out_fd: None })
+        }
+
+        async fn shutdown(&mut self) -> Result<()> {
+            if let Some(calls) = &self.shutdown_calls {
+                calls.fetch_add(1, Ordering::Relaxed);
+            }
+            if self.hang_shutdown {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+    }
+
+    async fn run_mock_listener_once(error: PacketStreamError) -> Vec<(u32, u32)> {
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+
+        let notified = Arc::new(Notify::new());
+        let waiter = notified.notified();
+        let mut streams = Streams::new();
+        streams
+            .add_listener(
+                "mock",
+                Box::new(MockListener {
+                    accept_error: Some(error),
+                    hang_shutdown: false,
+                    accept_notified: Some(Arc::clone(&notified)),
+                    shutdown_calls: None,
+                }),
+            )
+            .unwrap();
+
+        waiter.await;
+        streams.shutdown_all().await.unwrap();
+
+        table.snapshot()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_register_listener_accept_io_error_records_code() {
+        let snapshot =
+            run_mock_listener_once(PacketStreamError::Io(std::io::Error::other("accept failed")))
+                .await;
+        assert_eq!(snapshot, vec![(err::Code::ListenerAcceptFailed as u32, 1)]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_register_listener_accept_protocol_error_records_code() {
+        let snapshot = run_mock_listener_once(PacketStreamError::Protocol(
+            crate::error::ProtocolError::InvalidFormat("bad init_info".to_string()),
+        ))
+        .await;
+        assert_eq!(snapshot, vec![(err::Code::ListenerHandshakeInvalid as u32, 1)]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_register_listener_accept_timeout_keeps_running_without_error_code() {
+        let snapshot = run_mock_listener_once(PacketStreamError::Timeout).await;
+        assert!(snapshot.is_empty(), "expected no error stats on timeout, got {snapshot:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_register_listener_accept_closed_exits_without_error_code() {
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+
+        let shutdown_calls = Arc::new(AtomicUsize::new(0));
+        let mut streams = Streams::new();
+        streams
+            .add_listener(
+                "closed",
+                Box::new(MockListener {
+                    accept_error: Some(PacketStreamError::ConnectionClosed),
+                    hang_shutdown: false,
+                    accept_notified: None,
+                    shutdown_calls: Some(Arc::clone(&shutdown_calls)),
+                }),
+            )
+            .unwrap();
+
+        let task = streams.listener_tasks.remove("closed").expect("registered listener task");
+        tokio::time::timeout(LISTENER_SHUTDOWN_TIMEOUT, task)
+            .await
+            .expect("closed listener task should exit without shutdown_all")
+            .unwrap();
+
+        assert_eq!(shutdown_calls.load(Ordering::Relaxed), 1);
+        assert!(table.snapshot().is_empty(), "unexpected error stats: {:?}", table.snapshot());
+    }
+
+    async fn send_tcp_handshake_bytes_then_accept_valid_client(bytes: &[u8]) -> Vec<(u32, u32)> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+
+        let mut streams = Streams::new();
+        streams.start_listener("tcp", TransportType::tcp("127.0.0.1", 0)).await.unwrap();
+        let StreamAddress::Tcp(addr) = *streams.listener_address("tcp").unwrap() else {
+            panic!("expected TCP listener address");
+        };
+
+        let mut bad_client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        if !bytes.is_empty() {
+            bad_client.write_all(bytes).await.unwrap();
+        }
+        bad_client.shutdown().await.unwrap();
+        let mut eof = [0u8; 1];
+        assert_eq!(bad_client.read(&mut eof).await.unwrap(), 0);
+
+        let _good_client = streams
+            .connect(TransportType::tcp("127.0.0.1", addr.port()), ChipInfo::default())
+            .await
+            .unwrap();
+        let (listener_name, _) = streams.accept_any().await.unwrap();
+        assert_eq!(listener_name, "tcp");
+        streams.shutdown_all().await.unwrap();
+
+        table.snapshot()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_tcp_oversized_init_info_records_handshake_invalid_code() {
+        let payload = 100_000_000u32.to_be_bytes();
+        let snapshot = send_tcp_handshake_bytes_then_accept_valid_client(&payload).await;
+        assert_eq!(snapshot, vec![(err::Code::ListenerHandshakeInvalid as u32, 1)]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_tcp_empty_probe_keeps_listener_open_without_error_code() {
+        let snapshot = send_tcp_handshake_bytes_then_accept_valid_client(&[]).await;
+        assert!(snapshot.is_empty(), "expected 0 error stats on empty TCP probe, got {snapshot:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_tcp_truncated_init_info_keeps_listener_open_without_error_code() {
+        let mut payload = 100u32.to_be_bytes().to_vec();
+        payload.extend_from_slice(b"part");
+        let snapshot = send_tcp_handshake_bytes_then_accept_valid_client(&payload).await;
+        assert!(
+            snapshot.is_empty(),
+            "expected 0 error stats on truncated init_info disconnect, got {snapshot:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_shutdown_all_timeout_records_error_code() {
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+
+        let mut streams = Streams::new();
+        streams
+            .add_listener(
+                "hanging",
+                Box::new(MockListener {
+                    accept_error: None,
+                    hang_shutdown: true,
+                    accept_notified: None,
+                    shutdown_calls: None,
+                }),
+            )
+            .unwrap();
+
+        streams.shutdown_all_with_timeout(std::time::Duration::from_millis(1)).await.unwrap();
+
+        assert_eq!(table.snapshot(), vec![(err::Code::ListenerShutdownTimeout as u32, 1)]);
     }
 }

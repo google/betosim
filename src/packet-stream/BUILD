@@ -61,5 +61,8 @@ netsim_rust_library(
         "@async-trait",
     ],
     select_deps = SELECT_DEPS,
+    test_deps = [
+        "//src/common",
+    ],
     deps = DEPS,
 )

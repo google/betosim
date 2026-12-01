@@ -45,6 +45,7 @@ tracing = "0.1"
 cuttlefish = ["dep:command-fds"]
 
 [dev-dependencies]
+common = { package = "netsim-common", path = "../common", features = ["testing"] }
 tokio-test = "0.4.3"
 hmac = "0.12.1"
 sha2 = "0.10.8"

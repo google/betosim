@@ -71,6 +71,7 @@
 //! - `CrossPlatformStream`: For connecting to a remote endpoint.
 //! - `PacketStream` / `PacketSink`: Traits for reading and writing packets.
 
+mod err;
 pub mod error; // Error types
 mod streams; // High-level connection management
 pub mod transport; // Transport implementations (includes socket)
