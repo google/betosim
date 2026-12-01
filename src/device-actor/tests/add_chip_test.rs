@@ -24,6 +24,15 @@ use netsim_model::{ChipKind, MockChipClient};
 
 use crate::world::World;
 
+const CELL_NAME: &str = "CELLULAR";
+const WIFI_NAME: &str = "WIFI";
+const WIFI_A_NAME: &str = "wifi-a";
+const CELL_A_NAME: &str = "cell-a";
+const CELL_B_NAME: &str = "cell-b";
+const CELL_PAYLOAD: &[u8] = b"cellular-packet";
+const PACKET_COUNT: usize = 4;
+const SIMULATED_CREATE_ERR: &str = "simulated create failure";
+
 // Scenario: Add chip to new device
 //   Given a running Device Actor
 //   When I add a chip
@@ -133,7 +142,6 @@ async fn test_concurrent_add_chip_race_condition() {
     mock_link_client.expect_notify_chip_added().returning(|_, _| Ok(()));
 
     let world = World::with_clients(chip_clients, mock_link_client).await;
-    let client = world.client.clone();
 
     // When I add two chips with the same device GUID concurrently
     let device_guid = "concurrent-guid";
@@ -223,4 +231,195 @@ async fn test_add_chip_with_empty_name() {
     let device = world.client.get(device_id).await.unwrap().unwrap();
     assert_eq!(device.chips.len(), 1);
     assert_eq!(device.chips[0].name, "test-dev");
+}
+
+/// Scenario: Named cellular stream reconnect supersedes open chip and ignores late notify
+#[tokio::test]
+async fn test_named_cellular_stream_reconnect_supersedes_chip_and_ignores_late_notify() {
+    const GUID: &str = "guid-cellular-reconnect";
+    // Given an active stream-backed cellular chip on a device with transmitted packets
+    let world = World::new_with_cellular().await;
+    let (dev_id, old_id, tx1) = world.given_stream_chip(GUID, CELL_NAME, ChipKind::CELLULAR).await;
+    world.given_tx(dev_id, &tx1, PACKET_COUNT, CELL_PAYLOAD).await;
+
+    // When a replacement cellular stream with the same name connects and a late removal arrives
+    let (reconn_id, _tx2) = world.when_add_stream_chip(GUID, CELL_NAME, ChipKind::CELLULAR).await;
+    let baseline = world.when_record_last_modified().await;
+    world.when_advance_modification_clock().await;
+    world.when_notify_chip_removed(dev_id, old_id).await;
+
+    // Then the stale chip is superseded on the same device ID and the late notify is ignored
+    world.then_device_ids_match(dev_id, reconn_id);
+    world.then_last_modified_is(baseline).await;
+    world.then_chip_ok(dev_id, old_id, CELL_NAME, ChipKind::CELLULAR).await;
+
+    // When the device actor shuts down
+    world.when_shutdown_actor().await;
+
+    // Then the superseded chip stats are archived alongside the active chip entry
+    world.then_radio_stats_are(dev_id, PACKET_COUNT as u64, 0).await;
+}
+
+/// Scenario: Unnamed stream addition preserves existing named stream chip of same kind
+#[tokio::test]
+async fn test_unnamed_stream_preserves_existing_named_stream_chip_of_same_kind() {
+    const GUID: &str = "guid-unnamed-preserves-named";
+    // Given an active named Wi-Fi stream chip on a device
+    let world = World::new().await;
+    let (dev_id, named_id, _tx1) = world.given_stream_chip(GUID, WIFI_A_NAME, ChipKind::WIFI).await;
+
+    // When an unnamed Wi-Fi stream connects for the same device GUID
+    let (dev2_id, _tx2) = world.when_add_wifi_chip_with_stream(GUID, "").await;
+
+    // Then both chips coexist on the same device ID and the named chip stays intact
+    world.then_device_ids_match(dev_id, dev2_id);
+    world.then_chip_count_is(dev_id, 2).await;
+    world.then_mock_chip_present(named_id, true);
+    world.then_device_has_chip(dev_id, named_id, WIFI_A_NAME, ChipKind::WIFI).await;
+}
+
+/// Scenario: Two unnamed streams of the same kind coexist on the same device GUID
+#[tokio::test]
+async fn test_two_unnamed_streams_coexist_on_same_guid() {
+    const GUID: &str = "guid-two-unnamed-coexist";
+    const DEVICE_NAME: &str = "shared-grpc-dev";
+    // Given an unnamed Wi-Fi stream chip on an explicitly named device
+    let world = World::new().await;
+    let (dev_id, first_id, _tx1) =
+        world.given_stream_chip_with_device_name(GUID, DEVICE_NAME, "", ChipKind::WIFI).await;
+
+    // When a second unnamed Wi-Fi stream connects for the same device GUID
+    let (dev2_id, _tx2) =
+        world.when_add_stream_chip_with_device_name(GUID, DEVICE_NAME, "", ChipKind::WIFI).await;
+
+    // Then both chips coexist on the same device and the first keeps the explicit device name
+    world.then_device_ids_match(dev_id, dev2_id);
+    world.then_chip_count_is(dev_id, 2).await;
+    world.then_mock_chip_present(first_id, true);
+    world.then_device_has_chip(dev_id, first_id, DEVICE_NAME, ChipKind::WIFI).await;
+}
+
+/// Scenario: Differently named same-kind stream chips coexist on the same device GUID
+#[tokio::test]
+async fn test_differently_named_same_kind_stream_chips_coexist() {
+    const GUID: &str = "guid-different-names";
+    // Given an active named cellular stream chip on a device
+    let world = World::new_with_cellular().await;
+    let (dev_id, chip_a, _tx1) =
+        world.given_stream_chip(GUID, CELL_A_NAME, ChipKind::CELLULAR).await;
+
+    // When a second cellular stream connects with a different name for the same GUID
+    let (dev2_id, _tx2) = world.when_add_stream_chip(GUID, CELL_B_NAME, ChipKind::CELLULAR).await;
+
+    // Then both cellular chips coexist on the same device ID
+    world.then_device_ids_match(dev_id, dev2_id);
+    world.then_chip_count_is(dev_id, 2).await;
+    world.then_mock_chip_present(chip_a, true);
+    world.then_device_has_chip(dev_id, chip_a, CELL_A_NAME, ChipKind::CELLULAR).await;
+    world.then_coexists(dev_id, chip_a, CELL_B_NAME, ChipKind::CELLULAR).await;
+}
+
+/// Scenario: Sole-chip stream supersede rollback auto-deletes empty device on create error
+#[tokio::test]
+async fn test_sole_chip_stream_supersede_rollback_deletes_empty_device_on_create_error() {
+    const GUID: &str = "guid-sole-chip-rollback";
+    // Given a device with a sole stream-backed cellular chip and failing chip creation
+    let world = World::new_with_cellular().await;
+    let (dev_id, old_id, _tx1) = world.given_stream_chip(GUID, CELL_NAME, ChipKind::CELLULAR).await;
+    world.given_cellular_create_will_fail();
+
+    // When a replacement cellular stream with the same name fails during creation
+    world.when_try_add_stream_chip(GUID, CELL_NAME, ChipKind::CELLULAR).await;
+
+    // Then the create error surfaces, the old chip is removed, and the empty device is deleted
+    world.then_error_is_actor_communication_with(SIMULATED_CREATE_ERR);
+    world.then_mock_chip_present(old_id, false);
+    world.then_device_get_is_none(dev_id).await;
+
+    // When chip creation recovers and the same GUID and chip name reconnect
+    world.when_restore_cellular_create();
+    let (recreated_id, _tx2) =
+        world.when_add_stream_chip(GUID, CELL_NAME, ChipKind::CELLULAR).await;
+
+    // Then a fresh device is created cleanly with one chip
+    world.then_chip_count_is(recreated_id, 1).await;
+}
+
+/// Scenario: Multi-chip stream supersede rollback keeps sibling chip and device on create error
+#[tokio::test]
+async fn test_multi_chip_stream_supersede_rollback_preserves_sibling_chip_and_device() {
+    const GUID: &str = "guid-multi-chip-rollback";
+    // Given a device with both Wi-Fi and cellular stream chips and failing cellular creation
+    let world = World::new_with_cellular().await;
+    let (dev_id, wifi_id, _wtx) = world.given_stream_chip(GUID, WIFI_NAME, ChipKind::WIFI).await;
+    let (_, old_cell, _ctx) = world.given_stream_chip(GUID, CELL_NAME, ChipKind::CELLULAR).await;
+    world.given_cellular_create_will_fail();
+
+    // When a replacement cellular stream with the same name fails during creation
+    world.when_try_add_stream_chip(GUID, CELL_NAME, ChipKind::CELLULAR).await;
+
+    // Then the create error surfaces, the stale cellular chip is gone, and the Wi-Fi sibling stays
+    world.then_error_is_actor_communication_with(SIMULATED_CREATE_ERR);
+    world.then_mock_chip_present(old_cell, false);
+    world.then_mock_chip_present(wifi_id, true);
+    world.then_chip_count_is(dev_id, 1).await;
+    world.then_device_has_chip(dev_id, wifi_id, WIFI_NAME, ChipKind::WIFI).await;
+}
+
+/// Scenario: Named stream add does not supersede a non-stream chip of the same kind and name
+#[tokio::test]
+async fn test_named_stream_reconnect_preserves_existing_non_stream_chip_of_same_kind() {
+    const GUID: &str = "guid-named-non-stream-preserved";
+    // Given a device with an existing non-stream Wi-Fi chip
+    let world = World::new().await;
+    let (dev_id, orig_id) = world.given_wifi_id(GUID, WIFI_A_NAME).await;
+
+    // When a stream-backed Wi-Fi chip connects with the same name and GUID
+    world.when_try_add_stream_chip(GUID, WIFI_A_NAME, ChipKind::WIFI).await;
+
+    // Then DuplicateChip is returned and the existing non-stream chip remains intact
+    world.then_error_is_duplicate_chip(WIFI_A_NAME);
+    world.then_mock_chip_present(orig_id, true);
+    world.then_chip_count_is(dev_id, 1).await;
+    world.then_device_has_chip(dev_id, orig_id, WIFI_A_NAME, ChipKind::WIFI).await;
+}
+
+/// Scenario: Non-stream AddChipByGuid against existing same-kind same-name stream chip fails
+#[tokio::test]
+async fn test_non_stream_add_chip_against_existing_same_name_stream_chip_returns_duplicate_chip() {
+    const GUID: &str = "guid-non-stream-dup-stream";
+    // Given an active stream-backed cellular chip on a device
+    let world = World::new_with_cellular().await;
+    let (dev_id, orig_id, _tx1) =
+        world.given_stream_chip(GUID, CELL_NAME, ChipKind::CELLULAR).await;
+
+    // When a non-stream AddChipByGuid request arrives for the same kind and name
+    world.when_try_add_chip_by_guid(GUID, CELL_NAME, ChipKind::CELLULAR).await;
+
+    // Then DuplicateChip is returned for that kind and name while the stream chip stays intact
+    world.then_error_is_duplicate_chip_of(ChipKind::CELLULAR, CELL_NAME);
+    world.then_mock_chip_present(orig_id, true);
+    world.then_chip_count_is(dev_id, 1).await;
+    world.then_device_has_chip(dev_id, orig_id, CELL_NAME, ChipKind::CELLULAR).await;
+}
+
+/// Scenario: Named stream chip coexists with a different-kind stream chip of the same name
+#[tokio::test]
+async fn test_named_stream_chip_coexists_with_different_kind_same_name_stream_chip() {
+    const GUID: &str = "guid-cross-kind-same-name";
+    const SHARED_NAME: &str = "shared-chip";
+    // Given an active stream-backed cellular chip with a shared name on a device
+    let world = World::new_with_cellular().await;
+    let (dev_id, cell_id, _tx1) =
+        world.given_stream_chip(GUID, SHARED_NAME, ChipKind::CELLULAR).await;
+
+    // When a stream-backed Wi-Fi chip connects with the same name on the same device GUID
+    let (dev2_id, _tx2) = world.when_add_stream_chip(GUID, SHARED_NAME, ChipKind::WIFI).await;
+
+    // Then both chips coexist on the same device ID
+    world.then_device_ids_match(dev_id, dev2_id);
+    world.then_chip_count_is(dev_id, 2).await;
+    world.then_mock_chip_present(cell_id, true);
+    world.then_device_has_chip(dev_id, cell_id, SHARED_NAME, ChipKind::CELLULAR).await;
+    world.then_coexists(dev_id, cell_id, SHARED_NAME, ChipKind::WIFI).await;
 }

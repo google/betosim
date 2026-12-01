@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
@@ -91,6 +91,8 @@ pub(crate) struct InternalDevice {
     create_params: Option<DeviceCreate>,
     guid: Option<String>,
     #[serde(skip)]
+    stream_backed_chips: HashSet<ChipId>,
+    #[serde(skip)]
     chip_stats: HashMap<ChipId, Arc<StreamStats>>,
     #[serde(skip)]
     last_known_stats: HashMap<ChipId, Vec<netsim_model::NetsimRadioStats>>,
@@ -112,6 +114,7 @@ impl InternalDevice {
             },
             create_params: Some(params),
             guid: None,
+            stream_backed_chips: HashSet::new(),
             chip_stats: HashMap::new(),
             last_known_stats: HashMap::new(),
             initial_chips: HashMap::new(),
@@ -558,48 +561,52 @@ impl DeviceActor {
         Ok(())
     }
 
-    async fn perform_chip_removal(
-        &mut self,
-        device_id: DeviceId,
-        chip_id: ChipId,
-        ctx: &mut DynContext<Self>,
-    ) -> Result<(), DeviceError> {
-        // Find and remove the chip + stats for archiving
-        let (chip_to_archive, should_delete) = {
-            let entity = self
-                .devices
-                .get_mut(&device_id)
-                .ok_or_else(|| DeviceError::DeviceNotFound(device_id.to_string()))?;
-            let archived =
-                if let Some(pos) = entity.device.chips.iter().position(|c| c.id == chip_id.0) {
-                    let chip = entity.device.chips.remove(pos);
-                    let stream_stats = entity.chip_stats.remove(&chip_id);
-                    let cached_stats = entity.last_known_stats.remove(&chip_id);
-                    entity.initial_chips.remove(&chip_id);
-                    Some((chip, stream_stats, cached_stats))
-                } else {
-                    None
-                };
-            (archived, entity.device.chips.is_empty())
+    async fn remove_and_archive_chip(&mut self, device_id: DeviceId, chip_id: ChipId) -> bool {
+        let (chip, stream_stats, cached_stats) = {
+            let Some(entity) = self.devices.get_mut(&device_id) else {
+                return false;
+            };
+            let Some(pos) = entity.device.chips.iter().position(|c| c.id == chip_id.0) else {
+                return false;
+            };
+            let chip = entity.device.chips.remove(pos);
+            entity.stream_backed_chips.remove(&chip_id);
+            let stream_stats = entity.chip_stats.remove(&chip_id);
+            let cached_stats = entity.last_known_stats.remove(&chip_id);
+            entity.initial_chips.remove(&chip_id);
+            (chip, stream_stats, cached_stats)
         };
 
-        if let Some((chip, stream_stats, cached_stats)) = chip_to_archive {
-            info!(
-                "DeviceActor: Removed chip {chip_id} (kind {}) from device {device_id}",
-                chip.kind
+        info!("DeviceActor: Removed chip {chip_id} (kind {}) from device {device_id}", chip.kind);
+        self.archive_chip_stats(device_id, &chip, stream_stats, cached_stats.as_ref()).await;
+        if let Some(chip_client) = self.chip_clients.get(&chip.kind) {
+            let _ = chip_client.delete(chip_id).await;
+        }
+        if let Err(error) = self.link_client.notify_chip_removed(chip_id).await {
+            warn!(
+                code = err::Code::LinkNotifyOnChipRemoveFailed as u32,
+                %error,
+                "DeviceActor: Failed to notify LinkActor of chip remove"
             );
-            self.archive_chip_stats(device_id, &chip, stream_stats, cached_stats.as_ref()).await;
-            if let Some(chip_client) = self.chip_clients.get(&chip.kind) {
-                let _ = chip_client.delete(chip_id).await;
-            }
-            if let Err(error) = self.link_client.notify_chip_removed(chip_id).await {
-                warn!(
-                    code = err::Code::LinkNotifyOnChipRemoveFailed as u32,
-                    %error,
-                    "DeviceActor: Failed to notify LinkActor of chip remove"
-                );
-            }
-        } else if !should_delete {
+        }
+        true
+    }
+
+    async fn finish_chip_removal(
+        &mut self,
+        device_id: DeviceId,
+        removed: bool,
+        ctx: &mut DynContext<Self>,
+    ) -> Result<(), DeviceError> {
+        let should_delete = self
+            .devices
+            .get(&device_id)
+            .ok_or_else(|| DeviceError::DeviceNotFound(device_id.to_string()))?
+            .device
+            .chips
+            .is_empty();
+
+        if !removed && !should_delete {
             return Ok(());
         }
 
@@ -614,6 +621,19 @@ impl DeviceActor {
         }
 
         Ok(())
+    }
+
+    async fn perform_chip_removal(
+        &mut self,
+        device_id: DeviceId,
+        chip_id: ChipId,
+        ctx: &mut DynContext<Self>,
+    ) -> Result<(), DeviceError> {
+        if !self.devices.contains_key(&device_id) {
+            return Err(DeviceError::DeviceNotFound(device_id.to_string()));
+        }
+        let removed = self.remove_and_archive_chip(device_id, chip_id).await;
+        self.finish_chip_removal(device_id, removed, ctx).await
     }
 
     async fn archive_chip_stats(
@@ -801,6 +821,7 @@ impl DeviceActor {
             );
         }
 
+        let has_packet_stream = packet_stream.is_some();
         let (packet_stream, packet_sink, stream_stats) = create_capture_and_wrap_streams(
             capture_client.cloned(),
             chip_id,
@@ -810,10 +831,6 @@ impl DeviceActor {
             packet_sink,
         )
         .await;
-
-        if let Some(stats) = stream_stats {
-            entity.chip_stats.insert(chip_id, stats);
-        }
 
         let chip_client = chip_clients.get(&chip_kind).ok_or_else(|| {
             DeviceError::ChipKindNotSupported(format!("No chip client for {chip_kind}"))
@@ -829,6 +846,12 @@ impl DeviceActor {
         let chip_create_params = ChipCreate { packet_stream, packet_sink, chip: chip.clone() };
 
         chip_client.create(chip_id, chip_create_params).await?;
+        if let Some(stats) = stream_stats {
+            entity.chip_stats.insert(chip_id, stats);
+        }
+        if has_packet_stream {
+            entity.stream_backed_chips.insert(chip_id);
+        }
         entity.initial_chips.insert(
             chip_id,
             InitialChipMetadata {
@@ -902,16 +925,41 @@ impl DeviceActor {
     ) -> Result<DeviceActionResult, DeviceError> {
         debug!("DeviceActor: AddChipByGuid {} for device {}", params.chip.kind, params.device_guid);
 
-        if let Some(id) = self.guid_to_id.get(&params.device_guid) {
+        if let Some(&id) = self.guid_to_id.get(&params.device_guid) {
             // Add Chip to Existing Device
-            let id = *id;
+            // Tear down matching stream-backed chips before perform_add_chip's DuplicateChip check;
+            // finish_chip_removal rolls back empty devices if chip creation fails afterward.
+            let mut superseded = false;
+            if params.packet_stream.is_some() && !params.chip.name.is_empty() {
+                let superseded_ids: Vec<ChipId> = {
+                    let entity = self
+                        .devices
+                        .get(&id)
+                        .ok_or_else(|| DeviceError::DeviceNotFound(id.to_string()))?;
+                    entity
+                        .device
+                        .chips
+                        .iter()
+                        .filter(|c| {
+                            entity.stream_backed_chips.contains(&ChipId(c.id))
+                                && c.kind == params.chip.kind
+                                && c.name == params.chip.name
+                        })
+                        .map(|c| ChipId(c.id))
+                        .collect()
+                };
+                for old_id in superseded_ids {
+                    superseded |= self.remove_and_archive_chip(id, old_id).await;
+                }
+            }
+
             let existing_bt_addresses = self.collect_bluetooth_addresses();
             let entity = self
                 .devices
                 .get_mut(&id)
                 .ok_or_else(|| DeviceError::DeviceNotFound(id.to_string()))?;
 
-            let chip_id = Self::perform_add_chip(
+            let chip_id = match Self::perform_add_chip(
                 &self.next_chip_id,
                 &self.chip_clients,
                 self.link_client.as_ref(),
@@ -922,7 +970,21 @@ impl DeviceActor {
                 params.packet_stream,
                 params.packet_sink,
             )
-            .await?;
+            .await
+            {
+                Ok(chip_id) => chip_id,
+                Err(err) => {
+                    if superseded
+                        && let Err(cleanup_err) = self.finish_chip_removal(id, true, ctx).await
+                    {
+                        warn!(
+                            ?cleanup_err,
+                            "DeviceActor: Failed cleanup after chip add error on {id}"
+                        );
+                    }
+                    return Err(err);
+                }
+            };
             self.last_modified = std::time::SystemTime::now();
 
             // Trigger immediate save
@@ -1587,6 +1649,7 @@ mod tests {
             },
             create_params: None,
             guid: None,
+            stream_backed_chips: HashSet::new(),
             chip_stats: HashMap::new(),
             last_known_stats: HashMap::new(),
             initial_chips: HashMap::new(),
