@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use netsim_model::Pose;
+use device_actor::err::Code;
+use netsim_model::{ChipKind, Pose};
 
-use crate::world::World;
+use crate::world::{FailingChipMode, World};
 
 // Scenario: Stats are written to file on shutdown
 //   Given a running Device Actor with a stats file path
@@ -77,53 +78,6 @@ async fn test_stats_periodic_save() {
     let _world =
         World::new_with_stats(path.clone(), Some(std::time::Duration::from_millis(100))).await;
     World::verify_stats_file_content(&path, "0.0.0-test", 0, 0).await;
-}
-
-// Scenario: A failed stats write cleans up the temporary file properly
-//   Given a running Device Actor with a stats file path in a read-only
-// directory   When the actor tries to save stats
-//   Then the write should fail gracefully
-//   And no orphaned .tmp file should remain in the directory
-#[tokio::test]
-async fn test_stats_write_failure_cleans_up_tmp_file() {
-    let (path, _) = World::temp_stats_path();
-
-    // Create a read-only directory to force a write error
-    let mut bad_dir = path.clone();
-    bad_dir.pop();
-    bad_dir.push(format!(
-        "readonly_stats_dir_test_{}_{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    std::fs::create_dir_all(&bad_dir).unwrap();
-
-    // Make it read-only (Unix specific for this test)
-    let mut perms = std::fs::metadata(&bad_dir).unwrap().permissions();
-    perms.set_readonly(true);
-    std::fs::set_permissions(&bad_dir, perms).unwrap();
-
-    let bad_path = bad_dir.join("stats.json");
-    let bad_tmp_path = bad_dir.join("stats.json.tmp");
-
-    // The Stats::new should succeed but the subsequent tick should fail cleanly
-    // without panicking and without leaving a .tmp file.
-    let _world =
-        World::new_with_stats(bad_path.clone(), Some(std::time::Duration::from_millis(50))).await;
-
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-
-    _world.when_shutdown_actor().await;
-
-    // Verify .tmp file does NOT exist
-    assert!(!bad_tmp_path.exists(), "Temporary file leaked on write failure!");
-
-    // Clean up
-    let mut perms = std::fs::metadata(&bad_dir).unwrap().permissions();
-    #[allow(clippy::permissions_set_readonly_false)]
-    perms.set_readonly(false);
-    std::fs::set_permissions(&bad_dir, perms).unwrap();
-    let _ = std::fs::remove_dir_all(&bad_dir);
 }
 
 // Scenario: Radio Stats are persisted for deleted chips
@@ -651,9 +605,9 @@ async fn test_clean_device_lifecycle_records_zero_error_stats() {
     World::then_error_stats_recorded(&table, &[]);
 }
 
-// Scenario: Isolated error stats capture spawn_blocking write failures on multi-thread runtime
+// Scenario: Failed stats file replace cleans up .tmp and records error on multi-thread runtime
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_stats_write_error_captured_by_isolated_error_stats_on_multi_thread() {
+async fn test_stats_write_failure_cleans_up_tmp_file() {
     // Given isolated error stats and a non-empty directory at the target stats path
     let (table, _guard) = World::given_isolated_error_stats();
     let dir = tempfile::tempdir().expect("create temp dir");
@@ -662,9 +616,242 @@ async fn test_stats_write_error_captured_by_isolated_error_stats_on_multi_thread
     let world = World::builder().stats_path(stats_path).spawn().await;
     // When the actor shuts down and flushes stats on a blocking worker thread
     world.when_shutdown_actor().await;
-    // Then the isolated error stats table records the device-actor write failure
+    // Then .tmp is cleaned up and the isolated error stats table records StatsFileReplaceFailed
+    assert!(
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .all(|e| e.unwrap().path().extension() != Some(std::ffi::OsStr::new("tmp"))),
+        "Temporary file leaked on write failure!"
+    );
+    World::then_error_stats_recorded(&table, &[Code::StatsFileReplaceFailed as u32]);
+}
+
+// Scenario: Radio stats query failure records GlobalRadioStatsQueryFailed (24002)
+#[tokio::test(flavor = "current_thread")]
+async fn test_error_path_global_radio_stats_query_failed() {
+    // Given a WiFi chip client failing on get_global_stats
+    let (table, _guard) = World::given_isolated_error_stats();
+    let world =
+        World::given_with_failing_chip_client(ChipKind::WIFI, FailingChipMode::GlobalStatsErr)
+            .spawn()
+            .await;
+    // When I shut down the actor
+    world.when_shutdown_actor().await;
+    // Then GlobalRadioStatsQueryFailed is recorded once
+    World::then_error_stats_recorded(&table, &[Code::GlobalRadioStatsQueryFailed as u32]);
+}
+
+// Scenario: Invalid radio stats bytes records RadioStatsParseFailed (26005)
+#[tokio::test(flavor = "current_thread")]
+async fn test_error_path_radio_stats_parse_failed() {
+    // Given a WiFi chip client returning malformed global stats bytes
+    let (table, _guard) = World::given_isolated_error_stats();
+    let world = World::given_with_failing_chip_client(
+        ChipKind::WIFI,
+        FailingChipMode::GlobalStatsInvalidBytes,
+    )
+    .spawn()
+    .await;
+    // When I shut down the actor
+    world.when_shutdown_actor().await;
+    // Then RadioStatsParseFailed is recorded once
+    World::then_error_stats_recorded(&table, &[Code::RadioStatsParseFailed as u32]);
+}
+
+// Scenario: Chip deletion failure records ChipDeleteFailed (26007)
+#[tokio::test(flavor = "current_thread")]
+async fn test_error_path_chip_delete_failed() {
+    // Given a device whose WiFi chip client fails on delete
+    let (table, _guard) = World::given_isolated_error_stats();
+    let world = World::given_with_failing_chip_client(ChipKind::WIFI, FailingChipMode::Delete)
+        .spawn()
+        .await;
+    let dev_id =
+        world.given_device_with_chip("failing-del-dev", "wifi-chip", World::wifi_variant()).await;
+    // When I delete the device
+    world.when_delete_device(dev_id).await;
+    // Then ChipDeleteFailed is recorded once
+    World::then_error_stats_recorded(&table, &[Code::ChipDeleteFailed as u32]);
+    world.when_shutdown_actor().await;
+}
+
+// Scenario: ChipNotFound on device delete records zero error stats
+#[tokio::test(flavor = "current_thread")]
+async fn test_error_path_chip_delete_not_found_records_zero_error_stats() {
+    // Given a device whose UWB chip was already removed in the chip actor
+    let (table, _guard) = World::given_isolated_error_stats();
+    let world =
+        World::given_with_failing_chip_client(ChipKind::UWB, FailingChipMode::DeleteNotFound)
+            .spawn()
+            .await;
+    let dev_id =
+        world.given_device_with_chip("not-found-del-dev", "uwb-chip", World::uwb_variant()).await;
+    // When I delete the device
+    world.when_delete_device(dev_id).await;
+    // Then zero error stats are recorded
+    World::then_error_stats_recorded(&table, &[]);
+    world.when_shutdown_actor().await;
+}
+
+// Scenario: Chip reset failure records ChipResetFailed (26008) and returns error
+#[tokio::test(flavor = "current_thread")]
+async fn test_error_path_chip_reset_failed() {
+    // Given a device whose UWB chip client fails on reset
+    let (table, _guard) = World::given_isolated_error_stats();
+    let world =
+        World::given_with_failing_chip_client(ChipKind::UWB, FailingChipMode::Reset).spawn().await;
+    let dev_id =
+        world.given_device_with_chip("failing-reset-dev", "uwb-chip", World::uwb_variant()).await;
+    // When I try to reset the device
+    world.when_try_reset_device(dev_id).await;
+    // Then reset fails with chip errors and records ChipResetFailed once
+    world.then_reset_rejected_with_chip_errors();
+    World::then_error_stats_recorded(&table, &[Code::ChipResetFailed as u32]);
+    world.when_shutdown_actor().await;
+}
+
+// Scenario: ChipNotFound on chip reset returns error but records zero error stats
+#[tokio::test(flavor = "current_thread")]
+async fn test_error_path_chip_reset_not_found_records_zero_error_stats() {
+    // Given a device whose UWB chip was already removed in the chip actor
+    let (table, _guard) = World::given_isolated_error_stats();
+    let world =
+        World::given_with_failing_chip_client(ChipKind::UWB, FailingChipMode::ResetNotFound)
+            .spawn()
+            .await;
+    let dev_id =
+        world.given_device_with_chip("not-found-reset-dev", "uwb-chip", World::uwb_variant()).await;
+    // When I try to reset the device
+    world.when_try_reset_device(dev_id).await;
+    // Then reset still surfaces chip errors while recording zero error stats
+    world.then_reset_rejected_with_chip_errors();
+    World::then_error_stats_recorded(&table, &[]);
+    world.when_shutdown_actor().await;
+}
+
+// Scenario: NFC service stats query failure records NfcServiceStatsQueryFailed (24008)
+#[tokio::test(flavor = "current_thread")]
+async fn test_error_path_nfc_service_stats_query_failed() {
+    // Given an NFC chip client failing on get_service_stats
+    let (table, _guard) = World::given_isolated_error_stats();
+    let world =
+        World::given_with_failing_chip_client(ChipKind::NFC, FailingChipMode::ServiceStatsErr)
+            .spawn()
+            .await;
+    // When I shut down the actor
+    world.when_shutdown_actor().await;
+    // Then NfcServiceStatsQueryFailed is recorded once
+    World::then_error_stats_recorded(&table, &[Code::NfcServiceStatsQueryFailed as u32]);
+}
+
+// Scenario: Invalid NFC service stats bytes records NfcServiceStatsParseFailed (26006)
+#[tokio::test(flavor = "current_thread")]
+async fn test_error_path_nfc_service_stats_parse_failed() {
+    // Given an NFC chip client returning malformed service stats bytes
+    let (table, _guard) = World::given_isolated_error_stats();
+    let world = World::given_with_failing_chip_client(
+        ChipKind::NFC,
+        FailingChipMode::ServiceStatsInvalidBytes,
+    )
+    .spawn()
+    .await;
+    // When I shut down the actor
+    world.when_shutdown_actor().await;
+    // Then NfcServiceStatsParseFailed is recorded once
+    World::then_error_stats_recorded(&table, &[Code::NfcServiceStatsParseFailed as u32]);
+}
+
+// Scenario: Missing self_client records startup (26000) and shutdown (26001) codes
+#[tokio::test(flavor = "current_thread")]
+async fn test_error_path_without_self_client_startup_and_shutdown() {
+    // Given a Device Actor started without self_client and a 20ms startup timeout
+    let (table, _guard) = World::given_isolated_error_stats();
+    let world = World::given_without_self_client_and_startup_timeout(20).spawn().await;
+    // When no devices connect within the startup timeout
+    // Then the actor shuts down and records both startup and shutdown error codes
+    world.then_actor_should_shutdown().await;
     World::then_error_stats_recorded(
         &table,
-        &[common::util::netsim_logger::err_bases::DEVICE_ACTOR],
+        &[Code::StartedWithoutSelfClient as u32, Code::ShutdownWithoutSelfClient as u32],
     );
+}
+
+// Scenario: Deleting dual-mode BT chip with fallback traffic records no errors
+#[tokio::test(flavor = "current_thread")]
+async fn test_error_path_ambiguous_dual_mode_chip_stats() {
+    // Given a dual-mode Bluetooth chip with isolated error stats
+    let (table, _guard) = World::given_isolated_error_stats();
+    let mut world = World::new().await;
+    world.given_device_with_transport_stream("guid-ambig-bt", "bt-ambig").await;
+    // When I send fallback stream traffic and delete the device
+    world.when_send_packets_to_transport(1, 16).await;
+    world.when_delete_device(world.current_device_id()).await;
+    // Then zero error stats are recorded
+    World::then_error_stats_recorded(&table, &[]);
+    world.when_shutdown_actor().await;
+}
+
+// Scenario: Failing LinkClient notification on chip add records 24007
+#[tokio::test(flavor = "current_thread")]
+async fn test_error_path_link_notify_on_chip_add_failed() {
+    // Given a Device Actor with a failing LinkClient
+    let (table, _guard) = World::given_isolated_error_stats();
+    let world = World::given_with_failing_link_client().await;
+    // When I create a device (adding a chip)
+    let _dev_id = world.when_create_device("link-add-dev").await;
+    // Then LinkNotifyOnChipAddFailed is recorded once
+    World::then_error_stats_recorded(&table, &[Code::LinkNotifyOnChipAddFailed as u32]);
+    world.when_shutdown_actor().await;
+}
+
+// Scenario: Failing LinkClient notification on chip remove records 24006
+#[tokio::test(flavor = "current_thread")]
+async fn test_error_path_link_notify_on_chip_remove_failed() {
+    // Given a multi-chip device on a Device Actor with a failing LinkClient
+    let (table, _guard) = World::given_isolated_error_stats();
+    let world = World::given_with_failing_link_client().await;
+    let id = world.given_device_created("link-remove-dev").await;
+    let chip = world.given_chip_added_to_device(id, "wifi-extra", World::wifi_variant()).await;
+    let before = table.snapshot();
+    // When I delete one chip
+    world.when_delete_chip(chip).await;
+    // Then LinkNotifyOnChipRemoveFailed is recorded once
+    World::then_isolated_error_stats_delta(
+        &table,
+        &before,
+        &[Code::LinkNotifyOnChipRemoveFailed as u32],
+    );
+    world.when_shutdown_actor().await;
+}
+
+// Scenario: Failing LinkClient notification on device delete records 24004
+#[tokio::test(flavor = "current_thread")]
+async fn test_error_path_link_notify_on_device_delete_failed() {
+    // Given a device on a Device Actor with a failing LinkClient
+    let (table, _guard) = World::given_isolated_error_stats();
+    let world = World::given_with_failing_link_client().await;
+    let dev_id = world.given_device_created("link-del-dev").await;
+    let before = table.snapshot();
+    // When I delete the device
+    world.when_delete_device(dev_id).await;
+    // Then LinkNotifyOnDeviceDeleteFailed is recorded once
+    World::then_isolated_error_stats_delta(
+        &table,
+        &before,
+        &[Code::LinkNotifyOnDeviceDeleteFailed as u32],
+    );
+    world.when_shutdown_actor().await;
+}
+
+// Scenario: Failing LinkClient reset records 24005
+#[tokio::test(flavor = "current_thread")]
+async fn test_error_path_link_reset_failed() {
+    // Given a Device Actor with a failing LinkClient
+    let (table, _guard) = World::given_isolated_error_stats();
+    let world = World::given_with_failing_link_client().await;
+    // When I call global reset
+    world.when_reset_is_called().await;
+    // Then LinkResetFailed is recorded once
+    World::then_error_stats_recorded(&table, &[Code::LinkResetFailed as u32]);
+    world.when_shutdown_actor().await;
 }

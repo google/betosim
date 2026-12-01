@@ -35,6 +35,8 @@ use netsim_model::{ChipId, ChipKind, PacketSink, PacketStream};
 use netsim_proto::protobuf::Enum;
 use tracing::warn;
 
+use crate::err;
+
 #[derive(Debug)]
 pub(crate) struct StreamStats {
     /// Total packets transmitted by the chip (RX from transport perspective)
@@ -100,7 +102,12 @@ pub(crate) async fn create_capture_and_wrap_streams(
                         sender = Some(s);
                     }
                     Err(error) => {
-                        warn!(%error, "Failed to start capture for chip {}", chip_id);
+                        warn!(
+                            code = err::Code::CaptureStartFailed as u32,
+                            %error,
+                            "Failed to start capture for chip {}",
+                            chip_id
+                        );
                     }
                 }
             }
@@ -415,5 +422,49 @@ mod tests {
         assert_eq!(stats.tx_packets.load(Ordering::Relaxed), 1);
         assert_eq!(stats.tx_bytes.load(Ordering::Relaxed), 5);
         out_sink.close().await.expect("close should succeed");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_create_capture_and_wrap_streams_packet_sender_error_records_code() {
+        use std::{future::Future, pin::Pin, time::SystemTime};
+
+        use capture_api::Direction;
+        use netsim_model::ClientError;
+        use tokio::sync::mpsc::UnboundedSender;
+
+        type PacketChan = UnboundedSender<(SystemTime, Direction, Bytes)>;
+        type Fut<'b, T> = Pin<Box<dyn Future<Output = Result<T, ClientError>> + Send + 'b>>;
+        struct FailingCaptureSender;
+        impl CaptureSender for FailingCaptureSender {
+            fn create_capture<'a, 'b>(&'a self, _: ChipId, _: CaptureCreate) -> Fut<'b, ()>
+            where
+                'a: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn packet_sender<'a, 'b>(&'a self, _: ChipId) -> Fut<'b, PacketChan>
+            where
+                'a: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Err(ClientError::Send("capture closed".into())) })
+            }
+        }
+
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+        let stream: PacketStream = Box::new(futures::stream::empty());
+        let sink: PacketSink = Box::pin(futures::sink::drain().sink_map_err(|e| match e {}));
+        let (wrapped_stream, wrapped_sink, stats) = create_capture_and_wrap_streams(
+            Some(Arc::new(FailingCaptureSender)),
+            ChipId(7),
+            ChipKind::BLUETOOTH,
+            "dev-7".into(),
+            Some(stream),
+            Some(sink),
+        )
+        .await;
+        assert!(wrapped_stream.is_some() && wrapped_sink.is_some() && stats.is_some());
+        assert_eq!(table.snapshot(), vec![(err::Code::CaptureStartFailed as u32, 1)]);
     }
 }

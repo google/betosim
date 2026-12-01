@@ -16,7 +16,9 @@ use std::time::Instant;
 
 use netsim_proto::stats::NetsimStats as ProtoNetsimStats;
 use protobuf_json_mapping::{PrintOptions, print_to_string_with_options};
-use tracing::warn;
+use tracing::{error, warn};
+
+use crate::err;
 
 const STATS_PRINT_OPTIONS: PrintOptions = PrintOptions {
     enum_values_int: false,
@@ -235,18 +237,20 @@ impl Stats {
         combined
     }
 
-    fn write_to_disk(proto: &ProtoNetsimStats, path: &std::path::Path) -> std::io::Result<()> {
+    fn write_temp_file(
+        proto: &ProtoNetsimStats,
+        path: &std::path::Path,
+    ) -> std::io::Result<std::path::PathBuf> {
         let mut tmp_path = path.to_path_buf();
-        if let Some(filename) = tmp_path.file_name() {
-            let mut new_filename = filename.to_os_string();
-            new_filename.push(".tmp");
-            tmp_path.set_file_name(new_filename);
-        } else {
+        let Some(filename) = tmp_path.file_name() else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("Invalid stats path (no filename): {}", path.display()),
             ));
-        }
+        };
+        let mut new_filename = filename.to_os_string();
+        new_filename.push(".tmp");
+        tmp_path.set_file_name(new_filename);
 
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -256,6 +260,18 @@ impl Stats {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e);
         }
+
+        Ok(tmp_path)
+    }
+
+    fn write_to_disk(proto: &ProtoNetsimStats, path: &std::path::Path) -> std::io::Result<()> {
+        let tmp_path = Self::write_temp_file(proto, path).inspect_err(|error| {
+            error!(
+                code = err::Code::StatsWriteFailed as u32,
+                %error,
+                "Failed to write stats"
+            );
+        })?;
 
         let mut rename_res = std::fs::rename(&tmp_path, path);
         if rename_res.is_err() {
@@ -272,7 +288,13 @@ impl Stats {
         }
 
         if let Err(error) = rename_res {
-            warn!(%error, "Failed to replace stats file {:?} with {:?}", tmp_path, path);
+            warn!(
+                code = err::Code::StatsFileReplaceFailed as u32,
+                %error,
+                "Failed to replace stats file {:?} with {:?}",
+                tmp_path,
+                path
+            );
             let _ = std::fs::remove_file(&tmp_path);
             return Err(error);
         }
@@ -302,6 +324,7 @@ pub(crate) fn write_combined_stats(
 mod tests {
     use std::sync::{Arc, atomic::Ordering};
 
+    use common::util::netsim_logger::isolated_error_stats;
     use netsim_model::FrontendStats;
 
     use super::*;
@@ -617,5 +640,25 @@ mod tests {
             full_json.len()
         );
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_write_combined_stats_directory_target_records_replace_failed() {
+        let (table, _guard) = isolated_error_stats();
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let dir_target = temp_dir.path().join("stats_dir");
+        std::fs::create_dir_all(dir_target.join("nested")).unwrap();
+        let res = write_combined_stats(ProtoNetsimStats::default(), dir_target);
+        assert!(res.is_err());
+        assert!(!temp_dir.path().join("stats_dir.tmp").exists());
+        assert_eq!(table.snapshot(), vec![(err::Code::StatsFileReplaceFailed as u32, 1)]);
+    }
+
+    #[test]
+    fn test_write_combined_stats_missing_filename_records_write_failed() {
+        let (table, _guard) = isolated_error_stats();
+        let res = write_combined_stats(ProtoNetsimStats::default(), std::path::PathBuf::from("/"));
+        assert!(res.is_err());
+        assert_eq!(table.snapshot(), vec![(err::Code::StatsWriteFailed as u32, 1)]);
     }
 }

@@ -20,6 +20,7 @@
 //! and their associated chips.
 
 mod device_actor;
+pub mod err;
 mod error;
 mod lifecycle;
 mod service;

@@ -18,7 +18,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicUsize, Ordering},
 };
 
 use actor_framework::ActorClient;
@@ -32,7 +32,7 @@ use crate::DeviceActor;
 #[derive(Clone)]
 pub struct DeviceClient {
     pub(crate) inner: Box<dyn ActorClient<DeviceActor>>,
-    shutting_down: Arc<AtomicBool>,
+    shutting_down_calls: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for DeviceClient {
@@ -43,7 +43,7 @@ impl std::fmt::Debug for DeviceClient {
 
 impl DeviceClient {
     pub fn new(inner: Box<dyn ActorClient<DeviceActor>>) -> Self {
-        Self { inner, shutting_down: Arc::new(AtomicBool::new(false)) }
+        Self { inner, shutting_down_calls: Arc::new(AtomicUsize::new(0)) }
     }
 }
 
@@ -290,13 +290,19 @@ impl DeviceClient {
     /// Shuts down the device actor.
     pub async fn shutdown(&self) -> Result<(), ClientError> {
         debug!("Sending shutdown request");
-        self.shutting_down.store(true, Ordering::Release);
+        self.shutting_down_calls.fetch_add(1, Ordering::AcqRel);
         self.inner.shutdown().err_into::<ClientError>().await
     }
 
     /// Returns true once a normal [`Self::shutdown`] has been initiated.
     pub fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(Ordering::Acquire)
+        self.shutting_down_calls.load(Ordering::Acquire) > 0
+    }
+
+    /// Returns whether `shutdown()` has been requested more than once across
+    /// cloned clients.
+    pub(crate) fn has_concurrent_shutdown(&self) -> bool {
+        self.shutting_down_calls.load(Ordering::Acquire) > 1
     }
 
     /// Triggers a persistence of the current statistics to disk.

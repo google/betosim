@@ -13,29 +13,44 @@
 // limitations under the License.
 
 use actor_framework::{ActorLifecycle, DynContext};
-use tracing::{info, warn};
+use tracing::{debug, info, instrument::WithSubscriber, warn};
 
-use crate::device_actor::DeviceActor;
+use crate::{device_actor::DeviceActor, err};
 
 impl ActorLifecycle for DeviceActor {
     async fn on_start(&mut self, ctx: &mut DynContext<Self>) {
         if let Some(client) = self.self_client.clone() {
             let interval = self.stats_interval;
-            ctx.spawn(
-                device_api::DeviceId(0),
-                Box::pin(async move {
-                    loop {
-                        tokio::time::sleep(interval).await;
-                        if let Err(error) = client.save_stats().await {
-                            warn!(%error, "Failed to auto-save stats");
+            let fut = async move {
+                loop {
+                    tokio::time::sleep(interval).await;
+                    if let Err(error) = client.save_stats().await {
+                        if err::is_expected_shutdown_actor_error(&error, client.is_shutting_down())
+                        {
+                            debug!(
+                                %error,
+                                "DeviceActor: Expected actor shutdown during stats autosave",
+                            );
+                        } else {
+                            warn!(
+                                code = err::Code::StatsAutosaveFailed as u32,
+                                %error,
+                                "Failed to auto-save stats"
+                            );
                         }
                     }
-                    #[allow(unreachable_code)]
-                    device_api::DeviceId(0)
-                }),
-            );
+                }
+                #[allow(unreachable_code)]
+                device_api::DeviceId(0)
+            };
+            // Propagate the actor's active dispatcher so isolated error stats
+            // capture autosave.
+            ctx.spawn(device_api::DeviceId(0), Box::pin(fut.with_current_subscriber()));
         } else {
-            warn!("DeviceActor started without self_client! Stats will not be auto-saved.");
+            warn!(
+                code = err::Code::StartedWithoutSelfClient as u32,
+                "DeviceActor started without self_client! Stats will not be auto-saved."
+            );
         }
 
         let Some(timeout) = self.startup_timeout else {
@@ -60,5 +75,67 @@ impl ActorLifecycle for DeviceActor {
             info!("DeviceActor: Awaiting final stats write");
             let _ = task.await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::HashMap,
+        sync::{Arc, atomic::AtomicU32},
+        time::Duration,
+    };
+
+    use common::util::netsim_logger::isolated_error_stats;
+
+    use super::*;
+    use crate::test_utils::{closed_client_mock, wait_for_error_stats};
+
+    fn spawn_lifecycle_actor(
+        self_client: crate::DeviceClient,
+    ) -> (tempfile::TempDir, crate::DeviceClient, tokio::task::JoinHandle<()>) {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let (runner, client) = crate::new();
+        let mut actor = DeviceActor::new(
+            HashMap::new(),
+            Arc::new(AtomicU32::new(1)),
+            None,
+            Box::new(link_api::MockLinkClient::new()),
+            None,
+            None,
+            "test".to_string(),
+            Some(dir.path().join("stats.json")),
+            Some(Duration::from_millis(5)),
+            Arc::new(netsim_model::FrontendStats::default()),
+        );
+        actor.set_self_client(self_client);
+        let handle = tokio::spawn(runner.run(actor).with_current_subscriber());
+        (dir, client, handle)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_on_start_autosave_failure_records_stats_autosave_failed() {
+        let (table, _guard) = isolated_error_stats();
+        let (_dir, client, handle) = spawn_lifecycle_actor(closed_client_mock(None));
+        let snap = wait_for_error_stats(&table, |snap| !snap.is_empty()).await;
+        let _ = client.shutdown().await;
+        let _ = handle.await;
+        let expected = err::Code::StatsAutosaveFailed as u32;
+        assert!(matches!(snap.as_slice(), &[(c, n)] if c == expected && n >= 1), "got: {snap:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_on_start_autosave_suppressed_when_shutting_down() {
+        let (table, _guard) = isolated_error_stats();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let closed_client = closed_client_mock(Some(Arc::clone(&notify)));
+        let _ = closed_client.shutdown().await;
+        let notified = notify.notified();
+        let (_dir, client, handle) = spawn_lifecycle_actor(closed_client);
+        notified.await;
+        tokio::task::yield_now().await;
+        assert!(table.snapshot().is_empty());
+        let _ = client.shutdown().await;
+        let _ = handle.await;
     }
 }
