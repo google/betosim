@@ -47,7 +47,6 @@ use std::{
     collections::HashMap,
     ffi::{CStr, c_char, c_int, c_void},
     io::{Read, Write},
-    mem::ManuallyDrop,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
     rc::Rc,
     sync::mpsc,
@@ -114,6 +113,13 @@ impl PacketSender for tokio::sync::mpsc::UnboundedSender<Bytes> {
     }
 }
 
+/// Single-threaded callback state owned by `slirp_thread` (`!Send`, `!Sync`).
+///
+/// Cross-thread callers (`LibSlirp`, `LibSlirpInputHandle`, `slirp_poll_thread`,
+/// and `ConnectRequest`) never access `CallbackContext` directly; they send
+/// `SlirpCmd` messages to `slirp_thread`, which drives C `libslirp` and all
+/// `SlirpCb` and per-call poll callbacks (`slirp_add_poll_cb`,
+/// `slirp_get_revents_cb`) synchronously on that single thread.
 struct CallbackContext {
     tx_bytes: Box<dyn PacketSender>,
     tx_cmds: mpsc::Sender<SlirpCmd>,
@@ -320,42 +326,37 @@ impl ProxyConnect for ConnectRequest {
     }
 }
 
-/// Converts a libslirp callback's `opaque` handle into a
-/// `CallbackContext.`
+/// Extracts the raw `opaque` pointer passed to C `libslirp` for an
+/// `Rc`-managed `CallbackContext`.
 ///
-/// Wrapped in a `ManuallyDrop` because we do not want to release the
-/// storage when the callback returns.
-///
-/// # Safety
-///
-/// * `opaque` must be a valid pointer to a `CallbackContext` originally passed
-///   to the slirp API.
-unsafe fn callback_context_from_raw(opaque: *mut c_void) -> ManuallyDrop<Box<CallbackContext>> {
-    ManuallyDrop::new(
-        // Safety:
-        //
-        // * `opaque` is a valid pointer to a `CallbackContext` originally passed to the slirp API.
-        //   The `callback_context_from_raw` function itself is marked `unsafe` to enforce this
-        //   precondition on its callers.
-        unsafe { Box::from_raw(opaque.cast::<CallbackContext>()) },
-    )
+/// The returned pointer is valid only while `ctx` stays alive and may only be
+/// dereferenced on the thread that owns `ctx` (`CallbackContext` is `!Send` and
+/// `!Sync`).
+fn callback_context_opaque(ctx: &Rc<CallbackContext>) -> *mut c_void {
+    Rc::as_ptr(ctx).cast_mut().cast::<c_void>()
 }
 
-/// A Rust struct for the fields held by `slirp` C library through its
-/// lifetime.
+/// Single-threaded owner of a C `libslirp` instance and its FFI allocations
+/// (`!Send`, `!Sync`).
 ///
-/// All libslirp C calls are impl on this struct.
+/// Constructed, driven, and dropped exclusively on `slirp_thread` (enforced at
+/// compile time because `*mut libslirp_sys::Slirp` and `Rc<CallbackContext>` are
+/// `!Send` and `!Sync`, as are `CallbackContext`'s `Rc` fields `poll_fds` and
+/// `timer_manager`). C `libslirp` spawns no threads and invokes `SlirpCb` and
+/// per-call poll callbacks synchronously inside calls made on `slirp_thread`, so
+/// `Rc<CallbackContext>` is never accessed across threads.
 struct Slirp {
     slirp: *mut libslirp_sys::Slirp,
     // These fields are held by slirp C library
     _configs: Box<SlirpConfigs>,
     _callbacks: Box<libslirp_sys::SlirpCb>,
-    // Passed to API calls and then to callbacks
-    callback_context: Box<CallbackContext>,
+    // Shared with synchronous C libslirp callbacks on `slirp_thread` via
+    // `Rc::as_ptr` and dropped after `slirp_cleanup`
+    callback_context: Rc<CallbackContext>,
 }
 
 impl Slirp {
-    fn new(config: libslirp_config::SlirpConfig, callback_context: Box<CallbackContext>) -> Slirp {
+    fn new(config: libslirp_config::SlirpConfig, callback_context: CallbackContext) -> Slirp {
         let callbacks = Box::new(libslirp_sys::SlirpCb {
             send_packet: Some(send_packet_cb),
             guest_error: Some(guest_error_cb),
@@ -363,8 +364,8 @@ impl Slirp {
             timer_new: None,
             timer_free: Some(timer_free_cb),
             timer_mod: Some(timer_mod_cb),
-            register_poll_fd: Some(register_poll_fd_cb),
-            unregister_poll_fd: Some(unregister_poll_fd_cb),
+            register_poll_fd: Some(poll_fd_notify_cb),
+            unregister_poll_fd: Some(poll_fd_notify_cb),
             notify: Some(notify_cb),
             init_completed: Some(init_completed_cb),
             timer_new_opaque: Some(timer_new_opaque_cb),
@@ -372,6 +373,7 @@ impl Slirp {
             remove: Some(remove_cb),
         });
         let configs = Box::new(SlirpConfigs::new(&config));
+        let callback_context = Rc::new(callback_context);
 
         // Call libslrip "C" library to create a new instance of a slirp
         // protocol stack.
@@ -384,13 +386,17 @@ impl Slirp {
         // * `callbacks` is a valid pointer to an array of callback functions. It is
         //   held by the "C" slirp library for the lifetime of the slirp instance.
         //
-        // * `callback_context` is an arbitrary opaque type passed back to callback
-        //   functions by libslirp.
+        // * `callback_context` is kept alive by `Rc<CallbackContext>` on `Slirp` until
+        //   after `slirp_cleanup` returns in `Slirp::drop`. Both `Slirp` and
+        //   `Rc<CallbackContext>` are `!Send` and `!Sync` and remain confined to
+        //   `slirp_thread`; C `libslirp` spawns no threads and invokes `SlirpCb` and
+        //   per-call poll callbacks synchronously on the caller's thread, so
+        //   dereferencing `opaque` as `&CallbackContext` never aliases across threads.
         let slirp = unsafe {
             libslirp_sys::slirp_new(
                 configs.c_slirp_config(),
                 &*callbacks,
-                &*callback_context as *const CallbackContext as *mut c_void,
+                callback_context_opaque(&callback_context),
             )
         };
 
@@ -420,11 +426,10 @@ impl Drop for Slirp {
     /// * self.slirp is always slirp pointer initialized by slirp_new to the
     ///   slirp API.
     fn drop(&mut self) {
-        // Safety:
-        //
-        // * self.slirp is a slirp pointer initialized by slirp_new;
-        // it's private to the struct and is only constructed that
-        // way.
+        // SAFETY: `self.slirp` is a slirp pointer initialized by `slirp_new`;
+        // it's private to the struct and is only constructed that way. Rust
+        // drops `self.callback_context`, `self._configs`, and `self._callbacks`
+        // automatically after `slirp_cleanup` returns.
         unsafe { libslirp_sys::slirp_cleanup(self.slirp) };
     }
 }
@@ -451,14 +456,14 @@ fn slirp_thread(
 
     let poll_fds = Rc::new(RefCell::new(Vec::new()));
 
-    let callback_context = Box::new(CallbackContext {
+    let callback_context = CallbackContext {
         tx_bytes,
         tx_cmds,
         poll_fds: poll_fds.clone(),
         proxy_manager,
         tx_proxy_bytes,
         timer_manager: timer_manager.clone(),
-    });
+    };
 
     let slirp = Slirp::new(config, callback_context);
 
@@ -572,13 +577,15 @@ impl Slirp {
         //
         // * slirp_add_poll_cb is a valid `SlirpAddPollCb` function.
         //
-        // * self.callback_context is a CallbackContext
+        // * `self.callback_context` is kept alive on `slirp_thread` by
+        //   `Rc<CallbackContext>` on `Slirp` until after `slirp_cleanup`, and C
+        //   `libslirp` invokes `slirp_add_poll_cb` synchronously on this thread.
         unsafe {
             libslirp_sys::slirp_pollfds_fill(
                 self.slirp,
                 &mut timeout,
                 Some(slirp_add_poll_cb),
-                &*self.callback_context as *const CallbackContext as *mut c_void,
+                callback_context_opaque(&self.callback_context),
             );
         }
         if let Err(error) = tx.send((poll_fds.borrow().to_vec(), timeout)) {
@@ -592,16 +599,19 @@ impl Slirp {
 ///
 /// # Safety
 ///
-/// * opaque must be a CallbackContext
+/// * `opaque` must be either null or a valid pointer to a live
+///   `CallbackContext` on the current thread.
 unsafe extern "C" fn slirp_add_poll_cb(fd: c_int, events: c_int, opaque: *mut c_void) -> c_int {
-    // Safety:
-    //
-    // * opaque is a CallbackContext
-    unsafe { callback_context_from_raw(opaque) }.add_poll(fd, events)
+    // SAFETY: By `slirp_add_poll_cb`'s `# Safety` contract, `opaque` is either
+    // null or a valid pointer to a live `CallbackContext` on the current thread.
+    let Some(ctx) = (unsafe { opaque.cast::<CallbackContext>().as_ref() }) else {
+        return -1;
+    };
+    ctx.add_poll(fd, events)
 }
 
 impl CallbackContext {
-    fn add_poll(&mut self, fd: c_int, events: c_int) -> c_int {
+    fn add_poll(&self, fd: c_int, events: c_int) -> c_int {
         let idx = self.poll_fds.borrow().len();
         self.poll_fds.borrow_mut().push(PollFd { fd, events: events as SlirpPollType, revents: 0 });
         idx as i32
@@ -626,13 +636,15 @@ impl Slirp {
         //
         // * select_error should be 1 if poll() returned an error, else 0.
         //
-        // * self.callback_context is a CallbackContext
+        // * `self.callback_context` is kept alive on `slirp_thread` by
+        //   `Rc<CallbackContext>` on `Slirp` until after `slirp_cleanup`, and C
+        //   `libslirp` invokes `slirp_get_revents_cb` synchronously on this thread.
         unsafe {
             libslirp_sys::slirp_pollfds_poll(
                 self.slirp,
                 select_error,
                 Some(slirp_get_revents_cb),
-                &*self.callback_context as *const CallbackContext as *mut c_void,
+                callback_context_opaque(&self.callback_context),
             );
         }
     }
@@ -643,12 +655,16 @@ impl Slirp {
 ///
 /// # Safety
 ///
-/// * opaque must be a CallbackContext
+/// * `opaque` must be either null or a valid pointer to a live
+///   `CallbackContext` on the current thread.
 unsafe extern "C" fn slirp_get_revents_cb(idx: c_int, opaque: *mut c_void) -> c_int {
-    // Safety:
-    //
-    // * opaque is a CallbackContext
-    unsafe { callback_context_from_raw(opaque) }.get_events(idx)
+    // SAFETY: By `slirp_get_revents_cb`'s `# Safety` contract, `opaque` is
+    // either null or a valid pointer to a live `CallbackContext` on the current
+    // thread.
+    let Some(ctx) = (unsafe { opaque.cast::<CallbackContext>().as_ref() }) else {
+        return 0;
+    };
+    ctx.get_events(idx)
 }
 
 impl CallbackContext {
@@ -828,41 +844,54 @@ impl Slirp {
 ///
 /// # Safety
 ///
-/// * `buf` must be a valid pointer to `len` bytes of memory.
-/// * `len` must be greater than 0.
-/// * `opaque` must be a valid `CallbackContext` pointer.
+/// * `opaque` must be either null or a valid pointer to a live
+///   `CallbackContext` on the current thread.
+/// * Unless `buf` is null, `len == 0`, or `len > slirp_ssize_t::MAX as usize`,
+///   `buf` must be valid for reads of `len` initialized bytes within a single
+///   allocation that is not mutated for the duration of this call.
 ///
 /// # Returns
 ///
-/// The number of bytes sent (which should be equal to `len`).
+/// The number of bytes sent (`0` when `len == 0`), or `-1` if `opaque` or `buf`
+/// is null or `len` exceeds `slirp_ssize_t::MAX`.
 unsafe extern "C" fn send_packet_cb(
     buf: *const c_void,
     len: usize,
     opaque: *mut c_void,
 ) -> libslirp_sys::slirp_ssize_t {
-    // Safety:
-    //
-    // * `buf` is a valid pointer to `len` bytes of memory.
-    // * `len` is greater than 0.
-    // * `opaque` is a valid `CallbackContext` pointer.
-    unsafe { callback_context_from_raw(opaque) }.send_packet(buf, len)
+    // SAFETY: By `send_packet_cb`'s `# Safety` contract, `opaque` is either null
+    // or a valid pointer to a live `CallbackContext` on the current thread.
+    let Some(ctx) = (unsafe { opaque.cast::<CallbackContext>().as_ref() }) else {
+        return -1;
+    };
+    if len == 0 {
+        return 0;
+    }
+    if buf.is_null() {
+        return -1;
+    }
+    let Ok(sent) = libslirp_sys::slirp_ssize_t::try_from(len) else {
+        return -1;
+    };
+    // SAFETY: `buf` is checked non-null above, `u8` has alignment 1, and
+    // `slirp_ssize_t::try_from(len)` (`isize` on Unix, `c_int`/`i32` on Windows)
+    // guarantees `0 < len <= isize::MAX as usize`. By `send_packet_cb`'s
+    // `# Safety` contract, `buf` points to `len` initialized bytes within one
+    // allocation that is not mutated before `send_packet` copies them into
+    // `Bytes`.
+    let packet = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) };
+    ctx.send_packet(packet);
+    sent
 }
 
 impl CallbackContext {
-    fn send_packet(&self, buf: *const c_void, len: usize) -> libslirp_sys::slirp_ssize_t {
-        // Safety: The caller ensures that `buf` is contains `len` bytes of
-        // data.
-        let c_slice = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) };
-        // Bytes::from(slice: &'static [u8]) creates a Bytes object without
-        // copying the data. To own its data, copy &'static [u8] to
-        // Vec<u8> before converting to Bytes.
-        let bytes = Bytes::from(c_slice.to_vec());
+    fn send_packet(&self, packet: &[u8]) {
+        let bytes = Bytes::copy_from_slice(packet);
         self.tx_bytes.send(bytes.clone());
         // When HTTP Proxy is enabled, it tracks DNS packets.
         if let Some(tx_proxy) = &self.tx_proxy_bytes {
             let _ = tx_proxy.send(bytes);
         }
-        len as libslirp_sys::slirp_ssize_t
     }
 }
 
@@ -876,24 +905,27 @@ impl CallbackContext {
 ///
 /// # Safety
 ///
-/// * `msg` must be a valid C string.
-/// * `opaque` must be a valid `CallbackContext` pointer.
+/// * `msg` must be either null or a valid NUL-terminated C string.
+/// * `opaque` must be either null or a valid pointer to a live
+///   `CallbackContext` on the current thread.
 unsafe extern "C" fn guest_error_cb(msg: *const c_char, opaque: *mut c_void) {
-    // Safety:
-    //  * `msg` is guaranteed to be a valid C string by the caller.
-    let msg = String::from_utf8_lossy(unsafe { CStr::from_ptr(msg) }.to_bytes());
-    // Safety:
-    //  * `opaque` is guaranteed to be a valid, non-null pointer to a
-    //    `CallbackContext` struct that was originally passed to `slirp_new()` and
-    //    is guaranteed to be valid for the lifetime of the Slirp instance.
-    //  * `callback_context_from_raw()` safely converts the raw `opaque` pointer
-    //    back to a `CallbackContext` reference. This is safe because the `opaque`
-    //    pointer is guaranteed to be valid.
-    unsafe { callback_context_from_raw(opaque) }.guest_error(msg.to_string());
+    // SAFETY: By `guest_error_cb`'s `# Safety` contract, `opaque` is either null
+    // or a valid pointer to a live `CallbackContext` on the current thread.
+    let Some(ctx) = (unsafe { opaque.cast::<CallbackContext>().as_ref() }) else {
+        return;
+    };
+    if msg.is_null() {
+        return;
+    }
+    // SAFETY: `msg` is checked non-null above and is a valid NUL-terminated C
+    // string per `guest_error_cb`'s `# Safety` contract.
+    let c_msg = unsafe { CStr::from_ptr(msg) };
+    let msg = c_msg.to_string_lossy();
+    ctx.guest_error(&msg);
 }
 
 impl CallbackContext {
-    fn guest_error(&self, msg: String) {
+    fn guest_error(&self, msg: &str) {
         warn!("libslirp: {msg}");
     }
 }
@@ -907,17 +939,19 @@ impl CallbackContext {
 ///
 /// # Safety
 ///
-/// * `opaque` must be a valid `CallbackContext` pointer.
+/// * `opaque` must be either null or a valid pointer to a live
+///   `CallbackContext` on the current thread.
 ///
 /// # Returns
 ///
-/// The current time in nanoseconds.
+/// The current time in nanoseconds, or `0` if `opaque` is null.
 unsafe extern "C" fn clock_get_ns_cb(opaque: *mut c_void) -> i64 {
-    // Safety:
-    //
-    // * `opaque` is a valid `CallbackContext` pointer.
-    //
-    unsafe { callback_context_from_raw(opaque) }.clock_get_ns()
+    // SAFETY: By `clock_get_ns_cb`'s `# Safety` contract, `opaque` is either
+    // null or a valid pointer to a live `CallbackContext` on the current thread.
+    let Some(ctx) = (unsafe { opaque.cast::<CallbackContext>().as_ref() }) else {
+        return 0;
+    };
+    ctx.clock_get_ns()
 }
 
 impl CallbackContext {
@@ -936,14 +970,15 @@ impl CallbackContext {
 ///
 /// * `_slirp` is a raw pointer to the slirp instance, but it's not used in this
 ///   callback.
-/// * `opaque` must be a valid `CallbackContext` pointer.
+/// * `opaque` must be either null or a valid pointer to a live
+///   `CallbackContext` on the current thread.
 unsafe extern "C" fn init_completed_cb(_slirp: *mut libslirp_sys::Slirp, opaque: *mut c_void) {
-    // Safety:
-    //
-    // * `_slirp` is a raw pointer to the slirp instance, but it's not used in this
-    //   callback.
-    // * `opaque` is a valid `CallbackContext` pointer.
-    unsafe { callback_context_from_raw(opaque) }.init_completed();
+    // SAFETY: By `init_completed_cb`'s `# Safety` contract, `opaque` is either
+    // null or a valid pointer to a live `CallbackContext` on the current thread.
+    let Some(ctx) = (unsafe { opaque.cast::<CallbackContext>().as_ref() }) else {
+        return;
+    };
+    ctx.init_completed();
 }
 
 impl CallbackContext {
@@ -961,25 +996,26 @@ impl CallbackContext {
 ///
 /// # Safety
 ///
-/// * `opaque` must be a valid `CallbackContext` pointer.
+/// * `opaque` must be either null or a valid pointer to a live
+///   `CallbackContext` on the current thread.
 /// * `cb_opaque` should be a valid pointer that can be passed back to libslirp.
 ///
 /// # Returns
 ///
-/// An opaque pointer to the newly created timer.
+/// An opaque pointer to the newly created timer, or null if `opaque` is null.
 unsafe extern "C" fn timer_new_opaque_cb(
     id: SlirpTimerId,
     cb_opaque: *mut c_void,
     opaque: *mut c_void,
 ) -> *mut c_void {
-    // Safety:
-    //  * `opaque` is a valid, non-null pointer to a `CallbackContext` struct that
-    //    was originally passed to `slirp_new()` and is guaranteed to be valid for
-    //    the lifetime of the Slirp instance.
-    //  * `callback_context_from_raw()` safely converts the raw `opaque` pointer
-    //    back to a `CallbackContext` reference. This is safe because the `opaque`
-    //    pointer is guaranteed to be valid.
-    unsafe { callback_context_from_raw(opaque).timer_new_opaque(id, cb_opaque) }
+    // SAFETY: By `timer_new_opaque_cb`'s `# Safety` contract, `opaque` is either
+    // null or a valid pointer to a live `CallbackContext` on the current thread.
+    let Some(ctx) = (unsafe { opaque.cast::<CallbackContext>().as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: By `timer_new_opaque_cb`'s `# Safety` contract, `cb_opaque` is a
+    // valid callback opaque value supplied by `libslirp`.
+    unsafe { ctx.timer_new_opaque(id, cb_opaque) }
 }
 
 impl CallbackContext {
@@ -1007,14 +1043,15 @@ impl CallbackContext {
 ///
 /// * `timer` must be a valid `TimerOpaque` key that was previously returned by
 ///   `timer_new_opaque_cb`.
-/// * `opaque` must be a valid `CallbackContext` pointer.
+/// * `opaque` must be either null or a valid pointer to a live
+///   `CallbackContext` on the current thread.
 unsafe extern "C" fn timer_free_cb(timer: *mut c_void, opaque: *mut c_void) {
-    // Safety:
-    //
-    // * `timer` is a valid `TimerOpaque` key that was previously returned by
-    //   `timer_new_opaque_cb`.
-    // * `opaque` is a valid `CallbackContext` pointer.
-    unsafe { callback_context_from_raw(opaque) }.timer_free(timer);
+    // SAFETY: By `timer_free_cb`'s `# Safety` contract, `opaque` is either null
+    // or a valid pointer to a live `CallbackContext` on the current thread.
+    let Some(ctx) = (unsafe { opaque.cast::<CallbackContext>().as_ref() }) else {
+        return;
+    };
+    ctx.timer_free(timer);
 }
 
 impl CallbackContext {
@@ -1041,14 +1078,15 @@ impl CallbackContext {
 ///
 /// * `timer` must be a valid `TimerOpaque` key that was previously returned by
 ///   `timer_new_opaque_cb`.
-/// * `opaque` must be a valid `CallbackContext` pointer.
+/// * `opaque` must be either null or a valid pointer to a live
+///   `CallbackContext` on the current thread.
 unsafe extern "C" fn timer_mod_cb(timer: *mut c_void, expire_time: i64, opaque: *mut c_void) {
-    // Safety:
-    //
-    // * `timer` is a valid `TimerOpaque` key that was previously returned by
-    //   `timer_new_opaque_cb`.
-    // * `opaque` is a valid `CallbackContext` pointer.
-    unsafe { callback_context_from_raw(opaque) }.timer_mod(timer, expire_time);
+    // SAFETY: By `timer_mod_cb`'s `# Safety` contract, `opaque` is either null
+    // or a valid pointer to a live `CallbackContext` on the current thread.
+    let Some(ctx) = (unsafe { opaque.cast::<CallbackContext>().as_ref() }) else {
+        return;
+    };
+    ctx.timer_mod(timer, expire_time);
 }
 
 impl CallbackContext {
@@ -1072,21 +1110,32 @@ impl CallbackContext {
     }
 }
 
-extern "C" fn register_poll_fd_cb(_fd: c_int, opaque: *mut c_void) {
-    // Safety: `opaque` is a valid `CallbackContext` pointer.
-    unsafe { callback_context_from_raw(opaque) }.notify();
+/// Callback function invoked by the slirp stack when a file descriptor is
+/// registered for or unregistered from polling.
+///
+/// # Safety
+///
+/// * `opaque` must be either null or a valid pointer to a live
+///   `CallbackContext` on the current thread.
+unsafe extern "C" fn poll_fd_notify_cb(_fd: c_int, opaque: *mut c_void) {
+    // SAFETY: By `poll_fd_notify_cb`'s `# Safety` contract, `opaque` is either
+    // null or a valid pointer to a live `CallbackContext` on the current thread.
+    unsafe { notify_cb(opaque) };
 }
 
-extern "C" fn unregister_poll_fd_cb(_fd: c_int, opaque: *mut c_void) {
-    // Safety: `opaque` is a valid `CallbackContext` pointer.
-    unsafe { callback_context_from_raw(opaque) }.notify();
-}
-
-extern "C" fn notify_cb(opaque: *mut c_void) {
-    // Safety:
-    //
-    // * `opaque` is a valid `CallbackContext` pointer.
-    unsafe { callback_context_from_raw(opaque) }.notify();
+/// Callback function invoked by the slirp stack to wake the polling loop.
+///
+/// # Safety
+///
+/// * `opaque` must be either null or a valid pointer to a live
+///   `CallbackContext` on the current thread.
+unsafe extern "C" fn notify_cb(opaque: *mut c_void) {
+    // SAFETY: By `notify_cb`'s `# Safety` contract, `opaque` is either null or a
+    // valid pointer to a live `CallbackContext` on the current thread.
+    let Some(ctx) = (unsafe { opaque.cast::<CallbackContext>().as_ref() }) else {
+        return;
+    };
+    ctx.notify();
 }
 
 /// Callback function invoked by the slirp stack to initiate a proxy connection.
@@ -1103,7 +1152,8 @@ extern "C" fn notify_cb(opaque: *mut c_void) {
 /// * `connect_func` must be a valid callback function pointer.
 /// * `connect_opaque` should be a valid pointer that can be passed back to
 ///   libslirp.
-/// * `opaque` must be a valid `CallbackContext` pointer.
+/// * `opaque` must be either null or a valid pointer to a live
+///   `CallbackContext` on the current thread.
 ///
 /// # Returns
 ///
@@ -1115,15 +1165,14 @@ unsafe extern "C" fn try_connect_cb(
     connect_opaque: *mut c_void,
     opaque: *mut c_void,
 ) -> bool {
-    // Safety:
-    //
-    // * `addr` is a valid pointer to a `sockaddr_storage` structure.
-    // * `connect_func` is a valid callback function pointer.
-    // * `connect_opaque` is a valid pointer that can be passed back to libslirp.
-    // * `opaque` is a valid `CallbackContext` pointer.
-    unsafe {
-        callback_context_from_raw(opaque).try_connect(addr, connect_func, connect_opaque as usize)
-    }
+    // SAFETY: By `try_connect_cb`'s `# Safety` contract, `opaque` is either null
+    // or a valid pointer to a live `CallbackContext` on the current thread.
+    let Some(ctx) = (unsafe { opaque.cast::<CallbackContext>().as_ref() }) else {
+        return false;
+    };
+    // SAFETY: By `try_connect_cb`'s `# Safety` contract, `addr`, `connect_func`,
+    // and `connect_opaque` satisfy `CallbackContext::try_connect`.
+    unsafe { ctx.try_connect(addr, connect_func, connect_opaque as usize) }
 }
 
 impl CallbackContext {
@@ -1183,14 +1232,15 @@ impl CallbackContext {
 ///
 /// * `connect_opaque` must be a valid pointer that was previously passed to
 ///   `try_connect_cb`.
-/// * `opaque` must be a valid `CallbackContext` pointer.
+/// * `opaque` must be either null or a valid pointer to a live
+///   `CallbackContext` on the current thread.
 unsafe extern "C" fn remove_cb(connect_opaque: *mut c_void, opaque: *mut c_void) {
-    //  Safety:
-    //
-    // * `connect_opaque` is a valid pointer that was previously passed to
-    //   `try_connect_cb`.
-    // * `opaque` is a valid `CallbackContext` pointer.
-    unsafe { callback_context_from_raw(opaque) }.remove(connect_opaque as usize);
+    // SAFETY: By `remove_cb`'s `# Safety` contract, `opaque` is either null or a
+    // valid pointer to a live `CallbackContext` on the current thread.
+    let Some(ctx) = (unsafe { opaque.cast::<CallbackContext>().as_ref() }) else {
+        return;
+    };
+    ctx.remove(connect_opaque as usize);
 }
 
 impl CallbackContext {
@@ -1455,6 +1505,264 @@ mod tests {
         // thread to exit
         drop(tx_poll);
         handle.join().unwrap();
+    }
+
+    extern "C" fn noop_proxy_connect_cb(_opaque: *mut c_void, _fd: c_int, _af: c_int) {}
+
+    struct CallbackContextFixture {
+        ctx: Rc<CallbackContext>,
+        rx_bytes: mpsc::Receiver<Bytes>,
+        rx_proxy_bytes: mpsc::Receiver<Bytes>,
+        rx_cmds: mpsc::Receiver<SlirpCmd>,
+    }
+
+    impl CallbackContextFixture {
+        fn new() -> Self {
+            let (tx_bytes, rx_bytes) = mpsc::channel::<Bytes>();
+            let (tx_proxy_bytes, rx_proxy_bytes) = mpsc::channel::<Bytes>();
+            let (tx_cmds, rx_cmds) = mpsc::channel::<SlirpCmd>();
+            let timer_manager = Rc::new(TimerManager {
+                clock: RefCell::new(Instant::now()),
+                map: RefCell::new(HashMap::new()),
+                timers: AtomicUsize::new(1),
+            });
+            let ctx = Rc::new(CallbackContext {
+                tx_bytes: Box::new(tx_bytes),
+                tx_cmds,
+                poll_fds: Rc::new(RefCell::new(Vec::new())),
+                proxy_manager: None,
+                tx_proxy_bytes: Some(tx_proxy_bytes),
+                timer_manager,
+            });
+            Self { ctx, rx_bytes, rx_proxy_bytes, rx_cmds }
+        }
+
+        fn opaque(&self) -> *mut c_void {
+            callback_context_opaque(&self.ctx)
+        }
+    }
+
+    #[test]
+    fn test_send_packet_cb_zero_len_null_buf_returns_zero() {
+        let fixture = CallbackContextFixture::new();
+
+        // SAFETY: `fixture.opaque()` is live on this thread and `len == 0` permits null `buf`.
+        let result = unsafe { send_packet_cb(std::ptr::null(), 0, fixture.opaque()) };
+
+        assert_eq!(result, 0);
+        assert_eq!(fixture.rx_bytes.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert_eq!(fixture.rx_proxy_bytes.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn test_send_packet_cb_null_buf_nonzero_len_returns_error() {
+        let fixture = CallbackContextFixture::new();
+
+        // SAFETY: `fixture.opaque()` is live on this thread and null `buf` is rejected before read.
+        let result = unsafe { send_packet_cb(std::ptr::null(), 64, fixture.opaque()) };
+
+        assert_eq!(result, -1);
+        assert_eq!(fixture.rx_bytes.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert_eq!(fixture.rx_proxy_bytes.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn test_send_packet_cb_oversized_len_returns_error() {
+        let fixture = CallbackContextFixture::new();
+        let frame = [0xde_u8, 0xad, 0xbe, 0xef];
+        let oversized_len = (libslirp_sys::slirp_ssize_t::MAX as usize) + 1;
+
+        // SAFETY: `fixture.opaque()` is live on this thread and oversized `len` returns before read.
+        let result = unsafe {
+            send_packet_cb(frame.as_ptr().cast::<c_void>(), oversized_len, fixture.opaque())
+        };
+
+        assert_eq!(result, -1);
+        assert_eq!(fixture.rx_bytes.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert_eq!(fixture.rx_proxy_bytes.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn test_send_packet_cb_null_opaque_returns_error() {
+        let frame = [0xde_u8, 0xad, 0xbe, 0xef];
+
+        // SAFETY: `opaque` may be null and `frame` is valid for `frame.len()` bytes.
+        let result = unsafe {
+            send_packet_cb(frame.as_ptr().cast::<c_void>(), frame.len(), std::ptr::null_mut())
+        };
+
+        assert_eq!(result, -1);
+    }
+
+    #[test]
+    fn test_slirp_add_poll_cb_null_opaque_returns_error() {
+        // SAFETY: `opaque` may be null per `slirp_add_poll_cb`'s `# Safety` contract.
+        let idx = unsafe { slirp_add_poll_cb(42, SLIRP_POLL_IN as c_int, std::ptr::null_mut()) };
+
+        assert_eq!(idx, -1);
+    }
+
+    #[test]
+    fn test_send_packet_cb_forwards_valid_frame() {
+        let fixture = CallbackContextFixture::new();
+        let frame = [0xde_u8, 0xad, 0xbe, 0xef];
+
+        // SAFETY: `fixture.opaque()` is live on this thread and `frame` is valid for `frame.len()` bytes.
+        let result = unsafe {
+            send_packet_cb(frame.as_ptr().cast::<c_void>(), frame.len(), fixture.opaque())
+        };
+
+        assert_eq!(result, 4);
+        assert_eq!(fixture.rx_bytes.try_recv(), Ok(Bytes::copy_from_slice(&frame)));
+        assert_eq!(fixture.rx_proxy_bytes.try_recv(), Ok(Bytes::copy_from_slice(&frame)));
+    }
+
+    #[test]
+    fn test_slirp_add_poll_cb_appends_fd_and_returns_index() {
+        let fixture = CallbackContextFixture::new();
+        fixture.ctx.poll_fds.borrow_mut().push(PollFd {
+            fd: 7,
+            events: SLIRP_POLL_OUT,
+            revents: 0,
+        });
+        let shared_ctx: &CallbackContext = &fixture.ctx;
+        let opaque = fixture.opaque();
+
+        // SAFETY: `opaque` points to a live `CallbackContext` on this thread with shared borrows only.
+        let idx = unsafe { slirp_add_poll_cb(42, SLIRP_POLL_IN as c_int, opaque) };
+
+        assert_eq!(idx, 1);
+        assert_eq!(shared_ctx.poll_fds.borrow()[1].fd, 42);
+        assert_eq!(shared_ctx.poll_fds.borrow()[1].events, SLIRP_POLL_IN);
+    }
+
+    #[test]
+    fn test_poll_fd_notify_cb_sends_notify_cmd() {
+        let fixture = CallbackContextFixture::new();
+
+        // SAFETY: `fixture.opaque()` points to a live `CallbackContext` on this thread.
+        unsafe { poll_fd_notify_cb(42, fixture.opaque()) };
+
+        assert!(matches!(fixture.rx_cmds.try_recv(), Ok(SlirpCmd::Notify)));
+    }
+
+    #[test]
+    fn test_clock_get_ns_cb_null_opaque_returns_zero() {
+        // SAFETY: `opaque` may be null per `clock_get_ns_cb`'s `# Safety` contract.
+        let now_ns = unsafe { clock_get_ns_cb(std::ptr::null_mut()) };
+
+        assert_eq!(now_ns, 0);
+    }
+
+    #[test]
+    fn test_slirp_get_revents_cb_null_opaque_returns_zero() {
+        // SAFETY: `opaque` may be null per `slirp_get_revents_cb`'s `# Safety` contract.
+        let revents = unsafe { slirp_get_revents_cb(3, std::ptr::null_mut()) };
+
+        assert_eq!(revents, 0);
+    }
+
+    #[test]
+    fn test_timer_new_opaque_cb_null_opaque_returns_null() {
+        let mut cb_tag = 1_u8;
+        let cb_opaque = std::ptr::from_mut(&mut cb_tag).cast::<c_void>();
+
+        // SAFETY: `opaque` may be null per `timer_new_opaque_cb`'s `# Safety` contract.
+        let timer_ptr = unsafe {
+            timer_new_opaque_cb(
+                libslirp_sys::SlirpTimerId_SLIRP_TIMER_RA,
+                cb_opaque,
+                std::ptr::null_mut(),
+            )
+        };
+
+        assert!(timer_ptr.is_null());
+    }
+
+    #[test]
+    fn test_try_connect_cb_null_opaque_returns_false() {
+        let addr = libslirp_sys::sockaddr_storage { ss_family: 2, ..Default::default() };
+        let mut connect_tag = 1_u8;
+        let connect_opaque = std::ptr::from_mut(&mut connect_tag).cast::<c_void>();
+
+        // SAFETY: `addr` and `noop_proxy_connect_cb` are valid and `opaque` may be null.
+        let connected = unsafe {
+            try_connect_cb(
+                std::ptr::from_ref(&addr),
+                Some(noop_proxy_connect_cb),
+                connect_opaque,
+                std::ptr::null_mut(),
+            )
+        };
+
+        assert!(!connected);
+    }
+
+    #[test]
+    fn test_guest_error_cb_null_msg_returns_without_abort() {
+        let fixture = CallbackContextFixture::new();
+
+        // SAFETY: `fixture.opaque()` is live on this thread and null `msg` returns early.
+        unsafe { guest_error_cb(std::ptr::null(), fixture.opaque()) };
+    }
+
+    #[test]
+    fn test_guest_error_cb_valid_msg_returns_cleanly() {
+        let fixture = CallbackContextFixture::new();
+
+        // SAFETY: `fixture.opaque()` is live on this thread and the C string literal is NUL-terminated.
+        unsafe { guest_error_cb(c"guest error".as_ptr(), fixture.opaque()) };
+    }
+
+    #[test]
+    fn test_guest_error_cb_null_opaque_returns_cleanly() {
+        // SAFETY: `msg` is a NUL-terminated C string and `opaque` may be null.
+        unsafe { guest_error_cb(c"guest error".as_ptr(), std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn test_init_completed_cb_null_opaque_returns_cleanly() {
+        // SAFETY: `_slirp` is unused and `opaque` may be null per `init_completed_cb`.
+        unsafe { init_completed_cb(std::ptr::null_mut(), std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn test_timer_free_cb_null_opaque_returns_cleanly() {
+        let mut timer_tag = 1_u8;
+        let timer = std::ptr::from_mut(&mut timer_tag).cast::<c_void>();
+
+        // SAFETY: `opaque` may be null per `timer_free_cb`'s `# Safety` contract.
+        unsafe { timer_free_cb(timer, std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn test_timer_mod_cb_null_opaque_returns_cleanly() {
+        let mut timer_tag = 1_u8;
+        let timer = std::ptr::from_mut(&mut timer_tag).cast::<c_void>();
+
+        // SAFETY: `opaque` may be null per `timer_mod_cb`'s `# Safety` contract.
+        unsafe { timer_mod_cb(timer, 1_000, std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn test_poll_fd_notify_cb_null_opaque_returns_cleanly() {
+        // SAFETY: `opaque` may be null per `poll_fd_notify_cb`'s `# Safety` contract.
+        unsafe { poll_fd_notify_cb(42, std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn test_notify_cb_null_opaque_returns_cleanly() {
+        // SAFETY: `opaque` may be null per `notify_cb`'s `# Safety` contract.
+        unsafe { notify_cb(std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn test_remove_cb_null_opaque_returns_cleanly() {
+        let mut connect_tag = 1_u8;
+        let connect_opaque = std::ptr::from_mut(&mut connect_tag).cast::<c_void>();
+
+        // SAFETY: `opaque` may be null per `remove_cb`'s `# Safety` contract.
+        unsafe { remove_cb(connect_opaque, std::ptr::null_mut()) };
     }
 
     // TODO: Add testing for POLLNVAL case
