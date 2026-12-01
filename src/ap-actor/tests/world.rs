@@ -19,15 +19,16 @@ use ap_actor::{ApActor, ApClient, ApConfig, DownlinkPortAction, SharedKeyStore};
 use common::util::netsim_logger::{ErrorStatsLayer, ErrorStatsTable};
 use netsim_model::WifiMode;
 use netsim_packets::{
-    AssociationRequestFixedFields, BeaconFixedFields, BeaconFrameHeader, EAPOL_TYPE_KEY,
-    EAPOL_VERSION, FrameControl, Ieee80211, MacAddr, MacHeader3Addr, SequenceControl,
-    management_subtype, tags, write_ie,
+    ActionHeader, AssociationRequestFixedFields, BeaconFixedFields, BeaconFrameHeader,
+    EAPOL_TYPE_KEY, EAPOL_VERSION, FRAME_CONTROL_ACTION, FineTimingMeasurement, FrameControl,
+    FtmRequest, Ieee80211, MacAddr, MacHeader3Addr, SequenceControl, category,
+    decode_timestamp_48bit, management_subtype, public_action, tags, write_ie,
 };
 use rand::prelude::*;
 use tokio::sync::mpsc;
 use tracing::info;
 use tracing_subscriber::layer::SubscriberExt;
-use zerocopy::{IntoBytes, Ref, U16};
+use zerocopy::{FromBytes, IntoBytes, Ref, U16};
 
 const MGMT_AUTH_FC: u16 = 0x00B0;
 const EAPOL_M1_DELAY: Duration = Duration::from_millis(150);
@@ -220,6 +221,20 @@ impl ApWorld {
             ..Self::base_config(ssid, "02:00:00:00:00:10")
         };
         self.given_a_registered_ap_with_config(config).await;
+    }
+
+    pub(crate) async fn given_a_registered_ftm_ap(
+        &mut self,
+        ftm_responder_enabled: bool,
+    ) -> MacAddr {
+        let config = ApConfig {
+            channel: 6,
+            hw_mode: WifiMode::G,
+            ftm_responder_enabled,
+            ..Self::base_config("ftm_test_ap", "02:00:00:00:00:01")
+        };
+        self.given_a_registered_ap_with_config(config).await;
+        MacAddr::new(generate_random_mac())
     }
 
     fn header_to_bssid(&self, fc: u16, src_mac: MacAddr, bssid: MacAddr) -> MacHeader3Addr {
@@ -557,6 +572,28 @@ impl ApWorld {
         .await
     }
 
+    async fn send_ftm_request_payload(&mut self, station_mac: MacAddr, payload: &[u8]) {
+        let header = self.header_to_ap(FRAME_CONTROL_ACTION, station_mac);
+        let action_header =
+            ActionHeader { category: category::PUBLIC, action: public_action::FTM_REQUEST };
+        let frame = [header.as_bytes(), action_header.as_bytes(), payload].concat();
+        let tx = self.tx_to_ap.as_mut().expect("AP not registered");
+        tx.send(bytes::Bytes::from(frame)).expect("Failed to send FTM Request frame");
+    }
+
+    pub(crate) async fn when_station_sends_ftm_request(
+        &mut self,
+        station_mac: MacAddr,
+        trigger: u8,
+    ) {
+        let ftm_req = FtmRequest { trigger };
+        self.send_ftm_request_payload(station_mac, ftm_req.as_bytes()).await;
+    }
+
+    pub(crate) async fn when_station_sends_truncated_ftm_request(&mut self, station_mac: MacAddr) {
+        self.send_ftm_request_payload(station_mac, &[]).await;
+    }
+
     pub async fn then_station_receives_eap_request_identity(&mut self) -> u8 {
         use netsim_packets::{
             EAP_CODE_REQUEST, EAP_TYPE_IDENTITY, EAPOL_TYPE_PACKET, EapHeader, EapolHeader,
@@ -589,29 +626,104 @@ impl ApWorld {
         header.sequence_control.get()
     }
 
-    pub async fn then_no_eap_or_auth_frame_is_received(&mut self) {
+    async fn assert_no_frame_within(
+        &mut self,
+        window: Duration,
+        is_unexpected: impl Fn(&Ieee80211, &[u8]) -> bool,
+        label: &str,
+    ) {
         let rx = self.rx_from_ap.as_mut().expect("AP not registered");
         let start = std::time::Instant::now();
-        while start.elapsed() < Duration::from_millis(250) {
-            let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(50), rx.recv()).await
-            else {
-                continue;
-            };
-            if let Ok(frame) = Ieee80211::decode(&msg) {
-                if frame.stype() == management_subtype::BEACON {
-                    continue;
+        while start.elapsed() < window {
+            match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
+                Err(_) => continue,
+                Ok(None) => panic!("AP output stream closed unexpectedly"),
+                Ok(Some(msg)) => {
+                    if let Ok(frame) = Ieee80211::decode(&msg) {
+                        if frame.stype() == management_subtype::BEACON {
+                            continue;
+                        }
+                        assert!(!is_unexpected(&frame, &msg), "Unexpected {label} frame received");
+                    }
                 }
-                assert_ne!(
-                    frame.stype(),
-                    management_subtype::AUTHENTICATION,
-                    "Unexpected Authentication response received"
-                );
             }
-            assert!(
-                !(msg.len() > 32 && msg[30] == 0x88 && msg[31] == 0x8E),
-                "Unexpected EAPOL response received"
-            );
         }
+    }
+
+    pub async fn then_no_eap_or_auth_frame_is_received(&mut self) {
+        self.assert_no_frame_within(
+            Duration::from_millis(250),
+            |frame, msg| {
+                frame.stype() == management_subtype::AUTHENTICATION
+                    || (msg.len() > 32 && msg[30] == 0x88 && msg[31] == 0x8E)
+            },
+            "EAPOL or Authentication",
+        )
+        .await;
+    }
+
+    async fn receive_ftm_measurement(&mut self, station_mac: MacAddr) -> FineTimingMeasurement {
+        let msg = self.recv_frame(is_ftm_measurement_frame).await;
+
+        let ftm_parsed = Ieee80211::decode(&msg).expect("Failed to decode 802.11 frame");
+        assert!(ftm_parsed.is_mgmt());
+        assert_eq!(ftm_parsed.stype(), management_subtype::ACTION);
+
+        let (mac, action_payload) =
+            MacHeader3Addr::ref_from_prefix(&msg).expect("Failed to parse MacHeader3Addr");
+        assert_eq!(mac.addr1, station_mac);
+        assert_eq!(mac.addr2, self.ap_bssid);
+        assert_eq!(mac.addr3, self.ap_bssid);
+
+        let (action_hdr, rest) =
+            ActionHeader::ref_from_prefix(action_payload).expect("Failed to parse ActionHeader");
+        assert_eq!(action_hdr.category, category::PUBLIC);
+        assert_eq!(action_hdr.action, public_action::FINE_TIMING_MEASUREMENT);
+
+        let (ftm_meas, trailing) =
+            FineTimingMeasurement::ref_from_prefix(rest).expect("Failed to parse FTM measurement");
+        assert!(trailing.is_empty());
+
+        *ftm_meas
+    }
+
+    pub(crate) async fn then_station_receives_initial_ftm_frame(
+        &mut self,
+        station_mac: MacAddr,
+        expected_dialog_token: u8,
+    ) {
+        let ftm_meas = self.receive_ftm_measurement(station_mac).await;
+
+        assert_eq!(ftm_meas.dialog_token, expected_dialog_token);
+        assert_eq!(ftm_meas.follow_up_dialog_token, 0);
+        assert_eq!(decode_timestamp_48bit(&ftm_meas.tod), 0);
+        assert_eq!(decode_timestamp_48bit(&ftm_meas.toa), 0);
+    }
+
+    pub(crate) async fn then_station_receives_ftm_measurement(
+        &mut self,
+        station_mac: MacAddr,
+        expected_dialog_token: u8,
+        expected_follow_up_token: u8,
+        expected_elapsed_ps: u64,
+    ) {
+        let ftm_meas = self.receive_ftm_measurement(station_mac).await;
+
+        assert_eq!(ftm_meas.dialog_token, expected_dialog_token);
+        assert_eq!(ftm_meas.follow_up_dialog_token, expected_follow_up_token);
+        let tod = decode_timestamp_48bit(&ftm_meas.tod);
+        let toa = decode_timestamp_48bit(&ftm_meas.toa);
+        assert!(tod > 0);
+        assert_eq!(toa.checked_sub(tod), Some(expected_elapsed_ps));
+    }
+
+    pub(crate) async fn then_no_ftm_frame_is_received(&mut self) {
+        self.assert_no_frame_within(
+            Duration::from_millis(250),
+            is_ftm_measurement_frame,
+            "FTM measurement",
+        )
+        .await;
     }
 
     pub(crate) fn primary_ap_id(&self) -> TestApId {
@@ -859,4 +971,18 @@ impl ApWorld {
         }
         panic!("Timed out waiting for frame");
     }
+}
+
+fn is_ftm_measurement_frame(frame: &Ieee80211, msg: &[u8]) -> bool {
+    if !frame.is_mgmt() || frame.stype() != management_subtype::ACTION {
+        return false;
+    }
+    let Ok((_, action_payload)) = MacHeader3Addr::ref_from_prefix(msg) else {
+        return false;
+    };
+    let Ok((action_hdr, _)) = ActionHeader::ref_from_prefix(action_payload) else {
+        return false;
+    };
+    action_hdr.category == category::PUBLIC
+        && action_hdr.action == public_action::FINE_TIMING_MEASUREMENT
 }

@@ -15,10 +15,10 @@
 use actor_framework::DynContext;
 use netsim_model::{ChipId, WifiMode};
 use netsim_packets::{
-    AssociationResponseFixedFields, AuthenticationFixedFields, BeaconFixedFields,
+    ActionHeader, AssociationResponseFixedFields, AuthenticationFixedFields, BeaconFixedFields,
     BeaconFrameHeader, EAPOL_TYPE_KEY, EAPOL_TYPE_PACKET, EAPOL_TYPE_START, FrameControl,
-    IeIterator, Ieee80211, LlcSnapHeader, MacHeader3Addr, control_field, management_subtype, sap,
-    tags, write_ie, write_wmm_param_element,
+    FtmRequest, IeIterator, Ieee80211, LlcSnapHeader, MacHeader3Addr, category, control_field,
+    management_subtype, public_action, sap, tags, write_ie, write_wmm_param_element,
 };
 use tracing::{debug, error, info, warn};
 use zerocopy::{FromBytes, IntoBytes, U16};
@@ -32,6 +32,12 @@ use crate::{
 };
 
 const GTK_LEN: usize = 16;
+
+/// Responder-assigned dialog token for the first FTM frame (IEEE 802.11-2016 §9.6.8.33; FTM
+/// Request frames in §9.6.8.32 carry no dialog token).
+const FALLBACK_INITIAL_DIALOG_TOKEN: u8 = 1;
+/// FTM Request trigger value indicating session termination (IEEE 802.11-2016 §9.6.8.32).
+const FTM_TRIGGER_STOP: u8 = 0;
 
 /// Handles 802.11 Management Frames
 #[derive(Clone, Debug)]
@@ -211,38 +217,50 @@ impl Ieee80211Manager {
             management_subtype::DEAUTHENTICATION => {
                 self.handle_deauth(ap, &ieee80211_frame, shared_keys)
             }
-            management_subtype::ACTION => self.handle_action(ap, &ieee80211_frame, frame),
+            management_subtype::ACTION => {
+                Ok(self.handle_action(ap, &ieee80211_frame, frame).unwrap_or_default())
+            }
             _ => Ok(vec![]),
         }
     }
 
     fn handle_action(
         &mut self,
-        _ap: &mut ApState,
+        ap: &mut ApState,
         frame: &Ieee80211,
         raw_frame: &[u8],
-    ) -> Result<Vec<bytes::Bytes>, ApError> {
+    ) -> Option<Vec<bytes::Bytes>> {
         let src = frame.get_source();
-        // Action Frame Body starts after Header (24 bytes)
-        let Some(&[category, action, ..]) = raw_frame.get(24..) else {
-            return Ok(vec![]);
-        };
+        let (_, body) = MacHeader3Addr::ref_from_prefix(raw_frame).ok()?;
+        let (action_hdr, rest) = ActionHeader::ref_from_prefix(body).ok()?;
 
-        debug!("ApActor: Action Frame Cat={} Act={} from {}", category, action, src);
+        debug!(
+            "ApActor: Action Frame Cat={} Act={} from {}",
+            action_hdr.category, action_hdr.action, src
+        );
 
-        // Public Action (Category 4)
-        if category == netsim_packets::category::PUBLIC {
-            // FTM Request (Action 32)
-            if action == netsim_packets::public_action::FTM_REQUEST {
-                info!("ApActor: Received FTM Request from {}", src);
-                // FIXME: Parse Dialog Token from action frame body (Trigger field).
-                // For now, we assume a standard trigger and generate a fixed response sequence.
-                let frames = crate::ftm::FtmResponder::handle_ftm_request(_ap, src, 1);
-                return Ok(frames.into_iter().map(bytes::Bytes::from).collect());
-            }
+        if action_hdr.category != category::PUBLIC
+            || action_hdr.action != public_action::FTM_REQUEST
+            || !ap.config.ftm_responder_enabled
+        {
+            return None;
         }
 
-        Ok(vec![])
+        let (ftm_req, _) = FtmRequest::ref_from_prefix(rest)
+            .inspect_err(|_| debug!("ApActor: Ignoring truncated FTM Request from {}", src))
+            .ok()?;
+        if ftm_req.trigger == FTM_TRIGGER_STOP {
+            debug!("ApActor: FTM Request trigger is 0; terminating session");
+            return None;
+        }
+        debug!(
+            "ApActor: Received unintercepted FTM Request from {}; falling back to 0 ps \
+             responder",
+            src
+        );
+        let frames =
+            crate::ftm::FtmResponder::handle_ftm_request(ap, src, FALLBACK_INITIAL_DIALOG_TOKEN);
+        Some(frames.iter().map(|frame| bytes::Bytes::copy_from_slice(frame)).collect())
     }
 
     fn handle_auth(
