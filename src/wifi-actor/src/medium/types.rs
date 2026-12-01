@@ -87,6 +87,7 @@ impl P2pListen {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TxActivity {
+    HostedAp,
     P2pSearchProbe { listen_freq: Option<u32> },
     ScanProbe,
     P2pListenProbeResp,
@@ -136,6 +137,10 @@ impl Client {
 
     pub(super) fn record_tx(&mut self, activity: TxActivity, freq: u32, now_ms: u64) {
         match activity {
+            TxActivity::HostedAp => {
+                self.scan = None;
+                self.radio_freq = RadioFreq::Tuned(freq);
+            }
             TxActivity::P2pSearchProbe { listen_freq } if freq == P2P_SOCIAL_CH11_FREQ => {
                 self.mark_tx_seen();
                 self.p2p_action = None;
@@ -386,6 +391,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_record_tx_hosted_ap_updates_radio_freq_without_clearing_p2p_windows() {
+        let mut client = Client::new();
+        client.record_tx(TxActivity::P2pListenProbeResp, 2412, T0);
+        client.record_tx(TxActivity::P2pAction, 2462, T0 + 10);
+        client.record_tx(TxActivity::HostedAp, 2437, T0 + 20);
+
+        assert_only_freq(&client, 2462, &[2437], T0 + 20, "hosted_ap_keeps_action");
+        assert_ttl_window(&client, 2462, 2412, T0 + 10 + P2P_ACTION_TTL_MS, "action_to_listen");
+        assert_ttl_window(
+            &client,
+            2412,
+            2437,
+            T0 + P2P_PROBE_RESP_LISTEN_TTL_MS,
+            "listen_to_radio",
+        );
+    }
+
+    #[test]
+    fn test_record_tx_hosted_ap_clears_scan_window() {
+        let mut client = Client::new();
+        client.record_tx(TxActivity::ScanProbe, 2412, T0);
+        client.record_tx(TxActivity::HostedAp, 2437, T0 + 10);
+
+        assert_only_freq(&client, 2437, &[2412], T0 + 10, "hosted_ap_clears_scan");
     }
 
     #[test]

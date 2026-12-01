@@ -298,7 +298,7 @@ impl Medium {
         let source_addr = ieee80211.get_source();
         let source = self.get_station(&source_addr)?.clone();
         let dest_addr = ieee80211.get_destination();
-        let via_infra_ap = ieee80211.get_bssid().is_some_and(|b| self.key_store.has_bssid(&b));
+        let via_infra_ap = self.is_hosted_ap_frame(ieee80211);
 
         let mut targets = self.resolve_targets(&dest_addr);
         let mut flooded = false;
@@ -396,10 +396,10 @@ impl Medium {
                         self.push_packet(dest.client_id, &msg, out_queue)?;
                         self.incr_rx(dest.client_id)?;
                         if (!flooded || targets_len == 1)
-                            && self
-                                .clients
-                                .get(&dest.client_id)
-                                .is_some_and(|c| c.is_reachable_on_freq(frame.attrs.freq, now_ms))
+                            && ((via_infra_ap && ieee80211.is_to_ap())
+                                || self.clients.get(&dest.client_id).is_some_and(|c| {
+                                    c.is_reachable_on_freq(frame.attrs.freq, now_ms)
+                                }))
                         {
                             acked = true;
                         }
@@ -494,6 +494,9 @@ impl Medium {
     pub(super) fn classify_tx_activity(&self, ieee80211: &Ieee80211) -> TxActivity {
         use netsim_packets::{category, management_subtype};
 
+        if self.key_store.has_bssid(&ieee80211.get_addr1()) {
+            return TxActivity::HostedAp;
+        }
         if !ieee80211.is_mgmt() {
             return TxActivity::Other;
         }
@@ -712,9 +715,11 @@ mod tests {
     const CH_6: u8 = 6;
     const CH_11: u8 = 11;
     const FC_SUBTYPE_SHIFT: u16 = 4;
+    const FC_TO_DS_BIT: u16 = 0x0100;
     const FC_PROTECTED_BIT: u16 = 0x4000;
     const SRC_MAC: [u8; 6] = [0x02, 0x15, 0xb2, 0x00, 0x01, 0x00];
     const PEER_MAC: [u8; 6] = [0x02, 0x15, 0xb2, 0x00, 0x02, 0x00];
+    const HOSTED_BSSID: [u8; 6] = [0x00, 0x13, 0x10, 0x85, 0xfe, 0x01];
     const BROADCAST_MAC: [u8; 6] = [0xff; 6];
     const INVALID_CH_LOW: u8 = 0;
     const INVALID_CH_HIGH: u8 = 14;
@@ -1107,6 +1112,86 @@ mod tests {
                 "beacon",
                 mgmt_frame_to(management_subtype::BEACON, 0, BROADCAST_MAC, &[]),
                 TxActivity::Other,
+            ),
+        ];
+
+        for (label, frame, expected) in cases {
+            assert_eq!(medium.classify_tx_activity(&frame), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn test_classify_tx_activity_hosted_ap_branches() {
+        let medium = test_medium();
+        medium.key_store.add_bssid(MacAddress::new(HOSTED_BSSID));
+        let listen_p2p_ie = p2p_ie(&listen_ch_attr(CH_6));
+
+        let tods_data: Ieee80211 = Ieee80211ToAp {
+            version: 0,
+            ftype: FrameType::Data,
+            stype: u8::from(DataSubType::QosData),
+            destination: MacAddress::new(PEER_MAC),
+            source: MacAddress::new(SRC_MAC),
+            bssid: MacAddress::new(HOSTED_BSSID),
+            duration_id: 0,
+            seq_ctrl: 0,
+            qos_ctrl: Some([0, 0]),
+            protected: 0,
+            order: 0,
+            more_frags: 0,
+            retry: 0,
+            pm: 0,
+            more_data: 0,
+            payload: vec![],
+        }
+        .try_into()
+        .unwrap();
+
+        let cases = [
+            ("tods_data_to_hosted_ap", tods_data, TxActivity::HostedAp),
+            (
+                "nontods_mgmt_addr1_hosted_bssid",
+                mgmt_frame_with_addrs(
+                    management_subtype::ACTION,
+                    0,
+                    HOSTED_BSSID,
+                    HOSTED_BSSID,
+                    &[category::PUBLIC, public_action::VENDOR_SPECIFIC],
+                ),
+                TxActivity::HostedAp,
+            ),
+            (
+                "tods_public_action_to_hosted_ap",
+                mgmt_frame_with_addrs(
+                    management_subtype::ACTION,
+                    FC_TO_DS_BIT,
+                    HOSTED_BSSID,
+                    PEER_MAC,
+                    &[category::PUBLIC, public_action::VENDOR_SPECIFIC],
+                ),
+                TxActivity::HostedAp,
+            ),
+            (
+                "broadcast_probe_req_with_hosted_bssid_addr3",
+                mgmt_frame_with_addrs(
+                    management_subtype::PROBE_REQUEST,
+                    0,
+                    BROADCAST_MAC,
+                    HOSTED_BSSID,
+                    &listen_p2p_ie,
+                ),
+                TxActivity::P2pSearchProbe { listen_freq: Some(FREQ_2437) },
+            ),
+            (
+                "intrabss_public_action_with_hosted_bssid_addr3",
+                mgmt_frame_with_addrs(
+                    management_subtype::ACTION,
+                    0,
+                    PEER_MAC,
+                    HOSTED_BSSID,
+                    &[category::PUBLIC, public_action::VENDOR_SPECIFIC],
+                ),
+                TxActivity::P2pAction,
             ),
         ];
 

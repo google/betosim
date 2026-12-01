@@ -228,6 +228,10 @@ impl Medium {
 
         (infra_target, stations)
     }
+
+    pub(super) fn is_hosted_ap_frame(&self, ieee80211: &Ieee80211) -> bool {
+        ieee80211.get_bssid().is_some_and(|b| self.key_store.has_bssid(&b))
+    }
 }
 
 #[cfg(test)]

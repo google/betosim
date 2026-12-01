@@ -1431,6 +1431,7 @@ async fn test_host_mdns_forwarded_to_wpa2_station_encrypted_with_ptk() {
 const UNLEARNED_P2P_MAC: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x88];
 const P2P_LISTEN_CH_1: u8 = 1;
 const P2P_LISTEN_CH_6: u8 = 6;
+const P2P_LISTEN_CH_11: u8 = 11;
 
 /// Scenario: A non-P2P hardware scan probe clears an active P2P Listen window and falls back to
 /// `radio_freq` once the scan dwell expires.
@@ -1553,4 +1554,104 @@ async fn test_p2p_go_probe_response_clears_listen() {
     // Then: Chip 0 is no longer reachable on channel 1 and is reachable on channel 6.
     world.then_chip_reachability_at(1, go_mac, 1_100, WIFI_CHANNEL_1_FREQ_MHZ, false).await;
     world.then_chip_reachability_at(1, go_mac, 1_100, WIFI_CHANNEL_6_FREQ_MHZ, true).await;
+}
+
+/// Scenario: Hosted-AP QoS Data traffic on the home AP channel updates `radio_freq` without
+/// clearing an active P2P Action window on the social channel.
+#[tokio::test]
+async fn test_p2p_action_survives_hosted_ap_traffic_within_ttl() {
+    use netsim_packets::p2p;
+
+    // Given: A medium with a hosted AP, chip 1 listening on ch 11, and chip 0 opening a P2P Action window on ch 11.
+    let mut world = World::new().await;
+    world.given_an_ap().await;
+    world.given_two_chips_with_drained_rx().await;
+    world.given_mock_clock_millis(1_000);
+    let initiator_mac = world.chips[0].mac;
+    let peer_mac = world.chips[1].mac;
+
+    world.when_chip_sends_p2p_listen_probe_ch11(1, P2P_LISTEN_CH_11).await;
+    world.then_chip_receives_tx_ack(1).await;
+    world
+        .when_chip_sends_p2p_public_action(
+            0,
+            peer_mac,
+            p2p::action_type::GO_NEG_REQ,
+            WIFI_CHANNEL_11_FREQ_MHZ,
+        )
+        .await;
+    world.then_chip_receives_tx_ack(0).await;
+
+    // When: At 1,100 ms chip 0 transmits hosted-AP QoS Data on channel 6.
+    world.given_mock_clock_millis(1_100);
+    world.when_chip_sends_hosted_ap_qos_data_pm0(0, WIFI_CHANNEL_6_FREQ_MHZ).await;
+    world.then_chip_receives_tx_ack(0).await;
+
+    // Then: At 1,200 ms chip 1's GO Negotiation Response on channel 11 still ACKs while p2p_action is active.
+    world.given_mock_clock_millis(1_200);
+    world
+        .when_chip_sends_p2p_public_action(
+            1,
+            initiator_mac,
+            p2p::action_type::GO_NEG_RESP,
+            WIFI_CHANNEL_11_FREQ_MHZ,
+        )
+        .await;
+    world.then_chip_receives_tx_ack(1).await;
+}
+
+/// Scenario: Hosted-AP `ToDS=1` traffic addressed to an off-channel peer reflects through the AP
+/// and ACKs while the peer is in P2P Listen.
+#[tokio::test]
+async fn test_hosted_ap_tods_reflection_acks_during_peer_p2p_listen() {
+    // Given: A medium with a hosted AP and chip 1 in an off-channel P2P Listen window on channel 1.
+    let mut world = World::new().await;
+    world.given_an_ap().await;
+    world.given_two_chips_with_drained_rx().await;
+    world.given_mock_clock_millis(1_000);
+    let peer_mac = world.chips[1].mac;
+
+    world.when_chip_sends_p2p_listen_probe_ch11(1, P2P_LISTEN_CH_1).await;
+    world.then_chip_receives_tx_ack(1).await;
+
+    // When: At 1,100 ms chip 0 sends a ToDS=1 infrastructure frame to AP_BSSID addressed to chip 1 on channel 6.
+    world.given_mock_clock_millis(1_100);
+    world
+        .when_chip_sends_to_ap_ethernet(0, peer_mac, b"ViaHostedAp", WIFI_CHANNEL_6_FREQ_MHZ)
+        .await;
+
+    // Then: Chip 0 receives a TxInfoFrame ACK because hosted-AP ToDS traffic bypasses peer channel matching.
+    world.then_chip_receives_tx_ack(0).await;
+}
+
+/// Scenario: A direct `ToDS=0` unicast frame carrying the hosted AP BSSID in `Addr3` still NACKs
+/// when the destination peer is off-channel.
+#[tokio::test]
+async fn test_non_tods_hosted_bssid_frame_nacks_for_off_channel_peer() {
+    // Given: A medium with a hosted AP, chip 0 on channel 6, and chip 1 in off-channel P2P Listen on channel 1.
+    let mut world = World::new().await;
+    world.given_an_ap().await;
+    world.given_two_chips_with_drained_rx().await;
+    world.given_mock_clock_millis(1_000);
+    let peer_mac = world.chips[1].mac;
+
+    world.when_chip_sends_beacon(0, WIFI_CHANNEL_6_FREQ_MHZ).await;
+    world.then_chip_receives_tx_ack(0).await;
+    world.when_chip_sends_p2p_listen_probe_ch11(1, P2P_LISTEN_CH_1).await;
+    world.then_chip_receives_tx_ack(1).await;
+
+    // When: At 1,100 ms chip 0 sends a ToDS=0 unicast frame directly to peer_mac with AP_BSSID in Addr3 on channel 6.
+    world.given_mock_clock_millis(1_100);
+    world
+        .when_chip_sends_non_tods_data(
+            0,
+            peer_mac,
+            AP_BSSID,
+            b"DirectWithApBssid",
+            WIFI_CHANNEL_6_FREQ_MHZ,
+        )
+        .await;
+
+    // Then: Chip 0 receives a TxInfoFrame NACK because non-ToDS frames require peer frequency reachability.
+    world.then_chip_receives_tx_nack(0).await;
 }

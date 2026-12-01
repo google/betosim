@@ -143,6 +143,8 @@ const P2P_LISTEN_CH_ATTR_LEN: u8 = 5;
 const P2P_LISTEN_COUNTRY: [u8; 3] = [b'X', b'X', 0x04];
 const P2P_OPERATING_CLASS_24GHZ: u8 = 81;
 const P2P_TEST_BSSID: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+const LLC_SNAP_IPV4_HEADER: [u8; 8] = [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00];
+const HOSTED_AP_QOS_DATA_PAYLOAD: [u8; 2] = [0x01, 0x02];
 const FTM_TRIGGER_START: u8 = 1;
 const FC_TYPE_SHIFT: u16 = 2;
 const FC_SUBTYPE_SHIFT: u16 = 4;
@@ -1498,6 +1500,62 @@ impl World {
         self.when_chip_sends_hwsim_bytes(sender_idx, msg).await;
         let acked = recv_next_tx_info_ack(&mut self.chips[sender_idx]).await;
         assert_eq!(acked, expected_ack, "t={now_ms}ms freq={freq}MHz");
+    }
+
+    pub(super) async fn when_chip_sends_hosted_ap_qos_data_pm0(
+        &mut self,
+        sender_idx: usize,
+        freq: u32,
+    ) {
+        let src_mac = self.chips[sender_idx].mac;
+        let frame = Ieee80211ToAp {
+            version: 0,
+            ftype: FrameType::Data,
+            stype: u8::from(DataSubType::QosData),
+            destination: MacAddress::new(AP_BSSID),
+            source: MacAddress::new(src_mac),
+            bssid: MacAddress::new(AP_BSSID),
+            duration_id: 0,
+            seq_ctrl: 1,
+            qos_ctrl: Some([0, 0]),
+            protected: 0,
+            order: 0,
+            more_frags: 0,
+            retry: 0,
+            pm: 0,
+            more_data: 0,
+            payload: [&LLC_SNAP_IPV4_HEADER[..], &HOSTED_AP_QOS_DATA_PAYLOAD].concat(),
+        };
+        let ieee: Ieee80211 = frame.try_into().unwrap();
+        self.when_chip_sends_ieee80211(sender_idx, &ieee, AP_BSSID, freq).await;
+    }
+
+    pub(super) async fn when_chip_sends_to_ap_ethernet(
+        &mut self,
+        sender_idx: usize,
+        dst_mac: [u8; 6],
+        payload: &[u8],
+        freq: u32,
+    ) {
+        let src_mac = self.chips[sender_idx].mac;
+        let eth = Self::create_ethernet_frame(&src_mac, &dst_mac, payload);
+        let to_ds_msg = wrap_ethernet_in_hwsim(&eth, &AP_BSSID, &AP_BSSID, &src_mac, freq).unwrap();
+        self.when_chip_sends_hwsim_bytes(sender_idx, to_ds_msg).await;
+    }
+
+    pub(super) async fn when_chip_sends_non_tods_data(
+        &mut self,
+        sender_idx: usize,
+        dst_mac: [u8; 6],
+        bssid: [u8; 6],
+        payload: &[u8],
+        freq: u32,
+    ) {
+        let src_mac = self.chips[sender_idx].mac;
+        let bytes = crate::hwsim_helper::build_ibss_data_hwsim(
+            src_mac, dst_mac, bssid, src_mac, freq, payload,
+        );
+        self.when_chip_sends_hwsim_bytes(sender_idx, bytes.to_vec()).await;
     }
 
     pub async fn then_other_errors_increased_by(&mut self, expected_increase: i32) {
