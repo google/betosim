@@ -26,8 +26,9 @@ use casimir::packets::nci::{
     ConfigParameter, ConfigParameterId, ControlPacket, ControlPacketChild, CoreInitCommand,
     CoreInitResponse, CoreResetCommand, CoreResetNotification, CoreResetResponse,
     CoreSetConfigCommand, CoreSetConfigResponse, DataPacket, DeactivationType,
-    DiscoverConfiguration, FeatureEnable, MessageType, ResetType, RfDeactivateCommand,
-    RfDeactivateResponse, RfDiscoverCommand, RfDiscoverResponse, RfPacketChild,
+    DiscoverConfiguration, FeatureEnable, FeatureFlag, ListenModeRoutingEntry,
+    ListenModeRoutingEntryType, MessageType, ResetType, RfDeactivateCommand, RfDeactivateResponse,
+    RfDiscoverCommand, RfDiscoverResponse, RfPacketChild, RfProtocolType,
     RfSetListenModeRoutingCommand, RfSetListenModeRoutingResponse, RfTechnologyAndMode, Status,
 };
 use common::util::netsim_logger::{ErrorStatsLayer, ErrorStatsTable};
@@ -372,6 +373,8 @@ const CASIMIR_POLL_OBSERVATION_WINDOW: Duration = Duration::from_millis(250);
 const ORIGIN_METERS: f32 = 0.0;
 const CONTACTLESS_PROXIMITY_METERS: f32 = 0.02;
 const LA_SEL_INFO_ISO_DEP: u8 = 0x20;
+const NCI_ROUTE_DEVICE_HOST: u8 = 0x00;
+const NCI_POWER_STATE_SWITCHED_ON: u8 = 0x01;
 const APDU_OK_RESPONSE_DATA_PACKET: [u8; 5] = [0x00, 0x00, 0x02, 0x90, 0x00];
 const C_APDU_SELECT_AID_DATA_PACKET: [u8; 15] =
     [0x00, 0x00, 0x0C, 0x00, 0xA4, 0x04, 0x00, 0x07, 0xF0, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
@@ -566,9 +569,23 @@ impl NfcClientWorld {
         CoreResetNotification::decode_full(&reset_ntf_bytes).expect("decode CoreResetNotification");
     }
 
+    /// Route ISO-DEP to the Device Host so Casimir forwards SELECT AID APDUs
+    /// to the HCE host instead of answering them itself.
     pub(crate) async fn given_nci_listen_mode_routing_configured(&mut self, chip_id: ChipId) {
-        let routing_cmd =
-            RfSetListenModeRoutingCommand { more_to_follow: 0, routing_entries: vec![] };
+        let routing_cmd = RfSetListenModeRoutingCommand {
+            more_to_follow: 0,
+            routing_entries: vec![ListenModeRoutingEntry {
+                r#type: ListenModeRoutingEntryType::ProtocolBasedRouting,
+                match_longer_aids: FeatureFlag::Disabled,
+                match_shorter_aids: FeatureFlag::Disabled,
+                routing_blocked_for_unsupported_power_modes: FeatureFlag::Disabled,
+                value: vec![
+                    NCI_ROUTE_DEVICE_HOST,
+                    NCI_POWER_STATE_SWITCHED_ON,
+                    RfProtocolType::IsoDep.into(),
+                ],
+            }],
+        };
         self.send_raw_nci(chip_id, Self::encode_nci_packet(routing_cmd)).await;
 
         let rsp_bytes = self.recv_nci_packet(chip_id).await;
@@ -935,6 +952,10 @@ impl NfcClientWorld {
         hce_id: ChipId,
     ) {
         self.setup_two_chips_proximity_and_core(reader_id, hce_id).await;
+        self.given_nci_listen_mode_routing_configured(hce_id).await;
+        // Reset back to Idle with KeepConfig so Casimir keeps the ISO-DEP route
+        // while NfcActor starts hybrid discovery from Idle rather than Listen.
+        self.given_nci_core_initialized(hce_id).await;
         self.start_hce_and_reader_discovery(reader_id, hce_id).await;
     }
 
