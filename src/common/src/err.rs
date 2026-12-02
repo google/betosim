@@ -45,6 +45,8 @@ pub(crate) enum Code {
 
     // +2000..+3999: OS & System I/O
     CommonIniReadFailed = 12500,
+    #[deprecated(note = "Demoted to info log (b/591868843); produces no ErrorStats")]
+    #[allow(dead_code)]
     LoopbackV4Unavailable = 12501,
     ArtifactFilenameUnavailable = 12502,
     ArtifactOpenFailed = 12503,

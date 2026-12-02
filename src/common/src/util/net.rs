@@ -18,7 +18,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
-use tracing::warn;
+use tracing::{info, warn};
 
 #[cfg(windows)]
 const WSAEAFNOSUPPORT: i32 = 10047;
@@ -66,20 +66,20 @@ fn create_listener(domain: Domain, addr: SocketAddr) -> std::io::Result<TcpListe
 ///
 /// Fails fast on port conflicts (`ErrorKind::AddrInUse`).
 pub fn bind_tcp_loopback(port: u16) -> std::io::Result<TcpListener> {
-    match create_listener(Domain::IPV4, SocketAddr::from((Ipv4Addr::LOCALHOST, port))) {
+    bind_tcp_loopback_with_fn(port, create_listener)
+}
+
+fn bind_tcp_loopback_with_fn<F>(port: u16, mut bind_fn: F) -> std::io::Result<TcpListener>
+where
+    F: FnMut(Domain, SocketAddr) -> std::io::Result<TcpListener>,
+{
+    match bind_fn(Domain::IPV4, SocketAddr::from((Ipv4Addr::LOCALHOST, port))) {
         Ok(l) => Ok(l),
-        Err(e) => {
-            if is_ipv4_unsupported(&e) {
-                warn!(
-                    code = crate::err::Code::LoopbackV4Unavailable as u32,
-                    error = %e,
-                    "IPv4 loopback unavailable on host, trying [::1]:{port}"
-                );
-                create_listener(Domain::IPV6, SocketAddr::from((Ipv6Addr::LOCALHOST, port)))
-            } else {
-                Err(e)
-            }
+        Err(e) if is_ipv4_unsupported(&e) => {
+            info!(error = %e, "IPv4 loopback unavailable on host, trying [::1]:{port}");
+            bind_fn(Domain::IPV6, SocketAddr::from((Ipv6Addr::LOCALHOST, port)))
         }
+        Err(e) => Err(e),
     }
 }
 
@@ -88,8 +88,8 @@ pub fn bind_tcp_loopback(port: u16) -> std::io::Result<TcpListener> {
 /// fails with [`std::io::ErrorKind::AddrInUse`].
 ///
 /// Returns `Ok(Some(listener))` on success, `Ok(None)` when `!is_explicit` and
-/// binding fails (logging a warning), or `Err(error)` when `is_explicit` and
-/// binding `requested_port` fails.
+/// binding fails (logging at info on `PermissionDenied` or warning otherwise),
+/// or `Err(error)` when `is_explicit` and binding `requested_port` fails.
 pub fn bind_tcp_loopback_with_ephemeral_fallback(
     requested_port: u16,
     is_explicit: bool,
@@ -128,17 +128,22 @@ where
                 }
             }
         }
+        Err(error) if is_explicit => Err(error),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            info!(
+                %error,
+                requested_port,
+                "Skipping optional {server_name} on port {requested_port}: bind not permitted"
+            );
+            Ok(None)
+        }
         Err(error) => {
-            if is_explicit {
-                Err(error)
-            } else {
-                warn!(
-                    code = crate::err::Code::LoopbackServerBindFailed as u32,
-                    %error,
-                    "Failed to start {server_name}"
-                );
-                Ok(None)
-            }
+            warn!(
+                code = crate::err::Code::LoopbackServerBindFailed as u32,
+                %error,
+                "Failed to start {server_name}"
+            );
+            Ok(None)
         }
     }
 }
@@ -259,15 +264,71 @@ mod tests {
         assert_eq!(explicit_err.kind(), std::io::ErrorKind::AddrInUse);
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_bind_tcp_loopback_ipv6_fallback_skips_error_stats() {
+        let fallback_listener = bind_tcp_loopback(0).unwrap();
+        let expected_addr = fallback_listener.local_addr().unwrap();
+        let mut fallback_listener = Some(fallback_listener);
+        let mut attempted_v6_addr = None;
+
+        let (table, _guard) = crate::util::netsim_logger::isolated_error_stats();
+        let listener = bind_tcp_loopback_with_fn(6402, |domain, addr| match domain {
+            Domain::IPV4 => {
+                Err(std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "ipv4 unavailable"))
+            }
+            Domain::IPV6 => {
+                attempted_v6_addr = Some(addr);
+                Ok(fallback_listener.take().unwrap())
+            }
+            _ => Err(std::io::Error::other("unexpected domain")),
+        })
+        .unwrap();
+
+        assert_eq!(attempted_v6_addr, Some(SocketAddr::from((Ipv6Addr::LOCALHOST, 6402))));
+        assert_eq!(listener.local_addr().unwrap(), expected_addr);
+        let stats = table.snapshot();
+        assert!(stats.is_empty(), "expected no error stats on IPv6 fallback, got {stats:?}");
+    }
+
     #[test]
     fn test_bind_tcp_loopback_non_addr_in_use_records_server_bind_failed() {
+        let (table, _guard) = crate::util::netsim_logger::isolated_error_stats();
+        let result = bind_tcp_loopback_with_fallback_fn(6402, false, "HCI socket server", |_| {
+            Err(std::io::Error::other("unexpected bind failure"))
+        })
+        .unwrap();
+        assert!(result.is_none());
+        assert_eq!(table.snapshot(), vec![(crate::err::Code::LoopbackServerBindFailed as u32, 1)]);
+    }
+
+    #[test]
+    fn test_bind_tcp_loopback_permission_denied_optional_skips_error_stats() {
         let (table, _guard) = crate::util::netsim_logger::isolated_error_stats();
         let result = bind_tcp_loopback_with_fallback_fn(6402, false, "HCI socket server", |_| {
             Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))
         })
         .unwrap();
         assert!(result.is_none());
-        assert_eq!(table.snapshot(), vec![(crate::err::Code::LoopbackServerBindFailed as u32, 1)]);
+        let stats = table.snapshot();
+        assert!(
+            stats.is_empty(),
+            "expected no error stats on optional PermissionDenied, got {stats:?}"
+        );
+    }
+
+    #[test]
+    fn test_bind_tcp_loopback_explicit_permission_denied_returns_error() {
+        let (table, _guard) = crate::util::netsim_logger::isolated_error_stats();
+        let err = bind_tcp_loopback_with_fallback_fn(6402, true, "HCI socket server", |_| {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        let stats = table.snapshot();
+        assert!(
+            stats.is_empty(),
+            "expected no error stats on explicit PermissionDenied, got {stats:?}"
+        );
     }
 
     #[test]
