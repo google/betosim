@@ -117,3 +117,13 @@ py_test(
     imports = ["scripts"],
     main = "scripts/tasks/compile_install_task_test.py",
 )
+
+py_test(
+    name = "credential_helper_test",
+    srcs = ["scripts/credential_helper_test.py"],
+    data = [
+        "scripts/credential_helper.cmd",
+        "scripts/credential_helper.sh",
+    ],
+    main = "scripts/credential_helper_test.py",
+)

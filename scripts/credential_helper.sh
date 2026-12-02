@@ -33,14 +33,21 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # tools/netsim/scripts -> tools/netsim -> tools -> tree root
 root="$(cd "${here}/../../.." && pwd)"
+cred_helper="${root%/}/build/bazel/utils/cred_helper.py"
+
+# Standalone checkouts do not have the Android monorepo credential helper.
+if [[ ! -f "${cred_helper}" ]]; then
+  printf '{}\n'
+  exit 0
+fi
 
 case "$(uname -s)" in
-  Linux*) python="${root}/prebuilts/python/linux-x86/bin/python3" ;;
-  Darwin*) python="${root}/prebuilts/python/darwin-x86/bin/python3" ;;
+  Linux*) python="${root%/}/prebuilts/python/linux-x86/bin/python3" ;;
+  Darwin*) python="${root%/}/prebuilts/python/darwin-x86/bin/python3" ;;
   *)
     echo "credential_helper: unsupported OS: $(uname -s)" 1>&2
     exit 1
     ;;
 esac
 
-exec "${python}" "${root}/build/bazel/utils/cred_helper.py" "$@"
+exec "${python}" "${cred_helper}" "$@"
