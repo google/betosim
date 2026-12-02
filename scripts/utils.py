@@ -28,15 +28,23 @@ import socket
 import subprocess
 import sys
 import threading
+from typing import Optional
 
 from time_formatter import TimeFormatter
 
-AOSP_ROOT = Path(__file__).absolute().parents[3]
-NETSIM_ROOT = Path(__file__).absolute().parents[1]
+_UTILS_PARENTS = Path(__file__).absolute().parents
+AOSP_ROOT = _UTILS_PARENTS[3] if len(_UTILS_PARENTS) > 3 else _UTILS_PARENTS[-1]
+NETSIM_ROOT = _UTILS_PARENTS[1]
 WINDOWS_TMP_OBJS_PATH = Path("C:\\netsim\\objs")
 TOOLS = Path(AOSP_ROOT, "tools")
-EMULATOR_ARTIFACT_PATH = Path(AOSP_ROOT, "tools", "netsim", "emulator_tmp")
+EMULATOR_ARTIFACT_PATH = NETSIM_ROOT / "emulator_tmp"
 PYTHON_EXE = sys.executable or "python3"
+_WIN_ARM64_TARGETS = (
+    "windows_arm64",
+    "windows_aarch64",
+    "win_arm64",
+    "win_aarch64",
+)
 TARGET_MAP = {
     "windows": "windows_msvc-x86_64",
     "windows_x64": "windows_msvc-x86_64",
@@ -56,21 +64,48 @@ TARGET_MAP = {
 }
 
 
-def rust_version() -> str:
-  """Returns rust version"""
-  with open(
-      AOSP_ROOT / "build" / "bazel" / "toolchains" / "tool_versions.json",
-      encoding="utf-8",
-  ) as f:
-    return json.load(f)["rust"]
+def is_in_tree(aosp: Optional[Path] = None) -> bool:
+  """Returns True when running inside an Android monorepo checkout."""
+  root = AOSP_ROOT if aosp is None else aosp
+  return (root / "build" / "bazel" / "registry").is_dir()
+
+
+def rust_version(aosp: Optional[Path] = None) -> Optional[str]:
+  """Returns the in-tree prebuilt Rust version, or None when unavailable."""
+  root = AOSP_ROOT if aosp is None else aosp
+  versions_file = root / "build" / "bazel" / "toolchains" / "tool_versions.json"
+  if not versions_file.is_file():
+    return None
+  with open(versions_file, encoding="utf-8") as f:
+    return json.load(f).get("rust")
+
+
+def resolve_out_dir(out_dir: Optional[str]) -> str:
+  """Resolves --out_dir relative to AOSP_ROOT in-tree or NETSIM_ROOT standalone."""
+  if not out_dir:
+    return str(NETSIM_ROOT / "objs")
+  if os.path.isabs(out_dir):
+    return out_dir
+  base_dir = AOSP_ROOT if is_in_tree() else NETSIM_ROOT
+  return os.path.join(base_dir, out_dir)
+
+
+def _is_arm64_host() -> bool:
+  return platform.machine().lower() in ("arm64", "aarch64")
 
 
 def default_target() -> str:
   """Returns default value for target"""
-  # If Mac M1, the default target should be 'darwin-aarch64'
-  if platform.system() == "Darwin" and platform.machine() == "arm64":
+  system = platform.system()
+  is_arm64 = _is_arm64_host()
+  if system == "Darwin" and is_arm64:
     return "darwin-aarch64"
-  return platform.system()
+  if not is_in_tree():
+    if system == "Linux" and is_arm64:
+      return "linux-aarch64"
+    if system == "Windows" and is_arm64:
+      return "windows-arm64"
+  return system
 
 
 def create_emulator_artifact_path():
@@ -127,16 +162,8 @@ def is_cross_compiling(args) -> bool:
   """Returns True if targeting a platform different from the current host architecture."""
   raw_target = getattr(args, "target", None)
   target = raw_target.lower().replace("-", "_") if raw_target else ""
-  if target in [
-      "windows_arm64",
-      "windows_aarch64",
-      "win_arm64",
-      "win_aarch64",
-  ]:
-    return (
-        platform.system() != "Windows"
-        or platform.machine().lower() not in ["arm64", "aarch64"]
-    )
+  if target in _WIN_ARM64_TARGETS:
+    return platform.system() != "Windows" or not _is_arm64_host()
   return False
 
 
@@ -307,12 +334,21 @@ def _log_proc(proc, log_prefix):
   return q
 
 
-def get_bazel_path():
-  """Returns the path to the bazel binary."""
+def get_bazel_path() -> Path:
+  """Returns the path to the bazel binary, falling back to PATH standalone."""
   os_name = platform.system().lower()
   system = f"{os_name}-x86_64"
   bazel_binary = "bazel.exe" if os_name == "windows" else "bazel"
-  return AOSP_ROOT / "prebuilts" / "bazel" / system / bazel_binary
+  prebuilt = AOSP_ROOT / "prebuilts" / "bazel" / system / bazel_binary
+  if prebuilt.is_file():
+    return prebuilt
+  if is_in_tree():
+    raise FileNotFoundError(f"In-tree Bazel binary not found at {prebuilt}.")
+  for candidate in ("bazel", "bazelisk"):
+    found = shutil.which(candidate)
+    if found:
+      return Path(found).absolute()
+  raise FileNotFoundError(f"Bazel binary not found at {prebuilt} or on PATH.")
 
 
 def run_gcloud_auth(env):
@@ -432,34 +468,55 @@ def configure_android_sdk():
 
 def get_bazel_build_configs(args, env):
   """Returns the bazel build configurations."""
-  configs = ["release"]
-  if args.buildbot:
-    configs.append("ci")
-  else:
-    in_tree = (AOSP_ROOT / "build" / "bazel" / "registry").exists()
-    if not in_tree:
-      configs.insert(0, "standalone")
-      if args.hermetic:
-        logging.warning(
-            "--hermetic is not supported in standalone checkouts; ignoring."
-        )
-    elif args.hermetic:
-      run_gcloud_auth(env)
-      configs.append("hermetic")
-
   raw_target = getattr(args, "target", None)
   target = raw_target.lower().replace("-", "_") if raw_target else ""
-  if target in [
-      "windows_arm64",
-      "windows_aarch64",
-      "win_arm64",
-      "win_aarch64",
-  ]:
+  is_windows_host = platform.system().lower() == "windows"
+  is_win_arm64 = target in _WIN_ARM64_TARGETS
+
+  configs = ["release"]
+  standalone = False
+  if args.buildbot:
+    configs.append("ci")
+  elif not is_in_tree():
+    standalone = True
+    host_target = TARGET_MAP.get(default_target().lower().replace("-", "_"))
+    if target:
+      requested_target = TARGET_MAP.get(target)
+      if requested_target is None or requested_target != host_target:
+        accepted_targets = sorted(
+            key.replace("_", "-")
+            for key, value in TARGET_MAP.items()
+            if value == host_target
+        )
+        raise ValueError(
+            f"Unsupported standalone target {raw_target!r} on host "
+            f"{platform.system()} {platform.machine()}; standalone builds "
+            f"only support native host targets {accepted_targets}."
+        )
+    if is_windows_host:
+      configs.insert(
+          0,
+          "standalone_windows_arm64"
+          if _is_arm64_host()
+          else "standalone_windows_x64",
+      )
+    else:
+      configs.insert(0, "standalone")
+    if args.hermetic:
+      logging.warning(
+          "--hermetic is not supported in standalone checkouts; ignoring."
+      )
+  elif args.hermetic:
+    run_gcloud_auth(env)
+    configs.append("hermetic")
+
+  if is_win_arm64 and not standalone:
     configs.append("win_arm64")
 
   build_configs = [f"--config={c}" for c in configs]
-  if platform.system().lower() == "windows":
-    # Force Static CRT linking to avoid ABI mismatches with the Emulator's prebuilt DLLs.
+  if is_windows_host and not standalone:
+    # Force Static CRT linking to avoid ABI mismatches with the Emulator's
+    # prebuilt DLLs. standalone_windows already sets this feature in .bazelrc.
     build_configs.append("--features=static_link_msvcrt")
   if not getattr(args, "enable_repo_cache", False):
     build_configs.append("--repo_contents_cache=")

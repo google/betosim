@@ -176,3 +176,15 @@ py_test(
     ],
     main = "scripts/credential_helper_test.py",
 )
+
+py_test(
+    name = "utils_and_environment_test",
+    srcs = [
+        "scripts/environment.py",
+        "scripts/time_formatter.py",
+        "scripts/utils.py",
+        "scripts/utils_and_environment_test.py",
+    ],
+    imports = ["scripts"],
+    main = "scripts/utils_and_environment_test.py",
+)

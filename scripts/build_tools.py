@@ -31,12 +31,14 @@ from tasks import (
 )
 from utils import (
     AOSP_ROOT,
+    NETSIM_ROOT,
     config_logging,
     create_emulator_artifact_path,
     default_target,
     fetch_build_chaining_artifacts,
     is_presubmit,
     log_system_info,
+    resolve_out_dir,
 )
 
 
@@ -51,7 +53,7 @@ def main():
   parser.add_argument(
       "--out_dir",
       type=str,
-      default="tools/netsim/objs/",
+      default=str(NETSIM_ROOT / "objs"),
       help="The output directory",
   )
   parser.add_argument(
@@ -194,8 +196,7 @@ def main():
   # Set Environment Variables
   os.environ["GIT_DISCOVERY_ACROSS_FILESYSTEM"] = "1"
   # Provide absolute path for args.out_dir
-  if not os.path.isabs(args.out_dir):
-    args.out_dir = os.path.join(AOSP_ROOT, args.out_dir)
+  args.out_dir = resolve_out_dir(args.out_dir)
 
   # Build preparation work for buildbot
   if args.buildbot:
