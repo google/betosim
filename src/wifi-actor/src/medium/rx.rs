@@ -114,17 +114,24 @@ impl Medium {
             && !self.debug.debug_no_network
             && self.enabled(client_id).unwrap_or(false)
             && bssid.is_some_and(|b| self.key_store.has_bssid(&b));
-        // Remember which AP this station is sending infrastructure frames to
-        #[allow(clippy::collapsible_if)]
-        if tx_state.infra_target != InfraTarget::None || is_hosted_to_ds_nodata {
-            if let Some(b) = bssid {
-                if !b.is_multicast() {
-                    self.key_store.set_station_bssid(src_mac, b);
-                    // Also map hardware MAC (hwsim_addr) to ensure Slirp responses can be routed
-                    if let Some(hwsim_addr) = tx_state.frame.transmitter {
-                        self.key_store.set_station_bssid(hwsim_addr, b);
-                    }
+        // Remember which AP this station is sending infrastructure data frames to, and stage
+        // randomized-MAC hardware aliases on unicast AssocReq until ApActor accepts them.
+        if let Some(b) = bssid
+            && !b.is_multicast()
+            && (tx_state.infra_target != InfraTarget::None || is_hosted_to_ds_nodata)
+        {
+            if routing_frame.is_data() {
+                self.key_store.set_station_bssid(src_mac, b);
+                if let Some(hwsim_addr) = tx_state.frame.transmitter {
+                    self.key_store.set_hwsim_alias_if_same_bssid(hwsim_addr, src_mac, b);
                 }
+            } else if let Some(hwsim_addr) = tx_state.frame.transmitter
+                && routing_frame.is_mgmt()
+                && routing_frame.stype() == netsim_packets::management_subtype::ASSOCIATION_REQUEST
+                && tx_state.infra_target == InfraTarget::Ap
+                && routing_frame.get_addr1() == b
+            {
+                self.key_store.stage_hwsim_alias(hwsim_addr, src_mac, b);
             }
         }
 
@@ -240,7 +247,11 @@ mod tests {
 
     use ap_actor::SharedKeyStore;
     use bytes::Bytes;
-    use netsim_packets::{DataSubType, FrameType, Ieee80211, Ieee80211ToAp, MacAddress};
+    use netsim_packets::{
+        DataSubType, FrameControl, FrameType, Ieee80211, Ieee80211ToAp, MacAddress, MacHeader3Addr,
+        SequenceControl,
+    };
+    use zerocopy::IntoBytes;
 
     use crate::{
         DebugArgs,
@@ -398,5 +409,155 @@ mod tests {
 
         assert_eq!(key_store.get_station_bssid(&sta_mac), None);
         assert_eq!(key_store.get_station_bssid(&hwsim_addr), None);
+    }
+
+    fn build_mgmt_bytes(
+        fc: u16,
+        sta_mac: &MacAddress,
+        target_bssid: &MacAddress,
+        hwsim_addr: &MacAddress,
+        body: &[u8],
+    ) -> Bytes {
+        let header = MacHeader3Addr::new(
+            FrameControl::new(fc),
+            0,
+            *target_bssid,
+            *sta_mac,
+            *target_bssid,
+            SequenceControl::new(0),
+        );
+        let raw = [header.as_bytes(), body].concat();
+        let ieee = Ieee80211::decode(&raw).unwrap();
+        let msg =
+            create_hwsim_msg_from_frame(&ieee, target_bssid, FREQ_2412, Some(hwsim_addr)).unwrap();
+        Bytes::from(msg.encode_to_vec().unwrap())
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_preserves_hwsim_alias_on_candidate_auth() {
+        const FC_MGMT_AUTH: u16 = 0x00B0;
+        const OPEN_AUTH_SEQ1_BODY: [u8; 6] = [0x00, 0x00, 0x01, 0x00, 0x00, 0x00];
+        let old_bssid = MacAddress::new([0x00, 0x13, 0x10, 0x85, 0xfe, 0x01]);
+        let candidate_bssid = MacAddress::new([0x00, 0x13, 0x10, 0x85, 0xfe, 0x02]);
+        let sta_mac = MacAddress::new([0x02, 0x15, 0xb2, 0x00, 0x01, 0x00]);
+        let hwsim_addr = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x00]);
+
+        let (mut medium, key_store) = test_medium_with_debug(DebugArgs::default());
+        key_store.add_bssid(old_bssid);
+        key_store.add_bssid(candidate_bssid);
+        medium.add(1);
+
+        key_store.add_session(sta_mac, vec![0x11; 16]);
+        let initial_bytes = build_nodata_bytes(&sta_mac, &old_bssid, &hwsim_addr);
+        medium.resolve_tx_packet(1, &initial_bytes).unwrap();
+
+        let auth_bytes = build_mgmt_bytes(
+            FC_MGMT_AUTH,
+            &sta_mac,
+            &candidate_bssid,
+            &hwsim_addr,
+            &OPEN_AUTH_SEQ1_BODY,
+        );
+        medium.resolve_tx_packet(1, &auth_bytes).unwrap();
+
+        assert_eq!(key_store.get_station_bssid(&sta_mac), Some(old_bssid));
+        assert_eq!(key_store.get_station_bssid(&hwsim_addr), Some(old_bssid));
+        assert_eq!(key_store.resolve_hwsim_alias(&hwsim_addr), Some(sta_mac));
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_stages_hwsim_alias_on_assoc_request() {
+        const FC_MGMT_ASSOC_REQ: u16 = 0x0000;
+        const ASSOC_REQ_BODY: [u8; 4] = [0x11, 0x04, 0x0a, 0x00];
+        let bssid = MacAddress::new([0x00, 0x13, 0x10, 0x85, 0xfe, 0x01]);
+        let sta_mac = MacAddress::new([0x02, 0x15, 0xb2, 0x00, 0x01, 0x00]);
+        let hwsim_addr = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x00]);
+
+        let (mut medium, key_store) = test_medium_with_debug(DebugArgs::default());
+        key_store.add_bssid(bssid);
+        medium.add(1);
+
+        let assoc_bytes =
+            build_mgmt_bytes(FC_MGMT_ASSOC_REQ, &sta_mac, &bssid, &hwsim_addr, &ASSOC_REQ_BODY);
+        let tx_state = medium.resolve_tx_packet(1, &assoc_bytes).unwrap();
+
+        assert_eq!(tx_state.infra_target, super::InfraTarget::Ap);
+        assert_eq!(key_store.resolve_hwsim_alias(&hwsim_addr), None);
+        assert_eq!(key_store.get_station_bssid(&hwsim_addr), None);
+    }
+
+    fn test_medium_with_roamed_hwsim_alias()
+    -> (Medium, Arc<SharedKeyStore>, MacAddress, MacAddress, MacAddress, MacAddress, MacAddress)
+    {
+        let bssid_1 = MacAddress::new([0x00, 0x13, 0x10, 0x85, 0xfe, 0x01]);
+        let bssid_2 = MacAddress::new([0x00, 0x13, 0x10, 0x85, 0xfe, 0x02]);
+        let sta_1 = MacAddress::new([0x02, 0x15, 0xb2, 0x00, 0x01, 0x01]);
+        let sta_2 = MacAddress::new([0x02, 0x15, 0xb2, 0x00, 0x01, 0x02]);
+        let hwsim_addr = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x00]);
+
+        let (mut medium, key_store) = test_medium_with_debug(DebugArgs::default());
+        key_store.add_bssid(bssid_1);
+        key_store.add_bssid(bssid_2);
+        medium.add(1);
+
+        // Establish active alias hwsim_addr -> sta_2 on bssid_2, while prior sta_1 remains managed
+        // on bssid_1.
+        key_store.add_session(sta_2, vec![0x22; 16]);
+        medium.resolve_tx_packet(1, &build_nodata_bytes(&sta_2, &bssid_2, &hwsim_addr)).unwrap();
+        key_store.add_session(sta_1, vec![0x11; 16]);
+        key_store.set_station_bssid(sta_1, bssid_1);
+
+        (medium, key_store, bssid_1, bssid_2, sta_1, sta_2, hwsim_addr)
+    }
+
+    fn assert_prior_sta_mgmt_preserves_active_hwsim_alias(fc: u16, body: &[u8]) {
+        let (mut medium, key_store, bssid_1, bssid_2, sta_1, sta_2, hwsim_addr) =
+            test_medium_with_roamed_hwsim_alias();
+
+        let mgmt_bytes = build_mgmt_bytes(fc, &sta_1, &bssid_1, &hwsim_addr, body);
+        let tx_state = medium.resolve_tx_packet(1, &mgmt_bytes).unwrap();
+
+        assert_eq!(tx_state.infra_target, super::InfraTarget::Ap);
+        assert_eq!(key_store.resolve_hwsim_alias(&hwsim_addr), Some(sta_2));
+        assert_eq!(key_store.get_station_bssid(&hwsim_addr), Some(bssid_2));
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_does_not_overwrite_hwsim_alias_on_disassoc() {
+        const FC_MGMT_DISASSOC: u16 = 0x00A0;
+        const DISASSOC_REASON_STA_LEAVING: [u8; 2] = [0x08, 0x00];
+        assert_prior_sta_mgmt_preserves_active_hwsim_alias(
+            FC_MGMT_DISASSOC,
+            &DISASSOC_REASON_STA_LEAVING,
+        );
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_does_not_overwrite_hwsim_alias_on_deauth() {
+        const FC_MGMT_DEAUTH: u16 = 0x00C0;
+        const DEAUTH_REASON_STA_LEAVING: [u8; 2] = [0x03, 0x00];
+        assert_prior_sta_mgmt_preserves_active_hwsim_alias(
+            FC_MGMT_DEAUTH,
+            &DEAUTH_REASON_STA_LEAVING,
+        );
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_does_not_overwrite_hwsim_alias_on_prior_sta_auth() {
+        const FC_MGMT_AUTH: u16 = 0x00B0;
+        const OPEN_AUTH_SEQ1_BODY: [u8; 6] = [0x00, 0x00, 0x01, 0x00, 0x00, 0x00];
+        assert_prior_sta_mgmt_preserves_active_hwsim_alias(FC_MGMT_AUTH, &OPEN_AUTH_SEQ1_BODY);
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_does_not_overwrite_hwsim_alias_on_prior_sta_nodata() {
+        let (mut medium, key_store, bssid_1, bssid_2, sta_1, sta_2, hwsim_addr) =
+            test_medium_with_roamed_hwsim_alias();
+
+        let nodata_bytes = build_nodata_bytes(&sta_1, &bssid_1, &hwsim_addr);
+        medium.resolve_tx_packet(1, &nodata_bytes).unwrap();
+
+        assert_eq!(key_store.resolve_hwsim_alias(&hwsim_addr), Some(sta_2));
+        assert_eq!(key_store.get_station_bssid(&hwsim_addr), Some(bssid_2));
     }
 }

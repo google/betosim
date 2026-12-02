@@ -14,9 +14,8 @@
 
 use actor_framework::{ActorLifecycle, DynContext};
 use netsim_model::ChipId;
-use netsim_packets::{AuthenticationFixedFields, Ieee80211, management_subtype};
+use netsim_packets::{Ieee80211, management_subtype};
 use tracing::{debug, info, warn};
-use zerocopy::FromBytes;
 
 use crate::ap_actor::{ApActor, ApId, WIFI_STREAM_ID};
 
@@ -93,31 +92,6 @@ impl ActorLifecycle for ApActor {
 
         let dest = ieee_frame.get_addr1();
 
-        // If it's a Unicast Authentication frame (Sequence=1), we can assume the source
-        // STA is exclusively attempting to connect to the target AP. We should
-        // implicitly disconnect it from any *other* BSSIDs we currently track
-        // to prevent stale state.
-        if !dest.is_broadcast()
-            && ieee_frame.stype() == management_subtype::AUTHENTICATION
-            && let Some(auth_payload) = msg.get(24..)
-            && let Ok((auth_fields, _)) = AuthenticationFixedFields::read_from_prefix(auth_payload)
-            && auth_fields.sequence.get() == 1
-        {
-            let src = ieee_frame.get_source();
-            let mut aps_to_clear = Vec::new();
-            for (id, ap) in &self.aps {
-                if ap.config.bssid != dest && ap.associations.contains(&src) {
-                    aps_to_clear.push(*id);
-                }
-            }
-            for id in aps_to_clear {
-                if let Some(ap) = self.aps.get_mut(&id) {
-                    ap.clear_station_state(&src);
-                    self.shared_keys.remove_station_for_bssid(&src, &ap.config.bssid);
-                }
-            }
-        }
-
         // If broadcast, send to all APs
         if dest.is_broadcast() {
             if let Some(sink) = &self.sink {
@@ -139,8 +113,13 @@ impl ActorLifecycle for ApActor {
             }
         } else {
             // Unicast - find matching AP by BSSID
+            let is_assoc_req = ieee_frame.is_mgmt()
+                && ieee_frame.stype() == management_subtype::ASSOCIATION_REQUEST;
+            let src = ieee_frame.get_source();
+            let mut frames_to_send = Vec::new();
+            let mut clear_other_aps = false;
             let mut handled = false;
-            if let Some(sink) = &self.sink {
+            if self.sink.is_some() {
                 let interval = self.beacon_interval.unwrap_or(200);
                 for ap in self.aps.values_mut() {
                     if ap.config.bssid == dest {
@@ -152,20 +131,37 @@ impl ActorLifecycle for ApActor {
                             source_id,
                             ctx,
                         ) {
-                            for frame in frames {
-                                if sink.send(frame).is_err() {
-                                    warn!(
-                                        code = crate::err::Code::UnicastResponseSinkClosed as u32,
-                                        "Sink closed, stopping ApActor"
-                                    );
-                                    ctx.shutdown();
-                                    self.sink = None;
-                                    return;
-                                }
-                            }
+                            // Infer AssocReq acceptance from post-state; rejected requests leave
+                            // target AP associations and SharedKeyStore binding unchanged.
+                            clear_other_aps = is_assoc_req
+                                && ap.associations.contains(&src)
+                                && self.shared_keys.get_station_bssid(&src) == Some(dest);
+                            frames_to_send = frames;
                         }
                         handled = true;
                         break;
+                    }
+                }
+            }
+
+            if clear_other_aps {
+                for ap in self.aps.values_mut() {
+                    if ap.config.bssid != dest {
+                        ap.clear_station_state(&src);
+                    }
+                }
+            }
+
+            if let Some(sink) = &self.sink {
+                for frame in frames_to_send {
+                    if sink.send(frame).is_err() {
+                        warn!(
+                            code = crate::err::Code::UnicastResponseSinkClosed as u32,
+                            "Sink closed, stopping ApActor"
+                        );
+                        ctx.shutdown();
+                        self.sink = None;
+                        return;
                     }
                 }
             }

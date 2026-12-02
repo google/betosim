@@ -236,6 +236,30 @@ impl SharedKeyStore {
     /// Records `hwsim_addr -> sta_addr` for `bssid` while protecting associated bindings.
     pub fn set_hwsim_alias(&self, hwsim_addr: MacAddress, sta_addr: MacAddress, bssid: MacAddress) {
         let mut state = self.state.write();
+        Self::set_hwsim_alias_locked(&mut state, hwsim_addr, sta_addr, bssid);
+    }
+
+    /// Records `hwsim_addr -> sta_addr` for `bssid` only when `hwsim_addr` is not already bound
+    /// to another BSSID, checked and updated atomically under a single write lock.
+    pub fn set_hwsim_alias_if_same_bssid(
+        &self,
+        hwsim_addr: MacAddress,
+        sta_addr: MacAddress,
+        bssid: MacAddress,
+    ) {
+        let mut state = self.state.write();
+        if Self::active_station_bssid(&state, &hwsim_addr).is_some_and(|active| active != bssid) {
+            return;
+        }
+        Self::set_hwsim_alias_locked(&mut state, hwsim_addr, sta_addr, bssid);
+    }
+
+    fn set_hwsim_alias_locked(
+        state: &mut KeyStoreState,
+        hwsim_addr: MacAddress,
+        sta_addr: MacAddress,
+        bssid: MacAddress,
+    ) {
         let sta_on_bssid =
             state.stations.get(&sta_addr).is_some_and(|station| station.bssid == Some(bssid));
         if !sta_on_bssid {
@@ -254,6 +278,11 @@ impl SharedKeyStore {
         }
     }
 
+    fn active_station_bssid(state: &KeyStoreState, addr: &MacAddress) -> Option<MacAddress> {
+        let aliased = state.hwsim_aliases.get(addr).and_then(|target| state.stations.get(target));
+        aliased.or_else(|| state.stations.get(addr)).and_then(|entry| entry.bssid)
+    }
+
     #[cfg(any(test, feature = "testing"))]
     pub fn has_station(&self, addr: &MacAddress) -> bool {
         self.state.read().stations.contains_key(addr)
@@ -266,9 +295,7 @@ impl SharedKeyStore {
 
     /// Returns the BSSID for `addr`, giving an active `hwsim_aliases` target precedence.
     pub fn get_station_bssid(&self, addr: &MacAddress) -> Option<MacAddress> {
-        let state = self.state.read();
-        let aliased = state.hwsim_aliases.get(addr).and_then(|target| state.stations.get(target));
-        aliased.or_else(|| state.stations.get(addr)).and_then(|entry| entry.bssid)
+        Self::active_station_bssid(&self.state.read(), addr)
     }
 
     pub fn set_port_authorized_sender(&self, sender: AuthTx) {
@@ -1676,5 +1703,30 @@ mod tests {
         assert_auth_event(&mut rx, TEST_STA_MAC, TEST_BSSID_2);
         assert!(!store.is_uplink_port_blocked(&TEST_STA_MAC, &TEST_BSSID_2));
         assert!(deliver(gate(&store, TEST_BSSID_2, b"ok")).is_empty());
+    }
+
+    #[test]
+    fn test_set_hwsim_alias_if_same_bssid_preserves_other_bssid_alias() {
+        let store = aliased_store();
+        store.associate_station(TEST_STA_MAC_2, TEST_BSSID_2);
+        store.set_hwsim_alias_if_same_bssid(TEST_HWSIM_MAC, TEST_STA_MAC_2, TEST_BSSID_2);
+        assert_eq!(store.resolve_hwsim_alias(&TEST_HWSIM_MAC), Some(TEST_STA_MAC));
+        assert_eq!(store.get_station_bssid(&TEST_HWSIM_MAC), Some(TEST_BSSID_1));
+    }
+
+    #[test]
+    fn test_set_hwsim_alias_if_same_bssid_sets_alias_when_unbound() {
+        let store = bssid_store();
+        store.associate_station(TEST_STA_MAC, TEST_BSSID_1);
+        store.set_hwsim_alias_if_same_bssid(TEST_HWSIM_MAC, TEST_STA_MAC, TEST_BSSID_1);
+        assert_eq!(store.resolve_hwsim_alias(&TEST_HWSIM_MAC), Some(TEST_STA_MAC));
+    }
+
+    #[test]
+    fn test_set_hwsim_alias_if_same_bssid_allows_same_bssid_update() {
+        let store = aliased_store();
+        store.associate_station(TEST_STA_MAC_2, TEST_BSSID_1);
+        store.set_hwsim_alias_if_same_bssid(TEST_HWSIM_MAC, TEST_STA_MAC_2, TEST_BSSID_1);
+        assert_eq!(store.resolve_hwsim_alias(&TEST_HWSIM_MAC), Some(TEST_STA_MAC_2));
     }
 }

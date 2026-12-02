@@ -25,10 +25,10 @@ use device_actor::DeviceActor;
 use device_api::{DeviceAction, DeviceId};
 use netsim_model::{ChipClient, ChipCreate, ChipId, ChipUpdate, PoseUpdate, Position};
 use netsim_packets::{
-    ActionHeader, BeaconFixedFields, DHCP_SERVER_PORT, DataSubType, EthernetFrame,
-    FineTimingMeasurement, FrameControl, FrameDirection, FrameType, HwsimAttrSet, HwsimCmd,
-    HwsimFrame, HwsimMsg, IP_P_UDP, IeIterator, Ieee80211, Ieee80211ToAp, Ipv4Header, MacAddr,
-    MacAddress, MacHeader3Addr, NlMsgHdr, PacketBuilder, SIFS_DURATION_PICOSECONDS,
+    ActionHeader, AssociationResponseFixedFields, BeaconFixedFields, DHCP_SERVER_PORT, DataSubType,
+    EthernetFrame, FineTimingMeasurement, FrameControl, FrameDirection, FrameType, HwsimAttrSet,
+    HwsimCmd, HwsimFrame, HwsimMsg, IP_P_UDP, IeIterator, Ieee80211, Ieee80211ToAp, Ipv4Header,
+    MacAddr, MacAddress, MacHeader3Addr, NlMsgHdr, PacketBuilder, SIFS_DURATION_PICOSECONDS,
     SequenceControl, UdpHeader, category, decode_timestamp_48bit, ether_type, management_subtype,
     p2p, public_action, tags, write_ie,
 };
@@ -44,6 +44,15 @@ use crate::hwsim_helper::wrap_ethernet_in_hwsim;
 
 pub const AP_BSSID: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x00];
 const HWSIM_TX_STAT_ACK: u32 = 1 << 2;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TestApId(u32);
+
+impl TestApId {
+    pub(crate) const fn new(id: u32) -> Self {
+        Self(id)
+    }
+}
 
 struct LogCaptureLayer {
     logs: Arc<Mutex<Vec<(tracing::Level, String)>>>,
@@ -567,13 +576,13 @@ impl World {
         self.given_an_ap_with_passphrase(Some("secretpassword".to_string())).await
     }
 
-    async fn given_an_ap_with_passphrase(&mut self, passphrase: Option<String>) -> u32 {
-        let ap_config = ap_actor::ApConfig {
+    fn base_ap_config(bssid: [u8; 6]) -> ap_actor::ApConfig {
+        ap_actor::ApConfig {
             ssid: "TestAP".to_string(),
-            bssid: MacAddr::from(AP_BSSID),
+            bssid: MacAddr::from(bssid),
             channel: 6,
             hw_mode: netsim_model::WifiMode::G,
-            wpa_passphrase: passphrase,
+            wpa_passphrase: None,
             beacon_interval: 100,
             country_code: None,
             dtim_period: 2,
@@ -585,12 +594,42 @@ impl World {
             mac_acl_list: vec![],
             ftm_responder_enabled: true,
             position: Position::default(),
-        };
-        let id = 1001; // WifiActor test AP ID
-        self.ap_client.create_ap(Some(id), ap_config).await.expect("Failed to create AP");
+        }
+    }
+
+    async fn create_test_ap(&mut self, id: TestApId, ap_config: ap_actor::ApConfig) -> u32 {
+        self.ap_client.create_ap(Some(id.0), ap_config).await.expect("Failed to create AP");
         // Give it a moment to initialize
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        id
+        id.0
+    }
+
+    pub(crate) async fn given_an_open_ap(&mut self, id: TestApId, bssid: [u8; 6]) {
+        let ap_config = Self::base_ap_config(bssid);
+        let _ = self.create_test_ap(id, ap_config).await;
+    }
+
+    pub(crate) async fn given_a_deny_acl_ap(
+        &mut self,
+        id: TestApId,
+        bssid: [u8; 6],
+        denied_macs: Vec<[u8; 6]>,
+    ) {
+        const MAC_ACL_MODE_DENY: u8 = 1;
+        let ap_config = ap_actor::ApConfig {
+            ssid: "DenyAP".to_string(),
+            mac_acl_mode: MAC_ACL_MODE_DENY,
+            mac_acl_list: denied_macs.into_iter().map(MacAddr::from).collect(),
+            ..Self::base_ap_config(bssid)
+        };
+        let _ = self.create_test_ap(id, ap_config).await;
+    }
+
+    async fn given_an_ap_with_passphrase(&mut self, passphrase: Option<String>) -> u32 {
+        let ap_config =
+            ap_actor::ApConfig { wpa_passphrase: passphrase, ..Self::base_ap_config(AP_BSSID) };
+        let id = TestApId::new(1001); // WifiActor test AP ID
+        self.create_test_ap(id, ap_config).await
     }
 
     async fn create_chip_with_sink(
@@ -1997,6 +2036,146 @@ impl World {
             Some(MacAddress::new(expected_bssid)),
             "Expected MAC {mac:02X?} to map to BSSID {expected_bssid:02X?}"
         );
+    }
+
+    pub(crate) async fn when_chip_sends_mgmt_with_hwsim(
+        &mut self,
+        chip_idx: usize,
+        stype: u8,
+        sta_mac: [u8; 6],
+        hw_mac: [u8; 6],
+        target_bssid: [u8; 6],
+        body: &[u8],
+    ) {
+        let fc = (u16::from(stype) << FC_SUBTYPE_SHIFT)
+            | ((FrameType::Management as u16) << FC_TYPE_SHIFT);
+        let header = MacHeader3Addr::new(
+            FrameControl::new(fc),
+            0,
+            MacAddress::new(target_bssid),
+            MacAddress::new(sta_mac),
+            MacAddress::new(target_bssid),
+            SequenceControl::new(0),
+        );
+        let raw = [header.as_bytes(), body].concat();
+        let ieee = Ieee80211::decode(&raw).expect("Failed to decode management frame");
+        let msg = wifi_actor::create_hwsim_msg_from_frame(
+            &ieee,
+            &MacAddress::new(target_bssid),
+            WIFI_CHANNEL_1_FREQ_MHZ,
+            Some(&MacAddress::new(hw_mac)),
+        )
+        .expect("Failed to wrap management frame in HwsimMsg");
+        self.chips[chip_idx]
+            .sink_tx
+            .send(Bytes::from(msg.encode_to_vec().unwrap()))
+            .await
+            .expect("Failed to send management frame");
+    }
+
+    pub(crate) async fn when_chip_sends_nodata_with_hwsim(
+        &mut self,
+        chip_idx: usize,
+        sta_mac: [u8; 6],
+        hw_mac: [u8; 6],
+        target_bssid: [u8; 6],
+    ) {
+        let bytes = crate::hwsim_helper::build_to_ds_nullfunc_hwsim(
+            sta_mac,
+            hw_mac,
+            target_bssid,
+            WIFI_CHANNEL_1_FREQ_MHZ,
+        );
+        self.chips[chip_idx].sink_tx.send(bytes).await.expect("Failed to send NullData frame");
+    }
+
+    pub(crate) async fn then_chip_receives_mgmt_from_bssid(
+        &mut self,
+        chip_idx: usize,
+        expected_stype: u8,
+        expected_bssid: [u8; 6],
+    ) {
+        let _ = self.recv_mgmt_from_bssid(chip_idx, expected_stype, expected_bssid).await;
+    }
+
+    pub(crate) async fn then_chip_receives_assoc_resp_status(
+        &mut self,
+        chip_idx: usize,
+        expected_bssid: [u8; 6],
+        expected_status: u16,
+    ) {
+        let ieee = self
+            .recv_mgmt_from_bssid(
+                chip_idx,
+                management_subtype::ASSOCIATION_RESPONSE,
+                expected_bssid,
+            )
+            .await;
+        let payload = ieee.get_payload();
+        let (fixed, _) = AssociationResponseFixedFields::read_from_prefix(&payload)
+            .expect("Invalid AssocResp fixed fields");
+        assert_eq!(
+            fixed.status.get(),
+            expected_status,
+            "Unexpected AssocResp status from {expected_bssid:02X?}"
+        );
+    }
+
+    async fn recv_mgmt_from_bssid(
+        &mut self,
+        chip_idx: usize,
+        expected_stype: u8,
+        expected_bssid: [u8; 6],
+    ) -> Ieee80211 {
+        let chip = &mut self.chips[chip_idx];
+        let timeout = tokio::time::sleep(std::time::Duration::from_secs(3));
+        tokio::pin!(timeout);
+
+        loop {
+            tokio::select! {
+                Some(bytes) = chip.stream_rx.recv() => {
+                    if let Some(ieee) = crate::hwsim_helper::unwrap_hwsim_to_ieee80211(&bytes)
+                        && ieee.is_mgmt()
+                        && ieee.stype() == expected_stype
+                        && ieee.get_bssid() == Some(MacAddress::new(expected_bssid))
+                    {
+                        return ieee;
+                    }
+                }
+                () = &mut timeout => {
+                    panic!(
+                        "Timed out waiting for mgmt subtype {expected_stype} from BSSID {expected_bssid:02X?} on chip {}",
+                        chip.id
+                    );
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn then_station_removed_from_shared_keys(&self, mac: [u8; 6]) {
+        let sta_mac = MacAddress::new(mac);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while self.shared_keys.has_station(&sta_mac) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Timed out waiting for station {mac:02X?} to be removed from SharedKeyStore"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    pub(crate) fn then_hwsim_alias_maps_to(
+        &self,
+        hw_mac: [u8; 6],
+        expected_sta: [u8; 6],
+        expected_bssid: [u8; 6],
+    ) {
+        assert_eq!(
+            self.shared_keys.resolve_hwsim_alias(&MacAddress::new(hw_mac)),
+            Some(MacAddress::new(expected_sta)),
+            "Expected hwsim_addr {hw_mac:02X?} alias to resolve to {expected_sta:02X?}"
+        );
+        self.then_shared_keys_maps_mac_to_bssid(hw_mac, expected_bssid);
     }
 
     pub fn then_slirp_gateway_delivers_downlink_to_mac(

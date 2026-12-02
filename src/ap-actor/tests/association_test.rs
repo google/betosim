@@ -13,13 +13,13 @@
 // limitations under the License.
 
 use ap_actor::{
-    ApConfig,
+    ApConfig, SaeStateMachine,
     ffi::{DigestType, Hmac, Pbkdf2HmacSha1},
 };
 use netsim_packets::{
-    EAPOL_KEY_DESC_TYPE_RSN, EAPOL_TYPE_KEY, EAPOL_TYPE_START, EAPOL_VERSION, EapolHeader,
-    EapolKeyFrame, FrameControl, Ieee80211, LlcSnapHeader, MacAddr, MacHeader3Addr,
-    SequenceControl,
+    AuthenticationFixedFields, EAPOL_KEY_DESC_TYPE_RSN, EAPOL_TYPE_KEY, EAPOL_TYPE_START,
+    EAPOL_VERSION, EapolHeader, EapolKeyFrame, FrameControl, Ieee80211, LlcSnapHeader, MacAddr,
+    MacHeader3Addr, SequenceControl, management_subtype,
 };
 use tracing::info;
 use zerocopy::{FromBytes, IntoBytes};
@@ -106,6 +106,13 @@ const PMK_LEN: usize = 32;
 const KCK_LEN: usize = 16;
 const TEST_SNONCE: [u8; 32] = [0x55; 32];
 const WRONG_PMK_BYTE: u8 = 0xEE;
+const MAC_ACL_DENY_MODE: u8 = 1;
+const ASSOC_STATUS_UNSPECIFIED_FAILURE: u16 = 1;
+const SAE_AUTH_SEQ_COMMIT: u16 = 1;
+const SAE_AUTH_SEQ_CONFIRM: u16 = 2;
+const AUTH_STATUS_SUCCESS: u16 = 0;
+const SAE_AUTH_PAYLOAD_OFFSET: usize =
+    std::mem::size_of::<MacHeader3Addr>() + std::mem::size_of::<AuthenticationFixedFields>();
 
 fn parse_mac(mac: &str) -> MacAddr {
     mac.try_into().expect("valid MAC")
@@ -343,6 +350,36 @@ impl ApWorld {
         self.await_probe_barrier(parse_mac(mac), true).await;
     }
 
+    async fn recv_sae_auth_for(&mut self, sta: MacAddr) -> Vec<u8> {
+        self.recv_frame(|frame, _| {
+            frame.is_mgmt()
+                && frame.stype() == management_subtype::AUTHENTICATION
+                && frame.get_destination() == sta
+        })
+        .await
+    }
+
+    async fn when_station_completes_sae_auth(&mut self, sta_mac: &str, passphrase: &str) {
+        let sta = parse_mac(sta_mac);
+        let mut client_sae =
+            SaeStateMachine::new(&sta.bytes, &self.ap_bssid.bytes, passphrase.as_bytes());
+        let commit = client_sae.build_commit().expect("Client SAE Commit");
+        self.when_station_sends_sae_auth(sta, SAE_AUTH_SEQ_COMMIT, AUTH_STATUS_SUCCESS, &commit)
+            .await;
+        let ap_commit = self.recv_sae_auth_for(sta).await;
+        client_sae
+            .parse_commit(&ap_commit[SAE_AUTH_PAYLOAD_OFFSET..])
+            .expect("Parse AP SAE Commit");
+
+        let confirm = client_sae.build_confirm().expect("Client SAE Confirm");
+        self.when_station_sends_sae_auth(sta, SAE_AUTH_SEQ_CONFIRM, AUTH_STATUS_SUCCESS, &confirm)
+            .await;
+        let ap_confirm = self.recv_sae_auth_for(sta).await;
+        client_sae
+            .parse_confirm(&ap_confirm[SAE_AUTH_PAYLOAD_OFFSET..])
+            .expect("Parse AP SAE Confirm");
+    }
+
     fn then_station_has_ptk_session(&self, station_mac: &str, expected: bool) {
         self.then_station_has_ptk_session_on_bssid(station_mac, self.ap_bssid, expected);
     }
@@ -354,11 +391,6 @@ impl ApWorld {
 
     fn then_encrypted_frame_fails_decryption(&self, frame: &Ieee80211) {
         assert!(self.shared_keys.try_decrypt(frame).is_none());
-    }
-
-    fn then_roamed_station_state_is_preserved(&self, sta: &str) {
-        self.then_station_state_is(sta, self.ap_bssid);
-        self.then_station_has_ptk_session(sta, true);
     }
 
     async fn then_station_stays_blocked_without_eapol(&mut self, sta: &str) {
@@ -526,31 +558,6 @@ async fn test_deauth_to_prior_ap_does_not_clear_roamed_station_state() {
     world.then_station_has_ptk_session(TEST_STA_94, true);
 }
 
-// Scenario: Disconnecting and force-disconnecting roamed stations from a prior
-// AP that still holds stale associations preserves their new-AP state and PTK.
-#[tokio::test]
-async fn test_prior_ap_disconnect_preserves_roamed_wpa2_station_state() {
-    // Given two stations authorized on an old WPA2 AP that then associate and
-    // authorize on a new WPA2 AP without Auth seq 1
-    let mut world = ApWorld::new().await;
-    let old_id = world.given_old_wpa_ap().await;
-    world.given_authorized_wpa_station(TEST_STA_95, "OldWpaAP", "OldPassword").await;
-    world.given_authorized_wpa_station(TEST_STA_96, "OldWpaAP", "OldPassword").await;
-    world.given_a_registered_ap_with_wpa("WpaAP", "CorrectPassword").await;
-    world.given_authorized_wpa_station(TEST_STA_95, "WpaAP", "CorrectPassword").await;
-    world.given_authorized_wpa_station(TEST_STA_96, "WpaAP", "CorrectPassword").await;
-    world.then_ap_associations_are(old_id, &[TEST_STA_95, TEST_STA_96]).await;
-
-    // When the prior AP disconnects or force-disconnects the stations
-    world.when_disconnect_is_requested_on(old_id, TEST_STA_96).await;
-    world.when_force_disconnect_is_requested_on(old_id, TEST_STA_95).await;
-
-    // Then the prior AP clears its stale associations while new-AP state persists
-    world.then_ap_associations_are(old_id, &[]).await;
-    world.then_roamed_station_state_is_preserved(TEST_STA_95);
-    world.then_roamed_station_state_is_preserved(TEST_STA_96);
-}
-
 // Scenario: Disconnecting and force-disconnecting stations on their current
 // WPA2 AP clears each station's association state and PTK session.
 #[tokio::test]
@@ -570,33 +577,131 @@ async fn test_current_ap_disconnect_and_force_disconnect_clear_station_state() {
     world.then_unassociated_station_is_cleared(TEST_STA_96);
 }
 
-// Scenario: Roaming Auth seq 1 to a new AP clears the prior AP's association
-// and PTK session before the station associates and authorizes on the new AP.
+// Scenario: Open System Auth seq 1 to a target AP preserves the prior AP's
+// association and PTK session before association succeeds.
 #[tokio::test]
-async fn test_roam_auth_seq1_clears_prior_ap_and_session() {
-    // Given two WPA2 APs and a station authenticated, associated, and authorized on AP 1
+async fn test_roam_open_auth_seq1_preserves_prior_ap_and_session() {
+    // Given a station authorized on OldWpaAP and a second WPA2 AP
+    let mut world = ApWorld::new().await;
+    let old_id = world.given_old_wpa_ap().await;
+    world.given_authorized_wpa_station(TEST_STA_95, "OldWpaAP", "OldPassword").await;
+    world.given_a_registered_ap_with_wpa("WpaAP", "CorrectPassword").await;
+    let new_bssid = world.ap_bssid;
+
+    // When the station sends Open System Auth seq 1 to the target AP
+    world.when_station_sends_open_auth_to_bssid(TEST_STA_95, new_bssid).await;
+
+    // Then OldWpaAP keeps the station's association, BSSID binding, and PTK session
+    world.then_ap_associations_are(old_id, &[TEST_STA_95]).await;
+    world.then_station_state_is(TEST_STA_95, OLD_BSSID);
+    world.then_station_has_ptk_session_on_bssid(TEST_STA_95, OLD_BSSID, true);
+}
+
+// Scenario: Completing WPA3-SAE Commit and Confirm authentication with a
+// candidate SAE AP preserves the prior AP's association and PTK before Association Request.
+#[tokio::test]
+async fn test_roam_sae_auth_preserves_prior_ap_and_session() {
+    // Given a station authorized on OldWpaAP and a candidate WPA3-SAE AP
+    let mut world = ApWorld::new().await;
+    let old_id = world.given_old_wpa_ap().await;
+    world.given_authorized_wpa_station(TEST_STA_95, "OldWpaAP", "OldPassword").await;
+    world.given_a_sae_ap("SaeAP", "SaePassword").await;
+    let sae_id = world.primary_ap_id();
+
+    // When the station completes SAE Commit and Confirm authentication on the candidate AP
+    world.when_station_completes_sae_auth(TEST_STA_95, "SaePassword").await;
+
+    // Then the candidate AP remains unassociated while OldWpaAP keeps association, open port, and PTK
+    world.then_ap_associations_are(sae_id, &[]).await;
+    world.then_ap_associations_are(old_id, &[TEST_STA_95]).await;
+    world.then_station_port_state_is(TEST_STA_95, OLD_BSSID, false);
+    world.then_station_has_ptk_session_on_bssid(TEST_STA_95, OLD_BSSID, true);
+}
+
+// Scenario: A MAC-ACL-rejected roam attempt to a target AP preserves the prior
+// AP's association and PTK session.
+#[tokio::test]
+async fn test_roam_acl_rejected_assoc_preserves_prior_ap_and_session() {
+    // Given a station authorized on OldWpaAP and a target AP denying its MAC
+    let mut world = ApWorld::new().await;
+    let old_id = world.given_old_wpa_ap().await;
+    world.given_authorized_wpa_station(TEST_STA_95, "OldWpaAP", "OldPassword").await;
+    world.given_an_ap_with_acl("DenyAP", MAC_ACL_DENY_MODE, vec![parse_mac(TEST_STA_95)]).await;
+    let (deny_id, deny_bssid) = (world.primary_ap_id(), world.ap_bssid);
+
+    // When the station attempts Auth seq 1 and Association Request to the denying AP
+    world.when_station_sends_open_auth_to_bssid(TEST_STA_95, deny_bssid).await;
+    world.when_station_sends_assoc_req(TEST_STA_95).await;
+
+    // Then the target AP rejects association while OldWpaAP keeps association and PTK
+    world
+        .then_station_receives_assoc_resp_status(TEST_STA_95, ASSOC_STATUS_UNSPECIFIED_FAILURE)
+        .await;
+    world.then_ap_associations_are(deny_id, &[]).await;
+    world.then_ap_associations_are(old_id, &[TEST_STA_95]).await;
+    world.then_station_state_is(TEST_STA_95, OLD_BSSID);
+    world.then_station_has_ptk_session_on_bssid(TEST_STA_95, OLD_BSSID, true);
+}
+
+// Scenario: Roaming with an accepted Association Request and WPA2 handshake on
+// a target AP clears the prior AP's state and installs a PTK on the target AP.
+#[tokio::test]
+async fn test_roam_accepted_assoc_clears_prior_ap_and_session() {
+    // Given a station authorized on OldWpaAP and a second WPA2 AP
     let mut world = ApWorld::new().await;
     let old_id = world.given_old_wpa_ap().await;
     world.given_authorized_wpa_station(TEST_STA_95, "OldWpaAP", "OldPassword").await;
     world.given_a_registered_ap_with_wpa("WpaAP", "CorrectPassword").await;
     let (new_id, new_bssid) = (world.primary_ap_id(), world.ap_bssid);
 
-    // When the station sends Auth seq 1 to AP 2
-    world.when_station_sends_open_auth_to_bssid(TEST_STA_95, new_bssid).await;
-
-    // Then AP 1's association, BSSID mapping, and PTK session are cleared
-    world.then_ap_associations_are(old_id, &[]).await;
-    world.then_unassociated_station_is_cleared(TEST_STA_95);
-
-    // When the station associates and completes WPA2 authorization on AP 2
+    // When the station associates to the target AP and completes the WPA2 4-way handshake
     world.given_authorized_wpa_station(TEST_STA_95, "WpaAP", "CorrectPassword").await;
 
-    // Then AP 2 holds active state and PTK session while AP 1 stays empty
+    // Then OldWpaAP's state and PTK are cleared and the station holds an active PTK on WpaAP
     world.then_ap_associations_are(old_id, &[]).await;
     world.then_ap_associations_are(new_id, &[TEST_STA_95]).await;
-    world.then_station_state_is(TEST_STA_95, new_bssid);
+    world.then_station_port_state_is(TEST_STA_95, new_bssid, false);
     world.then_station_has_ptk_session_on_bssid(TEST_STA_95, OLD_BSSID, false);
-    world.then_station_has_ptk_session(TEST_STA_95, true);
+    world.then_station_has_ptk_session_on_bssid(TEST_STA_95, new_bssid, true);
+}
+
+// Scenario: Roaming via an accepted Association Request while the prior AP's
+// 150ms buffered EAPOL M1 is still pending purges the stale queued M1.
+#[tokio::test]
+async fn test_roam_accepted_assoc_purges_prior_ap_delayed_m1() {
+    // Given OldWpaAP, TargetOpenAP, and a station associated to OldWpaAP (queuing a 150ms M1)
+    let mut world = ApWorld::new().await;
+    let old_id = world.given_old_wpa_ap().await;
+    world.given_a_registered_ap("TargetOpenAP").await;
+    let (new_id, new_bssid) = (world.primary_ap_id(), world.ap_bssid);
+    world.given_station_associated_to_bssid(TEST_STA_95, OLD_BSSID).await;
+
+    // When the station immediately associates to TargetOpenAP inside the 150ms M1 delay window
+    world.given_station_is_associated(TEST_STA_95).await;
+
+    // Then OldWpaAP's pending M1 is purged and never transmitted while TargetOpenAP binds the STA
+    world.then_no_eap_or_auth_frame_is_received().await;
+    world.then_ap_associations_are(old_id, &[]).await;
+    world.then_ap_associations_are(new_id, &[TEST_STA_95]).await;
+    world.then_station_port_state_is(TEST_STA_95, new_bssid, false);
+}
+
+// Scenario: Disassociating an authorized WPA2 station clears its AP association,
+// SharedKeyStore binding, and PTK session.
+#[tokio::test]
+async fn test_disassociation_clears_station_state_and_session() {
+    // Given an authorized WPA2 station on the current AP
+    let mut world = ApWorld::new().await;
+    world.given_a_registered_ap_with_wpa("WpaAP", "CorrectPassword").await;
+    let ap_id = world.primary_ap_id();
+    world.given_authorized_wpa_station(TEST_STA_99, "WpaAP", "CorrectPassword").await;
+
+    // When the station sends a Disassociation frame to the AP
+    world.when_station_disassociates(TEST_STA_99).await;
+
+    // Then the AP association and SharedKeyStore station state are cleared
+    world.then_ap_associations_are(ap_id, &[]).await;
+    world.then_unassociated_station_is_cleared(TEST_STA_99);
 }
 
 // Scenario: Unassociated EAPOL-Start on another Enterprise AP is ignored and keeps port blocked.

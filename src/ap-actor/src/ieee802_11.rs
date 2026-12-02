@@ -214,7 +214,7 @@ impl Ieee80211Manager {
             management_subtype::PROBE_REQUEST => {
                 self.handle_probe_req(ap, &ieee80211_frame, frame, beacon_interval)
             }
-            management_subtype::DEAUTHENTICATION => {
+            management_subtype::DEAUTHENTICATION | management_subtype::DISASSOCIATION => {
                 self.handle_deauth(ap, &ieee80211_frame, shared_keys)
             }
             management_subtype::ACTION => {
@@ -643,7 +643,9 @@ impl Ieee80211Manager {
         shared_keys: &SharedKeyStore,
     ) -> Result<Vec<bytes::Bytes>, ApError> {
         let src = frame.get_source();
-        info!("ApActor: Received Deauth/Disassoc from {}", src);
+        let frame_kind =
+            if frame.stype() == management_subtype::DISASSOCIATION { "Disassoc" } else { "Deauth" };
+        info!("ApActor: Received {} from {}", frame_kind, src);
         ap.clear_station_state(&src);
         shared_keys.remove_station_for_bssid(&src, &ap.config.bssid);
         Ok(vec![])

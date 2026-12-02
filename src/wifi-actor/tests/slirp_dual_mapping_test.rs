@@ -12,7 +12,51 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::world::{AP_BSSID, World};
+use netsim_packets::management_subtype;
+
+use crate::world::{AP_BSSID, TestApId, World};
+
+const OPEN_AUTH_SEQ1_BODY: [u8; 6] = [0x00, 0x00, 0x01, 0x00, 0x00, 0x00];
+const ASSOC_REQ_BODY: [u8; 4] = [0x11, 0x04, 0x0a, 0x00];
+const DISASSOC_REASON_STA_LEAVING: [u8; 2] = [0x08, 0x00];
+const ASSOC_STATUS_SUCCESS: u16 = 0;
+const ASSOC_STATUS_DENIED: u16 = 1;
+const CANDIDATE_AP_ID: TestApId = TestApId::new(1002);
+const CANDIDATE_BSSID: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x09];
+
+async fn associate_chip_with_hwsim(
+    world: &mut World,
+    chip_idx: usize,
+    sta_mac: [u8; 6],
+    hw_mac: [u8; 6],
+    bssid: [u8; 6],
+) {
+    world
+        .when_chip_sends_mgmt_with_hwsim(
+            chip_idx,
+            management_subtype::AUTHENTICATION,
+            sta_mac,
+            hw_mac,
+            bssid,
+            &OPEN_AUTH_SEQ1_BODY,
+        )
+        .await;
+    world
+        .then_chip_receives_mgmt_from_bssid(chip_idx, management_subtype::AUTHENTICATION, bssid)
+        .await;
+
+    world
+        .when_chip_sends_mgmt_with_hwsim(
+            chip_idx,
+            management_subtype::ASSOCIATION_REQUEST,
+            sta_mac,
+            hw_mac,
+            bssid,
+            &ASSOC_REQ_BODY,
+        )
+        .await;
+    world.then_chip_receives_assoc_resp_status(chip_idx, bssid, ASSOC_STATUS_SUCCESS).await;
+}
 
 // ============================================================================
 // Feature: SLIRP Dual MAC Mapping (Randomized 802.11 SA vs HWSIM Transmitter MAC)
@@ -45,4 +89,126 @@ async fn test_slirp_does_not_drop_with_dual_mapping() {
     world.then_shared_keys_maps_mac_to_bssid(randomized_mac, AP_BSSID);
     world.then_shared_keys_maps_mac_to_bssid(hw_mac, AP_BSSID);
     world.then_slirp_gateway_delivers_downlink_to_mac(0, hw_mac, "Hello Dual Mapping");
+}
+
+// Scenario: Accepting an AssocReq with a randomized MAC promotes the staged hwsim_aliases mapping
+// Given a Wifi World with an active AP and an unassociated station whose 802.11 SA differs from
+//   its HWSIM transmitter MAC
+// When the station completes open Auth and AssocReq through WifiActor and ApActor accepts
+// Then SharedKeyStore promotes hwsim_aliases[hw_mac] -> randomized_mac bound to AP_BSSID
+#[tokio::test]
+async fn test_assoc_req_with_randomized_mac_promotes_hwsim_alias_on_acceptance() {
+    let mut world = World::new().await;
+    world.given_an_ap().await;
+    world.given_a_chip(1).await;
+
+    let randomized_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x22];
+    let hw_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x23];
+
+    associate_chip_with_hwsim(&mut world, 0, randomized_mac, hw_mac, AP_BSSID).await;
+
+    world.then_hwsim_alias_maps_to(hw_mac, randomized_mac, AP_BSSID);
+}
+
+// Scenario: Failed roam AssocReq to an ACL-denying candidate AP preserves prior AP hwsim_aliases
+// Given a station with randomized SA != hw_mac associated to AP_BSSID and a candidate AP denying
+//   that station via MAC ACL
+// When the station sends an AssocReq to the candidate AP and receives a rejected AssocResp
+// Then both randomized_mac and hw_mac remain mapped to AP_BSSID via hwsim_aliases
+#[tokio::test]
+async fn test_failed_roam_assoc_with_randomized_mac_preserves_prior_ap_hwsim_alias() {
+    let mut world = World::new().await;
+    world.given_an_ap().await;
+    let randomized_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x32];
+    let hw_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x33];
+    world.given_a_deny_acl_ap(CANDIDATE_AP_ID, CANDIDATE_BSSID, vec![randomized_mac]).await;
+    world.given_a_chip(1).await;
+
+    associate_chip_with_hwsim(&mut world, 0, randomized_mac, hw_mac, AP_BSSID).await;
+
+    world
+        .when_chip_sends_mgmt_with_hwsim(
+            0,
+            management_subtype::ASSOCIATION_REQUEST,
+            randomized_mac,
+            hw_mac,
+            CANDIDATE_BSSID,
+            &ASSOC_REQ_BODY,
+        )
+        .await;
+    world.then_chip_receives_assoc_resp_status(0, CANDIDATE_BSSID, ASSOC_STATUS_DENIED).await;
+
+    world.then_shared_keys_maps_mac_to_bssid(randomized_mac, AP_BSSID);
+    world.then_hwsim_alias_maps_to(hw_mac, randomized_mac, AP_BSSID);
+}
+
+// Scenario: Prior randomized MAC Disassoc does not clear the active roamed hwsim_aliases mapping
+// Given a radio (hw_mac) associated to AP_BSSID as sta_1 and then roamed to CANDIDATE_BSSID as
+//   sta_2 under per-SSID MAC randomization
+// When sta_1 sends a Disassociation frame to AP_BSSID using hw_mac
+// Then sta_1 is removed from SharedKeyStore while hwsim_aliases[hw_mac] stays mapped to sta_2 on
+//   CANDIDATE_BSSID
+#[tokio::test]
+async fn test_prior_randomized_mac_disassoc_preserves_active_hwsim_alias() {
+    let mut world = World::new().await;
+    world.given_an_ap().await;
+    world.given_an_open_ap(CANDIDATE_AP_ID, CANDIDATE_BSSID).await;
+    world.given_a_chip(1).await;
+
+    let sta_1 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x41];
+    let sta_2 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x42];
+    let hw_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x43];
+
+    associate_chip_with_hwsim(&mut world, 0, sta_1, hw_mac, AP_BSSID).await;
+    associate_chip_with_hwsim(&mut world, 0, sta_2, hw_mac, CANDIDATE_BSSID).await;
+
+    world
+        .when_chip_sends_mgmt_with_hwsim(
+            0,
+            management_subtype::DISASSOCIATION,
+            sta_1,
+            hw_mac,
+            AP_BSSID,
+            &DISASSOC_REASON_STA_LEAVING,
+        )
+        .await;
+
+    world.then_station_removed_from_shared_keys(sta_1).await;
+    world.then_hwsim_alias_maps_to(hw_mac, sta_2, CANDIDATE_BSSID);
+}
+
+// Scenario: Prior randomized MAC NullData before Disassoc does not overwrite active hwsim_aliases
+// Given a radio (hw_mac) associated to AP_BSSID as sta_1 and then roamed to CANDIDATE_BSSID as
+//   sta_2 under per-SSID MAC randomization
+// When sta_1 sends a hosted NullData frame followed by Disassociation to AP_BSSID using hw_mac
+// Then sta_1 is removed from SharedKeyStore while hwsim_aliases[hw_mac] stays mapped to sta_2 on
+//   CANDIDATE_BSSID
+#[tokio::test]
+async fn test_prior_randomized_mac_nodata_preserves_active_hwsim_alias() {
+    let mut world = World::new().await;
+    world.given_an_ap().await;
+    world.given_an_open_ap(CANDIDATE_AP_ID, CANDIDATE_BSSID).await;
+    world.given_a_chip(1).await;
+
+    let sta_1 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x51];
+    let sta_2 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x52];
+    let hw_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x53];
+
+    associate_chip_with_hwsim(&mut world, 0, sta_1, hw_mac, AP_BSSID).await;
+    associate_chip_with_hwsim(&mut world, 0, sta_2, hw_mac, CANDIDATE_BSSID).await;
+
+    world.when_chip_sends_nodata_with_hwsim(0, sta_1, hw_mac, AP_BSSID).await;
+    world
+        .when_chip_sends_mgmt_with_hwsim(
+            0,
+            management_subtype::DISASSOCIATION,
+            sta_1,
+            hw_mac,
+            AP_BSSID,
+            &DISASSOC_REASON_STA_LEAVING,
+        )
+        .await;
+
+    world.then_station_removed_from_shared_keys(sta_1).await;
+    world.then_hwsim_alias_maps_to(hw_mac, sta_2, CANDIDATE_BSSID);
 }
