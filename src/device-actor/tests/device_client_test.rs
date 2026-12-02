@@ -18,11 +18,15 @@
 //! logic, ensuring correct serialization and state management without a full
 //! actor runtime.
 
-use device_actor::{DeviceActor, DeviceClient};
+use std::io;
+
+use actor_framework::FrameworkError;
+use device_actor::{DeviceActor, DeviceClient, DeviceError};
 use device_api::{
     ChipCreateVariant, DeviceActionResult, DeviceChipCreate, DeviceConfig, DeviceCreate, DeviceId,
 };
-use netsim_model::{BleBeacon, ChipId, Pose};
+use futures::FutureExt;
+use netsim_model::{BleBeacon, ChipId, ClientError, Pose};
 
 // Feature: Device Client Logic
 //
@@ -167,6 +171,174 @@ async fn test_device_client_shutdown_updates_cloned_state() {
     // Then
     assert!(client.is_shutting_down());
     assert!(cloned.is_shutting_down());
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("wrapped transport io: {0}")]
+struct WrappedTransportError(#[from] io::Error);
+
+fn new_idle_client() -> DeviceClient {
+    DeviceClient::new(Box::new(actor_framework::MockActorClient::<DeviceActor>::new()))
+}
+
+async fn new_shutting_down_client() -> DeviceClient {
+    let mut mock = actor_framework::MockActorClient::<DeviceActor>::new();
+    mock.expect_shutdown().once().returning(|| Ok(()));
+    let client = DeviceClient::new(Box::new(mock));
+    client.shutdown().await.unwrap();
+    client
+}
+
+fn service_client_error(err: DeviceError) -> ClientError {
+    ClientError::from(FrameworkError::ServiceError(err))
+}
+
+fn actor_closed_client_error() -> ClientError {
+    ClientError::from(FrameworkError::<DeviceError>::ActorClosed(Box::new(io::Error::from(
+        io::ErrorKind::BrokenPipe,
+    ))))
+}
+
+fn actor_dropped_client_error() -> ClientError {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    drop(tx);
+    let recv_err = rx.now_or_never().unwrap().unwrap_err();
+    ClientError::from(FrameworkError::<DeviceError>::ActorDropped(recv_err))
+}
+
+// Scenario: Expected disconnect io::ErrorKinds are suppressed while running
+#[test]
+fn test_should_record_sink_error_false_on_expected_disconnect_kinds() {
+    // Given an active DeviceClient
+    let client = new_idle_client();
+
+    // When / Then should_record_sink_error suppresses expected disconnects
+    for kind in [
+        io::ErrorKind::BrokenPipe,
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::ConnectionAborted,
+        io::ErrorKind::NotConnected,
+        io::ErrorKind::UnexpectedEof,
+    ] {
+        let err = io::Error::from(kind);
+        assert!(
+            !client.should_record_sink_error(&err),
+            "expected disconnect {kind:?} should be suppressed",
+        );
+    }
+}
+
+// Scenario: Nested io::Error::other disconnect is unwrapped and suppressed
+#[test]
+fn test_should_record_sink_error_false_on_nested_io_disconnect() {
+    // Given an active DeviceClient and an Other-wrapped ConnectionReset error
+    let client = new_idle_client();
+    let err = io::Error::other(io::Error::new(io::ErrorKind::ConnectionReset, "Remote is stopped"));
+
+    // When / Then should_record_sink_error unwraps and suppresses it
+    assert!(!client.should_record_sink_error(&err));
+}
+
+// Scenario: Chained std::error::Error source disconnect is unwrapped
+#[test]
+fn test_should_record_sink_error_false_on_chained_thiserror_disconnect() {
+    // Given an active DeviceClient and a thiserror-chained BrokenPipe error
+    let client = new_idle_client();
+    let err = io::Error::other(WrappedTransportError(io::Error::from(io::ErrorKind::BrokenPipe)));
+
+    // When / Then should_record_sink_error unwraps source() and suppresses it
+    assert!(!client.should_record_sink_error(&err));
+}
+
+// Scenario: Wrapped non-disconnect io::ErrorKind is recorded while running
+#[test]
+fn test_should_record_sink_error_true_on_wrapped_invalid_data() {
+    // Given an active DeviceClient and an Other-wrapped InvalidData error
+    let client = new_idle_client();
+    let err = io::Error::other(io::Error::from(io::ErrorKind::InvalidData));
+
+    // When / Then should_record_sink_error reports it as unexpected
+    assert!(client.should_record_sink_error(&err));
+}
+
+// Scenario: Opaque non-disconnect ErrorKind::Other is recorded while running
+#[test]
+fn test_should_record_sink_error_true_on_other_rpc_failure() {
+    // Given an active DeviceClient and an opaque RPC failure
+    let client = new_idle_client();
+    let err = io::Error::other("RpcFailure(INTERNAL)");
+
+    // When / Then should_record_sink_error reports it as unexpected
+    assert!(client.should_record_sink_error(&err));
+}
+
+// Scenario: Unexpected sink error is suppressed once DeviceClient shuts down
+#[tokio::test]
+async fn test_should_record_sink_error_false_when_device_shutting_down() {
+    // Given a DeviceClient that has initiated shutdown
+    let client = new_shutting_down_client().await;
+    let err = io::Error::from(io::ErrorKind::InvalidData);
+
+    // When / Then should_record_sink_error suppresses errors during shutdown
+    assert!(!client.should_record_sink_error(&err));
+}
+
+// Scenario: DeviceNotFound is an expected teardown error while active
+#[test]
+fn test_is_expected_teardown_error_accepts_device_not_found() {
+    // Given an active DeviceClient and a DeviceNotFound service error
+    let client = new_idle_client();
+    let err = service_client_error(DeviceError::DeviceNotFound("dev-1".to_string()));
+
+    // When / Then is_expected_teardown_error returns true
+    assert!(client.is_expected_teardown_error(&err));
+}
+
+// Scenario: Non-DeviceNotFound service errors remain unexpected during shutdown
+#[tokio::test]
+async fn test_is_expected_teardown_error_rejects_other_device_error_during_shutdown() {
+    // Given a shutting-down DeviceClient and a generic NotFound DeviceError
+    let client = new_shutting_down_client().await;
+    let err = service_client_error(DeviceError::NotFound("dev-1".to_string()));
+
+    // When / Then is_expected_teardown_error returns false
+    assert!(!client.is_expected_teardown_error(&err));
+}
+
+// Scenario: ActorClosed and ActorDropped are expected during shutdown
+#[tokio::test]
+async fn test_is_expected_teardown_error_accepts_closed_or_dropped_during_shutdown() {
+    // Given a shutting-down DeviceClient
+    let client = new_shutting_down_client().await;
+
+    // When / Then ActorClosed and ActorDropped are treated as expected
+    for (label, err) in [
+        ("ActorClosed", actor_closed_client_error()),
+        ("ActorDropped", actor_dropped_client_error()),
+    ] {
+        assert!(
+            client.is_expected_teardown_error(&err),
+            "{label} should be expected during shutdown",
+        );
+    }
+}
+
+// Scenario: ActorClosed and ActorDropped are unexpected while active
+#[test]
+fn test_is_expected_teardown_error_rejects_closed_or_dropped_while_active() {
+    // Given an active DeviceClient
+    let client = new_idle_client();
+
+    // When / Then ActorClosed and ActorDropped remain unexpected errors
+    for (label, err) in [
+        ("ActorClosed", actor_closed_client_error()),
+        ("ActorDropped", actor_dropped_client_error()),
+    ] {
+        assert!(
+            !client.is_expected_teardown_error(&err),
+            "{label} should be unexpected while active",
+        );
+    }
 }
 
 fn create_add_chip_params(guid: &str, chip_name: &str) -> device_api::DeviceAddChip {

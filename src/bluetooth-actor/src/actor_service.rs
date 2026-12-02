@@ -14,11 +14,9 @@
 
 use std::{collections::VecDeque, sync::Arc};
 
-use actor_framework::{ActorService, DynContext, FrameworkError};
-use device_actor::{DeviceClient, DeviceError};
-use netsim_model::{
-    BluetoothMode, Chip, ChipCreate, ChipId, ChipUpdate, ChipVariant, ClientError, DeviceId,
-};
+use actor_framework::{ActorService, DynContext};
+use device_actor::DeviceClient;
+use netsim_model::{BluetoothMode, Chip, ChipCreate, ChipId, ChipUpdate, ChipVariant, DeviceId};
 use parking_lot::Mutex;
 use tracing::{info, instrument::WithSubscriber, warn};
 
@@ -405,25 +403,10 @@ impl ActorService for BluetoothActor {
     }
 }
 
-fn is_expected_sync_device_name_error(err: &ClientError, shutting_down: bool) -> bool {
-    if matches!(DeviceError::downcast_from(err), Some(DeviceError::DeviceNotFound(_))) {
-        return true;
-    }
-    shutting_down
-        && matches!(
-            err,
-            ClientError::Framework(fw)
-                if matches!(
-                    fw.downcast_ref::<FrameworkError<DeviceError>>(),
-                    Some(FrameworkError::ActorClosed(_) | FrameworkError::ActorDropped(_))
-                )
-        )
-}
-
 async fn sync_device_name_once(dc: DeviceClient, device_id: DeviceId, name: String) {
     let update = netsim_model::DeviceUpdate { name: Some(name), ..Default::default() };
     if let Err(error) = dc.update(device_id, update).await
-        && !is_expected_sync_device_name_error(&error, dc.is_shutting_down())
+        && !dc.is_expected_teardown_error(&error)
     {
         warn!(
             ?error,
@@ -461,6 +444,7 @@ impl BluetoothActor {
 mod tests {
     use actor_framework::{ResourceClient, ResourceRequest};
     use common::util::netsim_logger::isolated_error_stats;
+    use device_actor::DeviceError;
     use netsim_model::{
         AdvertiseData, AdvertiseSettings, AdvertiseSettingsUpdate, BeaconParams, BleBeacon,
         BleBeaconUpdate, BluetoothUpdate, ChipClient, ChipCreate, ChipUpdate, ChipVariantUpdate,
