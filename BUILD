@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+load("@bazel_skylib//lib:selects.bzl", "selects")
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("@rules_cc//cc:defs.bzl", "cc_library")
 load("@rules_license//rules:license.bzl", "license")
 load("@rules_python//python:defs.bzl", "py_test")
+load("//src:defs.bzl", "cuttlefish_binary", "stripped_binaries")
 
 package(
     default_applicable_licenses = [":license"],
@@ -59,6 +62,7 @@ genrule(
 alias(
     name = "netsim_stripped",
     actual = "//src/cli:netsim_stripped",
+    visibility = ["//visibility:public"],
 )
 
 config_setting(
@@ -67,9 +71,40 @@ config_setting(
     visibility = ["//visibility:public"],
 )
 
+bool_flag(
+    name = "cuttlefish",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "cuttlefish_enabled",
+    flag_values = {":cuttlefish": "True"},
+    visibility = ["//visibility:public"],
+)
+
+selects.config_setting_group(
+    name = "no_libslirp",
+    match_any = [
+        ":standalone",
+        ":cuttlefish_enabled",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+selects.config_setting_group(
+    name = "cuttlefish_linux",
+    match_all = [
+        "@platforms//os:linux",
+        ":cuttlefish_enabled",
+    ],
+    visibility = ["//visibility:public"],
+)
+
 alias(
     name = "netsim",
     actual = "//src/cli:netsim",
+    visibility = ["//visibility:public"],
 )
 
 alias(
@@ -80,6 +115,20 @@ alias(
 alias(
     name = "netsimd",
     actual = "//src/daemon:netsimd",
+)
+
+cuttlefish_binary(
+    name = "netsimd_cuttlefish",
+    src = "//src/daemon:netsimd",
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//visibility:public"],
+)
+
+stripped_binaries(
+    name = "netsimd_cuttlefish_stripped",
+    srcs = [":netsimd_cuttlefish"],
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//visibility:public"],
 )
 
 platform(

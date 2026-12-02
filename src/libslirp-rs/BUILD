@@ -29,7 +29,7 @@ netsim_rust_library(
     integration_test_args = ["--test-threads=1"],
     pedantic_clippy = True,
     select_deps = select({
-        "//:standalone": [],
+        "//:no_libslirp": [],
         "//conditions:default": [
             "@glib//glib",
             "@libslirp",
@@ -40,7 +40,7 @@ netsim_rust_library(
         "@platforms//os:macos": ["@libc"],
     }),
     target_compatible_with = select({
-        "//:standalone": ["@platforms//:incompatible"],
+        "//:no_libslirp": ["@platforms//:incompatible"],
         "//conditions:default": [],
     }),
     test_deps = ["//src/packets"],

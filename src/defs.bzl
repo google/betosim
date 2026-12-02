@@ -235,6 +235,7 @@ def netsim_rust_library(
         select_testing_deps = None,
         testing_deps = [],
         test_deps = [],
+        select_test_deps = [],
         proc_macro_test_deps = [],
         crate_features = [],
         # Feature Flags (Default to True for safety)
@@ -267,6 +268,7 @@ def netsim_rust_library(
         select_testing_deps: The part of testing_deps that uses select(). Defaults to select_deps.
         testing_deps: Dependencies for the "testing" feature.
         test_deps: Dependencies for the unit test and integration test targets.
+        select_test_deps: The part of test_deps that uses select().
         proc_macro_test_deps: Proc-macro dependencies for the unit test and integration test targets.
         crate_features: the crate features
         enable_clippy: Whether to enable clippy checks.
@@ -343,7 +345,7 @@ def netsim_rust_library(
             aliases = kwargs.get("aliases", {}),
             rustc_flags = test_flags,
             lint_config = test_lint_config,
-            deps = testing_deps + select_testing_deps + test_deps,
+            deps = testing_deps + select_testing_deps + test_deps + select_test_deps,
             proc_macro_deps = kwargs.get("proc_macro_deps", []) + proc_macro_test_deps,
             edition = kwargs.get("edition", "2021"),
             env = kwargs.get("env", {}),
@@ -389,7 +391,7 @@ def netsim_rust_library(
             rustc_flags = test_flags,
             lint_config = test_lint_config,
             compile_data = kwargs.get("compile_data", []),
-            deps = [":testing"] + testing_deps + select_testing_deps + test_deps,
+            deps = [":testing"] + testing_deps + select_testing_deps + test_deps + select_test_deps,
             proc_macro_deps = kwargs.get("proc_macro_deps", []) + proc_macro_test_deps,
             edition = kwargs.get("edition", "2021"),
             env = kwargs.get("env", {}),
@@ -572,4 +574,45 @@ stripped_binaries = rule(
     },
     fragments = ["cpp"],
     toolchains = ["@bazel_tools//tools/cpp:toolchain_type"],
+)
+
+def _cuttlefish_transition_impl(_settings, _attr):
+    return {"//:cuttlefish": True}
+
+_cuttlefish_transition = transition(
+    implementation = _cuttlefish_transition_impl,
+    inputs = [],
+    outputs = ["//:cuttlefish"],
+)
+
+def _cuttlefish_binary_impl(ctx):
+    src = ctx.attr.src[0]
+    exe = src[DefaultInfo].files_to_run.executable
+    ext = "." + exe.extension if exe.extension else ""
+    out = ctx.actions.declare_file(ctx.attr.name + ext)
+    ctx.actions.symlink(
+        output = out,
+        target_file = exe,
+        is_executable = True,
+    )
+    return [
+        DefaultInfo(
+            files = depset([out]),
+            executable = out,
+            runfiles = src[DefaultInfo].default_runfiles,
+        ),
+    ]
+
+cuttlefish_binary = rule(
+    doc = """Rebuilds an executable target with //:cuttlefish enabled.""",
+    implementation = _cuttlefish_binary_impl,
+    attrs = {
+        "src": attr.label(
+            doc = "The executable target to build with the cuttlefish feature enabled.",
+            mandatory = True,
+            executable = True,
+            cfg = _cuttlefish_transition,
+        ),
+    },
+    executable = True,
 )

@@ -19,6 +19,10 @@ package(default_visibility = ["//visibility:public"])
 netsim_rust_library(
     name = "common",
     srcs = glob(["src/**/*.rs"]),
+    crate_features = select({
+        "//:cuttlefish_enabled": ["cuttlefish"],
+        "//conditions:default": [],
+    }),
     crate_name = "common",
     edition = "2024",
     pedantic_clippy = True,

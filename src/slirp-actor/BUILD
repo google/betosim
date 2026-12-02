@@ -20,21 +20,21 @@ netsim_rust_library(
     name = "slirp-actor",
     srcs = glob(["src/**/*.rs"]),
     crate_features = select({
-        "//:standalone": ["cuttlefish"],
+        "//:no_libslirp": ["cuttlefish"],
         "//conditions:default": [],
     }),
     crate_name = "slirp_actor",
     edition = "2024",
     pedantic_clippy = True,
     select_deps = select({
-        "//:standalone": [],
+        "//:no_libslirp": [],
         "//conditions:default": [
             "//src/http-proxy",
             "//src/libslirp-rs",
         ],
     }),
     select_testing_deps = select({
-        "//:standalone": [],
+        "//:no_libslirp": [],
         "//conditions:default": [
             "//src/http-proxy:testing",
             "//src/libslirp-rs:testing",

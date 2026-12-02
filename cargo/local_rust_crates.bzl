@@ -242,7 +242,15 @@ def _empty_repo_impl(repository_ctx):
 _empty_repo = repository_rule(implementation = _empty_repo_impl)
 
 def _lrc_impl(module_ctx):
-    is_standalone = module_ctx.getenv("NETSIM_STANDALONE") == "1"
+    # Compute the repo root dynamically from the location of this module
+    netsim_dir = module_ctx.path(Label("//:MODULE.bazel")).dirname
+    workspace_root = str(netsim_dir.dirname.dirname)
+    android_crates_io = "/".join([workspace_root, "external", "rust", "android-crates-io", "crates"])
+
+    is_standalone = (
+        module_ctx.getenv("NETSIM_STANDALONE") == "1" or
+        not module_ctx.path(android_crates_io).exists
+    )
 
     if is_standalone:
         for repo_name, (version, sha256) in _CRATES.items():
@@ -282,12 +290,6 @@ def _lrc_impl(module_ctx):
             name = "libslirp",
         )
         return module_ctx.extension_metadata(root_module_direct_deps = "all", root_module_direct_dev_deps = [], reproducible = True)
-
-    # Compute the repo root dynamically from the location of this module
-    netsim_dir = module_ctx.path(Label("//:MODULE.bazel")).dirname
-    workspace_root = str(netsim_dir.dirname.dirname)
-
-    android_crates_io = "/".join([workspace_root, "external", "rust", "android-crates-io", "crates"])
 
     # 1. Custom Path Crates
     _CUSTOM_PATH_CRATES = [

@@ -19,7 +19,12 @@
 const VERSION: &str = "1.0.35";
 
 pub(crate) fn get_version() -> String {
-    format!("{VERSION}{}", option_env!("NETSIM_VERSION_SUFFIX").unwrap_or_default())
+    format_version(VERSION, option_env!("NETSIM_VERSION_SUFFIX"))
+}
+
+fn format_version(base: &str, suffix: Option<&str>) -> String {
+    let suffix = suffix.filter(|s| !(s.starts_with('{') && s.ends_with('}'))).unwrap_or_default();
+    format!("{base}{suffix}")
 }
 
 pub(crate) fn strip_version_suffix(version: &str) -> &str {
@@ -34,5 +39,20 @@ mod tests {
     fn test_strip_version_suffix() {
         assert_eq!(strip_version_suffix("1.0.26+15953120"), "1.0.26");
         assert_eq!(strip_version_suffix("1.0.26-dev+34fa5eff"), "1.0.26-dev");
+    }
+
+    #[test]
+    fn test_format_version_ignores_unexpanded_stamp_placeholder() {
+        assert_eq!(format_version("1.0.35", Some("{STABLE_NETSIM_VERSION_SUFFIX}")), "1.0.35");
+    }
+
+    #[test]
+    fn test_format_version_without_suffix() {
+        assert_eq!(format_version("1.0.35", None), "1.0.35");
+    }
+
+    #[test]
+    fn test_format_version_appends_stamped_suffix() {
+        assert_eq!(format_version("1.0.35", Some("+15953120")), "1.0.35+15953120");
     }
 }
