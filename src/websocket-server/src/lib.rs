@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![deny(unsafe_code)]
+
 pub mod client;
 pub use client::ClientError;
 pub(crate) mod err;

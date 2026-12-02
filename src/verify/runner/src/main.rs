@@ -14,6 +14,8 @@
 
 //! Command-line tool for running Netsim integration tests.
 
+#![deny(unsafe_code)]
+
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
