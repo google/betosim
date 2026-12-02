@@ -235,8 +235,8 @@ impl Ieee80211Manager {
         let (action_hdr, rest) = ActionHeader::ref_from_prefix(body).ok()?;
 
         debug!(
-            "ApActor: Action Frame Cat={} Act={} from {}",
-            action_hdr.category, action_hdr.action, src
+            "ApActor: Action Frame Cat={} Act={} from {src}",
+            action_hdr.category, action_hdr.action
         );
 
         if action_hdr.category != category::PUBLIC
@@ -247,16 +247,15 @@ impl Ieee80211Manager {
         }
 
         let (ftm_req, _) = FtmRequest::ref_from_prefix(rest)
-            .inspect_err(|_| debug!("ApActor: Ignoring truncated FTM Request from {}", src))
+            .inspect_err(|_| debug!("ApActor: Ignoring truncated FTM Request from {src}"))
             .ok()?;
         if ftm_req.trigger == FTM_TRIGGER_STOP {
             debug!("ApActor: FTM Request trigger is 0; terminating session");
             return None;
         }
         debug!(
-            "ApActor: Received unintercepted FTM Request from {}; falling back to 0 ps \
-             responder",
-            src
+            "ApActor: Received unintercepted FTM Request from {src}; falling back to 0 ps \
+             responder"
         );
         let frames =
             crate::ftm::FtmResponder::handle_ftm_request(ap, src, FALLBACK_INITIAL_DIALOG_TOKEN);
@@ -298,15 +297,12 @@ impl Ieee80211Manager {
             return Ok(vec![]);
         };
 
-        let fixed = match AuthenticationFixedFields::read_from_prefix(body) {
-            Ok((f, _)) => f,
-            Err(_) => {
-                warn!(
-                    code = crate::err::Code::AuthFixedFieldsInvalid as u32,
-                    "ApActor: Auth frame fixed fields invalid"
-                );
-                return Ok(vec![]);
-            }
+        let Ok((fixed, _)) = AuthenticationFixedFields::read_from_prefix(body) else {
+            warn!(
+                code = crate::err::Code::AuthFixedFieldsInvalid as u32,
+                "ApActor: Auth frame fixed fields invalid"
+            );
+            return Ok(vec![]);
         };
         let alg = fixed.algorithm.get();
         let seq = fixed.sequence.get();
@@ -761,47 +757,46 @@ impl Ieee80211Manager {
 
         // EAP-Packet (Type 0)
         if eapol_type == EAPOL_TYPE_PACKET {
-            if let Some(auth) = ap.eap_sessions.get_mut(&src) {
-                match auth.handle_eap(eap_packet) {
-                    Ok(outputs) => {
-                        let mut frames = Vec::new();
-                        let mut last_seq_ctrl = None;
-                        for out in outputs {
-                            match out {
-                                EapOutput::Frame(data) => {
-                                    let raw = self.wrap_eapol(ap, src, &data);
-                                    last_seq_ctrl = MacHeader3Addr::read_from_prefix(&raw)
-                                        .ok()
-                                        .map(|(header, _)| header.sequence_control.get());
-                                    frames.push(bytes::Bytes::from(raw));
-                                }
-                                EapOutput::Success => {
-                                    info!("EAP: Success for {}", src);
-                                    // TODO: Key Derivation / PMK setting?
-                                    // For now, we are Authenticated.
-                                    if ap.config.wpa_passphrase.is_none()
-                                        && let Some(seq_ctrl) = last_seq_ctrl
-                                    {
-                                        shared_keys.authorize_eap_station(
-                                            src,
-                                            ap.config.bssid,
-                                            seq_ctrl,
-                                        );
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        return Ok(frames);
-                    }
-                    Err(error) => {
-                        warn!(code = crate::err::Code::EapHandleFailed as u32, ?error, "EAP Error");
-                        return Ok(vec![]);
-                    }
-                }
-            } else {
+            let Some(auth) = ap.eap_sessions.get_mut(&src) else {
                 debug!("EAP Packet from unknown session {}", src);
                 return Ok(vec![]);
+            };
+            match auth.handle_eap(eap_packet) {
+                Ok(outputs) => {
+                    let mut frames = Vec::new();
+                    let mut last_seq_ctrl = None;
+                    for out in outputs {
+                        match out {
+                            EapOutput::Frame(data) => {
+                                let raw = self.wrap_eapol(ap, src, &data);
+                                last_seq_ctrl = MacHeader3Addr::read_from_prefix(&raw)
+                                    .ok()
+                                    .map(|(header, _)| header.sequence_control.get());
+                                frames.push(bytes::Bytes::from(raw));
+                            }
+                            EapOutput::Success => {
+                                info!("EAP: Success for {}", src);
+                                // TODO: Key Derivation / PMK setting?
+                                // For now, we are Authenticated.
+                                if ap.config.wpa_passphrase.is_none()
+                                    && let Some(seq_ctrl) = last_seq_ctrl
+                                {
+                                    shared_keys.authorize_eap_station(
+                                        src,
+                                        ap.config.bssid,
+                                        seq_ctrl,
+                                    );
+                                }
+                            }
+                            EapOutput::Failure => {}
+                        }
+                    }
+                    return Ok(frames);
+                }
+                Err(error) => {
+                    warn!(code = crate::err::Code::EapHandleFailed as u32, ?error, "EAP Error");
+                    return Ok(vec![]);
+                }
             }
         }
 
@@ -812,15 +807,12 @@ impl Ieee80211Manager {
                 return Ok(vec![]);
             };
 
-            let outputs = match wpa.handle_eapol(payload) {
-                Ok(o) => o,
-                Err(_) => {
-                    warn!(
-                        code = crate::err::Code::WpaHandleEapolFailed as u32,
-                        "ApActor: WPA handle_eapol failed"
-                    );
-                    return Ok(vec![]);
-                }
+            let Ok(outputs) = wpa.handle_eapol(payload) else {
+                warn!(
+                    code = crate::err::Code::WpaHandleEapolFailed as u32,
+                    "ApActor: WPA handle_eapol failed"
+                );
+                return Ok(vec![]);
             };
 
             let mut frames = Vec::new();

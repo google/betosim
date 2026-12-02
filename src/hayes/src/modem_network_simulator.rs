@@ -337,26 +337,25 @@ impl ModemNetworkSimulator {
         sink: ModemSink,
         options: ModemOptions,
     ) -> Result<(), ModemError> {
-        let profile = match &options.sim_profile {
-            Some(xml) => crate::xml_profile::parse_xml_profile(xml).map_err(|e| {
+        let profile = if let Some(xml) = &options.sim_profile {
+            crate::xml_profile::parse_xml_profile(xml).map_err(|e| {
                 ModemError::InvalidConfig(format!("Failed to parse SIM profile XML: {e}"))
-            })?,
-            None => {
-                let numeric_type = match options.sim_type {
-                    Some(0) => crate::profiles::SIM_TYPE_DEFAULT,
-                    Some(t) => t,
-                    None => {
-                        if options.quirks.is_cuttlefish {
-                            crate::profiles::SIM_TYPE_TEL_ALASKA
-                        } else {
-                            crate::profiles::SIM_TYPE_DEFAULT
-                        }
+            })?
+        } else {
+            let numeric_type = match options.sim_type {
+                Some(0) => crate::profiles::SIM_TYPE_DEFAULT,
+                Some(t) => t,
+                None => {
+                    if options.quirks.is_cuttlefish {
+                        crate::profiles::SIM_TYPE_TEL_ALASKA
+                    } else {
+                        crate::profiles::SIM_TYPE_DEFAULT
                     }
-                };
-                get_builtin_profile(numeric_type).ok_or_else(|| {
-                    ModemError::InvalidProfile(format!("Unknown sim_type: {numeric_type}"))
-                })?
-            }
+                }
+            };
+            get_builtin_profile(numeric_type).ok_or_else(|| {
+                ModemError::InvalidProfile(format!("Unknown sim_type: {numeric_type}"))
+            })?
         };
 
         self.new_modem_internal(id, sink, Some(profile), options)
@@ -427,28 +426,26 @@ impl ModemNetworkSimulator {
         let target_msisdn = if let Some(parsed) = explicit_phone_number {
             self.ensure_unique_msisdn(id, &parsed)?;
             parsed
+        } else if let Some(msisdn) = profile.msisdn.clone() {
+            msisdn
         } else {
-            match profile.msisdn.clone() {
-                Some(msisdn) => msisdn,
-                None => {
-                    // Pick the lowest unused default MSISDN index rather than a monotonic
-                    // counter so single-emulator snapshot disconnect/reconnect keeps its number.
-                    let idx = (1u32..)
-                        .find(|&idx| {
-                            let candidate = format!("{}{:03}", DEFAULT_MSISDN_PREFIX, idx);
-                            !self.modems.values().any(|m| {
-                                m.phone_number().is_some_and(|n| n.normalized() == candidate)
-                            })
-                        })
-                        .expect("infinite range");
-                    let candidate = format!("{}{:03}", DEFAULT_MSISDN_PREFIX, idx);
-                    PhoneNumber::try_from(candidate.as_str()).map_err(|e| {
-                        ModemError::InvalidProfile(format!(
-                            "Invalid generated phone number '{candidate}': {e}"
-                        ))
-                    })?
-                }
-            }
+            // Pick the lowest unused default MSISDN index rather than a monotonic
+            // counter so single-emulator snapshot disconnect/reconnect keeps its number.
+            let idx = (1..=u32::MAX)
+                .find(|&idx| {
+                    let candidate = format!("{DEFAULT_MSISDN_PREFIX}{idx:03}");
+                    !self
+                        .modems
+                        .values()
+                        .any(|m| m.phone_number().is_some_and(|n| n.normalized() == candidate))
+                })
+                .expect("u32 MSISDN index space exhausted");
+            let candidate = format!("{DEFAULT_MSISDN_PREFIX}{idx:03}");
+            PhoneNumber::try_from(candidate.as_str()).map_err(|e| {
+                ModemError::InvalidProfile(format!(
+                    "Invalid generated phone number '{candidate}': {e}"
+                ))
+            })?
         };
         let clock = match timezone_override {
             Some(ref tz_name) if !tz_name.is_empty() => match jiff::tz::TimeZone::get(tz_name) {
@@ -562,7 +559,7 @@ impl ModemNetworkSimulator {
     /// Returns summary metadata for the active SIM profile of a modem instance,
     /// or `None` if the modem does not exist or has no active SIM inserted.
     pub fn get_sim_metadata(&self, id: ModemId) -> Option<ProfileMetadata> {
-        self.modems.get(&id).and_then(|m| m.get_profile_metadata())
+        self.modems.get(&id).and_then(ModemImpl::get_profile_metadata)
     }
 
     pub fn update_network_configs(
@@ -695,7 +692,7 @@ impl ModemNetworkSimulator {
 
                 let caller_id = self
                     .find_peer_id(answered_modem_id, |m| m.has_outbound_to_peer(answered_modem_id))
-                    .or_else(|| self.find_peer_id(answered_modem_id, |m| m.has_outbound_call()));
+                    .or_else(|| self.find_peer_id(answered_modem_id, ModemImpl::has_outbound_call));
 
                 if let Some(cid) = caller_id {
                     // Caller connects
@@ -747,8 +744,10 @@ impl ModemNetworkSimulator {
             CommandAction::ReceiveSms { to, pdu, status_report } => {
                 self.metrics.sms_sent.fetch_add(1, AtomicOrdering::Relaxed);
                 let peer_id = if let Some(ref num) = to {
-                    let sender_num = self.modems.get(&id).and_then(|m| m.phone_number());
-                    if sender_num.as_ref().map(|n| n.normalized()) == Some(normalize_number(num)) {
+                    let sender_num = self.modems.get(&id).and_then(ModemImpl::phone_number);
+                    if sender_num.as_ref().map(PhoneNumber::normalized)
+                        == Some(normalize_number(num))
+                    {
                         Some(id)
                     } else if let Some(peer) = self.find_peer_id(id, |m| {
                         m.phone_number()
@@ -833,20 +832,21 @@ impl ModemNetworkSimulator {
             }
             CommandAction::ReceiveTextSms { to, text } => {
                 self.metrics.sms_sent.fetch_add(1, AtomicOrdering::Relaxed);
-                let sender_num = self.modems.get(&id).and_then(|m| m.phone_number());
-                let peer_id =
-                    if sender_num.as_ref().map(|n| n.normalized()) == Some(normalize_number(&to)) {
-                        Some(id)
-                    } else {
-                        self.find_peer_id(id, |m| {
-                            m.phone_number()
-                                .as_ref()
-                                .is_some_and(|n| n.normalized() == normalize_number(&to))
-                        })
-                    };
+                let sender_num = self.modems.get(&id).and_then(ModemImpl::phone_number);
+                let peer_id = if sender_num.as_ref().map(PhoneNumber::normalized)
+                    == Some(normalize_number(&to))
+                {
+                    Some(id)
+                } else {
+                    self.find_peer_id(id, |m| {
+                        m.phone_number()
+                            .as_ref()
+                            .is_some_and(|n| n.normalized() == normalize_number(&to))
+                    })
+                };
 
                 if let Some(pid) = peer_id {
-                    let sender_num_str = sender_num.as_ref().map(|n| n.as_str()).unwrap_or("");
+                    let sender_num_str = sender_num.as_ref().map_or("", PhoneNumber::as_str);
                     if let Some(peer_modem) = self.modems.get_mut(&pid) {
                         let notifications = peer_modem.generate_incoming_sms(sender_num_str, &text);
                         effects.extend(self.enqueue_incoming_sms(pid, notifications, None));
@@ -904,7 +904,7 @@ impl ModemNetworkSimulator {
     }
 
     pub fn initiate_external_answer(&mut self, id: ModemId) -> Vec<NetworkEvent> {
-        self.apply_to_modem(id, |modem| modem.trigger_remote_answer())
+        self.apply_to_modem(id, ModemImpl::trigger_remote_answer)
     }
 
     pub fn set_call_hold(&mut self, id: ModemId, on_hold: bool) -> Vec<NetworkEvent> {
@@ -912,7 +912,7 @@ impl ModemNetworkSimulator {
     }
 
     pub fn initiate_external_hangup(&mut self, id: ModemId) -> Vec<NetworkEvent> {
-        self.apply_to_modem(id, |modem| modem.trigger_remote_hangup())
+        self.apply_to_modem(id, ModemImpl::trigger_remote_hangup)
     }
 
     pub fn send_incoming_sms(
@@ -959,7 +959,7 @@ impl ModemNetworkSimulator {
     }
 
     pub fn update_network_time(&mut self, id: ModemId) -> Vec<NetworkEvent> {
-        self.apply_to_modem(id, |modem| modem.trigger_network_time_update())
+        self.apply_to_modem(id, ModemImpl::trigger_network_time_update)
     }
 
     // TODO(b/562993662): Plumb through ModemAction when exposed in cell.proto /
@@ -1086,7 +1086,7 @@ impl ModemNetworkSimulator {
                 debug!(
                     "[Network]   registered modem id={}, phone_number='{}'",
                     id,
-                    modem.phone_number().as_ref().map(|n| n.as_str()).unwrap_or("None")
+                    modem.phone_number().as_ref().map_or("None", PhoneNumber::as_str)
                 );
             }
         }

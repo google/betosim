@@ -182,7 +182,7 @@ impl TryFrom<ApCreate> for ApConfig {
             defaults.bssid
         } else {
             let parsed: netsim_packets::MacAddr =
-                val.bssid.parse().map_err(|e| format!("invalid BSSID: {}", e))?;
+                val.bssid.parse().map_err(|e| format!("invalid BSSID: {e}"))?;
             if parsed == ZERO_BSSID {
                 return Err("invalid BSSID: all zeros not permitted".to_string());
             }
@@ -209,7 +209,7 @@ impl TryFrom<ApCreate> for ApConfig {
             mac_acl_list: val
                 .mac_acl_list
                 .into_iter()
-                .map(|s| s.parse().map_err(|e| format!("Invalid MAC in ACL: {}", e)))
+                .map(|s| s.parse().map_err(|e| format!("Invalid MAC in ACL: {e}")))
                 .collect::<Result<Vec<_>, _>>()?,
             ftm_responder_enabled: val.ftm_responder_enabled,
             position: Default::default(),

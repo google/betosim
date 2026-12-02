@@ -197,14 +197,14 @@ impl SimFile {
     pub fn as_df(&self) -> Option<&DedicatedFile> {
         match self {
             SimFile::DedicatedFile(df) => Some(df),
-            _ => None,
+            SimFile::ElementaryFile(_) => None,
         }
     }
 
     pub fn as_ef(&self) -> Option<&ElementaryFile> {
         match self {
             SimFile::ElementaryFile(ef) => Some(ef),
-            _ => None,
+            SimFile::DedicatedFile(_) => None,
         }
     }
 }

@@ -191,8 +191,8 @@ impl std::fmt::Display for CallResponse {
                         call.id,
                         call.direction as u8,
                         call.state as u8,
-                        if call.is_voice_mode { 0 } else { 1 },
-                        call.is_multi_party as u8,
+                        i32::from(!call.is_voice_mode),
+                        u8::from(call.is_multi_party),
                         val.number,
                         val.toa,
                     )?;
@@ -200,13 +200,12 @@ impl std::fmt::Display for CallResponse {
                 Ok(())
             }
             CallResponse::Mute(mute) => {
-                write!(f, "+CMUT: {}\r\n", if *mute { 1 } else { 0 })
+                write!(f, "+CMUT: {}\r\n", i32::from(*mute))
             }
             CallResponse::EmergencyMode(mode) => {
-                write!(f, "+WSOS: {}\r\n", if *mode { 1 } else { 0 })
+                write!(f, "+WSOS: {}\r\n", i32::from(*mode))
             }
-            CallResponse::WithActions(_) => Ok(()),
-            CallResponse::Empty => Ok(()),
+            CallResponse::WithActions(_) | CallResponse::Empty => Ok(()),
         }
     }
 }
@@ -573,7 +572,7 @@ impl CallService {
             let mut actions = Vec::new();
             // Under 3GPP TS 22.030 / 24.083, answering an incoming/waiting call
             // automatically places any existing active call on hold.
-            for call in self.calls.iter_mut() {
+            for call in &mut self.calls {
                 if call.id == answerable_id {
                     call.state = CallState::Active;
                 } else if let Some(action) = call.hold_if_active(id) {
@@ -658,7 +657,7 @@ impl CallService {
             CallHoldAction::HoldAndAccept => {
                 let mut actions = Vec::new();
                 if let Some(idx) = index {
-                    for call in self.calls.iter_mut() {
+                    for call in &mut self.calls {
                         if call.id == idx {
                             if call.state == CallState::Held
                                 && let Some(peer_id) = call.peer_id
@@ -693,7 +692,7 @@ impl CallService {
                     return Err(ExecutionResult::error());
                 }
                 let mut actions = Vec::new();
-                for call in self.calls.iter_mut() {
+                for call in &mut self.calls {
                     match call.state {
                         CallState::Held => {
                             call.state = CallState::Active;

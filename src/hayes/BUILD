@@ -38,6 +38,7 @@ netsim_rust_library(
     crate_name = "hayes",
     edition = "2024",
     features = ["test-utils"],
+    pedantic_clippy = True,
     proc_macro_deps = [
         "//src/hayes-derive",
     ],

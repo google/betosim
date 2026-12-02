@@ -206,7 +206,7 @@ impl Medium {
                         if dest_addr.is_multicast() || self.key_store.has_bssid(&dest_addr) {
                             infra_target = InfraTarget::Slirp;
                         }
-                    };
+                    }
                 }
             }
         } else {

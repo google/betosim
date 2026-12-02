@@ -94,18 +94,17 @@ impl UiccFileId {
     /// linear-fixed files.
     pub const fn default_record_len(self) -> Option<usize> {
         match self {
-            // EF_MSISDN: TS 31.102 §4.4.2.3, TS 51.011 §10.5.1
-            Self::Msisdn => Some(28),
-            // EF_FDN: TS 31.102 §4.4.2.4, TS 51.011 §10.5.2
-            Self::FixedDialingNumbers => Some(28),
             // EF_MBDN: TS 31.102 §4.4.2.14
             Self::MailboxDialingNumbers => Some(38),
+            // EF_MSISDN: TS 31.102 §4.4.2.3, TS 51.011 §10.5.1
+            // EF_FDN: TS 31.102 §4.4.2.4, TS 51.011 §10.5.2
             // EF_ADN: TS 31.102 §4.4.2.3
-            Self::AbbreviatedDialingNumbers | Self::AbbreviatedDialingNumbersUsim => Some(28),
-            // EF_MBI: TS 31.102 §4.4.2.13
-            Self::MailboxIdentifier => Some(5),
-            // EF_MWIS: TS 31.102 §4.4.2.15
-            Self::MessageWaitingIndicationStatus => Some(5),
+            Self::Msisdn
+            | Self::FixedDialingNumbers
+            | Self::AbbreviatedDialingNumbers
+            | Self::AbbreviatedDialingNumbersUsim => Some(28),
+            // EF_MBI: TS 31.102 §4.4.2.13, EF_MWIS: TS 31.102 §4.4.2.15
+            Self::MailboxIdentifier | Self::MessageWaitingIndicationStatus => Some(5),
             // EF_SMS: TS 31.102 §4.4.2.5
             Self::ShortMessages => Some(176),
             _ => None,

@@ -71,7 +71,7 @@ fn test_handle_ftm_request() {
     let rtt = (t4 - t1) - SIFS_DURATION_PICOSECONDS;
     let diff = rtt.abs_diff(EXPECTED_300M_RTT_PS);
 
-    assert!(diff < RTT_TOLERANCE_PS, "RTT {} too far from expected {}", rtt, EXPECTED_300M_RTT_PS);
+    assert!(diff < RTT_TOLERANCE_PS, "RTT {rtt} too far from expected {EXPECTED_300M_RTT_PS}");
 }
 
 const DISTANCE_M: f32 = 300.0;
@@ -92,7 +92,7 @@ fn test_handle_ftm_request_ignores_non_mgmt_frame_with_action_subtype() {
 
     // And a station-to-station Data packet with Action subtype carrying FTM Request bytes
     let fc_val = ((FrameType::Data as u16) << FC_TYPE_SHIFT)
-        | ((u8::from(DataSubType::QosCfAck) as u16) << FC_SUBTYPE_SHIFT);
+        | (u16::from(u8::from(DataSubType::QosCfAck)) << FC_SUBTYPE_SHIFT);
     let packet = build_ftm_frame(FrameControl::new(fc_val));
 
     // When handle_ftm_request is called on the non-Management frame

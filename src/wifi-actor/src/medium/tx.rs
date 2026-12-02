@@ -121,7 +121,7 @@ impl Medium {
     ) -> WifiResult<()> {
         if !acked
             && frame.attrs.freq.is_some()
-            && self.clients.get(&client_id).is_some_and(|c| c.has_p2p_action())
+            && self.clients.get(&client_id).is_some_and(super::types::Client::has_p2p_action)
             && matches!(self.classify_tx_activity(&frame.ieee80211), TxActivity::P2pAction)
             && let Some(client) = self.clients.get_mut(&client_id)
         {
@@ -240,11 +240,11 @@ impl Medium {
                     target_frame.set_destination(&target_mac);
                 }
 
-                let frame_to_send =
-                    match self.prepare_frame_for_delivery(&target_frame, &ieee80211, is_infra) {
-                        Some(f) => f,
-                        None => continue,
-                    };
+                let Some(frame_to_send) =
+                    self.prepare_frame_for_delivery(&target_frame, &ieee80211, is_infra)
+                else {
+                    continue;
+                };
 
                 let msg = utils::create_hwsim_msg_from_frame(
                     &frame_to_send,
@@ -382,13 +382,10 @@ impl Medium {
                 }
 
                 // 3. Encryption and Fallback
-                let frame_to_send = match self.prepare_frame_for_delivery(
-                    &target_frame,
-                    &reflected_frame,
-                    is_infra,
-                ) {
-                    Some(f) => f,
-                    None => continue, // Skip on decode failure in transmit
+                let Some(frame_to_send) =
+                    self.prepare_frame_for_delivery(&target_frame, &reflected_frame, is_infra)
+                else {
+                    continue; // Skip on decode failure in transmit
                 };
 
                 let msg_result =
@@ -457,13 +454,13 @@ impl Medium {
                                 {
                                     match (vs_hdr.oui, vs_hdr.oui_type) {
                                         (nan::OUI, nan::OUI_TYPE) => {
-                                            self.parse_nan_action(sharing_payload)
+                                            self.parse_nan_action(sharing_payload);
                                         }
                                         (p2p::OUI, p2p::OUI_TYPE) => {
-                                            self.parse_p2p_action(sharing_payload)
+                                            self.parse_p2p_action(sharing_payload);
                                         }
                                         (dpp::OUI, dpp::OUI_TYPE) => {
-                                            self.parse_dpp_action(sharing_payload)
+                                            self.parse_dpp_action(sharing_payload);
                                         }
                                         _ => {}
                                     }
@@ -649,21 +646,17 @@ impl Medium {
     fn parse_p2p_action(&mut self, sharing_payload: &[u8]) {
         use netsim_packets::p2p;
 
-        if let Some(&p2p_subtype) = sharing_payload.first() {
-            match p2p_subtype {
-                p2p::action_type::GO_NEG_REQ
-                | p2p::action_type::GO_NEG_RESP
-                | p2p::action_type::GO_NEG_CONF => {
-                    self.wifi_stats.incr_wifi_api(WifiApi::WifiP2pManagerConnect);
-                }
-                p2p::action_type::INVITATION_REQ | p2p::action_type::INVITATION_RESP => {
-                    self.wifi_stats.incr_wifi_api(WifiApi::WifiP2pManagerConnect);
-                }
-                p2p::action_type::PROV_DISC_REQ | p2p::action_type::PROV_DISC_RESP => {
-                    self.wifi_stats.incr_wifi_api(WifiApi::WifiP2pManagerConnect);
-                }
-                _ => {}
-            }
+        if let Some(
+            &(p2p::action_type::GO_NEG_REQ
+            | p2p::action_type::GO_NEG_RESP
+            | p2p::action_type::GO_NEG_CONF
+            | p2p::action_type::INVITATION_REQ
+            | p2p::action_type::INVITATION_RESP
+            | p2p::action_type::PROV_DISC_REQ
+            | p2p::action_type::PROV_DISC_RESP),
+        ) = sharing_payload.first()
+        {
+            self.wifi_stats.incr_wifi_api(WifiApi::WifiP2pManagerConnect);
         }
     }
 

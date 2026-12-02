@@ -56,6 +56,7 @@ netsim_rust_library(
     srcs = glob(["src/**/*.rs"]),
     crate_name = "ap_actor",
     edition = "2024",
+    pedantic_clippy = True,
     test_deps = [
         "//src/common",
         "//src/testing",

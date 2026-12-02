@@ -137,7 +137,6 @@ impl DataCodingScheme {
     const MWI_GROUP_MASK: u8 = 0xF0;
     const MWI_DISCARD_7BIT: u8 = 0xC0;
     const MWI_STORE_7BIT: u8 = 0xD0;
-    const MWI_STORE_UCS2: u8 = 0xE0;
     const DATA_CODING_MESSAGE_CLASS: u8 = 0xF0;
     const ALPHABET_MASK: u8 = 0x0C;
     const ALPHABET_7BIT: u8 = 0x00;
@@ -160,7 +159,6 @@ impl DataCodingScheme {
             Self::RESERVED_CODING_GROUP => false,
             _ => match dcs & Self::MWI_GROUP_MASK {
                 Self::MWI_DISCARD_7BIT | Self::MWI_STORE_7BIT => true,
-                Self::MWI_STORE_UCS2 => false,
                 Self::DATA_CODING_MESSAGE_CLASS => (dcs & Self::MESSAGE_CLASS_8BIT_MASK) == 0,
                 _ => false,
             },

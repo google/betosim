@@ -274,7 +274,7 @@ impl IsolatedChildOutput {
 fn expected_netsimd_temp_dir(android_tmp: &Path) -> PathBuf {
     #[cfg(not(target_os = "windows"))]
     {
-        android_tmp.join(format!("android-{}", SUBPROCESS_USER)).join("netsimd")
+        android_tmp.join(format!("android-{SUBPROCESS_USER}")).join("netsimd")
     }
     #[cfg(target_os = "windows")]
     {
@@ -388,8 +388,11 @@ fn assert_no_ini_files(dir: &Path) {
         .expect("Failed to read discovery_dir")
         .flatten()
         .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            name.ends_with(".ini").then_some(name)
+            entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "ini")
+                .then(|| entry.file_name().to_string_lossy().into_owned())
         })
         .collect();
     assert!(
@@ -443,7 +446,7 @@ pub struct World {
     ws_port: Option<u16>,
     ws_client: Option<ManualWebSocketClient>,
     keepalive_streams: Vec<tokio::net::TcpStream>,
-    _temp_dir: PathBuf,
+    temp_dir: PathBuf,
 }
 
 impl Drop for World {
@@ -451,7 +454,7 @@ impl Drop for World {
         if let Some(task) = self.daemon_task.take() {
             task.abort();
         }
-        let _ = std::fs::remove_dir_all(&self._temp_dir);
+        let _ = std::fs::remove_dir_all(&self.temp_dir);
     }
 }
 
@@ -515,9 +518,8 @@ impl World {
                 .await
                 .expect("Failed to create daemon");
 
-        let daemon = match startup_mode {
-            StartUpMode::Owner(daemon) => daemon,
-            _ => panic!("Expected to start as Owner"),
+        let StartUpMode::Owner(daemon) = startup_mode else {
+            panic!("Expected to start as Owner");
         };
 
         let grpc_port = daemon.grpc_port().expect("NetsimDaemon has no gRPC port");
@@ -532,7 +534,7 @@ impl World {
         let wifi_client = daemon.wifi_client().clone();
 
         let env = SHARED_ENV.get_or_init(|| Arc::new(grpcio::Environment::new(1))).clone();
-        let ch = ChannelBuilder::new(Arc::clone(&env)).connect(&format!("localhost:{}", grpc_port));
+        let ch = ChannelBuilder::new(Arc::clone(&env)).connect(&format!("localhost:{grpc_port}"));
         let frontend_client = FrontendServiceClient::new(ch.clone());
         let access_point_client = AccessPointServiceClient::new(ch.clone());
         let nfc_client = NfcServiceClient::new(ch.clone());
@@ -557,12 +559,12 @@ impl World {
             ws_port,
             ws_client: None,
             keepalive_streams: Vec::new(),
-            _temp_dir: temp_dir,
+            temp_dir,
         }
     }
 
     pub fn get_temp_dir(&self) -> &std::path::Path {
-        &self._temp_dir
+        &self.temp_dir
     }
 
     /// Lets the OS assign random available ports unless a scenario set them or
@@ -659,7 +661,7 @@ impl World {
         #[cfg(feature = "cuttlefish")] occupied_test_port: u16,
     ) {
         let daemon = self.daemon.as_ref().expect("Daemon not available");
-        let ini_map = Self::read_ini_map(&self._temp_dir, instance);
+        let ini_map = Self::read_ini_map(&self.temp_dir, instance);
 
         let recorded_hci_port: u16 = ini_map
             .get("hci.port")
@@ -691,14 +693,14 @@ impl World {
 
     /// When another netsimd starts in this World's discovery directory
     pub async fn when_start_daemon_in_same_dir(&mut self, args: daemon::Args) -> StartUpMode {
-        NetsimDaemon::new_with_dirs(self._temp_dir.clone(), Self::with_test_ports(args))
+        NetsimDaemon::new_with_dirs(self.temp_dir.clone(), Self::with_test_ports(args))
             .await
             .expect("Failed to start another daemon")
     }
 
     /// Then netsim.ini advertises `grpc_port` and netsim.ini.lock is still held
     pub fn then_discovery_file_advertises_port(&self, grpc_port: u16) {
-        let ini_file = daemon::IniFile::new_for_dir(self._temp_dir.clone(), 1).unwrap();
+        let ini_file = daemon::IniFile::new_for_dir(self.temp_dir.clone(), 1).unwrap();
         match ini_file.try_acquire() {
             Ok(daemon::IniFileAccess::Reader(config)) => assert_eq!(config.grpc_port, grpc_port),
             other => panic!("Expected Reader({grpc_port}), got {other:?}"),
@@ -707,8 +709,8 @@ impl World {
 
     /// Then netsim.ini is gone and netsim.ini.lock can be acquired again
     pub fn then_discovery_files_released(&self) {
-        assert!(!self._temp_dir.join("netsim.ini").exists(), "netsim.ini was not removed");
-        let ini_file = daemon::IniFile::new_for_dir(self._temp_dir.clone(), 1).unwrap();
+        assert!(!self.temp_dir.join("netsim.ini").exists(), "netsim.ini was not removed");
+        let ini_file = daemon::IniFile::new_for_dir(self.temp_dir.clone(), 1).unwrap();
         assert!(
             matches!(ini_file.try_acquire(), Ok(daemon::IniFileAccess::Writer(_))),
             "netsim.ini.lock was not released"
@@ -826,8 +828,7 @@ impl World {
                             &netsimd_temp,
                         );
                         panic!(
-                            "Isolated child test {exact_filter} timed out after {:?}; wait={wait_status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}\nlogs:\n{logs}",
-                            SUBPROCESS_TIMEOUT,
+                            "Isolated child test {exact_filter} timed out after {SUBPROCESS_TIMEOUT:?}; wait={wait_status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}\nlogs:\n{logs}"
                         );
                     }
                     std::thread::sleep(SUBPROCESS_POLL_INTERVAL);
@@ -1169,8 +1170,8 @@ impl World {
             let result =
                 tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), task).await;
             match result {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => panic!("Daemon task failed: {}", e),
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => panic!("Daemon task failed: {e}"),
                 Err(e) => panic!("Daemon failed to shut down within timeout: {e}"),
             }
         } else {
@@ -1257,7 +1258,7 @@ impl World {
         let chips: Vec<_> =
             device.chips.iter().filter(|c| c.kind == EnumOrUnknown::new(kind)).collect();
 
-        assert!(!chips.is_empty(), "No chips of kind {:?} found", kind);
+        assert!(!chips.is_empty(), "No chips of kind {kind:?} found");
 
         for chip in chips {
             let state = match kind {
@@ -1299,8 +1300,7 @@ impl World {
 
         assert_eq!(
             capture.enabled, expected,
-            "Capture expected for chip {} should be {}",
-            chip_id, expected
+            "Capture expected for chip {chip_id} should be {expected}"
         );
     }
 
@@ -1470,7 +1470,7 @@ impl World {
     /// Then I verify an Access Point exists by SSID
     pub async fn then_access_point_exists_by_ssid(&mut self, ssid: &str) {
         let aps = self.when_list_access_points().await;
-        assert!(aps.iter().any(|a| a.ssid == ssid), "AP with SSID {} not found in list", ssid);
+        assert!(aps.iter().any(|a| a.ssid == ssid), "AP with SSID {ssid} not found in list");
     }
 
     /// Then I verify an Access Point matches by SSID

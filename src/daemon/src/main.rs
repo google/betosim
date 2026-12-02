@@ -24,7 +24,7 @@ fn main() {
     // files or otherwise, takes ownership of any file descriptors.
     #[cfg(all(target_os = "linux", feature = "cuttlefish"))]
     if let Err(e) = unsafe { init_inherited_fds() } {
-        eprintln!("Failed to initialize inherited FDs: {}", e);
+        eprintln!("Failed to initialize inherited FDs: {e}");
         process::exit(1);
     }
 
@@ -38,7 +38,7 @@ fn main() {
     match run() {
         RunResult::ExitedNormally => process::exit(0),
         RunResult::InitializationError(e) => {
-            eprintln!("Netsim daemon failed to start: {}", e);
+            eprintln!("Netsim daemon failed to start: {e}");
             process::exit(1);
         }
     }

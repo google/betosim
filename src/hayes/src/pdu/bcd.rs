@@ -94,7 +94,7 @@ pub fn encode_imsi(imsi: &str) -> Option<Vec<u8>> {
     }
 
     let is_odd = !imsi.len().is_multiple_of(2);
-    let odd_even_indicator = if is_odd { 1 } else { 0 };
+    let odd_even_indicator = u8::from(is_odd);
     // Identity type for IMSI is 1 (001 binary)
     let identity_type = 1;
     let flags = (odd_even_indicator << 3) | identity_type;

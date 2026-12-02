@@ -91,13 +91,10 @@ fn find_instance_network_config(
     config: &CuttlefishConfig,
     device_name: &str,
 ) -> Option<CellNetworkConfig> {
-    let inst = match find_instance_by_name(config, device_name) {
-        Some(i) => i,
-        None => {
-            // Expected in forwarder mode where the device belongs to another deployment.
-            info!("Could not match Cuttlefish device {device_name:?} in cuttlefish_config.json");
-            return None;
-        }
+    let Some(inst) = find_instance_by_name(config, device_name) else {
+        // Expected in forwarder mode where the device belongs to another deployment.
+        info!("Could not match Cuttlefish device {device_name:?} in cuttlefish_config.json");
+        return None;
     };
 
     let ril = match InstanceRilConfig::deserialize(inst) {

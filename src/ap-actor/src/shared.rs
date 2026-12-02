@@ -693,7 +693,8 @@ mod tests {
         let mut beacon_bytes = Vec::new();
         let beacon_hdr = MacHeader3Addr {
             frame_control: FrameControl::new(
-                ((management_subtype::BEACON as u16) << 4) | ((FrameType::Management as u16) << 2),
+                (u16::from(management_subtype::BEACON) << 4)
+                    | ((FrameType::Management as u16) << 2),
             ),
             duration_id: zerocopy::U16::ZERO,
             addr1: MacAddress::new([0xFF; 6]),
@@ -713,7 +714,7 @@ mod tests {
         let mut probe_resp_bytes = Vec::new();
         let probe_hdr = MacHeader3Addr {
             frame_control: FrameControl::new(
-                ((management_subtype::PROBE_RESPONSE as u16) << 4)
+                (u16::from(management_subtype::PROBE_RESPONSE) << 4)
                     | ((FrameType::Management as u16) << 2),
             ),
             duration_id: zerocopy::U16::ZERO,
@@ -1620,7 +1621,7 @@ mod tests {
         let bssid = TEST_BSSID_1;
         gate_and_expect_buffered(&store, bssid, 1, b"blocked");
         let eapol = dummy_from_ap_eapol(bssid, bssid);
-        let frame_ctrl = FrameControl::new((management_subtype::PROBE_RESPONSE as u16) << 4);
+        let frame_ctrl = FrameControl::new(u16::from(management_subtype::PROBE_RESPONSE) << 4);
         let header =
             MacHeader3Addr::new(frame_ctrl, 0, TEST_STA_MAC, bssid, bssid, SequenceControl::new(3));
         let mgmt = Ieee80211::decode(header.as_bytes()).unwrap();

@@ -533,7 +533,7 @@ fn bind_wedged_loopback_listeners() -> (u16, Vec<std::net::TcpListener>) {
         let port = v4.local_addr().unwrap().port();
         match std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)) {
             Ok(v6) => return (port, vec![v4, v6]),
-            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {}
             Err(err) if err.kind() == std::io::ErrorKind::AddrNotAvailable => {
                 return (port, vec![v4]);
             }

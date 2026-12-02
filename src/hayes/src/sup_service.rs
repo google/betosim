@@ -101,7 +101,7 @@ impl std::fmt::Display for SupResponse {
         match self {
             SupResponse::Clir { n, m } => write!(f, "+CLIR: {n},{m}\r\n"),
             SupResponse::Clip { activation, provision } => {
-                write!(f, "+CLIP: {},{provision}\r\n", *activation as u8)
+                write!(f, "+CLIP: {},{provision}\r\n", u8::from(*activation))
             }
             SupResponse::CallWaiting(infos) => {
                 for (status, class) in infos {
@@ -218,7 +218,7 @@ struct CallForwardRequest {
 }
 
 impl CallForwardRequest {
-    fn from_command<'a>(cmd: &SupCommand<'a>, quirks: Quirks) -> Result<Self, ExecutionResult> {
+    fn from_command(cmd: &SupCommand<'_>, quirks: Quirks) -> Result<Self, ExecutionResult> {
         match cmd {
             SupCommand::CallForwarding { reason, mode, number, toa, class, time, .. } => {
                 let destination = number.as_ref().and_then(|p| {
@@ -242,7 +242,7 @@ impl CallForwardRequest {
                 time,
                 ..
             } => {
-                let num_str = number.as_ref().map(|s| s.as_str()).unwrap_or("");
+                let num_str = number.as_ref().map_or("", |s| s.as_str());
                 if *number_type == Some(CallForwardNumberType::NoValidInfo) && !num_str.is_empty() {
                     return Err(CmeError::IncorrectParameters.into());
                 }
@@ -375,7 +375,7 @@ impl SupService {
                     if let Some(rule) = self.call_forward_rules.get_mut(&c) {
                         rule.enabled = enabled;
                         if has_digits {
-                            rule.destination = req.destination.clone();
+                            rule.destination.clone_from(&req.destination);
                         }
                     }
                 }
@@ -420,7 +420,7 @@ impl SupService {
                     if let Some(rule) = self.call_forward_rules.get_mut(&c) {
                         rule.enabled = true;
                         if has_digits {
-                            rule.destination = req.destination.clone();
+                            rule.destination.clone_from(&req.destination);
                         } else if let Some(ref dest) = req.destination
                             && let Some(ref existing) = rule.destination
                         {
@@ -524,7 +524,7 @@ impl SupService {
         }
     }
 
-    fn handle_command<'a>(&mut self, command: &SupCommand<'a>) -> SupResult {
+    fn handle_command(&mut self, command: &SupCommand<'_>) -> SupResult {
         let resp = match command {
             SupCommand::CallForwarding { .. } => {
                 let req = CallForwardRequest::from_command(command, self.quirks)?;
@@ -555,7 +555,7 @@ impl SupService {
         Ok(resp)
     }
 
-    pub(crate) fn execute<'a>(&mut self, command: &SupCommand<'a>) -> ExecutionResult {
+    pub(crate) fn execute(&mut self, command: &SupCommand<'_>) -> ExecutionResult {
         self.handle_command(command).into()
     }
 }

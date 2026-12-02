@@ -257,15 +257,14 @@ impl ApWorld {
         // Drain until we find a beacon or timeout
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_secs(2) {
-            let msg = match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
-                Ok(Some(msg)) => msg,
-                _ => continue,
+            let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+            else {
+                continue;
             };
 
             // Parse Beacon Header
-            let (header, rest) = match Ref::<&[u8], BeaconFrameHeader>::from_prefix(&msg) {
-                Ok(res) => res,
-                _ => continue,
+            let Ok((header, rest)) = Ref::<&[u8], BeaconFrameHeader>::from_prefix(&msg) else {
+                continue;
             };
 
             // Check Frame Control (Mgmt=0, Beacon=8)
@@ -274,9 +273,8 @@ impl ApWorld {
             }
 
             // Parse Fixed Fields (Timestamp, Interval, Caps)
-            let (_fixed, rest) = match Ref::<&[u8], BeaconFixedFields>::from_prefix(rest) {
-                Ok(res) => res,
-                _ => continue,
+            let Ok((_fixed, rest)) = Ref::<&[u8], BeaconFixedFields>::from_prefix(rest) else {
+                continue;
             };
 
             // Parse SSID IE (Tag 0)
@@ -293,7 +291,7 @@ impl ApWorld {
                 return; // Found it
             }
         }
-        panic!("Did not receive beacon for SSID: {}", ssid);
+        panic!("Did not receive beacon for SSID: {ssid}");
     }
 
     pub async fn when_station_sends_assoc_req<M>(&mut self, src_mac: M)
@@ -337,20 +335,16 @@ impl ApWorld {
         let rx = self.rx_from_ap.as_mut().expect("AP not registered");
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_secs(2) {
-            match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
-                Ok(Some(msg)) => {
-                    if let Ok(frame) = Ieee80211::decode(&msg)
-                        && frame.stype() == management_subtype::ASSOCIATION_RESPONSE
-                        && frame.get_addr1() == dst_mac
-                    {
-                        // DA == Station
-                        return; // Success
-                    }
-                }
-                _ => continue,
+            if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                && let Ok(frame) = Ieee80211::decode(&msg)
+                && frame.stype() == management_subtype::ASSOCIATION_RESPONSE
+                && frame.get_addr1() == dst_mac
+            {
+                // DA == Station
+                return; // Success
             }
         }
-        panic!("Did not receive Assoc Resp for {}", dst_mac);
+        panic!("Did not receive Assoc Resp for {dst_mac}");
     }
 
     fn send_open_auth(&mut self, src_mac: MacAddr, bssid: MacAddr) {
@@ -636,7 +630,7 @@ impl ApWorld {
         let start = std::time::Instant::now();
         while start.elapsed() < window {
             match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
-                Err(_) => continue,
+                Err(_) => {}
                 Ok(None) => panic!("AP output stream closed unexpectedly"),
                 Ok(Some(msg)) => {
                     if let Ok(frame) = Ieee80211::decode(&msg) {
@@ -944,8 +938,8 @@ impl ApWorld {
     pub async fn then_actor_shuts_down(&mut self) {
         if let Some(handle) = self.actor_handle.take() {
             match tokio::time::timeout(Duration::from_secs(2), handle).await {
-                Ok(Ok(_)) => {} // Success
-                Ok(Err(e)) => panic!("Actor joined with error: {:?}", e),
+                Ok(Ok(())) => {} // Success
+                Ok(Err(e)) => panic!("Actor joined with error: {e:?}"),
                 Err(e) => panic!("Actor did not shut down in time: {e}"),
             }
         }
@@ -957,9 +951,9 @@ impl ApWorld {
         let rx = self.rx_from_ap.as_mut().expect("AP not registered");
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_secs(2) {
-            let msg = match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
-                Ok(Some(msg)) => msg,
-                _ => continue,
+            let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+            else {
+                continue;
             };
 
             if let Ok(frame) = Ieee80211::decode(&msg)

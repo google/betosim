@@ -56,7 +56,7 @@ pub(crate) fn handle_start_pmsr(
         .and_then(|&id| active_chips.get(&ChipId(id)));
 
     let responder_chip = responder_chip?;
-    let distance = initiator_chip.pose.position.distance(&responder_chip.pose.position) as f64;
+    let distance = f64::from(initiator_chip.pose.position.distance(&responder_chip.pose.position));
     let tof_seconds = distance / SPEED_OF_LIGHT;
     let rtt_picoseconds = (tof_seconds * 2.0 * PICOSECONDS_PER_SECOND as f64) as u64;
     let dist_mm = (distance * 1000.0) as i64;
@@ -164,8 +164,8 @@ mod tests {
             id: 1,
             kind: ChipKind::WIFI,
             name: "chip1".into(),
-            manufacturer: "".into(),
-            product_name: "".into(),
+            manufacturer: String::new(),
+            product_name: String::new(),
             pose: Pose {
                 position: Position { x: 0.0, y: 0.0, z: 0.0 },
                 orientation: Default::default(),
@@ -180,8 +180,8 @@ mod tests {
             id: 2,
             kind: ChipKind::WIFI,
             name: "chip2".into(),
-            manufacturer: "".into(),
-            product_name: "".into(),
+            manufacturer: String::new(),
+            product_name: String::new(),
             pose: Pose {
                 position: Position { x: 3.0, y: 4.0, z: 0.0 },
                 orientation: Default::default(),

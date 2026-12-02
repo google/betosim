@@ -221,14 +221,14 @@ fn test_invalid_simio_response_fails() {
 
 #[test]
 fn test_missing_mf_fails() {
-    let xml = r#"<IccProfile></IccProfile>"#;
+    let xml = r"<IccProfile></IccProfile>";
     let result = parse_xml_profile(xml);
     assert_eq!(result, Err(XmlProfileError::MissingMasterFile));
 }
 
 #[test]
 fn test_parse_pin_retries() {
-    let xml = r#"<IccProfile>
+    let xml = r"<IccProfile>
         <MF></MF>
         <PinProfile>
             <PINREMAINTIMES>5</PINREMAINTIMES>
@@ -236,7 +236,7 @@ fn test_parse_pin_retries() {
             <PIN2REMAINTIMES>6</PIN2REMAINTIMES>
             <PUK2REMAINTIMES>16</PUK2REMAINTIMES>
         </PinProfile>
-    </IccProfile>"#;
+    </IccProfile>";
     let profile = parse_xml_profile(xml).unwrap();
     assert_eq!(profile.pin_profile.pin1_retries, Some(5));
     assert_eq!(profile.pin_profile.puk1_retries, Some(15));
@@ -246,13 +246,13 @@ fn test_parse_pin_retries() {
 
 #[test]
 fn test_parse_eid_and_atr() {
-    let xml = r#"<IccProfile>
+    let xml = r"<IccProfile>
         <MF></MF>
         <CardProfile>
             <EID>89049032000001000000000254806852</EID>
             <ATR>3F979580BFFE8210428031A073BE211797</ATR>
         </CardProfile>
-    </IccProfile>"#;
+    </IccProfile>";
     let profile = parse_xml_profile(xml).unwrap();
     assert_eq!(profile.eid, Some("89049032000001000000000254806852".to_string()));
     assert_eq!(profile.atr, Some("3F979580BFFE8210428031A073BE211797".to_string()));
@@ -278,21 +278,21 @@ fn test_parse_fcp_linear_fixed_c0_simio() {
 
 #[test]
 fn test_parse_pin_state() {
-    let xml = r#"<IccProfile>
+    let xml = r"<IccProfile>
         <MF></MF>
         <PinProfile>
             <PINSTATE>PINSTATE_ENABLED_NOT_VERIFIED</PINSTATE>
         </PinProfile>
-    </IccProfile>"#;
+    </IccProfile>";
     let profile = parse_xml_profile(xml).unwrap();
     assert_eq!(profile.pin_profile.state, crate::config::PinState::EnabledNotVerified);
 
-    let xml2 = r#"<IccProfile>
+    let xml2 = r"<IccProfile>
         <MF></MF>
         <PinProfile>
             <PINSTATE>EnabledVerified</PINSTATE>
         </PinProfile>
-    </IccProfile>"#;
+    </IccProfile>";
     let profile2 = parse_xml_profile(xml2).unwrap();
     assert_eq!(profile2.pin_profile.state, crate::config::PinState::EnabledVerified);
 }
@@ -372,7 +372,7 @@ fn find_xml_ef_in_df(
                     return Some(ef);
                 }
             }
-            _ => {}
+            schema::XmlDedicatedFileMember::Elementary(_) => {}
         }
     }
     None

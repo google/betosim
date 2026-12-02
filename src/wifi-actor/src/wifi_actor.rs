@@ -186,7 +186,7 @@ impl WifiActor {
 
             Ok(())
         } else {
-            Err(WifiError::Internal(Box::from(format!("Chip {} not found", id))))
+            Err(WifiError::Internal(Box::from(format!("Chip {id} not found"))))
         }
     }
 
@@ -206,11 +206,11 @@ impl WifiActor {
         responses: Vec<bytes::Bytes>,
     ) {
         let res = self.medium.ack_frame(chip_id, frame, acked, &mut self.out_queue);
-        self.medium.wifi_stats.log_outcome(res, |_, _| {});
+        self.medium.wifi_stats.log_outcome(res, |_, ()| {});
         if acked {
             for resp in responses {
                 let res = self.medium.transmit_from_infra(&resp, &mut self.out_queue);
-                self.medium.wifi_stats.log_outcome(res, |_, _| {});
+                self.medium.wifi_stats.log_outcome(res, |_, ()| {});
             }
         }
         self.flush_out_queue();
@@ -264,12 +264,12 @@ impl WifiActor {
                                         "Failed to send to AP: {e}"
                                     )))
                                 }),
-                                |stats, _| stats.incr_hostapd_frames_tx(),
+                                |stats, ()| stats.incr_hostapd_frames_tx(),
                             );
                         }
                     }
                     InfraTarget::Slirp => {
-                        self.route_to_infra(chip_id, tx_state.get_ieee80211()).await
+                        self.route_to_infra(chip_id, tx_state.get_ieee80211()).await;
                     }
                     InfraTarget::None => {
                         let frame = tx_state.get_ieee80211();
@@ -289,7 +289,7 @@ impl WifiActor {
                                     tx_state.frame.attrs.freq,
                                 );
                             let responses = if acked {
-                                debug!("Simulated FTM Response from {} to {}", peer_id, chip_id);
+                                debug!("Simulated FTM Response from {peer_id} to {chip_id}");
                                 crate::ftm::handle_ftm_request(
                                     frame,
                                     &initiator.pose.position,
@@ -328,7 +328,7 @@ impl WifiActor {
                 {
                     slice.rotate_right(1);
                 }
-                self.medium.wifi_stats.log_outcome(res, |_, _| {});
+                self.medium.wifi_stats.log_outcome(res, |_, ()| {});
             }
             Err(e) => {
                 self.medium.wifi_stats.log_and_incr_err_count(&e);
@@ -342,7 +342,7 @@ impl WifiActor {
         self.medium.wifi_stats.incr_hostapd_frames_rx();
         if !packet.is_empty() {
             let res = self.medium.transmit_from_infra(&packet, &mut self.out_queue);
-            self.medium.wifi_stats.log_outcome(res, |_, _| {});
+            self.medium.wifi_stats.log_outcome(res, |_, ()| {});
         }
         self.flush_out_queue();
     }

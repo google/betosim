@@ -347,7 +347,7 @@ impl<'a> ParsedApdu<'a> {
     }
 }
 
-impl<'a> ParsedApdu<'a> {
+impl ParsedApdu<'_> {
     /// Compares this APDU with another APDU for matching overrides in XML
     /// profiles.
     ///

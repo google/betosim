@@ -170,7 +170,7 @@ fn test_pin_retry_counter_cpinr() {
     then_response_is(
         &mut world,
         "A",
-        &format!("+CPINR: \"SIM PIN\",{},{}", DEFAULT_PIN_RETRIES, DEFAULT_PIN_RETRIES),
+        &format!("+CPINR: \"SIM PIN\",{DEFAULT_PIN_RETRIES},{DEFAULT_PIN_RETRIES}"),
     );
     then_response_is(&mut world, "A", "OK");
 
@@ -189,7 +189,7 @@ fn test_pin_retry_counter_cpinr() {
     then_response_is(
         &mut world,
         "A",
-        &format!("+CPINR: \"SIM PUK\",{},{}", DEFAULT_PUK_RETRIES, DEFAULT_PUK_RETRIES),
+        &format!("+CPINR: \"SIM PUK\",{DEFAULT_PUK_RETRIES},{DEFAULT_PUK_RETRIES}"),
     );
     then_response_is(&mut world, "A", "OK");
 }
@@ -370,19 +370,16 @@ fn test_sim_crsm_read_write() {
     when_at_command_sent(
         &mut world,
         "A",
-        &format!("AT+CRSM={},{},0,0,10", CRSM_READ_BINARY, EF_ICCID_DEC),
+        &format!("AT+CRSM={CRSM_READ_BINARY},{EF_ICCID_DEC},0,0,10"),
     ); // 176=Read Binary, 12258=0x2FE2
-    then_response_is(&mut world, "A", &format!("+CRSM: 144,0,{}", TEST_ICCID_SWAPPED));
+    then_response_is(&mut world, "A", &format!("+CRSM: 144,0,{TEST_ICCID_SWAPPED}"));
     then_response_is(&mut world, "A", "OK");
 
     // Write new ICCID via UPDATE BINARY (214 / 0xD6)
     when_at_command_sent(
         &mut world,
         "A",
-        &format!(
-            "AT+CRSM={},{},0,0,10,\"{}\"",
-            CRSM_UPDATE_BINARY, EF_ICCID_DEC, NEW_ICCID_SWAPPED
-        ),
+        &format!("AT+CRSM={CRSM_UPDATE_BINARY},{EF_ICCID_DEC},0,0,10,\"{NEW_ICCID_SWAPPED}\""),
     );
     then_response_is(&mut world, "A", "+CRSM: 144,0");
     then_response_is(&mut world, "A", "OK");
@@ -396,16 +393,16 @@ fn test_sim_crsm_read_write() {
     when_at_command_sent(
         &mut world,
         "A",
-        &format!("AT+CRSM={},{},0,0,9", CRSM_READ_BINARY, EF_IMSI_DEC),
+        &format!("AT+CRSM={CRSM_READ_BINARY},{EF_IMSI_DEC},0,0,9"),
     ); // 28423=0x6F07
-    then_response_is(&mut world, "A", &format!("+CRSM: 144,0,{}", TEST_IMSI_ENCODED)); // 123456789012345 encoded
+    then_response_is(&mut world, "A", &format!("+CRSM: 144,0,{TEST_IMSI_ENCODED}")); // 123456789012345 encoded
     then_response_is(&mut world, "A", "OK");
 
     // Write IMSI via UPDATE BINARY
     when_at_command_sent(
         &mut world,
         "A",
-        &format!("AT+CRSM={},{},0,0,9,\"{}\"", CRSM_UPDATE_BINARY, EF_IMSI_DEC, NEW_IMSI_ENCODED),
+        &format!("AT+CRSM={CRSM_UPDATE_BINARY},{EF_IMSI_DEC},0,0,9,\"{NEW_IMSI_ENCODED}\""),
     );
     then_response_is(&mut world, "A", "+CRSM: 144,0");
     then_response_is(&mut world, "A", "OK");
@@ -433,7 +430,7 @@ fn test_update_phone_number_and_read_msisdn() {
     when_at_command_sent(
         &mut world,
         "A",
-        &format!("AT+CRSM={},{},1,4,28", CRSM_READ_RECORD, EF_MSISDN_DEC),
+        &format!("AT+CRSM={CRSM_READ_RECORD},{EF_MSISDN_DEC},1,4,28"),
     ); // 178=Read Record, 28480=0x6F40, record 1
     then_response_is(&mut world, "A", EXPECTED_MSISDN_CRSM_RESP);
     then_response_is(&mut world, "A", "OK");
@@ -482,7 +479,7 @@ fn test_cpin_empty() {
     then_response_is(
         &mut world,
         "A",
-        &format!("+CPINR: \"SIM PIN\",{},{}", DEFAULT_PIN_RETRIES, DEFAULT_PIN_RETRIES),
+        &format!("+CPINR: \"SIM PIN\",{DEFAULT_PIN_RETRIES},{DEFAULT_PIN_RETRIES}"),
     );
     then_response_is(&mut world, "A", "OK");
 }
@@ -496,7 +493,7 @@ fn test_close_basic_logical_channel() {
     when_at_command_sent(
         &mut world,
         "A",
-        &format!("AT+CSIM=10,\"{}\"", APDU_MANAGE_CHANNEL_CLOSE_CH0_CLA_80),
+        &format!("AT+CSIM=10,\"{APDU_MANAGE_CHANNEL_CLOSE_CH0_CLA_80}\""),
     );
     then_response_is(
         &mut world,
@@ -512,7 +509,7 @@ fn test_csim_unhandled_ins() {
     given_modem(&mut world, "A");
     // Sending unhandled INS via CSIM should return status word 6A86 rather than
     // +CME ERROR
-    when_at_command_sent(&mut world, "A", &format!("AT+CSIM=10,\"{}\"", APDU_UNHANDLED_INS));
+    when_at_command_sent(&mut world, "A", &format!("AT+CSIM=10,\"{APDU_UNHANDLED_INS}\""));
     then_response_is(
         &mut world,
         "A",
@@ -747,17 +744,13 @@ fn test_sim_update_fplmn_and_mbdn() {
     // 2. Test MBDN (record)
     let dummy_record = "A".repeat(76);
     // Update MBDN record 1
-    when_at_command_sent(
-        &mut world,
-        "A",
-        &format!("AT+CRSM=220,28615,1,4,38,\"{}\"", dummy_record),
-    );
+    when_at_command_sent(&mut world, "A", &format!("AT+CRSM=220,28615,1,4,38,\"{dummy_record}\""));
     then_response_is(&mut world, "A", "+CRSM: 144,0");
     then_response_is(&mut world, "A", "OK");
 
     // Read MBDN record 1 and verify
     when_at_command_sent(&mut world, "A", "AT+CRSM=178,28615,1,4,38");
-    then_response_is(&mut world, "A", &format!("+CRSM: 144,0,{}", dummy_record));
+    then_response_is(&mut world, "A", &format!("+CRSM: 144,0,{dummy_record}"));
     then_response_is(&mut world, "A", "OK");
 }
 
@@ -872,11 +865,7 @@ fn test_cgla_close_closed_channel() {
         "A",
         &format!("AT+CGLA=0,10,\"{APDU_MANAGE_CHANNEL_CLOSE_CH1}\""),
     );
-    then_response_is(
-        &mut world,
-        "A",
-        &format!("+CGLA: 4,{}", RESP_ERROR_REFERENCED_DATA_NOT_FOUND),
-    );
+    then_response_is(&mut world, "A", &format!("+CGLA: 4,{RESP_ERROR_REFERENCED_DATA_NOT_FOUND}"));
     then_response_is(&mut world, "A", "OK");
 }
 
@@ -943,11 +932,7 @@ fn test_csim_close_closed_channel_and_invalid_action() {
         "A",
         &format!("AT+CSIM=10,\"{APDU_MANAGE_CHANNEL_CLOSE_CH1}\""),
     );
-    then_response_is(
-        &mut world,
-        "A",
-        &format!("+CSIM: 4,{}", RESP_ERROR_REFERENCED_DATA_NOT_FOUND),
-    );
+    then_response_is(&mut world, "A", &format!("+CSIM: 4,{RESP_ERROR_REFERENCED_DATA_NOT_FOUND}"));
     then_response_is(&mut world, "A", "OK");
 
     // Close channel 0 (invalid operation)
@@ -956,7 +941,7 @@ fn test_csim_close_closed_channel_and_invalid_action() {
         "A",
         &format!("AT+CSIM=10,\"{APDU_MANAGE_CHANNEL_CLOSE_CH0}\""),
     );
-    then_response_is(&mut world, "A", &format!("+CSIM: 4,{}", RESP_ERROR_INCORRECT_PARAMS));
+    then_response_is(&mut world, "A", &format!("+CSIM: 4,{RESP_ERROR_INCORRECT_PARAMS}"));
     then_response_is(&mut world, "A", "OK");
 
     // Close channel 4 (out of bounds)
@@ -965,7 +950,7 @@ fn test_csim_close_closed_channel_and_invalid_action() {
         "A",
         &format!("AT+CSIM=10,\"{APDU_MANAGE_CHANNEL_CLOSE_CH4}\""),
     );
-    then_response_is(&mut world, "A", &format!("+CSIM: 4,{}", RESP_ERROR_OUT_OF_BOUNDS));
+    then_response_is(&mut world, "A", &format!("+CSIM: 4,{RESP_ERROR_OUT_OF_BOUNDS}"));
     then_response_is(&mut world, "A", "OK");
 
     // Invalid action (P1=01)
@@ -974,7 +959,7 @@ fn test_csim_close_closed_channel_and_invalid_action() {
         "A",
         &format!("AT+CSIM=10,\"{APDU_MANAGE_CHANNEL_INVALID_P1}\""),
     );
-    then_response_is(&mut world, "A", &format!("+CSIM: 4,{}", RESP_ERROR_INCORRECT_PARAMS));
+    then_response_is(&mut world, "A", &format!("+CSIM: 4,{RESP_ERROR_INCORRECT_PARAMS}"));
     then_response_is(&mut world, "A", "OK");
 }
 
@@ -1020,7 +1005,7 @@ fn test_cgla_close_invalid_channels() {
         "A",
         &format!("AT+CGLA=0,10,\"{APDU_MANAGE_CHANNEL_CLOSE_CH0}\""),
     );
-    then_response_is(&mut world, "A", &format!("+CGLA: 4,{}", RESP_ERROR_INCORRECT_PARAMS));
+    then_response_is(&mut world, "A", &format!("+CGLA: 4,{RESP_ERROR_INCORRECT_PARAMS}"));
     then_response_is(&mut world, "A", "OK");
 
     // Close channel 4 -> 6A88 (Out of bounds)
@@ -1029,7 +1014,7 @@ fn test_cgla_close_invalid_channels() {
         "A",
         &format!("AT+CGLA=0,10,\"{APDU_MANAGE_CHANNEL_CLOSE_CH4}\""),
     );
-    then_response_is(&mut world, "A", &format!("+CGLA: 4,{}", RESP_ERROR_OUT_OF_BOUNDS));
+    then_response_is(&mut world, "A", &format!("+CGLA: 4,{RESP_ERROR_OUT_OF_BOUNDS}"));
     then_response_is(&mut world, "A", "OK");
 }
 

@@ -139,7 +139,7 @@ impl ActorLifecycle for WifiActor {
             self.process_ap_packet(packet);
         } else if id == MDNS_SUBSCRIPTION_ID {
             let res = self.medium.process_ieee8023_response(&packet, &mut self.out_queue);
-            self.medium.wifi_stats.log_outcome(res, |_, _| {});
+            self.medium.wifi_stats.log_outcome(res, |_, ()| {});
             self.flush_out_queue();
         }
     }

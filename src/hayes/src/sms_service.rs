@@ -184,7 +184,7 @@ impl std::fmt::Display for SmsResponse {
                 write!(f, "+CSCB: {mode},\"{mids}\",\"{dcss}\"\r\n")
             }
             SmsResponse::SmscAddress { address, tosca } => {
-                let addr_str = address.as_ref().map(|a| a.as_str()).unwrap_or("");
+                let addr_str = address.as_ref().map_or("", PhoneNumber::as_str);
                 write!(f, "+CSCA: \"{addr_str}\",{tosca}\r\n")
             }
             SmsResponse::Prompt { goldfish_compat } => {
@@ -584,9 +584,9 @@ impl SmsService {
     }
 
     // Explicit execute method instead of Trait
-    pub(crate) fn execute<'a>(
+    pub(crate) fn execute(
         &mut self,
-        command: &SmsCommand<'a>,
+        command: &SmsCommand<'_>,
         sim: &mut impl SmsStore,
         network_service: &impl RadioAdmission,
     ) -> ExecutionResult {

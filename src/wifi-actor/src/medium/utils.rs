@@ -53,8 +53,7 @@ pub(crate) fn create_hwsim_msg_with_attrs(
 }
 
 pub(crate) fn parse_hwsim_frame(packet: &bytes::Bytes, client_id: u32) -> WifiResult<HwsimFrame> {
-    let hwsim_msg =
-        HwsimMsg::decode_full(packet).map_err(|e| WifiError::Internal(Box::from(e.to_string())))?;
+    let hwsim_msg = HwsimMsg::decode_full(packet).map_err(|e| WifiError::Internal(Box::from(e)))?;
     match hwsim_msg.hwsim_hdr.hwsim_cmd {
         HwsimCmd::Frame => {
             let frame = HwsimFrame::parse(&hwsim_msg)

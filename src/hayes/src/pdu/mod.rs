@@ -103,7 +103,7 @@ impl SubmitPdu {
     pub fn parse(bytes: &[u8]) -> Result<Self, ParseError> {
         match parse_pdu_nom(bytes) {
             Ok((_, pdu)) => Ok(pdu),
-            Err(NomErr::Error(e)) | Err(NomErr::Failure(e)) => {
+            Err(NomErr::Error(e) | NomErr::Failure(e)) => {
                 // Map nom's Eof/Complete errors to TooShort, others to InvalidFormat
                 if e.code == ErrorKind::Eof || e.code == ErrorKind::Complete {
                     Err(ParseError::TooShort)
@@ -236,18 +236,14 @@ fn parse_pdu_nom(input: &[u8]) -> IResult<&[u8], SubmitPdu> {
     if mti == 0x01 {
         let vpf = (pdu_type >> 3) & 0x03;
         match vpf {
-            0x01 => {
-                let (i, _) = take(7_usize)(input)?;
-                input = i;
-            } // Enhanced format (7 bytes)
             0x02 => {
                 let (i, _) = take(1_usize)(input)?;
                 input = i;
             } // Relative format (1 byte)
-            0x03 => {
+            0x01 | 0x03 => {
                 let (i, _) = take(7_usize)(input)?;
                 input = i;
-            } // Absolute format (7 bytes)
+            } // Enhanced (0x01) / Absolute (0x03) format (7 bytes)
             _ => {}
         }
     }

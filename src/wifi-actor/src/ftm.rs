@@ -99,9 +99,9 @@ pub(crate) fn parse_ftm_request(packet: &Ieee80211) -> Option<u8> {
 }
 
 fn calculate_distance(p1: &Position, p2: &Position) -> f64 {
-    let dx = p1.x as f64 - p2.x as f64;
-    let dy = p1.y as f64 - p2.y as f64;
-    let dz = p1.z as f64 - p2.z as f64;
+    let dx = f64::from(p1.x) - f64::from(p2.x);
+    let dy = f64::from(p1.y) - f64::from(p2.y);
+    let dz = f64::from(p1.z) - f64::from(p2.z);
     (dx * dx + dy * dy + dz * dz).sqrt()
 }
 

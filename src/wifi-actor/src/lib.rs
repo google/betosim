@@ -107,7 +107,7 @@ pub(crate) mod test_support {
                         value: &dyn std::fmt::Debug,
                     ) {
                         if field.name() == "message" {
-                            self.0 = format!("{:?}", value);
+                            self.0 = format!("{value:?}");
                         }
                     }
                 }

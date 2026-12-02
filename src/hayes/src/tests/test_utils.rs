@@ -68,7 +68,7 @@ impl MockCardState {
 
 impl SmsStore for MockCardState {
     fn store_sms(&mut self, _message: SimSmsMessage) -> Result<u8, CmsError> {
-        self.check_sms_access().map(|_| 1)
+        self.check_sms_access().map(|()| 1)
     }
     fn read_sms(&mut self, _index: u8) -> Result<SimSmsMessage, CmsError> {
         self.check_sms_access()?;

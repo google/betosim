@@ -45,18 +45,15 @@ impl ActorService for ApActor {
         params: Self::Create,
         _: &mut DynContext<Self>,
     ) -> Result<Self::Id, Self::Error> {
-        let id_val = match id {
-            Some(i) => {
-                if i.0 >= self.next_ap_id {
-                    self.next_ap_id = i.0 + 1;
-                }
-                i
+        let id_val = if let Some(i) = id {
+            if i.0 >= self.next_ap_id {
+                self.next_ap_id = i.0 + 1;
             }
-            None => {
-                let i = self.next_ap_id;
-                self.next_ap_id += 1;
-                ApId(i)
-            }
+            i
+        } else {
+            let i = self.next_ap_id;
+            self.next_ap_id += 1;
+            ApId(i)
         };
 
         if self.aps.contains_key(&id_val) {
@@ -103,15 +100,12 @@ impl ActorService for ApActor {
             }
             for mac_str in ap_u.force_disconnect {
                 // Find MAC for this string
-                let mac = match mac_str.parse::<netsim_packets::MacAddr>() {
-                    Ok(m) => m,
-                    Err(_) => {
-                        warn!(
-                            code = crate::err::Code::ForceDisconnectInvalidMac as u32,
-                            "Invalid MAC address in force_disconnect: {}", mac_str
-                        );
-                        continue;
-                    }
+                let Ok(mac) = mac_str.parse::<netsim_packets::MacAddr>() else {
+                    warn!(
+                        code = crate::err::Code::ForceDisconnectInvalidMac as u32,
+                        "Invalid MAC address in force_disconnect: {}", mac_str
+                    );
+                    continue;
                 };
 
                 if !ap_state.associations.contains(&mac) {

@@ -134,7 +134,7 @@ impl SaeStateMachine {
         ];
 
         let rand = ffi::RandBytes(32);
-        self.rand = rand.clone();
+        self.rand.clone_from(&rand);
         let mask = ffi::RandBytes(32);
 
         // scalar = (rand - mask) mod q
@@ -354,7 +354,7 @@ impl SaeStateMachine {
             self.pmkid = prefix.to_vec();
         } else {
             // Pad to 16 bytes to match PMKID/KCK requirements.
-            self.pmkid = scalar_sum.clone();
+            self.pmkid.clone_from(&scalar_sum);
             self.pmkid.resize(16, 0);
         }
 

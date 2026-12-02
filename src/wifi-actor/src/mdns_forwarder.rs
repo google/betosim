@@ -125,7 +125,7 @@ async fn forward_mdns_loop<S: MdnsRecvSocket>(
             }
             Err(error) => {
                 if is_fatal_recv_error(&error) {
-                    return Err(format!("recv_from failed: {:?}", error));
+                    return Err(format!("recv_from failed: {error:?}"));
                 }
                 let now = std::time::Instant::now();
                 if last_warn_time
@@ -157,31 +157,31 @@ async fn forward_mdns_loop<S: MdnsRecvSocket>(
 }
 
 fn to_nonblocking_tokio_udp(socket: socket2::Socket) -> Result<tokio::net::UdpSocket, String> {
-    socket.set_nonblocking(true).map_err(|e| format!("set_nonblocking failed: {:?}", e))?;
+    socket.set_nonblocking(true).map_err(|e| format!("set_nonblocking failed: {e:?}"))?;
     let std_socket = std::net::UdpSocket::from(socket);
     tokio::net::UdpSocket::from_std(std_socket)
-        .map_err(|e| format!("Failed to convert to tokio socket: {:?}", e))
+        .map_err(|e| format!("Failed to convert to tokio socket: {e:?}"))
 }
 
 pub(crate) async fn run_mdns_forwarder(tx: UnboundedSender<Bytes>) -> Result<(), String> {
     // Setup socket using socket2 for REUSEPORT/REUSEADDR and JoinMulticast
     let domain = socket2::Domain::IPV4;
     let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
-        .map_err(|e| format!("create socket failed: {:?}", e))?;
+        .map_err(|e| format!("create socket failed: {e:?}"))?;
 
-    socket.set_reuse_address(true).map_err(|e| format!("set ReuseAddr failed: {:?}", e))?;
+    socket.set_reuse_address(true).map_err(|e| format!("set ReuseAddr failed: {e:?}"))?;
     #[cfg(not(windows))]
-    socket.set_reuse_port(true).map_err(|e| format!("set ReusePort failed: {:?}", e))?;
+    socket.set_reuse_port(true).map_err(|e| format!("set ReusePort failed: {e:?}"))?;
 
     socket
         .join_multicast_v4(&MDNS_IP, &Ipv4Addr::UNSPECIFIED)
-        .map_err(|e| format!("join_multicast_v4 failed: {:?}", e))?;
+        .map_err(|e| format!("join_multicast_v4 failed: {e:?}"))?;
     socket
         .set_multicast_loop_v4(false)
-        .map_err(|e| format!("set_multicast_loop_v4 failed: {:?}", e))?;
+        .map_err(|e| format!("set_multicast_loop_v4 failed: {e:?}"))?;
 
     let addr: SocketAddr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MDNS_PORT).into();
-    socket.bind(&addr.into()).map_err(|e| format!("socket bind to {} failed: {:?}", addr, e))?;
+    socket.bind(&addr.into()).map_err(|e| format!("socket bind to {addr} failed: {e:?}"))?;
 
     let mut socket = to_nonblocking_tokio_udp(socket)?;
 
@@ -380,7 +380,7 @@ mod tests {
         #[cfg(any(unix, windows))]
         for code in fatal_codes {
             let err = std::io::Error::from_raw_os_error(code);
-            assert!(is_fatal_recv_error(&err), "expected fatal for raw_os_error {}", code);
+            assert!(is_fatal_recv_error(&err), "expected fatal for raw_os_error {code}");
         }
 
         for kind in [
@@ -396,7 +396,7 @@ mod tests {
             std::io::ErrorKind::Other,
         ] {
             let err = std::io::Error::from(kind);
-            assert!(!is_fatal_recv_error(&err), "expected non-fatal for {:?}", kind);
+            assert!(!is_fatal_recv_error(&err), "expected non-fatal for {kind:?}");
         }
 
         #[cfg(any(unix, windows))]
@@ -414,8 +414,8 @@ mod tests {
                 Ok(Err(err)) => {
                     assert!(err.contains("recv_from failed"));
                 }
-                Ok(Ok(())) => panic!("expected Err on fatal socket error {}, got Ok", code),
-                Err(elapsed) => panic!("timed out on fatal error {}: {}", code, elapsed),
+                Ok(Ok(())) => panic!("expected Err on fatal socket error {code}, got Ok"),
+                Err(elapsed) => panic!("timed out on fatal error {code}: {elapsed}"),
             }
         }
     }

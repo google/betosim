@@ -478,8 +478,8 @@ impl PinEntry {
         default_pin: &str,
         default_puk: &str,
     ) -> Self {
-        let pin = if !pin.is_empty() { pin } else { default_pin };
-        let puk = if !puk.is_empty() { puk } else { default_puk };
+        let pin = if pin.is_empty() { default_pin } else { pin };
+        let puk = if puk.is_empty() { default_puk } else { puk };
         Self::new(
             pin,
             puk,
@@ -732,9 +732,9 @@ impl SimService {
         self.sms_messages.clear();
         self.fs = profile.sim_io.file_system.clone();
         self.channels = default_channels();
-        self.adfs = profile.adfs.clone();
-        self.eid = profile.eid.clone();
-        self.atr = profile.atr.clone();
+        self.adfs.clone_from(&profile.adfs);
+        self.eid.clone_from(&profile.eid);
+        self.atr.clone_from(&profile.atr);
 
         let iccid = if profile.iccid.is_empty() { DEFAULT_FALLBACK_ICCID } else { &profile.iccid };
         let iccid_swapped = crate::pdu::bcd::string_to_bcd(iccid);
@@ -746,9 +746,9 @@ impl SimService {
         self.fs.normalize_record_lengths();
         let existing_msisdn_ef = self.fs.find_ef_in_telecom_or_usim(UiccFileId::Msisdn);
         let msisdn_record_len =
-            existing_msisdn_ef.and_then(|ef| ef.record_len()).unwrap_or_else(|| {
-                UiccFileId::Msisdn.default_record_len().expect("file id is record based")
-            });
+            existing_msisdn_ef.and_then(crate::config::ElementaryFile::record_len).unwrap_or_else(
+                || UiccFileId::Msisdn.default_record_len().expect("file id is record based"),
+            );
         let msisdn_data = requested_msisdn
             .map(|p| AdnRecord::encode_from_number(p, msisdn_record_len))
             .or_else(|| existing_msisdn_ef.map(|ef| ef.data.clone()))
@@ -769,11 +769,10 @@ impl SimService {
         let mut ensure_dialing_numbers = |file_id: UiccFileId, default_count: usize| {
             let existing_ef = self.fs.find_ef_in_telecom_or_usim(file_id);
             let record_len = existing_ef
-                .and_then(|ef| ef.record_len())
+                .and_then(crate::config::ElementaryFile::record_len)
                 .unwrap_or_else(|| file_id.default_record_len().expect("file id is record based"));
             let target_len = default_count * record_len;
-            let mut data =
-                existing_ef.map(|ef| ef.data.clone()).unwrap_or_else(|| vec![0xFF; target_len]);
+            let mut data = existing_ef.map_or_else(|| vec![0xFF; target_len], |ef| ef.data.clone());
             if data.len() < target_len {
                 data.resize(target_len, 0xFF);
             }
@@ -860,7 +859,7 @@ impl SimService {
             && let Some(file_mock) = adf.files.iter().find(|f| f.id == fid)
             && let Some(m) = file_mock.cgla.iter().find(|m| m.cmd.matches(apdu))
         {
-            return Some(m.response.to_string());
+            return Some(m.response.clone());
         }
 
         if apdu.ins == apdu::Instruction::Select
@@ -871,16 +870,16 @@ impl SimService {
             if let Some(file_mock) = adf.files.iter().find(|f| f.id == target_fid)
                 && let Some(m) = file_mock.cgla.iter().find(|m| m.cmd.matches(apdu))
             {
-                return Some(m.response.to_string());
+                return Some(m.response.clone());
             }
         }
 
-        adf.cgla.iter().find(|m| m.cmd.matches(apdu)).map(|m| m.response.to_string())
+        adf.cgla.iter().find(|m| m.cmd.matches(apdu)).map(|m| m.response.clone())
     }
 
     fn lookup_csim(&self, apdu: &apdu::ParsedApdu<'_>) -> Option<String> {
         let adf = self.adfs.iter().find(|am| am.aid == "CSIM")?;
-        adf.csim.iter().find(|m| m.cmd.matches(apdu)).map(|m| m.response.to_string())
+        adf.csim.iter().find(|m| m.cmd.matches(apdu)).map(|m| m.response.clone())
     }
 
     pub(crate) fn get_imsi(&self) -> Option<String> {
@@ -906,14 +905,15 @@ impl SimService {
         let record_len = self
             .fs
             .find_ef_in_telecom_or_usim(UiccFileId::Msisdn)
-            .and_then(|ef| ef.record_len())
+            .and_then(crate::config::ElementaryFile::record_len)
             .unwrap_or_else(|| {
                 UiccFileId::Msisdn.default_record_len().expect("file id is record based")
             });
 
-        let encoded = msisdn
-            .map(|num| AdnRecord::encode_from_number(num, record_len))
-            .unwrap_or_else(|| vec![0xFF; record_len]);
+        let encoded = msisdn.map_or_else(
+            || vec![0xFF; record_len],
+            |num| AdnRecord::encode_from_number(num, record_len),
+        );
 
         for df_id in [UiccFileId::Telecom, UiccFileId::AdfDefault] {
             if let Some(df) = self.fs.find_df_mut(df_id)
@@ -1528,8 +1528,8 @@ impl SimService {
                                             channel.response_buffer = fcp_bytes;
                                         }
                                         let sw_low = if len >= 256 { 0 } else { len as u8 };
-                                        let sw = ((SW_BYTES_REMAINING_PREFIX as u16) << 8)
-                                            | (sw_low as u16);
+                                        let sw = (u16::from(SW_BYTES_REMAINING_PREFIX) << 8)
+                                            | u16::from(sw_low);
                                         return format_sim_payload_status(sw);
                                     }
                                 }
@@ -1598,13 +1598,10 @@ impl SimService {
             None => return Err(ExecutionResult::cme_error(CmeError::InvalidIndex)),
         }
 
-        let apdu_bytes = match data.decode_hex() {
-            Ok(b) => b,
-            Err(_) => {
-                return Ok(Some(SimResponse::GenericLogicalChannelAccess(
-                    format_sim_payload_status(SW_TECHNICAL_PROBLEM),
-                )));
-            }
+        let Ok(apdu_bytes) = data.decode_hex() else {
+            return Ok(Some(SimResponse::GenericLogicalChannelAccess(format_sim_payload_status(
+                SW_TECHNICAL_PROBLEM,
+            ))));
         };
 
         let parsed = match apdu::ParsedApdu::parse(&apdu_bytes) {
@@ -1675,9 +1672,8 @@ impl SimService {
     }
 
     fn handle_generic_sim_access(&mut self, _len: u32, apdu: ApduData) -> SimResult {
-        let apdu_bytes = match apdu.decode_hex() {
-            Ok(b) => b,
-            Err(_) => return Err(ExecutionResult::cme_error(CmeError::Custom(100, "unknown"))),
+        let Ok(apdu_bytes) = apdu.decode_hex() else {
+            return Err(ExecutionResult::cme_error(CmeError::Custom(100, "unknown")));
         };
 
         let parsed = match apdu::ParsedApdu::parse(&apdu_bytes) {
@@ -1778,7 +1774,7 @@ impl SimService {
             }
             FacilityLockMode::QueryStatus => {
                 let is_locked = self.call_barring_locks.contains_key(&facility);
-                Ok(Some(SimResponse::FacilityLockStatus(if is_locked { 1 } else { 0 })))
+                Ok(Some(SimResponse::FacilityLockStatus(u8::from(is_locked))))
             }
         }
     }
@@ -1845,7 +1841,7 @@ impl SimService {
                     })
             }
             FacilityLockMode::QueryStatus => {
-                Ok(Some(SimResponse::FacilityLockStatus(if self.pin_enabled { 1 } else { 0 })))
+                Ok(Some(SimResponse::FacilityLockStatus(u8::from(self.pin_enabled))))
             }
         }
     }
@@ -1876,7 +1872,7 @@ impl SimService {
                     })
             }
             FacilityLockMode::QueryStatus => {
-                Ok(Some(SimResponse::FacilityLockStatus(if self.fdn_enabled { 1 } else { 0 })))
+                Ok(Some(SimResponse::FacilityLockStatus(u8::from(self.fdn_enabled))))
             }
         }
     }
@@ -1919,7 +1915,7 @@ impl SimService {
         Ok(Some(SimResponse::PinRemainingAttempts { pin_type, retries, default_retries }))
     }
 
-    pub(crate) fn execute<'a>(&mut self, command: &SimCommand<'a>) -> ExecutionResult {
+    pub(crate) fn execute(&mut self, command: &SimCommand<'_>) -> ExecutionResult {
         info!("[SimService] Executing SIM command: {command:?}");
         if self.state == SimState::Absent {
             return ExecutionResult::cme_error(CmeError::SimNotInserted); /* SIM not inserted */
@@ -1929,7 +1925,7 @@ impl SimService {
             SimCommand::GetSimStatus => self.handle_get_sim_status(),
             SimCommand::EnterPin(pin, new_pin) => self.handle_enter_pin(*pin, *new_pin),
             SimCommand::SimIo { command, file_id, p1, p2, p3, data, path: _ } => {
-                self.handle_sim_io(*command, *file_id, *p1, *p2, *p3, data.map(|d| d.as_str()))
+                self.handle_sim_io(*command, *file_id, *p1, *p2, *p3, data.map(ApduData::as_str))
             }
             SimCommand::GetImsi => Self::get_optional_field(self.get_imsi(), SimResponse::Imsi),
             SimCommand::GetIccid => Self::get_optional_field(self.get_iccid(), SimResponse::Iccid),
@@ -1961,8 +1957,9 @@ impl SimService {
             SimCommand::QueryCdmaRoamingPreference => {
                 Ok(Some(SimResponse::CdmaRoamingPreference(self.cdma_roaming_preference)))
             }
-            SimCommand::SimAuthentication(data) => self.handle_sim_authentication(*data),
-            SimCommand::SimAuthenticationVendor(data) => self.handle_sim_authentication(*data),
+            SimCommand::SimAuthentication(data) | SimCommand::SimAuthenticationVendor(data) => {
+                self.handle_sim_authentication(*data)
+            }
             SimCommand::GetEid => Self::get_optional_field(self.eid.clone(), SimResponse::Eid),
             SimCommand::GetAtr => Self::get_optional_field(self.atr.clone(), SimResponse::Atr),
         };
@@ -1996,7 +1993,7 @@ impl SimService {
 
         if remaining > 0 {
             let sw_low = if remaining >= 256 { 0 } else { remaining as u8 };
-            let sw = ((SW_BYTES_REMAINING_PREFIX as u16) << 8) | (sw_low as u16);
+            let sw = (u16::from(SW_BYTES_REMAINING_PREFIX) << 8) | u16::from(sw_low);
             format_sim_payload_data(&hex_data, sw)
         } else {
             format_sim_payload_data(&hex_data, SW_SUCCESS)

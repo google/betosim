@@ -104,7 +104,7 @@ pub async fn recv_next_tx_info_ack(chip: &mut ChipChannels) -> bool {
                     return (flags & HWSIM_TX_STAT_ACK) != 0;
                 }
             }
-            _ = &mut timeout => {
+            () = &mut timeout => {
                 panic!("Timeout waiting for TxInfoFrame on chip {}", chip.id);
             }
         }
@@ -417,16 +417,10 @@ impl World {
         }
 
         // Wait for registration to capture the injector
-        let ap_injector = match tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            capture_rx.recv(),
-        )
-        .await
-        {
-            Ok(Some(sink)) => sink,
-            _ => {
-                panic!("Failed to capture AP injection sink via MockApClient::register");
-            }
+        let Ok(Some(ap_injector)) =
+            tokio::time::timeout(std::time::Duration::from_secs(1), capture_rx.recv()).await
+        else {
+            panic!("Failed to capture AP injection sink via MockApClient::register");
         };
 
         Self {
@@ -466,7 +460,7 @@ impl World {
                 break;
             }
             if start.elapsed() > timeout {
-                panic!("Timed out waiting for info log: '{}'", expected_info);
+                panic!("Timed out waiting for info log: '{expected_info}'");
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -482,9 +476,7 @@ impl World {
             .collect();
         assert!(
             error_logs.is_empty(),
-            "Found unexpected delete error log after {}: {:?}",
-            context,
-            error_logs
+            "Found unexpected delete error log after {context}: {error_logs:?}"
         );
     }
 
@@ -509,7 +501,7 @@ impl World {
                         return;
                     }
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     panic!("Timeout waiting for NotifyChipRemoved for chip {expected_chip_id}");
                 }
             }
@@ -552,7 +544,7 @@ impl World {
 
     pub async fn then_mock_gateway_stream_closes_without_delete_error(&self) {
         self.wait_for_lifecycle_info_and_assert_no_delete_error(
-            &format!("Stream closed for chip {}", MOCK_GATEWAY_STREAM_ID),
+            &format!("Stream closed for chip {MOCK_GATEWAY_STREAM_ID}"),
             "mock gateway stream closes",
         )
         .await;
@@ -880,7 +872,7 @@ impl World {
                         return;
                     }
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     panic!("Timeout waiting for Association Response on chip {}", chip.id);
                 }
             }
@@ -906,8 +898,7 @@ impl World {
                     {
                         assert!(
                             !ieee.needs_decryption(),
-                            "Management frame stype {} should not be encrypted",
-                            expected_stype
+                            "Management frame stype {expected_stype} should not be encrypted"
                         );
                         let payload = ieee.get_payload();
                         let (_, ies) = BeaconFixedFields::ref_from_prefix(&payload)
@@ -923,7 +914,7 @@ impl World {
                         return;
                     }
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     panic!(
                         "Timeout waiting for plaintext mgmt frame stype {} on chip {}",
                         expected_stype, chip.id
@@ -952,14 +943,13 @@ impl World {
                          if eth.len() >= expected_bytes.len() && eth.windows(expected_bytes.len()).any(|w| w == expected_bytes) {
                             info!("Chip {} received expected payload!", chip.id);
                             return;
-                        } else {
-                            warn!("Chip {} received payload mismatch", chip.id);
                         }
+                        warn!("Chip {} received payload mismatch", chip.id);
                     } else {
                          error!("Chip {} received non-ethernet or invalid packet", chip.id);
                     }
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     panic!("Timeout waiting for payload on chip {}", chip.id);
                 }
             }
@@ -987,9 +977,8 @@ impl World {
                             if eth.len() >= 6 && eth[0..6] == expected_dst {
                                 info!("Chip {} received expected payload AND mac matches!", chip.id);
                                 return;
-                            } else {
-                                warn!("Chip {} received payload match but MAC mismatch. Got {:?}, expected {:?}", chip.id, &eth[0..6], expected_dst);
                             }
+                            warn!("Chip {} received payload match but MAC mismatch. Got {:?}, expected {:?}", chip.id, &eth[0..6], expected_dst);
                         } else {
                             warn!("Chip {} received payload mismatch", chip.id);
                         }
@@ -997,7 +986,7 @@ impl World {
                          error!("Chip {} received non-ethernet or invalid packet", chip.id);
                     }
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     panic!("Timeout waiting for payload on chip {}", chip.id);
                 }
             }
@@ -1131,7 +1120,7 @@ impl World {
                     let preview = if len > 10 { &packet[0..10] } else { &packet[..] };
                     panic!("Chip {} received a packet (len={}, bytes={:?}) but expected nothing", chip.id, len, preview);
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     // Success
                     return;
                 }
@@ -1164,7 +1153,7 @@ impl World {
         let bssid = da;
 
         let fc_val =
-            ((frame_type as u16) << FC_TYPE_SHIFT) | ((subtype as u16) << FC_SUBTYPE_SHIFT);
+            ((frame_type as u16) << FC_TYPE_SHIFT) | (u16::from(subtype) << FC_SUBTYPE_SHIFT);
         let fc = FrameControl::new(fc_val);
         let header = MacHeader3Addr::new(fc, 0, da, sa, bssid, SequenceControl::new(0));
 
@@ -1284,7 +1273,7 @@ impl World {
                         }
                     }
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     panic!("Timeout waiting for data frame with subtype {:?} on chip {}", expected_subtype, chip.id);
                 }
             }
@@ -1788,7 +1777,7 @@ impl World {
                         return;
                     }
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     panic!("Timeout waiting for AP Beacon on chip {id_val}");
                 }
             }
@@ -1838,7 +1827,7 @@ impl World {
                         return;
                     }
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     panic!(
                         "Timeout waiting for downlink payload {:?} on chip {id_val}",
                         std::str::from_utf8(expected_payload).unwrap_or("<binary>")
@@ -1889,7 +1878,7 @@ impl World {
                         return;
                     }
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     panic!(
                         "Timeout waiting for IBSS payload {:?} on chip {id_val}",
                         std::str::from_utf8(expected_payload).unwrap_or("<binary>")
@@ -1944,7 +1933,7 @@ impl World {
                         return;
                     }
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     panic!(
                         "Timed out waiting for downlink Ethernet frame on chip {}",
                         chip.id
@@ -2006,9 +1995,7 @@ impl World {
         assert_eq!(
             mapped,
             Some(MacAddress::new(expected_bssid)),
-            "Expected MAC {:02X?} to map to BSSID {:02X?}",
-            mac,
-            expected_bssid
+            "Expected MAC {mac:02X?} to map to BSSID {expected_bssid:02X?}"
         );
     }
 
@@ -2047,8 +2034,7 @@ impl World {
         );
         assert!(
             !out_queue.is_empty(),
-            "SlirpGateway::handle_incoming dropped downlink packet addressed to hw_mac {:02X?}",
-            hw_mac
+            "SlirpGateway::handle_incoming dropped downlink packet addressed to hw_mac {hw_mac:02X?}"
         );
         let (target_chip_id, delivered_hwsim) = &out_queue[0];
         assert_eq!(*target_chip_id, chip_id);
@@ -2233,7 +2219,7 @@ impl World {
                         }
                     }
                 }
-                _ = &mut timeout => {
+                () = &mut timeout => {
                     panic!("Guest chip {} did not receive UDP reply from Host via Slirp", chip.id);
                 }
             }

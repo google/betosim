@@ -456,10 +456,10 @@ mod tests {
         let rootcanal_addr = listener_addresses
             .get("netsim_rootcanal")
             .expect("netsim_rootcanal listener must be registered");
-        let bound_port = match rootcanal_addr {
-            StreamAddress::Tcp(addr) => addr.port(),
-            _ => panic!("Expected TCP address"),
+        let StreamAddress::Tcp(addr) = rootcanal_addr else {
+            panic!("Expected TCP address");
         };
+        let bound_port = addr.port();
         assert_ne!(bound_port, 0);
         assert_eq!(ini_data.get("test.port"), Some(&bound_port.to_string()));
 

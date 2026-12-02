@@ -113,17 +113,17 @@ pub fn wrap_ethernet_in_hwsim(
         FrameDirection::ToAp,
         100,
     )
-    .map_err(|e| format!("Failed to convert Ethernet to 802.11: {}", e))?;
+    .map_err(|e| format!("Failed to convert Ethernet to 802.11: {e}"))?;
     // 2. Build HwsimMsg using shared utility
     let src_addr = MacAddress::new(*src_hwsim_addr);
     let dest_addr = MacAddress::new(*dest_hwsim_addr);
 
     let msg =
         wifi_actor::create_hwsim_msg_from_frame(&ieee80211, &dest_addr, freq, Some(&src_addr))
-            .map_err(|e| format!("Failed to create HwsimMsg: {}", e))?;
+            .map_err(|e| format!("Failed to create HwsimMsg: {e}"))?;
 
     // 4. Encode to bytes
-    msg.encode_to_vec().map_err(|e| format!("Failed to encode HwsimMsg: {}", e))
+    msg.encode_to_vec().map_err(|e| format!("Failed to encode HwsimMsg: {e}"))
 }
 
 /// Unwraps a HwsimMsg (as bytes or struct) and extracts the Ethernet frame if
@@ -131,11 +131,11 @@ pub fn wrap_ethernet_in_hwsim(
 pub fn unwrap_hwsim_to_ethernet(packet: &[u8]) -> Result<Vec<u8>, String> {
     // 1. Parse HwsimMsg
     let hwsim_msg =
-        HwsimMsg::decode_full(packet).map_err(|e| format!("Failed to decode HwsimMsg: {}", e))?;
+        HwsimMsg::decode_full(packet).map_err(|e| format!("Failed to decode HwsimMsg: {e}"))?;
 
     // 2. Parse HwsimFrame (handles attributes and 802.11 decoding)
-    let frame = HwsimFrame::parse(&hwsim_msg)
-        .map_err(|e| format!("Failed to parse HwsimFrame: {:?}", e))?;
+    let frame =
+        HwsimFrame::parse(&hwsim_msg).map_err(|e| format!("Failed to parse HwsimFrame: {e:?}"))?;
     let ieee80211 = frame.ieee80211;
 
     if !ieee80211.is_data() {

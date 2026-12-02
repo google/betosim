@@ -84,9 +84,13 @@ impl IniFileUninitialized {
     /// Publishes `netsim.ini` atomically via an exclusive temporary file (`O_EXCL`)
     /// and `rename()` so external readers never observe a partially written configuration.
     pub fn write(mut self, data: &HashMap<String, String>) -> io::Result<IniFileInitialized> {
+        use std::fmt::Write as _;
         let tmp_path = self.path.with_extension("ini.tmp");
         let _ = fs::remove_file(&tmp_path);
-        let content: String = data.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+        let mut content = String::new();
+        for (k, v) in data {
+            let _ = writeln!(content, "{k}={v}");
+        }
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -437,7 +441,7 @@ impl IniFile {
         })?;
 
         if let Some(uds_path_str) = data.get("uds.path") {
-            config.uds_path = Some(uds_path_str.to_string());
+            config.uds_path = Some(uds_path_str.clone());
         }
 
         Ok(config)

@@ -122,9 +122,8 @@ impl WpaAuthenticator {
     pub(crate) fn handle_eapol(&mut self, frame_data: &[u8]) -> Result<Vec<WpaOutput>, ApError> {
         // ...
         // Use zerocopy to parse header
-        let (header, body) = match EapolHeader::read_from_prefix(frame_data) {
-            Ok(res) => res,
-            Err(_) => return Err(ApError::InvalidFrame),
+        let Ok((header, body)) = EapolHeader::read_from_prefix(frame_data) else {
+            return Err(ApError::InvalidFrame);
         };
 
         if header.packet_type != EAPOL_TYPE_KEY {
@@ -132,9 +131,8 @@ impl WpaAuthenticator {
         }
 
         // Parse Key Frame
-        let (key_frame, _key_data) = match EapolKeyFrame::read_from_prefix(body) {
-            Ok(res) => res,
-            Err(_) => return Err(ApError::InvalidFrame),
+        let Ok((key_frame, _key_data)) = EapolKeyFrame::read_from_prefix(body) else {
+            return Err(ApError::InvalidFrame);
         };
 
         // ... (snip parsers) ...
@@ -230,7 +228,7 @@ impl WpaAuthenticator {
                     cipher: "CCMP".to_string(),
                 }])
             }
-            _ => Ok(vec![]),
+            WpaState::Idle | WpaState::PtkDone => Ok(vec![]),
         }
     }
 

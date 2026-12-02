@@ -40,7 +40,7 @@ impl ActorService for WifiActor {
     ) -> Result<Self::Id, Self::Error> {
         let id = id.ok_or_else(|| WifiError::Internal("missing chip id".into()))?;
         if self.active_chips.contains_key(&id) {
-            return Err(WifiError::Internal(Box::from(format!("Chip {} already exists", id))));
+            return Err(WifiError::Internal(Box::from(format!("Chip {id} already exists"))));
         }
 
         let stream = params
@@ -108,7 +108,7 @@ impl ActorService for WifiActor {
         let chip = self
             .active_chips
             .get_mut(&id)
-            .ok_or_else(|| WifiError::Internal(Box::from(format!("Chip {} not found", id))))?;
+            .ok_or_else(|| WifiError::Internal(Box::from(format!("Chip {id} not found"))))?;
 
         // Apply update to chip
         update.apply(chip);
@@ -160,10 +160,10 @@ impl ActorService for WifiActor {
                     let p2p_rx_count = self.medium.get_p2p_rx_count(id.0);
                     let mut radio_stats = netsim_model::NetsimRadioStats::default();
                     radio_stats.id = id.0;
-                    radio_stats.name = chip.name.clone();
+                    radio_stats.name.clone_from(&chip.name);
                     radio_stats.kind = netsim_model::RadioKind::Wifi;
-                    radio_stats.tx_count = tx_count as u64;
-                    radio_stats.rx_count = rx_count as u64;
+                    radio_stats.tx_count = u64::from(tx_count);
+                    radio_stats.rx_count = u64::from(rx_count);
                     radio_stats.p2p_tx_count = p2p_tx_count;
                     radio_stats.p2p_rx_count = p2p_rx_count;
                     stats.push(radio_stats);
@@ -181,10 +181,10 @@ impl ActorService for WifiActor {
             WifiReq::Reset { id } => {
                 self.medium.reset(id.0);
                 let initial_chip = self.initial_chips.get(&id).ok_or_else(|| {
-                    WifiError::Internal(Box::from(format!("Initial chip not found: {}", id)))
+                    WifiError::Internal(Box::from(format!("Initial chip not found: {id}")))
                 })?;
                 let chip = self.active_chips.get_mut(&id).ok_or_else(|| {
-                    WifiError::Internal(Box::from(format!("Chip not found: {}", id)))
+                    WifiError::Internal(Box::from(format!("Chip not found: {id}")))
                 })?;
                 *chip = initial_chip.clone();
                 let chip = chip.clone();

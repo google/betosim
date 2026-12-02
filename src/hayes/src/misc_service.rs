@@ -130,11 +130,8 @@ impl Display for NitzTime {
         let utc = self.0.with_time_zone(TimeZone::UTC);
         let offset = self.0.offset().seconds() / 900;
         let sign = if offset >= 0 { '+' } else { '-' };
-        let is_dst = if self.0.time_zone().to_offset_info(self.0.timestamp()).dst().is_dst() {
-            1
-        } else {
-            0
-        };
+        let is_dst =
+            i32::from(self.0.time_zone().to_offset_info(self.0.timestamp()).dst().is_dst());
         write!(
             f,
             "{}{sign}{:02}:{is_dst}",
@@ -248,7 +245,7 @@ impl Display for MiscResponse {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             MiscResponse::Clock(clock) => write!(f, "+CCLK: \"{clock}\"\r\n"),
-            MiscResponse::CtzvMode(mode) => write!(f, "%CTZV: {}\r\n", if *mode { 1 } else { 0 }),
+            MiscResponse::CtzvMode(mode) => write!(f, "%CTZV: {}\r\n", i32::from(*mode)),
             MiscResponse::TimeUpdate(nitz) => write!(f, "%CTZV: {nitz}\r\n"),
             MiscResponse::ModelId(model_id) => write!(f, "{model_id}\r\n"),
             MiscResponse::Revision(revision) => write!(f, "{revision}\r\n"),
@@ -275,8 +272,8 @@ impl Display for MiscResponse {
                 ifc_dce,
                 ifc_dte,
             } => {
-                let quiet = if *quiet_mode { 1 } else { 0 };
-                let verbose = if *verbose_mode { 1 } else { 0 };
+                let quiet = i32::from(*quiet_mode);
+                let verbose = i32::from(*verbose_mode);
                 write!(
                     f,
                     "ACTIVE PROFILE:\r\nL:{speaker_volume} M:{speaker_mute} Q:{quiet} V:{verbose} ICF:{icf_format},{icf_parity} IFC:{ifc_dce},{ifc_dte}\r\n"
@@ -485,7 +482,6 @@ impl MiscService {
             }
             MiscCommand::SetTeTaControlCharacterFraming(f, p) => self.handle_set_icf(*f, *p),
             MiscCommand::SetTeTaLocalDataFlowControl(d1, d2) => self.handle_set_ifc(*d1, *d2),
-            MiscCommand::SetTeTaFixedLocalRate(_) => Ok(None),
             MiscCommand::SetTime(time) => self.handle_set_time(*time),
             MiscCommand::QueryTime => self.handle_query_time(),
             MiscCommand::SetCtzv(mode) => self.handle_set_ctzv(*mode),
@@ -518,7 +514,8 @@ impl MiscService {
             }
             MiscCommand::ResetToFactoryDefaults => self.handle_reset_to_factory_defaults(),
             MiscCommand::ViewActiveConfiguration => self.handle_view_active_configuration(),
-            MiscCommand::WriteActiveConfiguration
+            MiscCommand::SetTeTaFixedLocalRate(_)
+            | MiscCommand::WriteActiveConfiguration
             | MiscCommand::Reset
             | MiscCommand::GetIdentificationInformation
             | MiscCommand::SetAutoAnswer(_)

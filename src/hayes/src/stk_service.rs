@@ -336,7 +336,7 @@ impl StkService {
             urcs.push(StkResponse::UsatProactiveCommand(self.stk_config.setup_menu.text.clone()));
         }
         Ok(StkExecutionResult {
-            response: Some(StkResponse::StkReady { ready: self.stk_enabled as u8, support: 1 }),
+            response: Some(StkResponse::StkReady { ready: u8::from(self.stk_enabled), support: 1 }),
             urcs,
         })
     }
@@ -361,7 +361,7 @@ impl StkService {
                         urcs.push(StkResponse::UsatProactiveCommand(cmd));
                     }
                 }
-                TerminalResponseAction::Terminate => {
+                TerminalResponseAction::Terminate | TerminalResponseAction::EndSession => {
                     self.current_path.clear();
                     urcs.push(StkResponse::UsatSessionEnd);
                 }
@@ -373,10 +373,6 @@ impl StkService {
                         urcs.push(StkResponse::UsatProactiveCommand(parent_item.text.clone()));
                     }
                 }
-                TerminalResponseAction::EndSession => {
-                    self.current_path.clear();
-                    urcs.push(StkResponse::UsatSessionEnd);
-                }
                 TerminalResponseAction::None => {}
             }
         }
@@ -384,9 +380,9 @@ impl StkService {
         Ok(StkExecutionResult { response: Some(StkResponse::UsatTerminalResponse(0)), urcs })
     }
 
-    pub(crate) fn execute<'a>(
+    pub(crate) fn execute(
         &mut self,
-        command: &StkCommand<'a>,
+        command: &StkCommand<'_>,
         sim: &impl CardState,
     ) -> ExecutionResult {
         if !sim.is_present() {

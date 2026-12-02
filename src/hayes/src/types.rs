@@ -529,10 +529,10 @@ impl AdnRecord {
             .rposition(|&b| b != 0xFF)
             .and_then(|last| alpha_bytes.get(..=last))
             .unwrap_or_default();
-        let alpha_tag = if !trimmed.is_empty() {
-            Some(String::from_utf8_lossy(trimmed).into_owned())
-        } else {
+        let alpha_tag = if trimmed.is_empty() {
             None
+        } else {
+            Some(String::from_utf8_lossy(trimmed).into_owned())
         };
 
         let &[len_byte, ton_npi, ref rest @ ..] = after_alpha else {
@@ -744,7 +744,7 @@ impl<'a> Parsable<'a> for DialString {
             take_while(|c: u8| matches!(c, b'0'..=b'9' | b'*' | b'#' | b',')),
         ))(input)?;
         let (input, emergency) = opt(EmergencyInfo::parse)(input)?;
-        Ok((input, Self { number, clir, emergency }))
+        Ok((input, Self { number, emergency, clir }))
     }
 }
 
@@ -1423,7 +1423,7 @@ pub struct AidlSignalStrength {
 impl Default for AidlSignalStrength {
     fn default() -> Self {
         let max = i32::MAX;
-        let unknown = crate::constants::CSQ_SIGNAL_UNKNOWN as i32;
+        let unknown = i32::from(crate::constants::CSQ_SIGNAL_UNKNOWN);
         Self {
             gsm_rssi: unknown,
             gsm_ber: unknown,
@@ -1457,15 +1457,15 @@ impl AidlSignalStrength {
         let mut ss = Self::default();
         match act {
             AccessTechnology::Gsm => {
-                ss.gsm_rssi = rssi as i32;
-                ss.gsm_ber = ber as i32;
+                ss.gsm_rssi = i32::from(rssi);
+                ss.gsm_ber = i32::from(ber);
             }
             AccessTechnology::Wcdma => {
-                ss.wcdma_rssi = rssi as i32;
-                ss.wcdma_ber = ber as i32;
+                ss.wcdma_rssi = i32::from(rssi);
+                ss.wcdma_ber = i32::from(ber);
             }
             AccessTechnology::Lte => {
-                ss.lte_rssi = rssi as i32;
+                ss.lte_rssi = i32::from(rssi);
                 ss.lte_rsrp = Self::rssi_to_rsrp(rssi);
             }
             AccessTechnology::Nr => {
@@ -1479,7 +1479,7 @@ impl AidlSignalStrength {
         if rssi == crate::constants::CSQ_SIGNAL_UNKNOWN {
             return i32::MAX;
         }
-        let rsrp_dbm = -140 + (rssi as i32 * 3);
+        let rsrp_dbm = -140 + (i32::from(rssi) * 3);
         let rsrp_csq = -rsrp_dbm;
         rsrp_csq.clamp(44, 140)
     }
@@ -2234,12 +2234,10 @@ impl AccessTechnology {
     pub fn from_wire(wire: u8, quirks: Quirks) -> Result<Self, ExecutionResult> {
         let is_goldfish = quirks.goldfish_ril_37_or_earlier;
         match wire {
-            0 | 1 | 8 => Ok(Self::Gsm),
-            2 | 4 | 5 => Ok(Self::Wcdma),
             3 if is_goldfish => Ok(Self::Lte),
-            3 => Ok(Self::Gsm),
             6 if is_goldfish => Ok(Self::Nr),
-            6 => Ok(Self::Wcdma),
+            0 | 1 | 3 | 8 => Ok(Self::Gsm),
+            2 | 4 | 5 | 6 => Ok(Self::Wcdma),
             7 | 9 | 10 => Ok(Self::Lte),
             11 | 12 => Ok(Self::Nr),
             _ => Err(ExecutionResult::cme_error(CmeError::IncorrectParameters)),
@@ -3036,7 +3034,7 @@ mod tests {
 
         let decoded = AdnRecord::decode(&raw_bytes).expect("Should decode CTS MBDN record");
         assert_eq!(decoded.alpha_tag.as_deref(), Some("tagA"));
-        assert_eq!(decoded.number.as_ref().map(|p| p.as_str()), Some("1234567890"));
+        assert_eq!(decoded.number.as_ref().map(PhoneNumber::as_str), Some("1234567890"));
 
         let reencoded = decoded.encode(38);
         assert_eq!(hex::encode_upper(&reencoded), cts_hex);
@@ -3050,7 +3048,7 @@ mod tests {
 
         let decoded = AdnRecord::decode(&encoded).expect("Should decode MSISDN record");
         assert_eq!(decoded.alpha_tag.as_deref(), Some("MySIM"));
-        assert_eq!(decoded.number.as_ref().map(|p| p.as_str()), Some("+15551234567"));
+        assert_eq!(decoded.number.as_ref().map(PhoneNumber::as_str), Some("+15551234567"));
     }
 
     #[test]
@@ -3059,7 +3057,7 @@ mod tests {
         let encoded = record.encode(38);
         let decoded = AdnRecord::decode(&encoded).expect("Should decode service code record");
         assert_eq!(decoded.alpha_tag.as_deref(), Some("Voicemail"));
-        assert_eq!(decoded.number.as_ref().map(|p| p.as_str()), Some("*86"));
+        assert_eq!(decoded.number.as_ref().map(PhoneNumber::as_str), Some("*86"));
     }
 
     #[test]
@@ -3077,7 +3075,7 @@ mod tests {
 
         let decoded = AdnRecord::decode(&encoded).expect("Should decode truncated record");
         assert_eq!(decoded.alpha_tag.as_deref(), Some("Long"));
-        assert_eq!(decoded.number.as_ref().map(|p| p.as_str()), Some("12345678901234567890"));
+        assert_eq!(decoded.number.as_ref().map(PhoneNumber::as_str), Some("12345678901234567890"));
     }
 
     #[test]
@@ -3098,14 +3096,14 @@ mod tests {
         assert_eq!(encoded_14.len(), 14);
         let decoded_14 = AdnRecord::decode(&encoded_14).unwrap();
         assert_eq!(decoded_14.alpha_tag, None);
-        assert_eq!(decoded_14.number.as_ref().map(|p| p.as_str()), Some("+15551234567"));
+        assert_eq!(decoded_14.number.as_ref().map(PhoneNumber::as_str), Some("+15551234567"));
 
         // Exactly 14 bytes with alpha_tag truncates alpha to 0 bytes cleanly
         let rec_with_tag = AdnRecord::new(Some("Tag"), Some(PhoneNumber::new_for_test("123456")));
         let encoded_14_tag = rec_with_tag.encode(14);
         let decoded_14_tag = AdnRecord::decode(&encoded_14_tag).unwrap();
         assert_eq!(decoded_14_tag.alpha_tag, None);
-        assert_eq!(decoded_14_tag.number.as_ref().map(|p| p.as_str()), Some("123456"));
+        assert_eq!(decoded_14_tag.number.as_ref().map(PhoneNumber::as_str), Some("123456"));
     }
 
     #[test]
@@ -3118,7 +3116,7 @@ mod tests {
         assert_eq!(&encoded_odd[16..20], &[0x21, 0x43, 0x65, 0xF7]);
         assert_eq!(&encoded_odd[20..26], &[0xFF; 6]); // Unused 6 bytes in 10-byte buffer
         let decoded_odd = AdnRecord::decode(&encoded_odd).unwrap();
-        assert_eq!(decoded_odd.number.as_ref().map(|p| p.as_str()), Some("1234567"));
+        assert_eq!(decoded_odd.number.as_ref().map(PhoneNumber::as_str), Some("1234567"));
 
         // Even digits: 8 digits ("12345678") -> 4 BCD bytes: 21 43 65 87
         let rec_even = AdnRecord::new(None::<&str>, Some(PhoneNumber::new_for_test("12345678")));
@@ -3127,7 +3125,7 @@ mod tests {
         assert_eq!(&encoded_even[16..20], &[0x21, 0x43, 0x65, 0x87]);
         assert_eq!(&encoded_even[20..26], &[0xFF; 6]);
         let decoded_even = AdnRecord::decode(&encoded_even).unwrap();
-        assert_eq!(decoded_even.number.as_ref().map(|p| p.as_str()), Some("12345678"));
+        assert_eq!(decoded_even.number.as_ref().map(PhoneNumber::as_str), Some("12345678"));
 
         // Single digit ("5") -> 1 BCD byte: F5, len 2
         let rec_single = AdnRecord::new(None::<&str>, Some(PhoneNumber::new_for_test("5")));
@@ -3135,7 +3133,7 @@ mod tests {
         assert_eq!(encoded_single[14], 2);
         assert_eq!(encoded_single[16], 0xF5);
         let decoded_single = AdnRecord::decode(&encoded_single).unwrap();
-        assert_eq!(decoded_single.number.as_ref().map(|p| p.as_str()), Some("5"));
+        assert_eq!(decoded_single.number.as_ref().map(PhoneNumber::as_str), Some("5"));
     }
 
     #[test]
@@ -3202,7 +3200,7 @@ mod tests {
         assert_eq!(enc.len(), 50);
         let dec = AdnRecord::decode(&enc).unwrap();
         assert_eq!(dec.alpha_tag.as_deref(), Some("Alpha tag in 50-byte record"));
-        assert_eq!(dec.number.as_ref().map(|p| p.as_str()), Some("+15550001111"));
+        assert_eq!(dec.number.as_ref().map(PhoneNumber::as_str), Some("+15550001111"));
     }
 
     #[test]

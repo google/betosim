@@ -42,9 +42,7 @@ pub(crate) enum EapOutput {
 }
 
 impl EapAuthenticator {
-    pub(crate) fn new(bssid: MacAddr, sta_addr: MacAddr) -> Self {
-        let _bssid = bssid;
-        let _sta_addr = sta_addr;
+    pub(crate) fn new(_bssid: MacAddr, _sta_addr: MacAddr) -> Self {
         Self { state: EapState::Idle, identifier: 0 }
     }
 
@@ -70,9 +68,8 @@ impl EapAuthenticator {
         // handle_frame caller usually strips LLC/SNAP(8) + EAPOL(4)?
         // Input is generic EAP packet.
 
-        let (header, body) = match EapHeader::read_from_prefix(packet) {
-            Ok(res) => res,
-            Err(_) => return Err(ApError::InvalidFrame),
+        let Ok((header, body)) = EapHeader::read_from_prefix(packet) else {
+            return Err(ApError::InvalidFrame);
         };
 
         if header.code == EAP_CODE_RESPONSE && self.state == EapState::IdentityReqSent {

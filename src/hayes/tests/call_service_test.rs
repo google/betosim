@@ -27,7 +27,7 @@ const NORMALIZED_CALLER_NUMBER: &str = "16505551234";
 fn test_emergency_call() {
     let mut world = World::new();
     world.given_modem("A");
-    world.send_and_expect_ok("A", &format!("ATD{}@;", TEST_EMERGENCY_NUMBER));
+    world.send_and_expect_ok("A", &format!("ATD{TEST_EMERGENCY_NUMBER}@;"));
     world.then_response_is("A", "RING");
     world.assert_clcc("A", &[&format!("+CLCC: 1,0,0,0,0,{TEST_EMERGENCY_NUMBER},{TOA_NATIONAL}")]);
     world.send_and_expect_ok("A", "ATH");
@@ -224,12 +224,12 @@ fn test_external_incoming_call() {
     // Expect RING
     world.then_response_is("A", "RING");
     // Expect +CLIP
-    world.then_response_contains("A", &format!("+CLIP: \"{TEST_PHONE_NUMBER}\",{}", TOA_NATIONAL));
+    world.then_response_contains("A", &format!("+CLIP: \"{TEST_PHONE_NUMBER}\",{TOA_NATIONAL}"));
 
     // Verify call state (Incoming)
     // ID=1, Direction=1(Incoming), State=4(Incoming), Voice=0(Voice), Multiparty=0,
     // Number="123456", Type=129
-    world.assert_clcc("A", &[&format!("+CLCC: 1,1,4,0,0,{TEST_PHONE_NUMBER},{}", TOA_NATIONAL)]);
+    world.assert_clcc("A", &[&format!("+CLCC: 1,1,4,0,0,{TEST_PHONE_NUMBER},{TOA_NATIONAL}")]);
 
     // Wait for timeout
     world.when_time_advances_ms(30100);
@@ -301,7 +301,7 @@ fn test_external_call_control() {
     world.then_no_response("A");
 
     // Verify Active
-    world.assert_clcc("A", &[&format!("+CLCC: 1,0,0,0,0,{CALL_PEER_EXT},{}", TOA_NATIONAL)]);
+    world.assert_clcc("A", &[&format!("+CLCC: 1,0,0,0,0,{CALL_PEER_EXT},{TOA_NATIONAL}")]);
 
     // Remote Hangup
     when_external_call_hungup(&mut world, "A");
@@ -336,13 +336,13 @@ fn test_external_call_hold() {
     when_external_call_held(&mut world, "A", true);
 
     // Check State (Held = 1)
-    world.assert_clcc("A", &[&format!("+CLCC: 1,0,1,0,0,{CALL_PEER_EXT},{}", TOA_NATIONAL)]);
+    world.assert_clcc("A", &[&format!("+CLCC: 1,0,1,0,0,{CALL_PEER_EXT},{TOA_NATIONAL}")]);
 
     // Hold OFF (Resume)
     when_external_call_held(&mut world, "A", false);
 
     // Check State (Active = 0)
-    world.assert_clcc("A", &[&format!("+CLCC: 1,0,0,0,0,{CALL_PEER_EXT},{}", TOA_NATIONAL)]);
+    world.assert_clcc("A", &[&format!("+CLCC: 1,0,0,0,0,{CALL_PEER_EXT},{TOA_NATIONAL}")]);
 }
 
 #[test]
@@ -395,7 +395,7 @@ fn test_emergency_dial_syntax() {
     world.given_modem_with_number("A", TEST_PHONE_NUMBER_LONG_A);
 
     // Emergency with category and CLIR
-    world.send_and_expect_ok("A", &format!("ATD{}@1,#I;", TEST_EMERGENCY_NUMBER));
+    world.send_and_expect_ok("A", &format!("ATD{TEST_EMERGENCY_NUMBER}@1,#I;"));
     world.then_response_is("A", "RING");
 
     // Verify it is in active calls in Active state (answered directly)
@@ -427,7 +427,7 @@ fn test_emergency_call_without_sim() {
     world.send_and_expect("A", &format!("ATD{TEST_EMERGENCY_NUMBER};"), &["+CME ERROR: 10"]);
 
     // Emergency calls succeed without SIM
-    world.send_and_expect_ok("A", &format!("ATD{}@1,#I;", TEST_EMERGENCY_NUMBER));
+    world.send_and_expect_ok("A", &format!("ATD{TEST_EMERGENCY_NUMBER}@1,#I;"));
     world.then_response_is("A", "RING");
     world.assert_clcc("A", &[&format!("+CLCC: 1,0,0,0,0,{TEST_EMERGENCY_NUMBER},{TOA_NATIONAL}")]);
     world.send_and_expect_ok("A", "ATH");
@@ -453,7 +453,7 @@ fn test_emergency_call_with_sim_pin_locked() {
     world.send_and_expect("A", &format!("ATD{TEST_EMERGENCY_NUMBER};"), &["+CME ERROR: 11"]);
 
     // Emergency calls bypass PIN lock
-    world.send_and_expect_ok("A", &format!("ATD{}@1,#I;", TEST_EMERGENCY_NUMBER));
+    world.send_and_expect_ok("A", &format!("ATD{TEST_EMERGENCY_NUMBER}@1,#I;"));
     world.then_response_is("A", "RING");
     world.assert_clcc("A", &[&format!("+CLCC: 1,0,0,0,0,{TEST_EMERGENCY_NUMBER},{TOA_NATIONAL}")]);
     world.send_and_expect_ok("A", "ATH");
@@ -482,7 +482,7 @@ fn test_emergency_call_with_sim_puk_locked() {
     world.send_and_expect("A", &format!("ATD{TEST_EMERGENCY_NUMBER};"), &["+CME ERROR: 12"]);
 
     // Emergency calls bypass PUK lock
-    world.send_and_expect_ok("A", &format!("ATD{}@1,#I;", TEST_EMERGENCY_NUMBER));
+    world.send_and_expect_ok("A", &format!("ATD{TEST_EMERGENCY_NUMBER}@1,#I;"));
     world.then_response_is("A", "RING");
     world.assert_clcc("A", &[&format!("+CLCC: 1,0,0,0,0,{TEST_EMERGENCY_NUMBER},{TOA_NATIONAL}")]);
     world.send_and_expect_ok("A", "ATH");
@@ -510,7 +510,7 @@ fn test_wsos_emergency_mode_full_lifecycle() {
     world.send_and_expect("A", &format!("ATD{TEST_EMERGENCY_NUMBER};"), &["+CME ERROR: 32"]);
 
     // Emergency dials are permitted
-    world.send_and_expect_ok("A", &format!("ATD{}@;", TEST_EMERGENCY_NUMBER));
+    world.send_and_expect_ok("A", &format!("ATD{TEST_EMERGENCY_NUMBER}@;"));
     world.then_response_is("A", "RING");
     world.assert_clcc("A", &[&format!("+CLCC: 1,0,0,0,0,{TEST_EMERGENCY_NUMBER},{TOA_NATIONAL}")]);
     world.send_and_expect_ok("A", "ATH");
@@ -536,13 +536,13 @@ fn test_emergency_dial_category_marker_syntax() {
     world.send_and_expect("A", &format!("ATD{CALL_PEER_ALT_2};"), &["+CME ERROR: 32"]);
 
     for dial in [
-        format!("ATD{}@;", TEST_EMERGENCY_NUMBER),
-        format!("ATD{}@0;", TEST_EMERGENCY_NUMBER),
-        format!("ATD{}@1,#I;", TEST_EMERGENCY_NUMBER),
-        format!("ATD{}@1,#i;", TEST_EMERGENCY_NUMBER),
-        format!("ATD{}@1,#;", TEST_EMERGENCY_NUMBER),
-        format!("ATD{}@,#I;", TEST_EMERGENCY_NUMBER),
-        format!("ATD{}@,#;", TEST_EMERGENCY_NUMBER),
+        format!("ATD{TEST_EMERGENCY_NUMBER}@;"),
+        format!("ATD{TEST_EMERGENCY_NUMBER}@0;"),
+        format!("ATD{TEST_EMERGENCY_NUMBER}@1,#I;"),
+        format!("ATD{TEST_EMERGENCY_NUMBER}@1,#i;"),
+        format!("ATD{TEST_EMERGENCY_NUMBER}@1,#;"),
+        format!("ATD{TEST_EMERGENCY_NUMBER}@,#I;"),
+        format!("ATD{TEST_EMERGENCY_NUMBER}@,#;"),
         "ATD999@1,#;".to_string(),
         "ATD110@;".to_string(),
     ] {
@@ -561,7 +561,7 @@ fn test_emergency_mode_concurrent_dial_rejected_while_emergency_active() {
     world.send_and_expect_ok("A", "AT+CMEE=1");
     world.send_and_expect_ok("A", "AT+WSOS=1");
 
-    world.send_and_expect_ok("A", &format!("ATD{}@;", TEST_EMERGENCY_NUMBER));
+    world.send_and_expect_ok("A", &format!("ATD{TEST_EMERGENCY_NUMBER}@;"));
     world.then_response_is("A", "RING");
     world.assert_clcc("A", &[&format!("+CLCC: 1,0,0,0,0,{TEST_EMERGENCY_NUMBER},{TOA_NATIONAL}")]);
 
@@ -582,7 +582,7 @@ fn test_dial_clir_semicolon() {
     world.send_and_expect_ok("A", &format!("ATD{CALL_PEER_ALT_2}i;"));
 
     // Verify it dialed "12345" (clean number)
-    world.assert_clcc("A", &[&format!("+CLCC: 1,0,2,0,0,{CALL_PEER_ALT_2},{}", TOA_NATIONAL)]);
+    world.assert_clcc("A", &[&format!("+CLCC: 1,0,2,0,0,{CALL_PEER_ALT_2},{TOA_NATIONAL}")]);
 }
 
 #[test]
@@ -820,13 +820,13 @@ fn test_external_incoming_call_answered_ata() {
     // Inject external incoming call
     when_incoming_call_received(&mut world, "A", TEST_PHONE_NUMBER);
     world.then_response_is("A", "RING");
-    world.then_response_contains("A", &format!("+CLIP: \"{TEST_PHONE_NUMBER}\",{}", TOA_NATIONAL));
+    world.then_response_contains("A", &format!("+CLIP: \"{TEST_PHONE_NUMBER}\",{TOA_NATIONAL}"));
 
     // Answer incoming call with ATA
     world.send_and_expect_ok("A", "ATA");
 
     // Verify call is now Active (State 0)
-    world.assert_clcc("A", &[&format!("+CLCC: 1,1,0,0,0,{TEST_PHONE_NUMBER},{}", TOA_NATIONAL)]);
+    world.assert_clcc("A", &[&format!("+CLCC: 1,1,0,0,0,{TEST_PHONE_NUMBER},{TOA_NATIONAL}")]);
 
     // Hang up active call
     world.hangup("A");

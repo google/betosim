@@ -54,6 +54,8 @@ impl std::fmt::Debug for Medium {
             .field("wifi_stats", &self.wifi_stats)
             .field("clock", &self.clock)
             .field("debug", &self.debug)
+            .field("seq", &self.seq)
+            .field("active_p2p_groups", &self.active_p2p_groups)
             .finish()
     }
 }
@@ -192,11 +194,11 @@ impl Medium {
     }
 
     pub fn get_tx_count(&self, client_id: u32) -> u32 {
-        self.clients.get(&client_id).map(|c| c.tx_count).unwrap_or(0)
+        self.clients.get(&client_id).map_or(0, |c| c.tx_count)
     }
 
     pub fn get_rx_count(&self, client_id: u32) -> u32 {
-        self.clients.get(&client_id).map(|c| c.rx_count).unwrap_or(0)
+        self.clients.get(&client_id).map_or(0, |c| c.rx_count)
     }
 
     pub(crate) fn incr_p2p_tx(&mut self, client_id: u32) {
@@ -222,11 +224,11 @@ impl Medium {
     }
 
     pub fn get_p2p_tx_count(&self, client_id: u32) -> u64 {
-        self.clients.get(&client_id).map(|c| c.p2p_tx_count).unwrap_or(0)
+        self.clients.get(&client_id).map_or(0, |c| c.p2p_tx_count)
     }
 
     pub fn get_p2p_rx_count(&self, client_id: u32) -> u64 {
-        self.clients.get(&client_id).map(|c| c.p2p_rx_count).unwrap_or(0)
+        self.clients.get(&client_id).map_or(0, |c| c.p2p_rx_count)
     }
 }
 

@@ -514,7 +514,16 @@ impl ModemImpl {
         let changed = self.sim_service.set_present(present);
         let mut effects = Vec::new();
         if changed {
-            if !present {
+            if present {
+                let home_plmn = self.sim_service.home_plmn();
+                self.network_service.set_home_plmn(home_plmn);
+                if home_plmn.is_some() && self.network_service.is_radio_on() {
+                    effects.push(ModemEffect::Schedule {
+                        delay: NETWORK_ATTACH_DELAY,
+                        event: ModemEvent::AttachNetwork,
+                    });
+                }
+            } else {
                 effects.extend(
                     self.set_registration(
                         RegistrationType::Voice,
@@ -531,15 +540,6 @@ impl ModemImpl {
                 self.network_service.set_home_plmn(None);
                 self.stk_service = StkService::default();
                 self.call_service.clear_calls();
-            } else {
-                let home_plmn = self.sim_service.home_plmn();
-                self.network_service.set_home_plmn(home_plmn);
-                if home_plmn.is_some() && self.network_service.is_radio_on() {
-                    effects.push(ModemEffect::Schedule {
-                        delay: NETWORK_ATTACH_DELAY,
-                        event: ModemEvent::AttachNetwork,
-                    });
-                }
             }
             if !self.quirks.goldfish_ril_37_or_earlier
                 && let Some(urc) = self.sim_service.get_cpin_urc()
@@ -862,18 +862,7 @@ impl ModemImpl {
                     } else {
                         rem
                     };
-                    if !clean_rem.is_empty() {
-                        error!(
-                            "Failed to parse AT command {:?} (trailing garbage: {:?})",
-                            String::from_utf8_lossy(cmd_bytes),
-                            String::from_utf8_lossy(rem)
-                        );
-                        all_responses.push(
-                            CmeError::IncorrectParameters
-                                .format_response(self.misc_service.cmee_mode()),
-                        );
-                        stop_chain = true;
-                    } else {
+                    if clean_rem.is_empty() {
                         let prev_cops_format = self.network_service.cops_format();
                         let exec_res = if is_compound_cops_query
                             && matches!(command, Command::Network(NetworkCommand::QueryOperator))
@@ -915,6 +904,17 @@ impl ModemImpl {
                                 stop_chain = true;
                             }
                         }
+                    } else {
+                        error!(
+                            "Failed to parse AT command {:?} (trailing garbage: {:?})",
+                            String::from_utf8_lossy(cmd_bytes),
+                            String::from_utf8_lossy(rem)
+                        );
+                        all_responses.push(
+                            CmeError::IncorrectParameters
+                                .format_response(self.misc_service.cmee_mode()),
+                        );
+                        stop_chain = true;
                     }
                 }
                 Err(error) => {

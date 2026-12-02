@@ -26,7 +26,7 @@ fn test_read_iccid() {
     world.send_and_expect(
         "A",
         "AT+CRSM=176,12258,0,0,10",
-        &[&format!("+CRSM: 144,0,{}", TEST_ICCID_SWAPPED), "OK"],
+        &[&format!("+CRSM: 144,0,{TEST_ICCID_SWAPPED}"), "OK"],
     );
 }
 

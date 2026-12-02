@@ -83,15 +83,12 @@ impl ActorLifecycle for ApActor {
         let source_id = ChipId(0); // Placeholder until we lookup by MAC
 
         // Parse frame to get Destination Address (Addr1)
-        let ieee_frame = match Ieee80211::decode(&msg) {
-            Ok(frame) => frame,
-            Err(_) => {
-                warn!(
-                    code = crate::err::Code::StreamFrameParseFailed as u32,
-                    "Failed to parse IEEE 802.11 frame"
-                );
-                return;
-            }
+        let Ok(ieee_frame) = Ieee80211::decode(&msg) else {
+            warn!(
+                code = crate::err::Code::StreamFrameParseFailed as u32,
+                "Failed to parse IEEE 802.11 frame"
+            );
+            return;
         };
 
         let dest = ieee_frame.get_addr1();
@@ -108,7 +105,7 @@ impl ActorLifecycle for ApActor {
         {
             let src = ieee_frame.get_source();
             let mut aps_to_clear = Vec::new();
-            for (id, ap) in self.aps.iter() {
+            for (id, ap) in &self.aps {
                 if ap.config.bssid != dest && ap.associations.contains(&src) {
                     aps_to_clear.push(*id);
                 }

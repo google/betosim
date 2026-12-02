@@ -283,7 +283,7 @@ fn test_smsc_address() {
     then_response_is(&mut world, "A", "OK");
 
     when_at_command_sent(&mut world, "A", "AT+CSCA?");
-    then_response_is(&mut world, "A", &format!("+CSCA: \"{TEST_SMSC}\",{}", TOA_INTERNATIONAL));
+    then_response_is(&mut world, "A", &format!("+CSCA: \"{TEST_SMSC}\",{TOA_INTERNATIONAL}"));
     then_response_is(&mut world, "A", "OK");
 }
 
@@ -293,27 +293,23 @@ fn test_smsc_address_with_tosca() {
     given_modem(&mut world, "A");
 
     // Test with explicit tosca 145
-    when_at_command_sent(
-        &mut world,
-        "A",
-        &format!("AT+CSCA=\"{}\",{}", TEST_SMSC, TOA_INTERNATIONAL),
-    );
+    when_at_command_sent(&mut world, "A", &format!("AT+CSCA=\"{TEST_SMSC}\",{TOA_INTERNATIONAL}"));
     then_response_is(&mut world, "A", "OK");
 
     when_at_command_sent(&mut world, "A", "AT+CSCA?");
-    then_response_is(&mut world, "A", &format!("+CSCA: \"{TEST_SMSC}\",{}", TOA_INTERNATIONAL));
+    then_response_is(&mut world, "A", &format!("+CSCA: \"{TEST_SMSC}\",{TOA_INTERNATIONAL}"));
     then_response_is(&mut world, "A", "OK");
 
     // Test with explicit tosca 129
     when_at_command_sent(
         &mut world,
         "A",
-        &format!("AT+CSCA=\"{}\",{}", TEST_SMSC_NO_PLUS, TOA_NATIONAL),
+        &format!("AT+CSCA=\"{TEST_SMSC_NO_PLUS}\",{TOA_NATIONAL}"),
     );
     then_response_is(&mut world, "A", "OK");
 
     when_at_command_sent(&mut world, "A", "AT+CSCA?");
-    then_response_is(&mut world, "A", &format!("+CSCA: \"{TEST_SMSC_NO_PLUS}\",{}", TOA_NATIONAL));
+    then_response_is(&mut world, "A", &format!("+CSCA: \"{TEST_SMSC_NO_PLUS}\",{TOA_NATIONAL}"));
     then_response_is(&mut world, "A", "OK");
 
     // Test with empty address and tosca 0 (the failure case)
@@ -329,7 +325,7 @@ fn test_smsc_address_with_tosca() {
     then_response_is(&mut world, "A", "OK");
 
     when_at_command_sent(&mut world, "A", "AT+CSCA?");
-    then_response_is(&mut world, "A", &format!("+CSCA: \"{TEST_SMSC_NO_PLUS}\",{}", TOA_NATIONAL));
+    then_response_is(&mut world, "A", &format!("+CSCA: \"{TEST_SMSC_NO_PLUS}\",{TOA_NATIONAL}"));
     then_response_is(&mut world, "A", "OK");
 }
 

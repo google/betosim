@@ -81,17 +81,17 @@ fn test_ini_writer_reader_flow() {
                 Ok(IniFileAccess::Initializing) => {
                     panic!("Expected Reader access, got Initializing");
                 }
-                Err(e) => panic!("Expected Reader access, got Err: {}", e),
+                Err(e) => panic!("Expected Reader access, got Err: {e}"),
                 Ok(IniFileAccess::Writer(_)) => panic!("Expected Reader access, got Writer"),
             }
 
-            let ini_path = initialized_guard.path().to_path_buf();
+            let ini_path = initialized_guard.path().clone();
             drop(initialized_guard);
             assert!(wait_until(|| !ini_path.exists()));
         }
         Ok(IniFileAccess::Reader(_)) => panic!("Expected Writer access, got Reader"),
         Ok(IniFileAccess::Initializing) => panic!("Expected Writer access, got Initializing"),
-        Err(e) => panic!("Expected Writer access, got Err: {}", e),
+        Err(e) => panic!("Expected Writer access, got Err: {e}"),
     }
     let _ = fs::remove_dir_all(&temp_dir);
 }
@@ -120,12 +120,12 @@ fn test_ini_reader_malformed_file() {
                 Err(e) => {
                     assert_eq!(e.kind(), io::ErrorKind::InvalidData);
                 }
-                Ok(r) => panic!("Should have failed to read malformed INI, got {:?}", r),
+                Ok(r) => panic!("Should have failed to read malformed INI, got {r:?}"),
             }
         }
         Ok(IniFileAccess::Reader(_)) => panic!("Instance 1 should be Writer, got Reader"),
         Ok(IniFileAccess::Initializing) => panic!("Instance 1 should be Writer, got Initializing"),
-        Err(e) => panic!("Instance 1 should be Writer, got Err: {}", e),
+        Err(e) => panic!("Instance 1 should be Writer, got Err: {e}"),
     }
     let _ = fs::remove_dir_all(&temp_dir);
 }
@@ -147,12 +147,12 @@ fn test_ini_reader_missing_grpc_port() {
                     assert_eq!(e.kind(), io::ErrorKind::InvalidData);
                     assert!(e.to_string().contains("Missing grpc.port"));
                 }
-                Ok(r) => panic!("Expected error for missing grpc.port, got {:?}", r),
+                Ok(r) => panic!("Expected error for missing grpc.port, got {r:?}"),
             }
         }
         Ok(IniFileAccess::Reader(_)) => panic!("Instance 1 should be Writer, got Reader"),
         Ok(IniFileAccess::Initializing) => panic!("Instance 1 should be Writer, got Initializing"),
-        Err(e) => panic!("Instance 1 should be Writer, got Err: {}", e),
+        Err(e) => panic!("Instance 1 should be Writer, got Err: {e}"),
     }
     let _ = fs::remove_dir_all(&temp_dir);
 }
@@ -171,7 +171,7 @@ fn test_ini_writer_no_file() {
         }
         Ok(IniFileAccess::Reader(_)) => panic!("Expected Writer access, got Reader"),
         Ok(IniFileAccess::Initializing) => panic!("Expected Writer access, got Initializing"),
-        Err(e) => panic!("Expected Writer access as file does not exist, got Err: {}", e),
+        Err(e) => panic!("Expected Writer access as file does not exist, got Err: {e}"),
     }
     let _ = fs::remove_dir_all(&temp_dir);
 }
@@ -192,7 +192,7 @@ fn test_ini_evict_stale_lock_allows_new_writer_and_blocks_resurrected_owner() {
     let mut data1 = HashMap::new();
     data1.insert("grpc.port".to_string(), "59299".to_string());
     let initialized_guard1 = guard1.write(&data1).unwrap();
-    let guard1_ini_path = initialized_guard1.path().to_path_buf();
+    let guard1_ini_path = initialized_guard1.path().clone();
     let guard1_lock_inode = initialized_guard1.lock_inode();
     assert!(initialized_guard1.still_owns_lock());
 
@@ -252,7 +252,7 @@ fn test_ini_evict_stale_lock_allows_new_writer_and_blocks_resurrected_owner() {
     }
 
     // Legitimate owner teardown with its startup-cached identity removes `netsim.ini`.
-    let guard2_ini_path = initialized_guard2.path().to_path_buf();
+    let guard2_ini_path = initialized_guard2.path().clone();
     let guard2_lock_inode = initialized_guard2.lock_inode();
     IniFileInitialized::unlink_discovery_file_if_owner(&guard2_ini_path, guard2_lock_inode);
     assert!(wait_until(|| !guard2_ini_path.exists()));

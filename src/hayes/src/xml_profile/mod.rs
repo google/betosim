@@ -95,7 +95,7 @@ pub fn parse_xml_profile(xml: &str) -> Result<SimProfile, XmlProfileError> {
         adfs.push(parsed_adf.adf);
     }
 
-    let (eid, atr) = card_profile.map(|cp| (cp.eid, cp.atr)).unwrap_or((None, None));
+    let (eid, atr) = card_profile.map_or((None, None), |cp| (cp.eid, cp.atr));
 
     Ok(SimProfile {
         iccid,

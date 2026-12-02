@@ -228,12 +228,12 @@ impl std::fmt::Display for DataResponse {
                 Ok(())
             }
             DataResponse::PsAttach(attached) => {
-                let state = if *attached { 1 } else { 0 };
+                let state = i32::from(*attached);
                 write!(f, "+CGATT: {state}\r\n")
             }
             DataResponse::PdpContextActivate(active_list) => {
                 for (cid, active) in active_list {
-                    let state = if *active { 1 } else { 0 };
+                    let state = i32::from(*active);
                     write!(f, "+CGACT: {cid},{state}\r\n")?;
                 }
                 Ok(())
@@ -556,9 +556,9 @@ impl DataService {
         Err(ExecutionResult::error())
     }
 
-    pub(crate) fn execute<'a>(
+    pub(crate) fn execute(
         &mut self,
-        command: &DataCommand<'a>,
+        command: &DataCommand<'_>,
         radio_service: &impl RadioAdmission,
     ) -> ExecutionResult {
         let result: DataResult = match command {

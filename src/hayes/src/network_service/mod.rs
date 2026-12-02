@@ -448,7 +448,7 @@ impl NetworkService {
         sim: &impl CardState,
         data: &impl DataBearerState,
     ) -> Vec<String> {
-        self.attach_network_urcs(sim, data).iter().map(|u| u.to_string()).collect()
+        self.attach_network_urcs(sim, data).iter().map(ToString::to_string).collect()
     }
 
     fn current_signal_strength(&self) -> AidlSignalStrength {
@@ -552,20 +552,22 @@ impl NetworkService {
                 let old_status = self.voice_registration;
                 self.voice_registration = status;
                 if self.wire_registration_status(old_status)
-                    != self.wire_registration_status(status)
+                    == self.wire_registration_status(status)
                 {
+                    None
+                } else {
                     self.format_registration_urc(RegistrationType::Voice, status)
                         .map(|u| u.to_string())
-                } else {
-                    None
                 }
             }
             RegistrationType::Data | RegistrationType::Lte => {
                 let old_status = self.data_registration;
                 self.data_registration = status;
                 if self.wire_registration_status(old_status)
-                    != self.wire_registration_status(status)
+                    == self.wire_registration_status(status)
                 {
+                    None
+                } else {
                     let mut urcs = String::new();
                     if let Some(cgreg) =
                         self.format_registration_urc(RegistrationType::Data, status)
@@ -577,8 +579,6 @@ impl NetworkService {
                         urcs.push_str(&cereg.to_string());
                     }
                     if urcs.is_empty() { None } else { Some(urcs) }
-                } else {
-                    None
                 }
             }
         };
@@ -677,7 +677,7 @@ impl NetworkService {
             is_registered: self.has_selected_operator(),
             mode: self.cops_mode,
             format: self.cops_format,
-            plmn: self.plmn.as_ref().map(|p| p.to_string()).unwrap_or_default(),
+            plmn: self.plmn.as_ref().map(ToString::to_string).unwrap_or_default(),
             quirks: self.quirks,
         }))
     }
@@ -815,7 +815,7 @@ impl NetworkService {
             status,
             long_name: DEFAULT_OPERATOR_NAME_LONG.to_string(),
             short_name: DEFAULT_OPERATOR_NAME_SHORT.to_string(),
-            numeric: self.plmn.as_ref().map(|p| p.to_string()).unwrap_or_default(),
+            numeric: self.plmn.as_ref().map(ToString::to_string).unwrap_or_default(),
             act: self.act,
         };
         Ok(Some(NetworkResponse::AvailableOperators(vec![default_op])))
@@ -1034,19 +1034,19 @@ impl NetworkService {
             // Empty `""` in compound `AT+COPS?` crashes API 36-37.2 AIDL RIL at `substr(3)`
             // (b/585933678). Gate `+CME ERROR: 3` (`RADIO_NOT_AVAILABLE`) on `radio_power != Full`
             // so `ServiceStateTracker` keeps polling when guest radio is on (incl. host RF off).
-            if self.radio_power != RadioPowerLevel::Full {
-                ExecutionResult::cme_error(CmeError::OperationNotAllowed)
-            } else {
+            if self.radio_power == RadioPowerLevel::Full {
                 ExecutionResult::cme_error(CmeError::NoNetworkService)
+            } else {
+                ExecutionResult::cme_error(CmeError::OperationNotAllowed)
             }
         } else {
             self.handle_query_operator().into()
         }
     }
 
-    pub(crate) fn execute<'a>(
+    pub(crate) fn execute(
         &mut self,
-        command: &NetworkCommand<'a>,
+        command: &NetworkCommand<'_>,
         sim_service: &impl CardState,
         enable_unsolicited_urcs: bool,
         data_service: &impl DataBearerState,
