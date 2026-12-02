@@ -62,26 +62,7 @@ NETSIM_CLIPPY_LINTS = {
     "unreachable": "deny",
     "unwrap_in_result": "deny",
     "unwrap_used": "deny",
-}
-
-NETSIM_TEST_CLIPPY_ALLOWS = {
-    "cast_possible_wrap": "allow",
-    "field_reassign_with_default": "allow",
-    "indexing_slicing": "allow",
-    "module_inception": "allow",
-    "panic": "allow",
-    "panic_in_result_fn": "allow",
-    "print_stderr": "allow",
-    "print_stdout": "allow",
-    "todo": "allow",
-    "unimplemented": "allow",
-    "unreachable": "allow",
-    "unused_async": "allow",
-    "unwrap_in_result": "allow",
-    "unwrap_used": "allow",
-}
-
-NETSIM_PEDANTIC_CLIPPY_LINTS = {
+    # Pedantic
     "checked_conversions": "warn",
     "collapsible_else_if": "warn",
     "comparison_chain": "warn",
@@ -162,6 +143,23 @@ NETSIM_PEDANTIC_CLIPPY_LINTS = {
     "single_char_pattern": "warn",
     "unnested_or_patterns": "warn",
     "match_bool": "warn",
+}
+
+NETSIM_TEST_CLIPPY_ALLOWS = {
+    "cast_possible_wrap": "allow",
+    "field_reassign_with_default": "allow",
+    "indexing_slicing": "allow",
+    "module_inception": "allow",
+    "panic": "allow",
+    "panic_in_result_fn": "allow",
+    "print_stderr": "allow",
+    "print_stdout": "allow",
+    "todo": "allow",
+    "unimplemented": "allow",
+    "unreachable": "allow",
+    "unused_async": "allow",
+    "unwrap_in_result": "allow",
+    "unwrap_used": "allow",
 }
 
 # Unfortunately, we can't use the rules_rust version because netsim is in external/.
@@ -245,7 +243,6 @@ def netsim_rust_library(
         enable_integration_test = True,
         enable_doc = True,
         enable_doc_test = True,
-        pedantic_clippy = False,
         test_args = [],
         integration_test_args = [],
         **kwargs):
@@ -277,22 +274,16 @@ def netsim_rust_library(
         enable_integration_test: Whether to generate an integration test target if files exist.
         enable_doc: Whether to generate documentation.
         enable_doc_test: Whether to generate a doc test target.
-        pedantic_clippy: Whether to enable NETSIM_PEDANTIC_CLIPPY_LINTS.
         test_args: Command-line arguments passed to the unit test binary.
         integration_test_args: Command-line arguments passed to the integration test binary.
         **kwargs: Additional arguments passed to rust_library.
     """
 
-    if pedantic_clippy:
-        prod_lint_config = Label("//src:pedantic_clippy_lint_config")
-        test_lint_cfg = Label("//src:pedantic_test_clippy_lint_config")
-    else:
-        prod_lint_config = Label("//src:clippy_lint_config")
-        test_lint_cfg = Label("//src:test_clippy_lint_config")
-
-    default_lint_config = test_lint_cfg if kwargs.get("testonly", False) else prod_lint_config
+    default_lint_config = (
+        Label("//src:test_clippy_lint_config") if kwargs.get("testonly", False) else Label("//src:clippy_lint_config")
+    )
     lint_config = kwargs.pop("lint_config", default_lint_config if enable_clippy else None)
-    test_lint_config = test_lint_cfg if enable_clippy else None
+    test_lint_config = Label("//src:test_clippy_lint_config") if enable_clippy else None
 
     # 1. The Main Library (Always created)
     rustc_flags = NETSIM_RUSTC_FLAGS + kwargs.pop("rustc_flags", [])
@@ -450,7 +441,6 @@ def netsim_rust_binary(
         # Feature Flags (Default to True for safety)
         enable_clippy = True,
         enable_rustfmt = True,
-        pedantic_clippy = False,
         **kwargs):
     """
     Defines a Netsim Rust binary with standard targets.
@@ -467,18 +457,12 @@ def netsim_rust_binary(
         crate_features: the crate features
         enable_clippy: Whether to enable clippy checks.
         enable_rustfmt: Whether to enable rustfmt checks.
-        pedantic_clippy: Whether to enable NETSIM_PEDANTIC_CLIPPY_LINTS.
         **kwargs: Additional arguments passed to rust_binary.
     """
 
-    if pedantic_clippy:
-        prod_lint_config = Label("//src:pedantic_clippy_lint_config")
-        test_lint_cfg = Label("//src:pedantic_test_clippy_lint_config")
-    else:
-        prod_lint_config = Label("//src:clippy_lint_config")
-        test_lint_cfg = Label("//src:test_clippy_lint_config")
-
-    default_lint_config = test_lint_cfg if kwargs.get("testonly", False) else prod_lint_config
+    default_lint_config = (
+        Label("//src:test_clippy_lint_config") if kwargs.get("testonly", False) else Label("//src:clippy_lint_config")
+    )
     lint_config = kwargs.pop("lint_config", default_lint_config if enable_clippy else None)
 
     # 1. The Main Binary

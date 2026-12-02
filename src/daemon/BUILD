@@ -56,7 +56,6 @@ netsim_rust_library(
     }),
     crate_name = "daemon",
     edition = "2024",
-    pedantic_clippy = True,
     proc_macro_deps = [],
     rustc_env = {
         "NETSIM_VERSION_SUFFIX": "{STABLE_NETSIM_VERSION_SUFFIX}",
@@ -133,7 +132,6 @@ netsim_rust_binary(
         "//conditions:default": [],
     }),
     edition = "2024",
-    pedantic_clippy = True,
     rustc_flags = [
         "-C",
         "link-arg=-lc",
