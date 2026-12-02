@@ -63,29 +63,27 @@ async fn test_beacon_advertise_tx_power_levels() {
     world
         .when_update_beacon_tx_power("beacon", TxPower::TxPowerLevel(AdvertiseTxPower::UltraLow))
         .await;
-    // Then scanner receives ADV_SCAN_IND at -21 dBm RSSI with AD tx_power
-    // -21 dBm
-    world.then_scanner_sees_adv_with_tx_power_and_rssi("scanner", "beacon", -21, -21).await;
+    // Then scanner receives ADV_SCAN_IND at -61 dBm RSSI with AD tx_power -21 dBm
+    world.then_scanner_sees_adv_with_tx_power_and_rssi("scanner", "beacon", -21, -61).await;
 
     // When beacon tx_power is reconfigured to Low (-15 dBm)
     world.when_update_beacon_tx_power("beacon", TxPower::TxPowerLevel(AdvertiseTxPower::Low)).await;
-    // Then scanner receives ADV_SCAN_IND at -15 dBm RSSI with AD tx_power
-    // -15 dBm
-    world.then_scanner_sees_adv_with_tx_power_and_rssi("scanner", "beacon", -15, -15).await;
+    // Then scanner receives ADV_SCAN_IND at -55 dBm RSSI with AD tx_power -15 dBm
+    world.then_scanner_sees_adv_with_tx_power_and_rssi("scanner", "beacon", -15, -55).await;
 
     // When beacon tx_power is reconfigured to Medium (-7 dBm)
     world
         .when_update_beacon_tx_power("beacon", TxPower::TxPowerLevel(AdvertiseTxPower::Medium))
         .await;
-    // Then scanner receives ADV_SCAN_IND at -7 dBm RSSI with AD tx_power -7 dBm
-    world.then_scanner_sees_adv_with_tx_power_and_rssi("scanner", "beacon", -7, -7).await;
+    // Then scanner receives ADV_SCAN_IND at -47 dBm RSSI with AD tx_power -7 dBm
+    world.then_scanner_sees_adv_with_tx_power_and_rssi("scanner", "beacon", -7, -47).await;
 
     // When beacon tx_power is reconfigured to High (+1 dBm)
     world
         .when_update_beacon_tx_power("beacon", TxPower::TxPowerLevel(AdvertiseTxPower::High))
         .await;
-    // Then scanner receives ADV_SCAN_IND at 1 dBm RSSI with AD tx_power 1 dBm
-    world.then_scanner_sees_adv_with_tx_power_and_rssi("scanner", "beacon", 1, 1).await;
+    // Then scanner receives ADV_SCAN_IND at -39 dBm RSSI with AD tx_power 1 dBm
+    world.then_scanner_sees_adv_with_tx_power_and_rssi("scanner", "beacon", 1, -39).await;
 }
 
 // Scenario: Beacon tx_power honors custom dBm and clamps out-of-range values
@@ -94,10 +92,10 @@ async fn test_beacon_advertise_tx_power_levels() {
 //   Then the scanner receives ADV_SCAN_IND clamped to -120 dBm RSSI with
 //     -127 dBm AD payload
 //   When the beacon tx_power is set to +10 dBm
-//   Then the scanner receives ADV_SCAN_IND at 10 dBm RSSI with
+//   Then the scanner receives ADV_SCAN_IND at -30 dBm RSSI with
 //     10 dBm AD payload
 //   When the beacon tx_power is set to +25 dBm (above hardware ceiling)
-//   Then the scanner receives ADV_SCAN_IND clamped to 20 dBm RSSI with
+//   Then the scanner receives ADV_SCAN_IND at -20 dBm RSSI with
 //     20 dBm AD payload
 #[tokio::test]
 async fn test_beacon_custom_and_clamped_tx_power() {
@@ -115,25 +113,24 @@ async fn test_beacon_custom_and_clamped_tx_power() {
 
     // When beacon tx_power is set to +10 dBm
     world.when_update_beacon_tx_power("beacon", TxPower::Dbm(10)).await;
-    // Then scanner receives ADV_SCAN_IND at 10 dBm RSSI with 10 dBm AD payload
-    world.then_scanner_sees_adv_with_tx_power_and_rssi("scanner", "beacon", 10, 10).await;
+    // Then scanner receives ADV_SCAN_IND at -30 dBm RSSI with 10 dBm AD payload
+    world.then_scanner_sees_adv_with_tx_power_and_rssi("scanner", "beacon", 10, -30).await;
 
     // When beacon tx_power is set to +25 dBm (above hardware ceiling)
     world.when_update_beacon_tx_power("beacon", TxPower::Dbm(25)).await;
-    // Then scanner receives ADV_SCAN_IND clamped to 20 dBm RSSI with
-    // 20 dBm AD payload
-    world.then_scanner_sees_adv_with_tx_power_and_rssi("scanner", "beacon", 20, 20).await;
+    // Then scanner receives ADV_SCAN_IND at -20 dBm RSSI with 20 dBm AD payload
+    world.then_scanner_sees_adv_with_tx_power_and_rssi("scanner", "beacon", 20, -20).await;
 }
 
 // Scenario: Non-scannable beacon updates tx_power and transitions to scannable
 //   Given a world with an active scanner and a non-scannable beacon at 1.0 m
 //     distance
-//   Then initial report is ADV_NONCONN_IND (0x03) with Low power (-15 dBm)
+//   Then initial report is ADV_NONCONN_IND (0x03) at -55 dBm RSSI (Low -15 dBm)
 //   When updating tx_power to 5 dBm
-//   Then emits ADV_NONCONN_IND (0x03) at 5 dBm RSSI
+//   Then emits ADV_NONCONN_IND (0x03) at -35 dBm RSSI
 //   When transitioning to scannable with scan response and 9 dBm tx_power
-//   Then emits ADV_SCAN_IND (0x02) at 9 dBm RSSI
-//   And active scanner receives SCAN_RSP (0x04) at 9 dBm RSSI
+//   Then emits ADV_SCAN_IND (0x02) at -31 dBm RSSI
+//   And active scanner receives SCAN_RSP (0x04) at -31 dBm RSSI
 #[tokio::test]
 async fn test_non_scannable_beacon_tx_power_and_scannable_transition() {
     let mut world = World::new();
@@ -149,23 +146,54 @@ async fn test_non_scannable_beacon_tx_power_and_scannable_transition() {
         )
         .await;
 
-    // Then initial report is ADV_NONCONN_IND (0x03) with Low power (-15 dBm)
-    world.then_scanner_sees_adv_type_and_rssi("scanner", "nonconn_beacon", 0x03, -15).await;
+    // Then initial report is ADV_NONCONN_IND (0x03) with Low power (-15 dBm -> -55 dBm)
+    world.then_scanner_sees_adv_type_and_rssi("scanner", "nonconn_beacon", 0x03, -55).await;
 
     // When updating tx_power to 5 dBm
     world.when_update_non_scannable_beacon_tx_power("nonconn_beacon", TxPower::Dbm(5)).await;
 
-    // Then emits ADV_NONCONN_IND (0x03) at 5 dBm RSSI
-    world.then_scanner_sees_adv_type_and_rssi("scanner", "nonconn_beacon", 0x03, 5).await;
+    // Then emits ADV_NONCONN_IND (0x03) at -35 dBm RSSI
+    world.then_scanner_sees_adv_type_and_rssi("scanner", "nonconn_beacon", 0x03, -35).await;
 
     // When transitioning to scannable with scan response and 9 dBm tx_power
     world
         .when_transition_beacon_to_scannable("nonconn_beacon", TxPower::Dbm(9), vec![0x01, 0x02])
         .await;
 
-    // Then emits ADV_SCAN_IND (0x02) at 9 dBm RSSI
-    world.then_scanner_sees_adv_type_and_rssi("scanner", "nonconn_beacon", 0x02, 9).await;
+    // Then emits ADV_SCAN_IND (0x02) at -31 dBm RSSI
+    world.then_scanner_sees_adv_type_and_rssi("scanner", "nonconn_beacon", 0x02, -31).await;
 
-    // And active scanner receives SCAN_RSP (0x04) at 9 dBm RSSI
-    world.then_scanner_sees_scan_response_with_rssi("scanner", "nonconn_beacon", 9).await;
+    // And active scanner receives SCAN_RSP (0x04) at -31 dBm RSSI
+    world.then_scanner_sees_scan_response_with_rssi("scanner", "nonconn_beacon", -31).await;
+}
+
+// Scenario: Beacon RSSI follows 40.2 dB FSPL across 0 m, 1 m, and 10 m
+//   Given a scanner and a beacon co-located at (0, 0, 0)
+//   When the beacon TX power is set to +10 dBm
+//   Then the scanner observes +10 dBm RSSI
+//   When the beacon moves to (1, 0, 0) (1 m)
+//   Then the scanner observes -30 dBm RSSI
+//   When the beacon moves to (10, 0, 0) (10 m)
+//   Then the scanner observes -50 dBm RSSI
+#[tokio::test]
+async fn test_beacon_rssi_fspl_distances() {
+    let mut world = World::new();
+
+    // Given a scanner and a beacon co-located at (0, 0, 0)
+    world.given_scanner("scanner").await;
+    world.given_beacon_at("beacon", Position { x: 0.0, y: 0.0, z: 0.0 }).await;
+    // When the beacon TX power is set to +10 dBm
+    world.when_update_beacon_tx_power("beacon", TxPower::Dbm(10)).await;
+    // Then the scanner observes +10 dBm RSSI
+    world.then_scanner_sees_adv_with_tx_power_and_rssi("scanner", "beacon", 10, 10).await;
+
+    // When the beacon moves to (1, 0, 0) (1 m)
+    world.when_beacon_moves_to("beacon", Position { x: 1.0, y: 0.0, z: 0.0 }).await;
+    // Then the scanner observes -30 dBm RSSI
+    world.then_scanner_sees_adv_with_tx_power_and_rssi("scanner", "beacon", 10, -30).await;
+
+    // When the beacon moves to (10, 0, 0) (10 m)
+    world.when_beacon_moves_to("beacon", Position { x: 10.0, y: 0.0, z: 0.0 }).await;
+    // Then the scanner observes -50 dBm RSSI
+    world.then_scanner_sees_adv_with_tx_power_and_rssi("scanner", "beacon", 10, -50).await;
 }

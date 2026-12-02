@@ -871,12 +871,21 @@ impl World {
         );
     }
 
-    pub async fn then_scanner_sees_adv_with_rssi(&mut self, name: &str, _expected_power: &str) {
+    /// Asserts every scan report's RSSI equals the TX power for
+    /// `expected_power`. Assumes co-located devices: distance clamps
+    /// to 0.01 m, where path loss rounds to 0 dB.
+    pub async fn then_scanner_sees_adv_with_rssi(&mut self, name: &str, expected_power: &str) {
+        let expected_rssi = match expected_power {
+            "UltraLow" => -21,
+            "Low" => -15,
+            "Medium" => -7,
+            "High" => 1,
+            _ => panic!("Unknown Tx Power level: {expected_power}"),
+        };
         let reports = self.receive_scan_report(name).await;
+        assert!(!reports.is_empty(), "no scan reports for {name}");
         for report in reports {
-            let rssi = report.rssi;
-            info!("Received RSSI: {}", rssi);
-            assert!(rssi != 0, "RSSI should be non-zero");
+            assert_eq!(report.rssi, expected_rssi);
         }
     }
 

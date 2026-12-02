@@ -66,24 +66,12 @@ impl RootcanalCallbacks for RootcanalCallbacksImpl {
 
             let dist = src.pose.position.distance(&dst.pose.position);
 
-            let is_beacon = matches!(
-                src.variant.as_ref(),
-                Some(netsim_model::ChipVariant::Bluetooth(bt))
-                    if matches!(bt.mode, netsim_model::BluetoothMode::Beacon(_))
-            );
-
             // Check for link override
             let rssi = src
                 .links
                 .iter()
                 .find_map(|(id, rssi)| (*id == dst_id).then_some(i32::from(*rssi)))
-                .unwrap_or_else(|| {
-                    if is_beacon {
-                        i32::from(ranging::beacon_distance_to_rssi(tx_power as i8, dist))
-                    } else {
-                        i32::from(ranging::distance_to_rssi(tx_power as i8, dist))
-                    }
-                });
+                .unwrap_or_else(|| i32::from(ranging::distance_to_rssi(tx_power as i8, dist)));
             Some(rssi)
         } else {
             // If one of the chips is missing, default to tx_power.
@@ -269,16 +257,14 @@ mod tests {
         chips.write().insert(chip1_id, chip1);
         chips.write().insert(chip2_id, chip2);
 
-        // At 1.0 m, beacon distance calculation preserves tx_power without Nearby Share fallback.
-        let rssi_one = callbacks.on_send_ll(1, 2, &[], Phy::LowEnergy, 1);
-        assert_eq!(rssi_one, Some(1));
-
-        let rssi_zero = callbacks.on_send_ll(1, 2, &[], Phy::LowEnergy, 0);
-        assert_eq!(rssi_zero, Some(0));
+        // At 1.0 m, 40.20 dB 1 m path loss applies without overriding 0 or 1 dBm.
+        assert_eq!(callbacks.on_send_ll(1, 2, &[], Phy::LowEnergy, 1), Some(-39));
+        assert_eq!(callbacks.on_send_ll(1, 2, &[], Phy::LowEnergy, 0), Some(-40));
+        assert_eq!(callbacks.on_send_ll(1, 2, &[], Phy::LowEnergy, -7), Some(-47));
     }
 
     #[test]
-    fn test_on_send_ll_device_mode_uses_nearby_share_fallback() {
+    fn test_on_send_ll_device_mode_uses_fspl_for_zero_and_one() {
         let chips = Arc::new(RwLock::new(HashMap::new()));
         let callbacks = RootcanalCallbacksImpl { chips: chips.clone() };
 
@@ -299,13 +285,10 @@ mod tests {
         chips.write().insert(chip1_id, chip1);
         chips.write().insert(chip2_id, chip2);
 
-        // For standard Device mode, tx_power 0 and 1 trigger Nearby Share fallback (-49 dBm at 1m).
-        // This verifies the is_beacon check distinguishes Beacon from Device mode.
-        let rssi_one = callbacks.on_send_ll(1, 2, &[], Phy::LowEnergy, 1);
-        assert_eq!(rssi_one, Some(-49));
-
-        let rssi_zero = callbacks.on_send_ll(1, 2, &[], Phy::LowEnergy, 0);
-        assert_eq!(rssi_zero, Some(-49));
+        assert_eq!(callbacks.on_send_ll(1, 2, &[], Phy::LowEnergy, 1), Some(-39));
+        assert_eq!(callbacks.on_send_ll(1, 2, &[], Phy::LowEnergy, 0), Some(-40));
+        assert_eq!(callbacks.on_send_ll(1, 2, &[], Phy::LowEnergy, -7), Some(-47));
+        assert_eq!(callbacks.on_send_ll(1, 2, &[], Phy::BrEdr, 0), Some(-40));
     }
 
     #[test]

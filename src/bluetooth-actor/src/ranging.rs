@@ -14,57 +14,31 @@
 
 //! Ranging library for Bluetooth RSSI calculation.
 
-/// The Free Space Path Loss (FSPL) model is considered as the standard
-/// under the ideal scenario.
-/// (dBm) PATH_LOSS at 1m for isotropic antenna transmitting BLE.
+/// 2.4 GHz free-space path loss at 1 m (`20 * log10(2.44e9) - 147.55` ~= 40.20 dB).
 const PATH_LOSS_AT_1M: f32 = 40.20;
-
-const NEARBY_SHARE_TX_POWER_DEFAULT: i8 = -49;
+const MIN_DISTANCE_M: f32 = 0.01;
 const RSSI_MIN_DBM: f32 = -120.0;
 const RSSI_MAX_DBM: f32 = 20.0;
 const FSPL_MULTIPLIER: f32 = 20.0;
 
-/// Convert distance to RSSI for BLE beacons using the free space path loss
-/// equation directly from `tx_power` without Nearby Share fallback.
+/// Convert distance to RSSI using the 2.4 GHz free-space path loss equation
+/// (`tx_power - (40.20 + 20 * log10(max(distance, 0.01)))`), clamped to `-120..=20` dBm.
 ///
 /// # Parameters
 ///
-/// * `tx_power`: transmitted power (dBm) calibrated to 1 meter.
-/// * `distance`: distance in meters (m).
+/// * `tx_power`: transmitted power in dBm.
+/// * `distance`: distance in meters.
 ///
 /// # Returns
 ///
-/// The rssi that would be measured at that distance, in the range -120..20 dBm.
-pub(crate) fn beacon_distance_to_rssi(tx_power: i8, distance: f32) -> i8 {
-    if distance <= 0.0 {
-        (f32::from(tx_power) + PATH_LOSS_AT_1M).clamp(RSSI_MIN_DBM, RSSI_MAX_DBM) as i8
-    } else {
-        (f32::from(tx_power) - FSPL_MULTIPLIER * distance.log10()).clamp(RSSI_MIN_DBM, RSSI_MAX_DBM)
-            as i8
-    }
-}
-
-/// Convert distance to RSSI using the free space path loss equation.
-/// See [Free-space_path_loss][1].
-///
-/// [1]: http://en.wikipedia.org/wiki/Free-space_path_loss
-///
-/// # Parameters
-///
-/// * `distance`: distance in meters (m).
-/// * `tx_power`: transmitted power (dBm) calibrated to 1 meter.
-///
-/// # Returns
-///
-/// The rssi that would be measured at that distance, in the
-/// range -120..20 dBm,
+/// The RSSI that would be measured at that distance, in the range `-120..=20` dBm
+/// (`-120` dBm when `distance` is non-finite).
 pub(crate) fn distance_to_rssi(tx_power: i8, distance: f32) -> i8 {
-    // Rootcanal reporting tx_power of 0 or 1 during Nearby Share
-    let new_tx_power = match tx_power {
-        0 | 1 => NEARBY_SHARE_TX_POWER_DEFAULT,
-        _ => tx_power,
-    };
-    beacon_distance_to_rssi(new_tx_power, distance)
+    if !distance.is_finite() {
+        return RSSI_MIN_DBM as i8;
+    }
+    let path_loss = PATH_LOSS_AT_1M + FSPL_MULTIPLIER * distance.max(MIN_DISTANCE_M).log10();
+    (f32::from(tx_power) - path_loss).round().clamp(RSSI_MIN_DBM, RSSI_MAX_DBM) as i8
 }
 
 #[cfg(test)]
@@ -72,55 +46,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rssi_at_0m() {
-        let rssi_at_0m = distance_to_rssi(-120, 0.0);
-        assert_eq!(rssi_at_0m, -79);
+    fn rssi_at_0m_and_negative_distance() {
+        assert_eq!(distance_to_rssi(0, 0.0), 0);
+        assert_eq!(distance_to_rssi(0, -1.0), 0);
+        assert_eq!(distance_to_rssi(1, 0.0), 1);
+        assert_eq!(distance_to_rssi(-50, 0.0), -50);
+        assert_eq!(distance_to_rssi(-50, -1.0), -50);
     }
 
     #[test]
     fn rssi_at_1m() {
-        // With transmit power at 0 dBm verify a reasonable rssi at 1m
-        let rssi_at_1m = distance_to_rssi(0, 1.0);
-        assert!(rssi_at_1m < -35 && rssi_at_1m > -55);
+        assert_eq!(distance_to_rssi(0, 1.0), -40);
+        assert_eq!(distance_to_rssi(1, 1.0), -39);
+        assert_eq!(distance_to_rssi(-7, 1.0), -47);
+        assert_eq!(distance_to_rssi(-15, 1.0), -55);
+        assert_eq!(distance_to_rssi(-21, 1.0), -61);
     }
 
     #[test]
-    fn rssi_saturate_inf() {
-        // Verify that the rssi saturates at -120 for very large distances.
-        let rssi_inf = distance_to_rssi(-120, 1000.0);
-        assert_eq!(rssi_inf, -120);
+    fn rssi_across_submeter_and_decameter_distances() {
+        assert_eq!(distance_to_rssi(0, 0.01), 0);
+        assert_eq!(distance_to_rssi(0, 0.1), -20);
+        assert_eq!(distance_to_rssi(0, 10.0), -60);
+        assert_eq!(distance_to_rssi(1, 10.0), -59);
     }
 
     #[test]
-    fn rssi_saturate_sup() {
-        // Verify that the rssi saturates at +20 for the largest tx power
-        // and nearest distance.
-        let rssi_sup = distance_to_rssi(20, 0.0);
-        assert_eq!(rssi_sup, 20);
-    }
-
-    #[test]
-    fn test_beacon_distance_to_rssi_preserves_zero_and_one() {
-        // Beacon distance calculation does not apply Nearby Share 0 | 1 => -49 dBm fallback.
-        // At 1.0 m, log10(1.0) == 0.0, so RSSI == tx_power.
-        assert_eq!(beacon_distance_to_rssi(0, 1.0), 0);
-        assert_eq!(beacon_distance_to_rssi(1, 1.0), 1);
-    }
-
-    #[test]
-    fn test_beacon_distance_to_rssi_distances_and_saturation() {
-        // At distance <= 0.0 m, path loss at 1m is added without taking log10.
-        assert_eq!(beacon_distance_to_rssi(0, 0.0), 20); // 40.20 clamped to 20
-        assert_eq!(beacon_distance_to_rssi(0, -1.0), 20); // negative distance guarded
-        assert_eq!(beacon_distance_to_rssi(-50, 0.0), -9); // -50 + 40.20 = -9.8 -> -9
-        assert_eq!(beacon_distance_to_rssi(-50, -1.0), -9);
-
-        // At 10.0 m: log10(10.0) == 1.0 -> RSSI == tx_power - 20.
-        assert_eq!(beacon_distance_to_rssi(1, 10.0), -19);
-        assert_eq!(beacon_distance_to_rssi(0, 10.0), -20);
-
-        // Saturation at extremes.
-        assert_eq!(beacon_distance_to_rssi(-120, 1000.0), -120);
-        assert_eq!(beacon_distance_to_rssi(20, 0.0), 20);
+    fn rssi_clamping_and_non_finite_distance() {
+        assert_eq!(distance_to_rssi(-120, 0.0), -120);
+        assert_eq!(distance_to_rssi(-120, 1000.0), -120);
+        assert_eq!(distance_to_rssi(20, 0.0), 20);
+        assert_eq!(distance_to_rssi(30, 0.0), 20);
+        assert_eq!(distance_to_rssi(0, f32::NAN), -120);
+        assert_eq!(distance_to_rssi(0, f32::INFINITY), -120);
+        assert_eq!(distance_to_rssi(0, f32::NEG_INFINITY), -120);
     }
 }
