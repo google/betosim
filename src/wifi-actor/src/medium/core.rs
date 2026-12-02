@@ -18,6 +18,7 @@ use std::{
 };
 
 use ap_actor::SharedKeyStore;
+use netsim_model::ChipId;
 use netsim_packets::{HwsimFrame, MacAddress};
 use tracing::{info, warn};
 
@@ -155,6 +156,15 @@ impl Medium {
             .get(&client_id)
             .map(|c| c.enabled)
             .ok_or_else(|| WifiError::Internal(Box::from(format!("client {client_id} is missing"))))
+    }
+
+    pub(crate) fn is_client_reachable_on_freq(
+        &self,
+        client_id: ChipId,
+        tx_freq: Option<u32>,
+    ) -> bool {
+        let now_ms = self.clock.now_millis();
+        self.clients.get(&client_id.0).is_some_and(|c| c.is_reachable_on_freq(tx_freq, now_ms))
     }
 
     pub(crate) fn incr_tx(&mut self, client_id: u32) -> WifiResult<()> {

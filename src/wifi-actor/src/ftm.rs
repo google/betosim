@@ -14,128 +14,107 @@
 
 use bytes::Bytes;
 use netsim_model::Position;
-use netsim_packets::{Ieee80211, category, public_action};
+use netsim_packets::{
+    ActionHeader, FRAME_CONTROL_ACTION, Ieee80211, MacHeader3Addr, build_ftm_response_frames,
+    category, management_subtype, public_action,
+};
 use tracing::{debug, warn};
-use zerocopy::IntoBytes;
+use zerocopy::FromBytes;
 
 const SPEED_OF_LIGHT: f64 = 299_792_458.0; // m/s
 const PICOSECONDS_PER_SECOND: u64 = 1_000_000_000_000;
+const FTM_TRIGGER_TERMINATE: u8 = 0;
+/// Responder-assigned dialog token for the first FTM frame
+/// (IEEE 802.11-2016 §9.6.8.33; §9.6.8.32 FTM Requests carry no dialog token).
+const INITIAL_DIALOG_TOKEN: u8 = 1;
 
 /// Handles an FTM Request packet and generates responses.
 ///
 /// If the packet is a valid FTM Request, this function calculates the
-/// distance-based timestamps (Time of Flight) and returns a list of response
-/// frames (FTM Initial + FTM Measurement).
+/// distance-based timestamps (Time of Flight) in f64 Euclidean space and
+/// returns a list of response frames (FTM Initial + FTM Measurement).
+///
+/// If Trigger == 0, the session is terminated and an empty response list is
+/// returned (so the caller can send an ACK only).
 pub fn handle_ftm_request(
     packet: &Ieee80211,
     initiator_pos: &Position,
     responder_pos: &Position,
 ) -> Option<Vec<Bytes>> {
-    // 1. Verify Packet is Public Action -> FTM Request
-    let (category_val, action_val, trigger) = parse_ftm_request(packet)?;
-
-    if category_val != category::PUBLIC || action_val != public_action::FTM_REQUEST {
-        return None;
-    }
+    let trigger = parse_ftm_request(packet)?;
 
     debug!("FTM Request received. Trigger: {}", trigger);
 
-    // 2. Calculate Distance & RTT
+    if trigger == FTM_TRIGGER_TERMINATE {
+        return Some(Vec::new());
+    }
+
     let distance = calculate_distance(initiator_pos, responder_pos);
-    let rtt_picoseconds = distance_to_rtt_picoseconds(distance);
-
-    // Simulate Timestamps
-    // t1: Time of Departure (Responder) - arbitrary base (0)
-    // t4: Time of Arrival (Responder) - t1 + RTT
-    // Timestamps are 48-bit (6 bytes).
-
-    let t1_bytes = 0u64.to_le_bytes(); // Start at 0
-    let t4_bytes = rtt_picoseconds.to_le_bytes(); // RTT later
-
-    // 3. Construct Responses
-    let mut responses = Vec::new();
+    let flight_ps = distance_to_tof_picoseconds(distance);
 
     // Source/Dest are swapped for response
-    // Initator (Source of Request) -> Destination of Response
+    // Initiator (Source of Request) -> Destination of Response
     // Responder (Dest of Request) -> Source of Response
     let dest = packet.get_structure_addr2(); // SA of request
     let src = packet.get_structure_addr1(); // DA of request (us)
     let bssid = packet.get_structure_addr3();
 
-    // Helper to build Action Frame
-    let build_action = |body: &[u8]| -> Bytes {
-        let mut frame = Vec::new();
-        // 802.11 Header (Simplified Management Action)
-        let fc = netsim_packets::FrameControl::new(0x00D0);
-        let header = netsim_packets::MacHeader3Addr {
-            frame_control: fc,
-            duration_id: zerocopy::U16::new(0),
-            addr1: dest,
-            addr2: src,
-            addr3: bssid,
-            sequence_control: netsim_packets::SequenceControl::new(0),
-        };
-        frame.extend_from_slice(header.as_bytes());
-        frame.extend_from_slice(body);
-        Bytes::from(frame)
+    let header = MacHeader3Addr {
+        frame_control: netsim_packets::FrameControl::new(FRAME_CONTROL_ACTION),
+        duration_id: zerocopy::U16::new(0),
+        addr1: dest,
+        addr2: src,
+        addr3: bssid,
+        sequence_control: netsim_packets::SequenceControl::new(0),
     };
 
-    // Frame 1: FTM Action (Initial)
-    let mut body1 = vec![category::PUBLIC, public_action::FINE_TIMING_MEASUREMENT, 0, 0];
-    // Zero timestamps
-    body1.extend_from_slice(&[0u8; 6]); // TOD
-    body1.extend_from_slice(&[0u8; 6]); // TOA
-    body1.extend_from_slice(&[0u8; 6]); // TOD Error / etc
-    // body1.extend_from_slice(&[0u8; 6]); // TOA Error
-
-    responses.push(build_action(&body1));
-
-    // Frame 2: FTM Action (With Timestamps)
-    let mut body2 = vec![category::PUBLIC, public_action::FINE_TIMING_MEASUREMENT, 0, 0];
-    // Timestamps (48-bit usually)
-    let [t1 @ .., _, _] = &t1_bytes;
-    let [t4 @ .., _, _] = &t4_bytes;
-    body2.extend_from_slice(t1); // TOD
-    body2.extend_from_slice(t4); // TOA (using t4 = RTT for simplicity, implying t1=0)
-    body2.extend_from_slice(&[0u8; 6]); // Error
-
-    responses.push(build_action(&body2));
+    let responses = build_ftm_response_frames(&header, INITIAL_DIALOG_TOKEN, flight_ps)
+        .iter()
+        .map(|frame| Bytes::copy_from_slice(frame))
+        .collect();
 
     Some(responses)
 }
 
-fn parse_ftm_request(packet: &Ieee80211) -> Option<(u8, u8, u8)> {
-    // Body starts at offset 24 for 3-address Management Action frames.
-    if !packet.is_mgmt() || packet.stype() != netsim_packets::management_subtype::ACTION {
+fn parse_ftm_action_body(packet: &Ieee80211) -> Option<&[u8]> {
+    // Ensure frame is Management and specifically an Action frame to avoid
+    // misinterpreting Data frames sharing numeric subtype 13.
+    if !packet.is_mgmt() || packet.stype() != management_subtype::ACTION {
         return None;
     }
 
-    let bytes = packet.as_bytes();
-    let category = *bytes.get(24)?;
-    let action = *bytes.get(25)?;
-    let trigger = *bytes.get(26)?;
+    let (_, action_payload) = MacHeader3Addr::ref_from_prefix(packet.as_bytes()).ok()?;
+    let (action_hdr, body) = ActionHeader::ref_from_prefix(action_payload).ok()?;
+    if action_hdr.category != category::PUBLIC || action_hdr.action != public_action::FTM_REQUEST {
+        return None;
+    }
 
-    Some((category, action, trigger))
+    Some(body)
+}
+
+pub(crate) fn parse_ftm_request(packet: &Ieee80211) -> Option<u8> {
+    netsim_packets::FtmRequest::ref_from_prefix(parse_ftm_action_body(packet)?)
+        .ok()
+        .map(|(req, _)| req.trigger)
 }
 
 fn calculate_distance(p1: &Position, p2: &Position) -> f64 {
-    let dx = p1.x - p2.x;
-    let dy = p1.y - p2.y;
-    let dz = p1.z - p2.z;
-    (dx * dx + dy * dy + dz * dz).sqrt() as f64
+    let dx = p1.x as f64 - p2.x as f64;
+    let dy = p1.y as f64 - p2.y as f64;
+    let dz = p1.z as f64 - p2.z as f64;
+    (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
-fn distance_to_rtt_picoseconds(distance: f64) -> u64 {
+fn distance_to_tof_picoseconds(distance: f64) -> u64 {
     if !distance.is_finite() || distance < 0.0 {
         warn!(
             code = crate::err::Code::FtmInvalidDistance as u32,
-            distance, "FTM distance is non-finite or negative; clamping RTT to 0"
+            distance, "FTM distance is non-finite or negative; clamping ToF to 0"
         );
         return 0;
     }
 
-    let tof_seconds = distance / SPEED_OF_LIGHT;
-    (tof_seconds * 2.0 * PICOSECONDS_PER_SECOND as f64) as u64
+    (distance / SPEED_OF_LIGHT * PICOSECONDS_PER_SECOND as f64) as u64
 }
 
 // Helpers for extracting addresses directly if inherent helpers are restrictive
@@ -166,19 +145,29 @@ mod tests {
 
     use common::util::netsim_logger::{ErrorStatsLayer, ErrorStatsTable};
     use netsim_packets::{
-        ActionHeader, FineTimingMeasurement, FrameControl, MacAddress, MacHeader3Addr,
-        SequenceControl,
+        FineTimingMeasurement, FrameControl, MacAddress, SIFS_DURATION_PICOSECONDS,
+        SequenceControl, decode_timestamp_48bit,
     };
     use tracing_subscriber::layer::SubscriberExt;
-    use zerocopy::FromBytes;
+    use zerocopy::IntoBytes;
 
     use super::*;
     use crate::err::Code;
 
-    const ACTION_FRAME_CONTROL: u16 = 0x00D0;
     const FTM_TRIGGER_START: u8 = 1;
     const INITIATOR_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
     const RESPONDER_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+
+    fn decode_ftm_response(frame: &[u8]) -> FineTimingMeasurement {
+        let (_, action_payload) =
+            MacHeader3Addr::ref_from_prefix(frame).expect("valid MacHeader3Addr");
+        let (action_hdr, ftm_bytes) =
+            ActionHeader::ref_from_prefix(action_payload).expect("valid ActionHeader");
+        assert_eq!(action_hdr.category, category::PUBLIC);
+        assert_eq!(action_hdr.action, public_action::FINE_TIMING_MEASUREMENT);
+        let (ftm, _) = FineTimingMeasurement::ref_from_prefix(ftm_bytes).expect("valid FTM");
+        *ftm
+    }
 
     struct WarnCaptureLayer {
         warn_count: Arc<AtomicUsize>,
@@ -224,23 +213,25 @@ mod tests {
         (result, count)
     }
 
-    fn build_test_ftm_request() -> Ieee80211 {
+    fn build_action_frame_with_body(body: &[u8]) -> Ieee80211 {
         let header = MacHeader3Addr {
-            frame_control: FrameControl::new(ACTION_FRAME_CONTROL),
+            frame_control: FrameControl::new(FRAME_CONTROL_ACTION),
             duration_id: zerocopy::U16::new(0),
             addr1: MacAddress::from(RESPONDER_MAC),
             addr2: MacAddress::from(INITIATOR_MAC),
             addr3: MacAddress::from(RESPONDER_MAC),
             sequence_control: SequenceControl::new(0),
         };
-        let mut frame_bytes = Vec::new();
-        frame_bytes.extend_from_slice(header.as_bytes());
-        frame_bytes.extend_from_slice(&[
+        let frame_bytes = [header.as_bytes(), body].concat();
+        Ieee80211::decode(&frame_bytes).expect("valid action frame")
+    }
+
+    fn build_test_ftm_request() -> Ieee80211 {
+        build_action_frame_with_body(&[
             category::PUBLIC,
             public_action::FTM_REQUEST,
             FTM_TRIGGER_START,
-        ]);
-        Ieee80211::decode(&frame_bytes).expect("valid FTM request frame")
+        ])
     }
 
     fn assert_handle_ftm_request_returns_zero_rtt(initiator_pos: Position, expected_warns: usize) {
@@ -254,66 +245,73 @@ mod tests {
         assert_eq!(responses.len(), 2);
         assert_eq!(warn_count, expected_warns);
 
-        for response in &responses {
-            let frame = Ieee80211::decode(response).expect("decode response frame");
-            let payload = frame.get_payload();
-            let (action_hdr, rest) = ActionHeader::ref_from_prefix(&payload).expect("ActionHeader");
-            assert_eq!(action_hdr.category, category::PUBLIC);
-            assert_eq!(action_hdr.action, public_action::FINE_TIMING_MEASUREMENT);
-            let (ftm, _) = FineTimingMeasurement::ref_from_prefix(rest).expect("FTM");
-            assert_eq!(ftm.tod, [0; 6]);
-            assert_eq!(ftm.toa, [0; 6]);
-        }
+        let ftm1 = decode_ftm_response(&responses[0]);
+        assert_eq!(ftm1.dialog_token, 1);
+        assert_eq!(ftm1.follow_up_dialog_token, 0);
+        assert_eq!(ftm1.tod, [0; 6]);
+        assert_eq!(ftm1.toa, [0; 6]);
+
+        let ftm2 = decode_ftm_response(&responses[1]);
+        assert_eq!(ftm2.dialog_token, 0);
+        assert_eq!(ftm2.follow_up_dialog_token, 1);
+        let t1 = decode_timestamp_48bit(&ftm2.tod);
+        let t4 = decode_timestamp_48bit(&ftm2.toa);
+        assert!(t1 > 0, "expected non-zero FTM t1 timestamp, got {t1}");
+        assert_eq!(
+            t4.checked_sub(t1),
+            Some(SIFS_DURATION_PICOSECONDS),
+            "expected zero-RTT FTM elapsed time (t4={t4}, t1={t1}) to equal SIFS"
+        );
     }
 
     #[test]
-    fn test_distance_to_rtt_picoseconds_positive_distance_computes_rtt_without_warning() {
-        let (rtt, count) = count_ftm_distance_warn_logs(|| distance_to_rtt_picoseconds(300.0));
-        assert!(rtt.abs_diff(2_001_384) < 10);
+    fn test_distance_to_tof_picoseconds_positive_distance_computes_tof_without_warning() {
+        let (tof, count) = count_ftm_distance_warn_logs(|| distance_to_tof_picoseconds(300.0));
+        assert!(tof.abs_diff(1_000_692) < 10);
         assert_eq!(count, 0);
     }
 
     #[test]
-    fn test_distance_to_rtt_picoseconds_zero_returns_zero_without_warning() {
-        let (rtt, count) = count_ftm_distance_warn_logs(|| distance_to_rtt_picoseconds(0.0));
-        assert_eq!(rtt, 0);
+    fn test_distance_to_tof_picoseconds_zero_returns_zero_without_warning() {
+        let (tof, count) = count_ftm_distance_warn_logs(|| distance_to_tof_picoseconds(0.0));
+        assert_eq!(tof, 0);
         assert_eq!(count, 0);
     }
 
     #[test]
-    fn test_distance_to_rtt_picoseconds_negative_zero_returns_zero_without_warning() {
-        let (rtt, count) = count_ftm_distance_warn_logs(|| distance_to_rtt_picoseconds(-0.0));
-        assert_eq!(rtt, 0);
+    fn test_distance_to_tof_picoseconds_negative_zero_returns_zero_without_warning() {
+        let (tof, count) = count_ftm_distance_warn_logs(|| distance_to_tof_picoseconds(-0.0));
+        assert_eq!(tof, 0);
         assert_eq!(count, 0);
     }
 
     #[test]
-    fn test_distance_to_rtt_picoseconds_negative_warns_and_clamps_to_zero() {
-        let (rtt, count) = count_ftm_distance_warn_logs(|| distance_to_rtt_picoseconds(-1.0));
-        assert_eq!(rtt, 0);
+    fn test_distance_to_tof_picoseconds_negative_warns_and_clamps_to_zero() {
+        let (tof, count) = count_ftm_distance_warn_logs(|| distance_to_tof_picoseconds(-1.0));
+        assert_eq!(tof, 0);
         assert_eq!(count, 1);
     }
 
     #[test]
-    fn test_distance_to_rtt_picoseconds_nan_warns_and_clamps_to_zero() {
-        let (rtt, count) = count_ftm_distance_warn_logs(|| distance_to_rtt_picoseconds(f64::NAN));
-        assert_eq!(rtt, 0);
+    fn test_distance_to_tof_picoseconds_nan_warns_and_clamps_to_zero() {
+        let (tof, count) = count_ftm_distance_warn_logs(|| distance_to_tof_picoseconds(f64::NAN));
+        assert_eq!(tof, 0);
         assert_eq!(count, 1);
     }
 
     #[test]
-    fn test_distance_to_rtt_picoseconds_positive_infinity_warns_and_clamps_to_zero() {
-        let (rtt, count) =
-            count_ftm_distance_warn_logs(|| distance_to_rtt_picoseconds(f64::INFINITY));
-        assert_eq!(rtt, 0);
+    fn test_distance_to_tof_picoseconds_positive_infinity_warns_and_clamps_to_zero() {
+        let (tof, count) =
+            count_ftm_distance_warn_logs(|| distance_to_tof_picoseconds(f64::INFINITY));
+        assert_eq!(tof, 0);
         assert_eq!(count, 1);
     }
 
     #[test]
-    fn test_distance_to_rtt_picoseconds_negative_infinity_warns_and_clamps_to_zero() {
-        let (rtt, count) =
-            count_ftm_distance_warn_logs(|| distance_to_rtt_picoseconds(f64::NEG_INFINITY));
-        assert_eq!(rtt, 0);
+    fn test_distance_to_tof_picoseconds_negative_infinity_warns_and_clamps_to_zero() {
+        let (tof, count) =
+            count_ftm_distance_warn_logs(|| distance_to_tof_picoseconds(f64::NEG_INFINITY));
+        assert_eq!(tof, 0);
         assert_eq!(count, 1);
     }
 
@@ -397,5 +395,39 @@ mod tests {
         });
 
         assert!(table.snapshot().is_empty());
+    }
+
+    #[test]
+    fn test_calculate_distance_f64_precision() {
+        // 2^24 is exact in f32, but adding 1.0 in f32 rounds back to 2^24.
+        let p1 = Position { x: 16_777_216.0, y: 0.0, z: 0.0 };
+        let p2 = Position { x: -1.0, y: 0.0, z: 0.0 };
+        assert_eq!(calculate_distance(&p1, &p2), 16_777_217.0);
+    }
+
+    #[test]
+    fn test_parse_ftm_request_rejects_header_only_action_frame() {
+        let packet = build_action_frame_with_body(&[]);
+        assert!(
+            handle_ftm_request(
+                &packet,
+                &Position::default(),
+                &Position { x: 50.0, y: 0.0, z: 0.0 }
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn test_parse_ftm_request_rejects_truncated_ftm_body_missing_trigger() {
+        let packet = build_action_frame_with_body(&[category::PUBLIC, public_action::FTM_REQUEST]);
+        assert!(
+            handle_ftm_request(
+                &packet,
+                &Position::default(),
+                &Position { x: 50.0, y: 0.0, z: 0.0 }
+            )
+            .is_none()
+        );
     }
 }

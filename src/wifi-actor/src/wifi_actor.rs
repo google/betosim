@@ -17,7 +17,7 @@ use std::{collections::HashMap, sync::Arc};
 use actor_framework::DynContext;
 use ap_actor::{ApClient, SharedKeyStore};
 use netsim_model::{Chip, ChipId, NetsimRadioStats};
-use netsim_packets::Ieee80211;
+use netsim_packets::{HwsimFrame, Ieee80211};
 use netsim_proto::stats::WifiIpcStats as ProtoWifiIpcStats;
 use slirp_actor::SlirpClient;
 use tokio::sync::mpsc::UnboundedSender;
@@ -198,6 +198,24 @@ impl WifiActor {
         }
     }
 
+    fn ack_and_flush_ftm(
+        &mut self,
+        chip_id: u32,
+        frame: &HwsimFrame,
+        acked: bool,
+        responses: Vec<bytes::Bytes>,
+    ) {
+        let res = self.medium.ack_frame(chip_id, frame, acked, &mut self.out_queue);
+        self.medium.wifi_stats.log_outcome(res, |_, _| {});
+        if acked {
+            for resp in responses {
+                let res = self.medium.transmit_from_infra(&resp, &mut self.out_queue);
+                self.medium.wifi_stats.log_outcome(res, |_, _| {});
+            }
+        }
+        self.flush_out_queue();
+    }
+
     #[allow(clippy::collapsible_if)]
     pub(crate) async fn process_guest_packet(&mut self, chip_id: u32, packet: bytes::Bytes) {
         trace!("WifiActor: Packet from Guest (Chip {}) len {}", chip_id, packet.len());
@@ -254,37 +272,36 @@ impl WifiActor {
                         self.route_to_infra(chip_id, tx_state.get_ieee80211()).await
                     }
                     InfraTarget::None => {
-                        let ieee80211 = tx_state.get_ieee80211();
+                        let frame = tx_state.get_ieee80211();
                         if tx_state.stations
-                            && ieee80211.is_mgmt()
-                            && ieee80211.stype() == netsim_packets::management_subtype::ACTION
+                            && crate::ftm::parse_ftm_request(frame).is_some()
                             && let Some(peer_id) =
-                                self.medium.get_station_chip_id(&ieee80211.get_destination())
+                                self.medium.get_station_chip_id(&frame.get_destination())
                             && let (Some(initiator), Some(responder)) = (
                                 self.active_chips.get(&ChipId(chip_id)),
                                 self.active_chips.get(&ChipId(peer_id)),
                             )
-                            && let Some(responses) = crate::ftm::handle_ftm_request(
-                                ieee80211,
-                                &initiator.pose.position,
-                                &responder.pose.position,
-                            )
                         {
-                            debug!("Simulated FTM Response from {} to {}", peer_id, chip_id);
-                            let res = self.medium.ack_frame(
-                                chip_id,
-                                &tx_state.frame,
-                                true,
-                                &mut self.out_queue,
-                            );
-                            self.medium.wifi_stats.log_outcome(res, |_, _| {});
-                            for resp in responses {
-                                self.out_queue.push((chip_id, resp));
-                            }
-                            self.flush_out_queue();
-                            // Suppress generic transmission.
-                            // Act as a Hardware Offload/Medium Interception to
-                            // ensure ONLY the simulated FTM response is sent.
+                            let acked = self.medium.enabled(chip_id).unwrap_or(false)
+                                && self.medium.enabled(peer_id).unwrap_or(false)
+                                && self.medium.is_client_reachable_on_freq(
+                                    ChipId(peer_id),
+                                    tx_state.frame.attrs.freq,
+                                );
+                            let responses = if acked {
+                                debug!("Simulated FTM Response from {} to {}", peer_id, chip_id);
+                                crate::ftm::handle_ftm_request(
+                                    frame,
+                                    &initiator.pose.position,
+                                    &responder.pose.position,
+                                )
+                                .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            self.ack_and_flush_ftm(chip_id, &tx_state.frame, acked, responses);
+                            // Early return suppresses generic medium forwarding of
+                            // intercepted FTM request.
                             return;
                         }
                     }

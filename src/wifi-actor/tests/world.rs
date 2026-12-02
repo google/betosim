@@ -26,10 +26,11 @@ use device_api::{DeviceAction, DeviceId};
 use netsim_model::{ChipClient, ChipCreate, ChipId, ChipUpdate, PoseUpdate, Position};
 use netsim_packets::{
     ActionHeader, BeaconFixedFields, DHCP_SERVER_PORT, DataSubType, EthernetFrame,
-    FineTimingMeasurement, FrameControl, FrameDirection, FrameType, HwsimCmd, HwsimFrame, HwsimMsg,
-    IP_P_UDP, IeIterator, Ieee80211, Ieee80211ToAp, Ipv4Header, MacAddr, MacAddress,
-    MacHeader3Addr, NlMsgHdr, PacketBuilder, SequenceControl, UdpHeader, category, ether_type,
-    management_subtype, p2p, public_action, tags, write_ie,
+    FineTimingMeasurement, FrameControl, FrameDirection, FrameType, HwsimAttrSet, HwsimCmd,
+    HwsimFrame, HwsimMsg, IP_P_UDP, IeIterator, Ieee80211, Ieee80211ToAp, Ipv4Header, MacAddr,
+    MacAddress, MacHeader3Addr, NlMsgHdr, PacketBuilder, SIFS_DURATION_PICOSECONDS,
+    SequenceControl, UdpHeader, category, decode_timestamp_48bit, ether_type, management_subtype,
+    p2p, public_action, tags, write_ie,
 };
 use slirp_actor::SlirpActor;
 use tokio::sync::mpsc;
@@ -42,6 +43,7 @@ use zerocopy::{FromBytes, IntoBytes};
 use crate::hwsim_helper::wrap_ethernet_in_hwsim;
 
 pub const AP_BSSID: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x00];
+const HWSIM_TX_STAT_ACK: u32 = 1 << 2;
 
 struct LogCaptureLayer {
     logs: Arc<Mutex<Vec<(tracing::Level, String)>>>,
@@ -88,7 +90,6 @@ pub struct ChipChannels {
 }
 
 pub async fn recv_next_tx_info_ack(chip: &mut ChipChannels) -> bool {
-    const HWSIM_TX_STAT_ACK: u32 = 1 << 2;
     let timeout = tokio::time::sleep(std::time::Duration::from_secs(3));
     tokio::pin!(timeout);
 
@@ -108,6 +109,47 @@ pub async fn recv_next_tx_info_ack(chip: &mut ChipChannels) -> bool {
             }
         }
     }
+}
+
+async fn recv_next_hwsim_msg(chip: &mut ChipChannels, context: &str) -> HwsimMsg {
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let pkt_bytes = chip
+            .stream_rx
+            .recv()
+            .await
+            .unwrap_or_else(|| panic!("stream closed while waiting for {context}"));
+        HwsimMsg::decode_full(&pkt_bytes)
+            .unwrap_or_else(|e| panic!("Failed to decode HwsimMsg for {context}: {e:?}"))
+    })
+    .await
+    .unwrap_or_else(|_| panic!("Timeout waiting for {context} on chip {}", chip.id))
+}
+
+/// Requires the immediate next frame to be `TxInfoFrame` so tests verify the
+/// ACK precedes FTM responses (unlike `recv_next_tx_info_ack`).
+async fn recv_tx_info_acked(chip: &mut ChipChannels, context: &str) -> bool {
+    let hwsim_msg = recv_next_hwsim_msg(chip, context).await;
+    assert_eq!(hwsim_msg.hwsim_hdr.hwsim_cmd, HwsimCmd::TxInfoFrame, "Expected TxInfoFrame");
+    let attrs = HwsimAttrSet::parse(&hwsim_msg.attributes).expect("Failed to parse attributes");
+    (attrs.flags.expect("Expected flags attribute in TxInfoFrame") & HWSIM_TX_STAT_ACK) != 0
+}
+
+pub(crate) fn decode_ftm_response(
+    frame: &[u8],
+    context: &str,
+) -> (MacHeader3Addr, FineTimingMeasurement) {
+    let (mac, action_payload) =
+        MacHeader3Addr::read_from_prefix(frame).expect("Valid 802.11 header");
+    let (action_hdr, ftm_bytes) =
+        ActionHeader::ref_from_prefix(action_payload).expect("Valid Action header");
+    assert_eq!(action_hdr.category, category::PUBLIC, "Expected category PUBLIC for {context}");
+    assert_eq!(
+        action_hdr.action,
+        public_action::FINE_TIMING_MEASUREMENT,
+        "Expected FINE_TIMING_MEASUREMENT for {context}"
+    );
+    let (ftm, _rest) = FineTimingMeasurement::ref_from_prefix(ftm_bytes).expect("Valid FTM frame");
+    (mac, *ftm)
 }
 
 pub struct World {
@@ -145,6 +187,7 @@ const P2P_OPERATING_CLASS_24GHZ: u8 = 81;
 const P2P_TEST_BSSID: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
 const LLC_SNAP_IPV4_HEADER: [u8; 8] = [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00];
 const HOSTED_AP_QOS_DATA_PAYLOAD: [u8; 2] = [0x01, 0x02];
+const FTM_TRIGGER_STOP: u8 = 0;
 const FTM_TRIGGER_START: u8 = 1;
 const FC_TYPE_SHIFT: u16 = 2;
 const FC_SUBTYPE_SHIFT: u16 = 4;
@@ -1147,12 +1190,8 @@ impl World {
             .expect("Failed to send 3-address station frame");
     }
 
-    pub async fn when_chip_transmits_ftm_request(
-        &mut self,
-        sender_idx: usize,
-        receiver_idx: usize,
-    ) {
-        let body = [category::PUBLIC, public_action::FTM_REQUEST, FTM_TRIGGER_START];
+    async fn transmit_ftm_request(&mut self, sender_idx: usize, receiver_idx: usize, trigger: u8) {
+        let body = [category::PUBLIC, public_action::FTM_REQUEST, trigger];
         self.transmit_3addr_station_frame(
             sender_idx,
             receiver_idx,
@@ -1163,87 +1202,35 @@ impl World {
         .await;
     }
 
+    pub async fn when_chip_transmits_ftm_request(
+        &mut self,
+        sender_idx: usize,
+        receiver_idx: usize,
+    ) {
+        self.transmit_ftm_request(sender_idx, receiver_idx, FTM_TRIGGER_START).await;
+    }
+
+    pub(crate) async fn when_chip_transmits_ftm_stop_request(
+        &mut self,
+        sender_idx: usize,
+        receiver_idx: usize,
+    ) {
+        self.transmit_ftm_request(sender_idx, receiver_idx, FTM_TRIGGER_STOP).await;
+    }
+
     pub async fn then_chip_receives_ftm_measurement_rtt_ps(
         &mut self,
         chip_idx: usize,
         expected_rtt_ps: u64,
         tolerance_ps: u64,
     ) {
-        let chip = &mut self.chips[chip_idx];
-        let timeout = tokio::time::sleep(std::time::Duration::from_millis(3000));
-        tokio::pin!(timeout);
-
-        let mut received_frames: Vec<Ieee80211> = Vec::new();
-
-        loop {
-            tokio::select! {
-                Some(bytes) = chip.stream_rx.recv() => {
-                    if let Ok(msg) = HwsimMsg::decode_full(&bytes)
-                        && usize::try_from(msg.nl_hdr.nlmsg_len) == Ok(bytes.len())
-                    {
-                        if msg.hwsim_hdr.hwsim_cmd != HwsimCmd::Frame {
-                            continue;
-                        }
-                        if let Ok(frame) = HwsimFrame::parse(&msg) {
-                            received_frames.push(frame.ieee80211);
-                        }
-                    } else if let Ok(frame) = Ieee80211::decode(&bytes) {
-                        received_frames.push(frame);
-                    }
-
-                    if received_frames.len() == 2 {
-                        break;
-                    }
-                }
-                _ = &mut timeout => {
-                    panic!(
-                        "Timed out waiting for FTM measurement responses (received {} frames)",
-                        received_frames.len()
-                    );
-                }
-            }
-        }
-
-        let initial_payload = received_frames[0].get_payload();
-        let (initial_action_hdr, initial_rest) =
-            ActionHeader::ref_from_prefix(&initial_payload).expect("Initial ActionHeader");
-        assert_eq!(initial_action_hdr.category, category::PUBLIC);
-        assert_eq!(initial_action_hdr.action, public_action::FINE_TIMING_MEASUREMENT);
-
-        let (initial_ftm, _) = FineTimingMeasurement::ref_from_prefix(initial_rest)
-            .expect("Initial FineTimingMeasurement");
-        let initial_tod = initial_ftm.tod;
-        let initial_toa = initial_ftm.toa;
-        assert_eq!(initial_tod, [0u8; 6], "Initial FTM frame should have zero TOD");
-        assert_eq!(initial_toa, [0u8; 6], "Initial FTM frame should have zero TOA");
-
-        let meas_payload = received_frames[1].get_payload();
-        let (meas_action_hdr, meas_rest) =
-            ActionHeader::ref_from_prefix(&meas_payload).expect("Measurement ActionHeader");
-        assert_eq!(meas_action_hdr.category, category::PUBLIC);
-        assert_eq!(meas_action_hdr.action, public_action::FINE_TIMING_MEASUREMENT);
-
-        let (meas_ftm, _) = FineTimingMeasurement::ref_from_prefix(meas_rest)
-            .expect("Measurement FineTimingMeasurement");
-        let meas_tod = meas_ftm.tod;
-        let meas_toa = meas_ftm.toa;
-
-        let mut tod_buf = [0u8; 8];
-        tod_buf[..6].copy_from_slice(&meas_tod);
-        let t1 = u64::from_le_bytes(tod_buf);
-
-        let mut toa_buf = [0u8; 8];
-        toa_buf[..6].copy_from_slice(&meas_toa);
-        let t4 = u64::from_le_bytes(toa_buf);
-
-        let rtt = t4.saturating_sub(t1);
-        assert!(
-            rtt.abs_diff(expected_rtt_ps) <= tolerance_ps,
-            "RTT {} ps not within tolerance {} ps of expected {} ps",
-            rtt,
+        self.then_chip_receives_ftm_responses_with_responder(
+            chip_idx,
+            expected_rtt_ps,
             tolerance_ps,
-            expected_rtt_ps
-        );
+            None,
+        )
+        .await;
     }
 
     pub async fn when_chip_transmits_qos_cf_ack_with_ftm_bytes(
@@ -2435,6 +2422,110 @@ impl World {
         let stats = self.wifi_client.get_global_stats_proto().await.unwrap();
         assert_eq!(stats.other_errors(), 0);
         assert_eq!(stats.mdns_count(), 0);
+    }
+
+    pub(crate) async fn then_chip_receives_tx_info_ack(&mut self, chip_idx: usize) {
+        let acked = recv_tx_info_acked(&mut self.chips[chip_idx], "TxInfoFrame ACK").await;
+        assert!(acked, "Expected TxInfoFrame ACK flag");
+    }
+
+    pub(crate) async fn then_chip_receives_tx_info_nack(&mut self, chip_idx: usize) {
+        let acked = recv_tx_info_acked(&mut self.chips[chip_idx], "TxInfoFrame NACK").await;
+        assert!(
+            !acked,
+            "Expected TxInfoFrame NACK (HWSIM_TX_STAT_ACK cleared), but frame was ACKed"
+        );
+    }
+
+    pub(crate) async fn then_chip_receives_beacon(&mut self, chip_idx: usize) {
+        let hwsim_msg = recv_next_hwsim_msg(&mut self.chips[chip_idx], "beacon frame").await;
+        assert_eq!(
+            hwsim_msg.hwsim_hdr.hwsim_cmd,
+            HwsimCmd::Frame,
+            "Expected Frame command for beacon"
+        );
+        let hwsim_frame = HwsimFrame::parse(&hwsim_msg).expect("Failed to parse HwsimFrame");
+        assert!(hwsim_frame.ieee80211.is_mgmt(), "Expected management frame for beacon");
+        assert_eq!(
+            hwsim_frame.ieee80211.stype(),
+            management_subtype::BEACON,
+            "Expected BEACON subtype"
+        );
+    }
+
+    async fn recv_ftm_measurement_frame(
+        &mut self,
+        chip_idx: usize,
+        context: &str,
+        expected_responder_mac: Option<[u8; 6]>,
+    ) -> FineTimingMeasurement {
+        let station_mac = self.chips[chip_idx].mac;
+        let chip = &mut self.chips[chip_idx];
+
+        let hwsim_msg = recv_next_hwsim_msg(chip, context).await;
+        assert_eq!(
+            hwsim_msg.hwsim_hdr.hwsim_cmd,
+            HwsimCmd::Frame,
+            "Expected Frame command for {context}"
+        );
+        let hwsim_frame = HwsimFrame::parse(&hwsim_msg).expect("Failed to parse HwsimFrame");
+        let (mac, ftm) = decode_ftm_response(&hwsim_frame.data, context);
+        assert_eq!(mac.addr1.bytes, station_mac, "{context} Destination should be station");
+        if let Some(resp_mac) = expected_responder_mac {
+            assert_eq!(mac.addr2.bytes, resp_mac, "{context} Source should be responder");
+        }
+        ftm
+    }
+
+    pub(crate) async fn then_chip_receives_ftm_responses_from_peer(
+        &mut self,
+        chip_idx: usize,
+        responder_idx: usize,
+        expected_rtt_ps: u64,
+        tolerance_ps: u64,
+    ) {
+        let responder_mac = self.chips[responder_idx].mac;
+        self.then_chip_receives_ftm_responses_with_responder(
+            chip_idx,
+            expected_rtt_ps,
+            tolerance_ps,
+            Some(responder_mac),
+        )
+        .await;
+    }
+
+    async fn then_chip_receives_ftm_responses_with_responder(
+        &mut self,
+        chip_idx: usize,
+        expected_rtt_ps: u64,
+        tolerance_ps: u64,
+        expected_responder_mac: Option<[u8; 6]>,
+    ) {
+        let ftm1 =
+            self.recv_ftm_measurement_frame(chip_idx, "FTM frame 1", expected_responder_mac).await;
+        assert_eq!(ftm1.dialog_token, 1, "Expected initial FTM dialog_token = 1");
+        assert_eq!(ftm1.follow_up_dialog_token, 0, "Expected initial FTM follow_up = 0");
+        assert_eq!(ftm1.tod, [0u8; 6], "Initial FTM frame should have zero TOD");
+        assert_eq!(ftm1.toa, [0u8; 6], "Initial FTM frame should have zero TOA");
+
+        let ftm2 =
+            self.recv_ftm_measurement_frame(chip_idx, "FTM frame 2", expected_responder_mac).await;
+        assert_eq!(ftm2.dialog_token, 0, "Expected measurement FTM dialog_token = 0");
+        assert_eq!(ftm2.follow_up_dialog_token, 1, "Expected measurement FTM follow_up = 1");
+
+        let t1 = decode_timestamp_48bit(&ftm2.tod);
+        assert!(t1 > 0, "Expected non-zero FTM t1 timestamp, got {t1}");
+        let t4 = decode_timestamp_48bit(&ftm2.toa);
+        let elapsed_ps =
+            t4.checked_sub(t1).unwrap_or_else(|| panic!("FTM t4 ({t4} ps) preceded t1 ({t1} ps)"));
+        let rtt = elapsed_ps.checked_sub(SIFS_DURATION_PICOSECONDS).unwrap_or_else(|| {
+            panic!("FTM elapsed {elapsed_ps} ps smaller than SIFS {SIFS_DURATION_PICOSECONDS} ps")
+        });
+        let diff = rtt.abs_diff(expected_rtt_ps);
+        assert!(
+            diff <= tolerance_ps,
+            "RTT {rtt} ps too far from expected {expected_rtt_ps} ps (diff: {diff} ps)"
+        );
     }
 }
 

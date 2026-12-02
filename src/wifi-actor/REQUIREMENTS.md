@@ -335,13 +335,26 @@ WiFi-Actor sits at the center of the Wi-Fi simulation subsystem inside `netsim`:
 ### 4.6 Ranging: FTM & PMSR
 
 - **RQ-RNG-01 (IEEE 802.11mc FTM Action Frame Ranging)**: When a station
-  transmits a Public Action `FTM_REQUEST` frame (`category::PUBLIC`,
-  `public_action::FTM_REQUEST`) to a known peer station MAC, `WifiActor` shall
-  intercept the request, compute the 3D Euclidean distance between the
-  initiator and responder chip positions (`pose.position`), calculate
-  `RTT = 2 * (distance / c)` in picoseconds, and enqueue two `FINE_TIMING_MEASUREMENT`
-  Action response frames (an initial zero-timestamp frame followed by a
-  measurement frame carrying 48-bit TOD/TOA timestamps).
+  transmits a valid Public Action `FTM_REQUEST` frame (`category::PUBLIC`,
+  `public_action::FTM_REQUEST`, non-truncated `FtmRequest` body) to a known
+  peer station MAC:
+  - If either the initiator or responder chip is disabled, or the responder is
+    not reachable on the request's `HWSIM_ATTR_FREQ`
+    (`Medium::is_client_reachable_on_freq`), `WifiActor` returns an
+    unacknowledged `TxInfoFrame` (NACK) and emits no FTM response frames.
+  - If both chips are enabled, the responder is reachable on `HWSIM_ATTR_FREQ`,
+    and `trigger == 0`, `WifiActor` acknowledges the request (`TxInfoFrame`
+    ACK) and terminates the burst with no response frames.
+  - If both chips are enabled, the responder is reachable on `HWSIM_ATTR_FREQ`,
+    and `trigger != 0`, `WifiActor` acknowledges the request, computes the 3D
+    Euclidean distance (`f64`) and one-way time of flight (`distance / c`)
+    between the chip positions (`pose.position`), builds two
+    `FINE_TIMING_MEASUREMENT` Action frames via
+    `netsim_packets::build_ftm_response_frames` (an initial frame with
+    `dialog_token = 1`, `follow_up = 0`, zero timestamps, followed by a
+    measurement frame with `dialog_token = 0`, `follow_up = 1`, and 48-bit
+    `TOD`/`TOA` in 1 ps units encoding `TOA - TOD = 2 * ToF + SIFS`), and
+    delivers them to the initiator as `HwsimMsg` frames (`Medium::transmit_from_infra`).
 - **RQ-RNG-02 (`mac80211_hwsim` PMSR Command Ranging)**: When a guest sends a
   `HwsimCmd::StartPmsr` command (`HWSIM_CMD_START_PMSR`), `WifiActor` shall
   intercept it on the fast path before medium resolution, compute the distance
@@ -411,8 +424,10 @@ Unit and integration tests are located in `src/wifi-actor/src/` and
   - `slirp_dual_mapping_test.rs`: Dual MAC registration (`Addr2` and
     `hwsim_addr`) ensuring Slirp downlink frames addressed to `hwsim_addr` are
     not dropped (`test_slirp_does_not_drop_with_dual_mapping`).
-  - `ftm_test.rs`: IEEE 802.11mc FTM request parsing, 3D distance/RTT
-    calculation, and two-frame FTM response generation (`test_handle_ftm_request`).
+  - `ftm_test.rs`: Station-to-station FTM interception, `HwsimMsg` response
+    delivery with SIFS turnaround, `Trigger = 0` burst termination,
+    disabled-initiator/responder and off-channel peer NACK handling,
+    non-management frame filtering, and non-finite position clamping.
   - `pmsr_test.rs`: `HWSIM_CMD_START_PMSR` interception and
     `HWSIM_CMD_REPORT_PMSR` Netlink response verification
     (`test_pmsr_interception`).
@@ -426,6 +441,9 @@ Unit and integration tests are located in `src/wifi-actor/src/` and
   - `src/mdns_forwarder.rs`: IPv4 header checksum calculation
     (`test_ipv4_header_checksum_calculation`) and Ethernet/IPv4/UDP mDNS frame
     synthesis (`test_create_mdns_frame`).
+  - `src/ftm.rs`: Truncated Action/FTM request rejection, `f64` Euclidean
+    distance and ToF calculation, zero/non-finite distance clamping, and
+    `FtmInvalidDistance` error telemetry.
   - `src/pmsr.rs`: `handle_start_pmsr` response generation and missing-peer
     handling (`test_handle_start_pmsr`).
   - `src/tap_gateway.rs` (Linux): Single vs. range-pool config parsing,
@@ -457,7 +475,7 @@ Unit and integration tests are located in `src/wifi-actor/src/` and
 | **RQ-GW-04** | `TapGateway` `/dev/net/tun` Data Plane | `tests/veth_test.rs::test_udp_guest_to_host` (currently disabled in `tests/mod.rs`) | `bdd/performance/gateway_performance.feature` | **Gap** (Requires `CAP_NET_ADMIN` / root privileges) |
 | **RQ-MDNS-01** | Host Multicast Socket Subscription | `N/A` (Live UDP multicast socket loop in `run_mdns_forwarder`) | `bdd/network_services/forward_host_mdns.feature` | **Partial** (Covered by E2E BDD scenario) |
 | **RQ-MDNS-02** | Host mDNS Frame Synthesis & 802.11 Injection | `src/mdns_forwarder.rs::test_create_mdns_frame`, `test_mdns_forwarder_isolates_container_source_ip_to_slirp_gateway`, `src/lifecycle.rs::test_on_typed_stream_mdns_without_ap_drops_cleanly`, `test_on_typed_stream_mdns_malformed_packet_records_error_stat`, `packet_routing_test.rs::test_host_mdns_forwarded_to_open_ap_station`, `test_host_mdns_forwarded_to_wpa2_station_encrypted_with_ptk` | `bdd/network_services/forward_host_mdns.feature`, `bdd/wifi/NsdManager/wifi_service_discovery.feature` | **Full** |
-| **RQ-RNG-01** | IEEE 802.11mc FTM Action Frame Ranging | `ftm_test.rs::test_handle_ftm_request`, `ftm_test.rs::test_wifi_actor_ftm_request_interception`, `ftm_test.rs::test_handle_ftm_request_ignores_non_mgmt_frame_with_action_subtype` | `bdd/wifi/WifiRttManager/wifi_ranging.feature` | **Full** |
+| **RQ-RNG-01** | IEEE 802.11mc FTM Action Frame Ranging | `src/ftm.rs` unit tests, `ftm_test.rs` (`test_handle_ftm_request`, `test_wifi_actor_ftm_request_interception`, `test_ftm_request_peer_chip_disabled_nacks_and_drops_responses`, `test_ftm_request_initiator_chip_disabled_nacks_and_drops_responses`, `test_ftm_request_off_channel_peer_nacks_and_drops_responses`, `test_ftm_request_trigger_zero_acks_without_responses`, `test_ftm_request_rtt_scales_with_distance`, `test_handle_ftm_request_ignores_non_mgmt_frame_with_action_subtype`) | `bdd/wifi/WifiRttManager/wifi_ranging.feature` | **Full** |
 | **RQ-RNG-02** | `mac80211_hwsim` PMSR Command Ranging | `pmsr_test.rs::test_pmsr_interception`, `src/pmsr.rs::test_handle_start_pmsr` | `bdd/wifi/WifiRttManager/wifi_ranging.feature` | **Full** |
 | **RQ-OBS-01** | Per-Chip Radio Statistics (`GetStatistics`) | `stats_test.rs::test_p2p_telemetry_in_routing`, `src/medium/core.rs::test_p2p_telemetry_counters` | `bdd/core/netsim_observables.feature`, `bdd/core/observables.feature` | **Full** |
 | **RQ-OBS-02** | Global IPC, Error & Frame Counters | `stats_test.rs::test_client_error_stat`, `test_tx_error_stat`, `test_hostapd_and_network_tx_stats` | `bdd/core/netsim_observables.feature` | **Full** |
