@@ -1369,6 +1369,49 @@ impl World {
         assert_eq!(self.error_stats.snapshot(), &[]);
     }
 
+    pub fn then_error_stats_equal(&self, expected: &[(u32, u32)]) {
+        assert_eq!(self.error_stats.snapshot().as_slice(), expected);
+    }
+
+    pub fn then_chip_has_no_pending_tx_info(&mut self, chip_idx: usize) {
+        while let Ok(bytes) = self.chips[chip_idx].stream_rx.try_recv() {
+            if let Ok(hwsim_msg) = HwsimMsg::decode_full(&bytes) {
+                assert_ne!(
+                    hwsim_msg.hwsim_hdr.hwsim_cmd,
+                    HwsimCmd::TxInfoFrame,
+                    "Unexpected TxInfoFrame on chip {}",
+                    self.chips[chip_idx].id
+                );
+            }
+        }
+    }
+
+    pub async fn then_global_client_errors_increased_by(&self, expected_increase: i32) {
+        let baseline = self.baseline_stats.as_ref().unwrap();
+        let final_stats = self.wifi_client.get_global_stats_proto().await.unwrap();
+        assert_eq!(final_stats.client_errors(), baseline.client_errors() + expected_increase);
+        assert_eq!(final_stats.frame_errors(), baseline.frame_errors());
+        assert_eq!(final_stats.other_errors(), baseline.other_errors());
+    }
+
+    pub async fn when_chip_sends_hwsim_add_mac_addr(&mut self, chip_idx: usize, mac: [u8; 6]) {
+        let radio_mac = self.chips[chip_idx].mac;
+        let bytes = build_hwsim_mac_addr_cmd(HwsimCmd::AddMacAddr, Some(radio_mac), Some(mac));
+        self.when_chip_sends_hwsim_bytes(chip_idx, bytes).await;
+    }
+
+    pub async fn when_chip_sends_hwsim_del_mac_addr(&mut self, chip_idx: usize, mac: [u8; 6]) {
+        let radio_mac = self.chips[chip_idx].mac;
+        let bytes = build_hwsim_mac_addr_cmd(HwsimCmd::DelMacAddr, Some(radio_mac), Some(mac));
+        self.when_chip_sends_hwsim_bytes(chip_idx, bytes).await;
+    }
+
+    pub async fn when_chip_sends_malformed_hwsim_add_mac_addr(&mut self, chip_idx: usize) {
+        let radio_mac = self.chips[chip_idx].mac;
+        let bytes = build_hwsim_mac_addr_cmd(HwsimCmd::AddMacAddr, Some(radio_mac), None);
+        self.when_chip_sends_hwsim_bytes(chip_idx, bytes).await;
+    }
+
     pub async fn given_two_chips_with_drained_rx(&mut self) {
         let _ = self.given_a_chip(1).await;
         let _ = self.given_a_chip(2).await;
@@ -2834,6 +2877,38 @@ fn get_dhcp_msg_type(dhcp: &[u8]) -> Option<u8> {
         idx += 2 + len;
     }
     None
+}
+
+const NLMSG_MIN_TYPE: u16 = 0x10;
+
+fn build_hwsim_mac_addr_cmd(
+    hwsim_cmd: HwsimCmd,
+    transmitter: Option<[u8; 6]>,
+    receiver: Option<[u8; 6]>,
+) -> Vec<u8> {
+    use netsim_packets::HwsimMsgHdr;
+
+    let mut builder = HwsimAttrSet::builder();
+    if let Some(tx) = &transmitter {
+        builder.transmitter(tx);
+    }
+    if let Some(rx) = &receiver {
+        builder.receiver(rx);
+    }
+    let attributes = builder.build().unwrap().attributes;
+    let nlmsg_len = u32::try_from(NlMsgHdr::SIZE + HwsimMsgHdr::SIZE + attributes.len()).unwrap();
+    let msg = HwsimMsg {
+        nl_hdr: NlMsgHdr {
+            nlmsg_len,
+            nlmsg_type: NLMSG_MIN_TYPE,
+            nlmsg_flags: 0,
+            nlmsg_seq: 0,
+            nlmsg_pid: 0,
+        },
+        hwsim_hdr: HwsimMsgHdr { hwsim_cmd, hwsim_version: 1, reserved: 0 },
+        attributes,
+    };
+    msg.encode_to_vec().unwrap()
 }
 
 const MOCK_GATEWAY_STREAM_ID: ChipId = ChipId(u32::MAX - 1);

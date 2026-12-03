@@ -300,3 +300,50 @@ async fn test_broken_sink_map_err_disconnect_removes_chip_without_panic() {
     world.then_device_is_notified_chip_removed(chip_id).await;
     world.then_chip_is_not_found(chip_id).await;
 }
+
+const VIF_MAC: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+const RANDOM_SCAN_MAC: [u8; 6] = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+const BARRIER_BEACON_FREQ_MHZ: u32 = 2412;
+
+/// Scenario: Valid ADD_MAC_ADDR and DEL_MAC_ADDR commands emit no TxInfoFrame or errors
+#[tokio::test]
+async fn test_hwsim_add_and_del_mac_addr_commands_record_no_errors() {
+    // Given an active Wi-Fi chip with baseline error stats captured
+    let mut world = World::with_error_stats().await;
+    let _chip_id = world.given_a_chip(1).await;
+    world.then_chip_receives_tx_nack(0).await;
+    world.when_global_stats_are_captured().await;
+
+    // When the guest sends ADD_MAC_ADDR and DEL_MAC_ADDR followed by a barrier frame
+    world.when_chip_sends_hwsim_add_mac_addr(0, VIF_MAC).await;
+    world.when_chip_sends_hwsim_add_mac_addr(0, RANDOM_SCAN_MAC).await;
+    world.when_chip_sends_hwsim_del_mac_addr(0, RANDOM_SCAN_MAC).await;
+    world.when_chip_sends_hwsim_del_mac_addr(0, VIF_MAC).await;
+    world.when_chip_sends_beacon(0, BARRIER_BEACON_FREQ_MHZ).await;
+    world.then_chip_receives_tx_ack(0).await;
+
+    // Then no extra TxInfoFrame or error stats are recorded
+    world.then_global_client_errors_increased_by(0).await;
+    world.then_chip_has_no_pending_tx_info(0);
+    world.then_error_stats_are_empty();
+}
+
+/// Scenario: Malformed ADD_MAC_ADDR missing receiver MAC increments client errors
+#[tokio::test]
+async fn test_malformed_hwsim_add_mac_addr_records_client_error() {
+    // Given an active Wi-Fi chip with baseline error stats captured
+    let mut world = World::with_error_stats().await;
+    let _chip_id = world.given_a_chip(1).await;
+    world.then_chip_receives_tx_nack(0).await;
+    world.when_global_stats_are_captured().await;
+
+    // When the guest sends HWSIM_CMD_ADD_MAC_ADDR without HWSIM_ATTR_ADDR_RECEIVER
+    world.when_chip_sends_malformed_hwsim_add_mac_addr(0).await;
+    world.when_chip_sends_beacon(0, BARRIER_BEACON_FREQ_MHZ).await;
+    world.then_chip_receives_tx_ack(0).await;
+
+    // Then no TxInfoFrame is emitted and client_errors plus StatsClientError increment by 1
+    world.then_global_client_errors_increased_by(1).await;
+    world.then_chip_has_no_pending_tx_info(0);
+    world.then_error_stats_equal(&[(wifi_actor::err::Code::StatsClientError as u32, 1)]);
+}

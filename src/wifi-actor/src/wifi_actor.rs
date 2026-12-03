@@ -17,7 +17,7 @@ use std::{collections::HashMap, sync::Arc};
 use actor_framework::DynContext;
 use ap_actor::{ApClient, SharedKeyStore};
 use netsim_model::{Chip, ChipId, NetsimRadioStats};
-use netsim_packets::{HwsimFrame, Ieee80211};
+use netsim_packets::{HwsimCmd, HwsimFrame, HwsimMsg, HwsimMsgHdr, Ieee80211, NlMsgHdr};
 use netsim_proto::stats::WifiIpcStats as ProtoWifiIpcStats;
 use slirp_actor::SlirpClient;
 use tokio::sync::mpsc::UnboundedSender;
@@ -216,26 +216,40 @@ impl WifiActor {
         self.flush_out_queue();
     }
 
-    #[allow(clippy::collapsible_if)]
     pub(crate) async fn process_guest_packet(&mut self, chip_id: u32, packet: bytes::Bytes) {
         trace!("WifiActor: Packet from Guest (Chip {}) len {}", chip_id, packet.len());
 
-        // Fast path: Avoid full PDL decode overhead for standard data packets.
-        // HwsimMsg format: NlMsgHdr (16 bytes) + HwsimMsgHdr (hwsim_cmd at offset 16).
-        // HwsimCmd::StartPmsr relies on netsim_packets::HwsimCmd::StartPmsr as u8.
-        if packet.len() >= 20
-            && packet.get(16).copied() == Some(netsim_packets::HwsimCmd::StartPmsr as u8)
+        // Fast path: parse only HwsimMsgHdr to dispatch control commands without
+        // copying attributes on standard data frames.
+        if let Some((hwsim_hdr, attrs)) = packet
+            .get(NlMsgHdr::SIZE..)
+            .and_then(|rest| HwsimMsgHdr::parse(rest).zip(rest.get(HwsimMsgHdr::SIZE..)))
         {
-            if let Ok(hwsim_msg) = netsim_packets::HwsimMsg::decode_full(&packet) {
-                if hwsim_msg.hwsim_hdr.hwsim_cmd == netsim_packets::HwsimCmd::StartPmsr {
-                    if let Some(resp) =
-                        crate::pmsr::handle_start_pmsr(&hwsim_msg, chip_id, &self.active_chips)
-                    {
-                        self.out_queue.push((chip_id, resp));
+            match hwsim_hdr.hwsim_cmd {
+                HwsimCmd::StartPmsr => {
+                    if let Ok(hwsim_msg) = HwsimMsg::decode_full(&packet) {
+                        if let Some(resp) =
+                            crate::pmsr::handle_start_pmsr(&hwsim_msg, chip_id, &self.active_chips)
+                        {
+                            self.out_queue.push((chip_id, resp));
+                        }
+                        self.flush_out_queue();
+                        return;
                     }
-                    self.flush_out_queue();
+                }
+                HwsimCmd::AddMacAddr => {
+                    if let Err(e) = self.medium.add_mac_addr(ChipId(chip_id), attrs) {
+                        self.medium.wifi_stats.log_and_incr_err_count(&e);
+                    }
                     return;
                 }
+                HwsimCmd::DelMacAddr => {
+                    if let Err(e) = self.medium.del_mac_addr(ChipId(chip_id), attrs) {
+                        self.medium.wifi_stats.log_and_incr_err_count(&e);
+                    }
+                    return;
+                }
+                _ => {}
             }
         }
 

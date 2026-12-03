@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use netsim_model::ChipId;
 use netsim_packets::{
     HwsimAttrSet, HwsimCmd, HwsimFrame, HwsimMsg, HwsimMsgHdr, Ieee80211, MacAddress, NlMsgHdr,
     TxRate, TxRateFlag,
@@ -216,4 +217,29 @@ pub(crate) fn build_tx_info(hwsim_msg: &HwsimMsg, acked: bool) -> WifiResult<Hws
         },
     };
     Ok(new_hwsim_msg)
+}
+
+// mac80211_hwsim_config_mac_nl always populates ADDR_TRANSMITTER (radio)
+// and ADDR_RECEIVER (vif/scan).
+pub(super) fn validate_mac_addr_attrs(
+    cmd: HwsimCmd,
+    raw_attrs: &[u8],
+    chip_id: ChipId,
+) -> WifiResult<()> {
+    let attrs = HwsimAttrSet::parse(raw_attrs).map_err(|e| {
+        WifiError::Client(Box::from(format!(
+            "Invalid HwsimAttrSet in {cmd:?} for client {chip_id}: {e}"
+        )))
+    })?;
+    attrs.transmitter.ok_or_else(|| {
+        WifiError::Client(Box::from(format!(
+            "Missing transmitter attribute in {cmd:?} for client {chip_id}"
+        )))
+    })?;
+    attrs.receiver.ok_or_else(|| {
+        WifiError::Client(Box::from(format!(
+            "Missing receiver attribute in {cmd:?} for client {chip_id}"
+        )))
+    })?;
+    Ok(())
 }
