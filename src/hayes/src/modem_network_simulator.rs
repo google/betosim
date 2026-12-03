@@ -220,6 +220,9 @@ impl ModemNetworkSimulator {
                 self.send_cell_broadcast(id.0, serial_number, message_id, dcs, &text)
             }
             ModemAction::UpdateNetworkTime { id } => self.update_network_time(id.0),
+            ModemAction::SetNetworkTimezone { id, timezone } => {
+                self.set_network_timezone(id.0, &timezone)
+            }
             ModemAction::UpdatePhysicalChannelConfigs { id } => {
                 self.update_physical_channel_configs(id.0)
             }
@@ -960,6 +963,16 @@ impl ModemNetworkSimulator {
 
     pub fn update_network_time(&mut self, id: ModemId) -> Vec<NetworkEvent> {
         self.apply_to_modem(id, ModemImpl::trigger_network_time_update)
+    }
+
+    fn set_network_timezone(&mut self, id: ModemId, timezone: &str) -> Vec<NetworkEvent> {
+        self.apply_to_modem(id, |modem| match modem.set_network_timezone(timezone) {
+            Ok(effects) => effects,
+            Err(error) => {
+                error!(%id, %timezone, %error, "Failed to set network timezone");
+                Vec::new()
+            }
+        })
     }
 
     // TODO(b/562993662): Plumb through ModemAction when exposed in cell.proto /

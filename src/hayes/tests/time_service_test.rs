@@ -57,8 +57,8 @@ fn test_update_network_time() {
 
     when_network_time_updated(&mut world, "A");
 
-    // Expect NITZ unsolicited (%CTZV: yy/MM/dd:HH:mm:ss+/-tz:dst:zone_name)
-    then_response_is(&mut world, "A", "%CTZV: 26/06/15:19:30:45-28:1:America!Los_Angeles");
+    // Expect NITZ unsolicited (%CTZV: yy/MM/dd:HH:mm:ss+/-tz:dst)
+    then_response_is(&mut world, "A", "%CTZV: 26/06/15:19:30:45-28:1");
 
     // Expect CCLK queries current time from clock
     when_at_command_sent(&mut world, "A", "AT+CCLK?");
@@ -117,11 +117,7 @@ fn test_auto_ctzv_on_attach() {
     when_time_advances_ms(&mut world, 15);
 
     // Verify unsolicited %CTZV NITZ update is received
-    then_wait_for_response_containing(
-        &mut world,
-        "A",
-        "%CTZV: 26/06/15:19:30:45-28:1:America!Los_Angeles",
-    );
+    then_wait_for_response_containing(&mut world, "A", "%CTZV: 26/06/15:19:30:45-28:1");
 }
 
 #[test]
@@ -169,11 +165,7 @@ fn test_auto_ctzv_suppressed_on_locked_sim() {
     when_at_command_sent(&mut world, "A", "AT+CPIN=\"1111\"");
     then_response_is(&mut world, "A", "OK");
     when_time_advances_ms(&mut world, 15);
-    then_wait_for_response_containing(
-        &mut world,
-        "A",
-        "%CTZV: 26/06/15:19:30:45-28:1:America!Los_Angeles",
-    );
+    then_wait_for_response_containing(&mut world, "A", "%CTZV: 26/06/15:19:30:45-28:1");
 }
 
 #[test]
@@ -201,19 +193,15 @@ fn test_auto_ctzv_emitted_on_locked_sim_when_quirk_enabled() {
     then_response_is(&mut world, "A", "OK");
     when_time_advances_ms(&mut world, 15);
 
-    then_wait_for_response_containing(
-        &mut world,
-        "A",
-        "%CTZV: 26/06/15:19:30:45-28:1:America!Los_Angeles",
-    );
+    then_wait_for_response_containing(&mut world, "A", "%CTZV: 26/06/15:19:30:45-28:1");
 }
 
 // Scenario: Independent per-modem timezone clocks in one simulator
 //   Given modem "A" configured with timezone "America/New_York"
 //   And modem "B" configured with timezone "Asia/Tokyo"
 //   When external network time updates are received for "A" and "B"
-//   Then "A" emits "%CTZV: 26/06/15:19:30:45-16:1:America!New_York"
-//   And "B" emits "%CTZV: 26/06/15:19:30:45+36:0:Asia!Tokyo"
+//   Then "A" emits "%CTZV: 26/06/15:19:30:45-16:1"
+//   And "B" emits "%CTZV: 26/06/15:19:30:45+36:0"
 //   When "AT+CCLK?" is sent to "A" and "B"
 //   Then "A" reports "+CCLK: \"26/06/15,19:30:45-16\""
 //   And "B" reports "+CCLK: \"26/06/15,19:30:45+36\""
@@ -233,8 +221,8 @@ fn test_per_modem_timezone_independence() {
     when_network_time_updated(&mut world, "B");
 
     // Then each modem emits NITZ formatted for its own configured timezone
-    then_response_is(&mut world, "A", "%CTZV: 26/06/15:19:30:45-16:1:America!New_York");
-    then_response_is(&mut world, "B", "%CTZV: 26/06/15:19:30:45+36:0:Asia!Tokyo");
+    then_response_is(&mut world, "A", "%CTZV: 26/06/15:19:30:45-16:1");
+    then_response_is(&mut world, "B", "%CTZV: 26/06/15:19:30:45+36:0");
 
     // When querying AT+CCLK? on both modems
     when_at_command_sent(&mut world, "A", "AT+CCLK?");
@@ -268,14 +256,14 @@ fn test_host_radio_reenable_sends_nitz_on_attach() {
     world.send_and_expect_ok("A", "AT+CFUN=1");
     when_time_advances_ms(&mut world, 15);
     then_response_is(&mut world, "A", RESP_CSQ_LTE_DEFAULT);
-    then_response_is(&mut world, "A", "%CTZV: 26/06/15:19:30:45-28:1:America!Los_Angeles");
+    then_response_is(&mut world, "A", "%CTZV: 26/06/15:19:30:45-28:1");
 
     when_host_radio_set(&mut world, "A", false);
     when_host_radio_set(&mut world, "A", true);
     when_time_advances_ms(&mut world, 15);
 
     then_response_is(&mut world, "A", RESP_CSQ_LTE_DEFAULT);
-    then_response_is(&mut world, "A", "%CTZV: 26/06/15:19:30:45-28:1:America!Los_Angeles");
+    then_response_is(&mut world, "A", "%CTZV: 26/06/15:19:30:45-28:1");
     then_no_response(&mut world, "A");
 }
 
@@ -317,4 +305,65 @@ fn test_update_network_time_suppressed_while_host_radio_disabled() {
     when_network_time_updated(&mut world, "A");
 
     then_no_response(&mut world, "A");
+}
+
+// Scenario: Setting Network Timezone Emits NITZ URC and Updates CCLK
+//   Given an active modem "A" with clock at 2026-06-15T12:30:45-07:00
+//   When network timezone is set to "-05:00"
+//   Then "A" emits "%CTZV: 26/06/15:19:30:45-20:0"
+//   And "AT+CCLK?" reports "+CCLK: \"26/06/15,19:30:45-20\""
+#[test]
+fn test_set_network_timezone_emits_nitz_and_updates_cclk() {
+    let mut world = World::new();
+    given_modem(&mut world, "A");
+    let zoned: Zoned = "2026-06-15T12:30:45-07:00[America/Los_Angeles]".parse().unwrap();
+    world.clock.set_zoned(zoned);
+
+    when_network_timezone_set(&mut world, "A", "-05:00");
+
+    then_response_is(&mut world, "A", "%CTZV: 26/06/15:19:30:45-20:0");
+    when_at_command_sent(&mut world, "A", "AT+CCLK?");
+    then_response_is(&mut world, "A", "+CCLK: \"26/06/15,19:30:45-20\"");
+    then_response_is(&mut world, "A", "OK");
+}
+
+// Scenario: Radio Off Defers Network Timezone NITZ Until Re-Attach
+//   Given a modem "A" with auto CTZV enabled and radio turned off
+//   When network timezone is set to "Asia/Tokyo" and radio is turned back on
+//   Then "A" suppresses immediate URC and emits Tokyo NITZ on attach
+#[test]
+fn test_set_network_timezone_defers_nitz_until_radio_on() {
+    let mut world = World::new();
+    given_modem(&mut world, "A");
+    let zoned: Zoned = "2026-06-15T12:30:45-07:00[America/Los_Angeles]".parse().unwrap();
+    world.clock.set_zoned(zoned);
+    world.send_and_expect_ok("A", "AT%CTZV=1");
+    world.send_and_expect_ok("A", "AT+CFUN=0");
+
+    when_network_timezone_set(&mut world, "A", "Asia/Tokyo");
+    then_no_response(&mut world, "A");
+
+    world.send_and_expect_ok("A", "AT+CFUN=1");
+    when_time_advances_ms(&mut world, 15);
+    then_wait_for_response_containing(&mut world, "A", "%CTZV: 26/06/15:19:30:45+36:0");
+}
+
+// Scenario: Invalid Network Timezone Action Preserves Prior Zone
+//   Given an active modem "A" set to "UTC"
+//   When network timezone is set to an invalid string "Invalid/Timezone"
+//   Then "A" emits no URC and subsequent network time update retains "UTC"
+#[test]
+fn test_set_network_timezone_ignores_invalid_and_preserves_prior() {
+    let mut world = World::new();
+    given_modem(&mut world, "A");
+    let zoned: Zoned = "2026-06-15T12:30:45-07:00[America/Los_Angeles]".parse().unwrap();
+    world.clock.set_zoned(zoned);
+    when_network_timezone_set(&mut world, "A", "UTC");
+    then_response_is(&mut world, "A", "%CTZV: 26/06/15:19:30:45+00:0");
+
+    when_network_timezone_set(&mut world, "A", "Invalid/Timezone");
+
+    then_no_response(&mut world, "A");
+    when_network_time_updated(&mut world, "A");
+    then_response_is(&mut world, "A", "%CTZV: 26/06/15:19:30:45+00:0");
 }

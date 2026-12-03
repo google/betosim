@@ -142,6 +142,12 @@ pub fn when_network_time_updated(world: &mut World, name: &str) {
     world.manager.dispatch(action);
 }
 
+pub fn when_network_timezone_set(world: &mut World, name: &str, timezone: &str) {
+    let (id, _) = world.get_modem(name);
+    let action = ModemAction::SetNetworkTimezone { id: ChipId(id), timezone: timezone.to_string() };
+    world.manager.dispatch(action);
+}
+
 pub fn when_voice_registration_set(world: &mut World, name: &str, status: RegistrationStatus) {
     let (id, _) = world.get_modem(name);
     let action = ModemAction::SetVoiceRegistration { id: ChipId(id), status };

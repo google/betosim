@@ -53,6 +53,10 @@ pub struct Quirks {
     /// Flag indicating whether CTZV (NITZ time zone reporting) should be
     /// enabled by default.
     pub auto_ctzv: bool,
+    /// Flag indicating whether %CTZV appends the Android emulator
+    /// `:Area!Location` timezone name extension.
+    #[serde(default)]
+    pub ctzv_tz_name: bool,
     /// Flag indicating whether IPv6 PDP contexts should fall back to IPv4
     /// when only IPv4 network configurations are available.
     pub allow_ipv4_for_ipv6: bool,
@@ -73,6 +77,7 @@ impl Quirks {
             goldfish_ril_37_or_earlier: is_emulator && sdk_major < 38,
             is_cuttlefish,
             auto_ctzv: is_cuttlefish || is_emulator,
+            ctzv_tz_name: is_cuttlefish || is_emulator,
             allow_ipv4_for_ipv6: is_cuttlefish || is_emulator,
             dynamic_slirp_lease: is_emulator,
         }
@@ -224,6 +229,7 @@ pub enum ModemAction {
     InjectCellBroadcast { id: ChipId, serial_number: u16, message_id: u16, dcs: u8, text: String },
     UpdatePhysicalChannelConfigs { id: ChipId },
     UpdateNetworkTime { id: ChipId },
+    SetNetworkTimezone { id: ChipId, timezone: String },
     SetSimStatus { id: ChipId, present: bool },
     SetNetworkTechnology { id: ChipId, tech: RadioTechnology },
     SetOperator { id: ChipId, operator: String },
@@ -298,6 +304,7 @@ mod tests {
     fn test_quirks_from_device_info() {
         let default_quirks = Quirks::from_device_info(None);
         assert_eq!(default_quirks, Quirks::default());
+        assert!(!default_quirks.ctzv_tz_name);
 
         let cuttlefish_info = crate::device::DeviceInfo {
             kind: "cuttlefish".to_string(),
@@ -307,6 +314,7 @@ mod tests {
         let cuttlefish_quirks = Quirks::from_device_info(Some(&cuttlefish_info));
         assert!(cuttlefish_quirks.is_cuttlefish);
         assert!(cuttlefish_quirks.auto_ctzv);
+        assert!(cuttlefish_quirks.ctzv_tz_name);
         assert!(cuttlefish_quirks.allow_ipv4_for_ipv6);
         assert!(!cuttlefish_quirks.goldfish_ril_37_or_earlier);
         assert!(!cuttlefish_quirks.dynamic_slirp_lease);
@@ -321,6 +329,7 @@ mod tests {
         let emu_37_quirks = Quirks::from_device_info(Some(&emu_37_info));
         assert!(emu_37_quirks.goldfish_ril_37_or_earlier);
         assert!(emu_37_quirks.auto_ctzv);
+        assert!(emu_37_quirks.ctzv_tz_name);
         assert!(emu_37_quirks.allow_ipv4_for_ipv6);
         assert!(emu_37_quirks.dynamic_slirp_lease);
 
@@ -332,6 +341,7 @@ mod tests {
         let emu_38_quirks = Quirks::from_device_info(Some(&emu_38_info));
         assert!(!emu_38_quirks.goldfish_ril_37_or_earlier);
         assert!(emu_38_quirks.auto_ctzv);
+        assert!(emu_38_quirks.ctzv_tz_name);
         assert!(emu_38_quirks.allow_ipv4_for_ipv6);
         assert!(emu_38_quirks.dynamic_slirp_lease);
     }

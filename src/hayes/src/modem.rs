@@ -268,6 +268,14 @@ impl ModemImpl {
         vec![ModemEffect::Response(response.to_string().into_bytes())]
     }
 
+    pub(crate) fn set_network_timezone(
+        &mut self,
+        timezone: &str,
+    ) -> Result<Vec<ModemEffect>, String> {
+        self.misc_service.set_timezone(timezone)?;
+        Ok(self.trigger_network_time_update())
+    }
+
     /// Sets Emergency Callback Mode (ECBM) and emits a `+WSOS` URC.
     ///
     /// TODO(b/562993662): Expose via cell.proto / ModemAction when external

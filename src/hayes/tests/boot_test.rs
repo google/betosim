@@ -29,9 +29,9 @@ const DETACH_AND_CMEE_PACKET_CRLF: &[u8] =
     b"+CREG: 0\r\n+CGREG: 0\r\n+CEREG: 0\r\n+CMEE: (0-2)\r\nOK\r\n";
 
 const TEST_ZONED_TIME: &str = "2026-06-15T12:30:45-07:00[America/Los_Angeles]";
-const EXPECTED_NITZ_URC: &str = "%CTZV: 26/06/15:19:30:45-28:1:America!Los_Angeles";
+const EXPECTED_NITZ_URC: &str = "%CTZV: 26/06/15:19:30:45-28:1";
 const UPDATED_ZONED_TIME: &str = "2026-06-15T14:05:10-07:00[America/Los_Angeles]";
-const EXPECTED_UPDATED_NITZ_URC: &str = "%CTZV: 26/06/15:21:05:10-28:1:America!Los_Angeles";
+const EXPECTED_UPDATED_NITZ_URC: &str = "%CTZV: 26/06/15:21:05:10-28:1";
 
 // Scenario: Cold-boot AT initialization sequence leaves radio powered on
 //   Given modem "A" with a default SIM profile
