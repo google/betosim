@@ -27,7 +27,8 @@ use netsim_proto::{
     },
     reflection_grpc::ServerReflection,
 };
-use tracing::warn;
+
+use crate::err::{Code, warn_unless_client_disconnect};
 
 // Standard gRPC status codes (https://grpc.github.io/grpc/core/md_doc_statuscodes.html)
 const GRPC_STATUS_NOT_FOUND: i32 = 5;
@@ -208,7 +209,9 @@ impl ServerReflection for ServerReflectionImpl {
     ) {
         let inner = self.inner.clone();
         ctx.spawn(async move {
-            let mut sink = sink.sink_map_err(|error| warn!(%error, "Reflection sink error"));
+            let mut sink = sink.sink_map_err(|e| {
+                warn_unless_client_disconnect(&e, Code::ReflectionSink, "Reflection sink");
+            });
             while let Some(req_res) = stream.next().await {
                 match req_res {
                     Ok(req) => {
@@ -301,7 +304,8 @@ impl ServerReflection for ServerReflectionImpl {
                         }
                     }
                     Err(error) => {
-                        warn!(%error, "Error in reflection stream");
+                        let c = Code::ReflectionStream;
+                        warn_unless_client_disconnect(&error, c, "Reflection read");
                         break;
                     }
                 }
@@ -312,7 +316,10 @@ impl ServerReflection for ServerReflectionImpl {
 
 #[cfg(test)]
 mod tests {
+    use netsim_proto::reflection_grpc::{ServerReflectionClient, create_server_reflection};
+
     use super::*;
+    use crate::err::*;
 
     #[test]
     fn test_from_descriptors_indexing() {
@@ -350,5 +357,38 @@ mod tests {
         let file_descs = inner.get_descriptors_for_file("netsim/reflection.proto");
         assert!(file_descs.is_some());
         assert!(!file_descs.unwrap().is_empty());
+    }
+
+    fn reflection_client() -> (grpcio::Server, ServerReflectionClient) {
+        let r =
+            ServerReflectionImpl::from_descriptors(&[netsim_proto::reflection::file_descriptor()]);
+        let (server, ch) = start_grpc_service(create_server_reflection(r));
+        (server, ServerReflectionClient::new(ch))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_reflection_stream_failure_records_error_stats() {
+        assert_locked_error_stats(Some(Code::ReflectionStream), async {
+            let (_server, client) = reflection_client();
+            let method = "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo";
+            send_undecodable_duplex_frame(&client.client, method).await;
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_reflection_client_cancel_records_no_error_stats() {
+        assert_locked_error_stats(None, async {
+            let (server, client) = reflection_client();
+            let (mut tx, mut rx) = client.server_reflection_info().unwrap();
+            let mut req = ServerReflectionRequest::new();
+            req.set_list_services(String::new());
+            tx.send((req, WriteFlags::default())).await.unwrap();
+            assert!(rx.next().await.unwrap().is_ok());
+            rx.cancel();
+            drop((tx, rx, client));
+            shutdown_grpc(server).await;
+        })
+        .await;
     }
 }

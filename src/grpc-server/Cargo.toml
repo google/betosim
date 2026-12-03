@@ -56,5 +56,6 @@ wifi-actor = { path = "../wifi-actor" }
 [dev-dependencies]
 actor-framework = { path = "../actor-framework", features = ["testing"] }
 capture-api = { path = "../capture-api" }
+common = { package = "netsim-common", path = "../common", features = ["testing"] }
 link-api = { path = "../link-api", features = ["testing"] }
 tempfile = "3"

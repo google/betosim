@@ -28,9 +28,12 @@ use packet_stream::{
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
-use crate::packet_stream_converter;
+use crate::{
+    err::{Code, is_expected_client_disconnect},
+    packet_stream_converter,
+};
 
 #[derive(Clone)]
 pub struct PacketStreamerService {
@@ -47,31 +50,9 @@ impl PacketStreamerService {
 }
 
 fn grpc_error_to_packet_error(e: grpcio::Error) -> PacketStreamError {
-    let kind = match &e {
-        grpcio::Error::RemoteStopped
-        | grpcio::Error::QueueShutdown
-        | grpcio::Error::RpcFinished(None) => std::io::ErrorKind::ConnectionReset,
-        grpcio::Error::RpcFinished(Some(s))
-            if matches!(s.code(), grpcio::RpcStatusCode::OK | grpcio::RpcStatusCode::CANCELLED) =>
-        {
-            std::io::ErrorKind::ConnectionReset
-        }
-        grpcio::Error::RpcFailure(s) if s.code() == grpcio::RpcStatusCode::CANCELLED => {
-            std::io::ErrorKind::ConnectionReset
-        }
-        _ => std::io::ErrorKind::Other,
-    };
+    use std::io::ErrorKind::{ConnectionReset, Other};
+    let kind = if is_expected_client_disconnect(&e) { ConnectionReset } else { Other };
     PacketStreamError::Io(std::io::Error::new(kind, e.to_string()))
-}
-
-fn is_expected_disconnect(error: &grpcio::Error) -> bool {
-    match error {
-        grpcio::Error::RpcFinished(None) => true,
-        grpcio::Error::RpcFinished(Some(status)) => {
-            matches!(status.code(), grpcio::RpcStatusCode::OK | grpcio::RpcStatusCode::CANCELLED)
-        }
-        _ => false,
-    }
 }
 
 async fn forward_grpc_requests(
@@ -86,7 +67,7 @@ async fn forward_grpc_requests(
                     break;
                 }
             }
-            Err(error) if is_expected_disconnect(&error) => {
+            Err(error) if is_expected_client_disconnect(&error) => {
                 tracing::debug!(%error, "gRPC packet stream closed by peer");
                 break;
             }
@@ -112,7 +93,12 @@ async fn handle_grpc_initial_info(
     let initial_info_req = match stream.next().await {
         Some(Ok(req)) => req,
         Some(Err(error)) => {
-            error!(%error, "gRPC stream error on initial info");
+            if is_expected_client_disconnect(&error) {
+                debug!(%error, "gRPC stream disconnected before initial info");
+            } else {
+                let code = Code::PacketStreamInitialInfoRead as u32;
+                error!(code, %error, "Initial info read failed");
+            }
             let _ = sink
                 .fail(grpcio::RpcStatus::with_message(
                     grpcio::RpcStatusCode::INVALID_ARGUMENT,
@@ -122,7 +108,7 @@ async fn handle_grpc_initial_info(
             return Err(grpc_error_to_packet_error(error));
         }
         None => {
-            error!("gRPC stream closed before initial info");
+            debug!("gRPC stream closed before initial info");
             let _ = sink
                 .fail(grpcio::RpcStatus::with_message(
                     grpcio::RpcStatusCode::INVALID_ARGUMENT,
@@ -138,7 +124,7 @@ async fn handle_grpc_initial_info(
     {
         Ok((packet_stream_converter::proto_to_chip_info(info), stream, sink))
     } else {
-        error!("First message was not InitialInfo");
+        debug!("First message was not InitialInfo");
         let _ = sink
             .fail(grpcio::RpcStatus::with_message(
                 grpcio::RpcStatusCode::INVALID_ARGUMENT,
@@ -187,7 +173,8 @@ impl PacketStreamer for PacketStreamerService {
                                 .force_no_compress(true),
                         ))]),
                         Err(error) => {
-                            warn!(%error, "Error converting bytes to packet response");
+                            let code = Code::PacketStreamEncode as u32;
+                            warn!(code, %error, "Packet response encode failed");
                             futures::stream::iter(vec![])
                         }
                     }
@@ -200,7 +187,7 @@ impl PacketStreamer for PacketStreamerService {
                 .await
                 .is_err()
             {
-                warn!("Failed to send new connection to listener. Dropping connection.");
+                debug!("Failed to send new connection to listener. Dropping connection.");
             }
 
             // The stream must be driven within gRPC, or tokio won't get a wake.
@@ -256,6 +243,7 @@ mod tests {
     use protobuf::{EnumOrUnknown, MessageField};
 
     use super::*;
+    use crate::err::*;
 
     fn into_io_error(err: Error) -> io::Error {
         match grpc_error_to_packet_error(err) {
@@ -447,11 +435,12 @@ mod tests {
     #[tokio::test]
     async fn test_forward_grpc_requests_drops_expected_disconnect_without_forwarding_error() {
         for error in [
-            grpcio::Error::RpcFinished(None),
-            grpcio::Error::RpcFinished(Some(grpcio::RpcStatus::ok())),
-            grpcio::Error::RpcFinished(Some(grpcio::RpcStatus::new(
-                grpcio::RpcStatusCode::CANCELLED,
-            ))),
+            Error::QueueShutdown,
+            Error::RemoteStopped,
+            Error::RpcFinished(None),
+            Error::RpcFinished(Some(RpcStatus::ok())),
+            Error::RpcFinished(Some(RpcStatus::new(RpcStatusCode::CANCELLED))),
+            Error::RpcFailure(RpcStatus::new(RpcStatusCode::CANCELLED)),
         ] {
             let received =
                 collect_forwarded_requests(vec![Err(error), Ok(make_hci_packet_request(0x01))])
@@ -459,5 +448,105 @@ mod tests {
 
             assert!(received.is_empty());
         }
+    }
+
+    type ConnRx = mpsc::Receiver<(ChipInfo, String, PacketStream, PacketSink)>;
+
+    fn start_packet_streamer() -> (grpcio::Server, PacketStreamerClient, ConnRx) {
+        let (tx, rx) = mpsc::channel(4);
+        let (s, ch) = start_grpc_service(create_packet_streamer(PacketStreamerService::new(tx)));
+        (s, PacketStreamerClient::new(ch), rx)
+    }
+
+    fn bt_initial_info_req() -> PacketRequest {
+        let mut req = PacketRequest::new();
+        req.mut_initial_info().chip.mut_or_insert_default().kind =
+            EnumOrUnknown::new(proto_common::ChipKind::BLUETOOTH);
+        req
+    }
+
+    async fn assert_invalid_arg(rx: &mut grpcio::ClientDuplexReceiver<PacketResponse>) {
+        let Some(Err(Error::RpcFailure(s))) = rx.next().await else { panic!("expected failure") };
+        assert_eq!(s.code(), RpcStatusCode::INVALID_ARGUMENT);
+    }
+
+    async fn check_ps<F: std::future::Future<Output = ()> + Send>(
+        exp: Option<Code>,
+        f: fn(PacketStreamerClient, ConnRx) -> F,
+    ) {
+        assert_locked_error_stats(exp, async {
+            let (s, c, rx) = start_packet_streamer();
+            f(c, rx).await;
+            shutdown_grpc(s).await;
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_packet_stream_initial_info_read_failure_records_error_stats() {
+        check_ps(Some(Code::PacketStreamInitialInfoRead), |c, _rx| async move {
+            send_undecodable_duplex_frame(&c.client, "/netsim.packet.PacketStreamer/StreamPackets")
+                .await;
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_packet_stream_initial_info_eof_records_no_error_stats() {
+        check_ps(None, |c, _rx| async move {
+            let (mut tx, mut rx) = c.stream_packets().unwrap();
+            tx.close().await.unwrap();
+            assert_invalid_arg(&mut rx).await;
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_packet_stream_initial_info_invalid_records_no_error_stats() {
+        check_ps(None, |c, _rx| async move {
+            let (mut tx, mut rx) = c.stream_packets().unwrap();
+            let mut bad = PacketRequest::new();
+            bad.set_packet(vec![1, 2, 3]);
+            let _ = tx.send((bad, WriteFlags::default())).await;
+            let _ = tx.close().await;
+            assert_invalid_arg(&mut rx).await;
+        })
+        .await;
+    }
+
+    #[test]
+    fn test_packet_stream_encode_failure_records_error_stats() {
+        check_isolated_error_stats(Some(Code::PacketStreamEncode), async {
+            let (_s, c, mut rx) = start_packet_streamer();
+            let (mut tx, _rx) = c.stream_packets().unwrap();
+            tx.send((bt_initial_info_req(), WriteFlags::default())).await.unwrap();
+            let mut sink = rx.recv().await.expect("connection").3;
+            sink.send(Bytes::new()).await.expect("sink maps invalid bytes to empty stream");
+            let _ = tx.close().await;
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_packet_stream_cancel_before_initial_info_records_no_error_stats() {
+        check_ps(None, |c, mut conn_rx| async move {
+            let (_tx_cancel, mut rx_cancel) = c.stream_packets().unwrap();
+            let (mut tx_probe, _rx_probe) = c.stream_packets().unwrap();
+            tx_probe.send((bt_initial_info_req(), WriteFlags::default())).await.unwrap();
+            assert!(conn_rx.recv().await.is_some());
+            rx_cancel.cancel();
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_packet_stream_listener_closed_records_no_error_stats() {
+        check_ps(None, |c, conn_rx| async move {
+            drop(conn_rx);
+            let (mut tx, mut rx) = c.stream_packets().unwrap();
+            let _ = tx.send((bt_initial_info_req(), WriteFlags::default())).await;
+            let _ = tx.close().await;
+            assert!(matches!(rx.next().await, Some(Err(Error::RpcFailure(_)))));
+        })
+        .await;
     }
 }

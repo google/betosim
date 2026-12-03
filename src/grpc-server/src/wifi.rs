@@ -12,26 +12,35 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use device_actor::DeviceClient;
 use grpcio::{RpcContext, UnarySink};
 use netsim_model::{ChipClient, ChipId, ChipUpdate};
 use netsim_proto::{
     wifi_service::{GetStatusRequest, GetStatusResponse, SetPowerRequest, SetPowerResponse},
     wifi_service_grpc::WifiService,
 };
-use tracing::error;
 use wifi_actor::WifiClient;
 
-use crate::frontend_converter::to_proto_chip;
+use crate::{
+    err::{Code, log_actor_error as log_err},
+    frontend_converter::to_proto_chip,
+};
 
 #[derive(Clone)]
 pub(crate) struct WifiServiceImpl {
     client: WifiClient,
+    device_client: DeviceClient,
 }
 
 impl WifiServiceImpl {
-    pub(crate) fn new(client: WifiClient) -> Self {
-        Self { client }
+    pub(crate) fn new(client: WifiClient, device_client: DeviceClient) -> Self {
+        Self { client, device_client }
     }
+}
+
+fn is_wifi_chip_not_found(error: &netsim_model::ClientError, chip_id: u32) -> bool {
+    let suffix = format!("Chip {chip_id} not found");
+    matches!(error, netsim_model::ClientError::Send(msg) if msg.ends_with(&suffix))
 }
 
 impl WifiService for WifiServiceImpl {
@@ -42,6 +51,7 @@ impl WifiService for WifiServiceImpl {
         sink: UnarySink<GetStatusResponse>,
     ) {
         let client = self.client.clone();
+        let dc = self.device_client.clone();
         ctx.spawn(async move {
             let mut resp = GetStatusResponse::new();
             if req.chip_id == 0 {
@@ -53,7 +63,8 @@ impl WifiService for WifiServiceImpl {
                         let _ = sink.success(resp).await;
                     }
                     Err(error) => {
-                        error!(%error, "GetStatus list failed");
+                        let down = dc.is_shutting_down();
+                        log_err(&error, down, Code::WifiGetStatusList, "Wifi get_status list");
                         let _ = sink
                             .fail(grpcio::RpcStatus::with_message(
                                 grpcio::RpcStatusCode::INTERNAL,
@@ -69,7 +80,8 @@ impl WifiService for WifiServiceImpl {
                         let _ = sink.success(resp).await;
                     }
                     Err(error) => {
-                        error!(%error, "GetStatus read failed");
+                        let down = dc.is_shutting_down();
+                        log_err(&error, down, Code::WifiGetStatusRead, "Wifi get_status read");
                         let _ = sink
                             .fail(grpcio::RpcStatus::with_message(
                                 grpcio::RpcStatusCode::NOT_FOUND,
@@ -89,6 +101,7 @@ impl WifiService for WifiServiceImpl {
         sink: UnarySink<SetPowerResponse>,
     ) {
         let client = self.client.clone();
+        let dc = self.device_client.clone();
         ctx.spawn(async move {
             let patch = ChipUpdate { enabled: Some(req.power_on), ..Default::default() };
             if req.chip_id == 0 {
@@ -135,7 +148,13 @@ impl WifiService for WifiServiceImpl {
                         let _ = sink.success(resp).await;
                     }
                     Err(error) => {
-                        error!(%error, "SetPower failed");
+                        // TODO(b/590643700): drop once WifiClient::update preserves ChipNotFound.
+                        if is_wifi_chip_not_found(&error, req.chip_id) {
+                            tracing::debug!(%error, id = req.chip_id, "Wifi chip not found");
+                        } else {
+                            let down = dc.is_shutting_down();
+                            log_err(&error, down, Code::WifiSetPower, "Wifi set_power");
+                        }
                         let _ = sink
                             .fail(grpcio::RpcStatus::with_message(
                                 grpcio::RpcStatusCode::NOT_FOUND,
@@ -164,17 +183,19 @@ mod tests {
     use wifi_actor::WifiClient;
 
     use super::*;
+    use crate::err::*;
 
     async fn setup_test_server()
     -> (grpcio::Server, String, mpsc::Receiver<ResourceRequest<wifi_actor::WifiActor>>) {
         let (wifi_tx, wifi_rx) = mpsc::channel(100);
         let wifi_client = WifiClient::new(ResourceClient::new(wifi_tx));
-        let service = WifiServiceImpl::new(wifi_client);
+        let service = WifiServiceImpl::new(wifi_client, dummy_device_client());
         let env = Arc::new(Environment::new(1));
         let wifi_service = create_wifi_service(service);
 
-        let mut server =
-            ServerBuilder::new(env.clone()).register_service(wifi_service).build().unwrap();
+        let args = ChannelBuilder::new(env.clone()).reuse_port(false).build_args();
+        let sb = ServerBuilder::new(env).channel_args(args).register_service(wifi_service);
+        let mut server = sb.build().unwrap();
 
         let port = server.add_listening_port("localhost:0", ServerCredentials::insecure()).unwrap();
         server.start();
@@ -349,6 +370,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_get_status_all_chips_fail() {
+        let (_guard, before) = lock_global_error_stats().await;
         let (server, addr, mut wifi_rx) = setup_test_server().await;
         let env = Arc::new(Environment::new(1));
         let ch = ChannelBuilder::new(env).connect(&addr);
@@ -364,11 +386,13 @@ mod tests {
         req.chip_id = 0;
         let response = client.get_status(&req);
         assert!(response.is_err());
+        assert_error_delta(Some(Code::WifiGetStatusList), &before);
         drop(server);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_get_status_single_chip_fail() {
+        let (_guard, before) = lock_global_error_stats().await;
         let (server, addr, mut wifi_rx) = setup_test_server().await;
         let env = Arc::new(Environment::new(1));
         let ch = ChannelBuilder::new(env).connect(&addr);
@@ -384,11 +408,49 @@ mod tests {
         req.chip_id = 1;
         let response = client.get_status(&req);
         assert!(response.is_err());
+        assert_error_delta(Some(Code::WifiGetStatusRead), &before);
         drop(server);
+    }
+
+    fn one_shot_wifi(
+        f: impl FnOnce(ResourceRequest<wifi_actor::WifiActor>) + Send + 'static,
+    ) -> (grpcio::Server, WifiServiceClient) {
+        let svc = WifiServiceImpl::new(WifiClient::new(one_shot_client(f)), dummy_device_client());
+        let (s, ch) = start_grpc_service(create_wifi_service(svc));
+        (s, WifiServiceClient::new(ch))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_status_single_chip_not_found_records_no_error_stats() {
+        assert_locked_error_stats(None, async {
+            let (_s, c) = one_shot_wifi(|r| {
+                if let ResourceRequest::Get { respond_to, .. } = r {
+                    let _ = respond_to.send(Ok(None));
+                }
+            });
+            assert!(c.get_status(&GetStatusRequest { chip_id: 99, ..Default::default() }).is_err());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_set_power_single_chip_not_found_records_no_error_stats() {
+        assert_locked_error_stats(None, async {
+            let (_s, c) = one_shot_wifi(|r| {
+                if let ResourceRequest::Update { id, respond_to, .. } = r {
+                    let msg = format!("Chip {} not found", id.0);
+                    let _ = respond_to.send(Err(wifi_actor::WifiError::Internal(msg.into())));
+                }
+            });
+            let req = SetPowerRequest { chip_id: 99, power_on: true, ..Default::default() };
+            assert!(c.set_power(&req).is_err());
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_set_power_single_chip_fail() {
+        let (_guard, before) = lock_global_error_stats().await;
         let (server, addr, mut wifi_rx) = setup_test_server().await;
         let env = Arc::new(Environment::new(1));
         let ch = ChannelBuilder::new(env).connect(&addr);
@@ -407,6 +469,7 @@ mod tests {
         req.power_on = true;
         let response = client.set_power(&req);
         assert!(response.is_err());
+        assert_error_delta(Some(Code::WifiSetPower), &before);
         drop(server);
     }
 

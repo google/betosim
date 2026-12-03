@@ -29,8 +29,12 @@ use netsim_proto::{
     protobuf,
 };
 use tokio::io::AsyncReadExt;
+use tracing::{debug, warn};
 
-use crate::frontend_converter::to_proto_device;
+use crate::{
+    err::{Code, warn_unless_client_disconnect as warn_stream},
+    frontend_converter::to_proto_device,
+};
 
 #[derive(Clone)]
 pub(crate) struct FrontendClient {
@@ -146,7 +150,12 @@ impl FrontendClient {
     async fn handle_list_device(client: DeviceClient) -> Result<ListDeviceResponse, RpcStatus> {
         // Trigger stats collection to update internal cache
         if let Err(error) = client.get_radio_stats().await {
-            tracing::warn!(%error, "Failed to get radio stats");
+            if client.is_shutting_down() {
+                debug!(%error, "Failed to get radio stats during shutdown");
+            } else {
+                let code = Code::FrontendGetRadioStats as u32;
+                warn!(code, %error, "Failed to get radio stats");
+            }
         }
 
         // Read the timestamp before listing so a concurrent mutation yields a
@@ -223,7 +232,12 @@ impl FrontendClient {
         for extra_chip in chip_iter {
             if let Err(e) = client.add_chip_to_device(id, extra_chip).await {
                 if let Err(error) = client.delete(id).await {
-                    tracing::warn!(%error, "Failed to roll back partially created device {id}");
+                    if client.is_shutting_down() {
+                        debug!(%error, %id, "Failed to roll back device during shutdown");
+                    } else {
+                        let code = Code::FrontendRollbackDelete as u32;
+                        warn!(code, %error, %id, "Failed to roll back partially created device");
+                    }
                 }
                 let status_code = match DeviceError::downcast_from(&e) {
                     Some(DeviceError::AlreadyExists(_)) => RpcStatusCode::ALREADY_EXISTS,
@@ -495,13 +509,13 @@ impl FrontendClient {
             };
             let mut response = GetCaptureResponse::new();
             response.capture_stream = chunk.to_vec();
-            if let Err(error) = sink.send((response, WriteFlags::default())).await {
-                tracing::warn!(%error, "Failed to send get_capture response chunk");
+            if let Err(e) = sink.send((response, WriteFlags::default())).await {
+                warn_stream(&e, Code::FrontendGetCaptureSend, "Frontend get_capture send");
                 return;
             }
         }
-        if let Err(error) = sink.close().await {
-            tracing::warn!(%error, "Failed to close get_capture sink");
+        if let Err(e) = sink.close().await {
+            warn_stream(&e, Code::FrontendGetCaptureClose, "Frontend get_capture close");
         }
     }
 }
@@ -716,7 +730,7 @@ impl FrontendService for FrontendClient {
 
 #[cfg(test)]
 mod tests {
-    use actor_framework::MockActorClient;
+    use actor_framework::{FrameworkError::ServiceError, MockActorClient};
     use capture_api::CaptureSender;
     use device_actor::DeviceActor;
     use device_api::{DeviceAction, DeviceActionResult, DeviceId};
@@ -725,6 +739,7 @@ mod tests {
     use protobuf::EnumOrUnknown;
 
     use super::*;
+    use crate::err::check_isolated_error_stats;
 
     #[allow(deprecated)]
     mod delete_chip_tests {
@@ -1302,5 +1317,50 @@ mod tests {
         let shutdown_fut = server.shutdown();
         server.cancel_all_calls();
         let _ = shutdown_fut.await;
+    }
+
+    #[test]
+    fn test_handle_list_device_radio_stats_failure_records_error_stats() {
+        let mut mock = MockActorClient::<DeviceActor>::new();
+        mock.expect_perform_action()
+            .withf(|_, a| matches!(a, DeviceAction::GetRadioStats))
+            .returning(|_, _| Err(ServiceError(DeviceError::InvalidInput("x".into()))));
+        mock.expect_perform_action()
+            .withf(|_, a| matches!(a, DeviceAction::GetLastModified))
+            .returning(|_, _| Ok(DeviceActionResult::LastModified(std::time::UNIX_EPOCH)));
+        mock.expect_list().returning(|| Ok(vec![]));
+        let c = DeviceClient::new(Box::new(mock));
+        check_isolated_error_stats(Some(Code::FrontendGetRadioStats), async {
+            assert!(FrontendClient::handle_list_device(c).await.is_ok());
+        });
+    }
+
+    #[test]
+    fn test_handle_create_device_rollback_delete_failure_records_error_stats() {
+        use netsim_proto::{common::ChipKind as K, model::ChipCreate};
+        let mut mock = MockActorClient::<DeviceActor>::new();
+        mock.expect_create().returning(|_| Ok(DeviceId(100)));
+        mock.expect_perform_action()
+            .returning(|_, _| Err(ServiceError(DeviceError::ChipKindNotSupported("UWB".into()))));
+        mock.expect_delete()
+            .times(1)
+            .returning(|_| Err(ServiceError(DeviceError::NotFound("x".into()))));
+        let chip = |k| ChipCreate { kind: EnumOrUnknown::new(k), ..Default::default() };
+        let mut req = netsim_proto::frontend::CreateDeviceRequest::new();
+        let dev = req.device.mut_or_insert_default();
+        dev.name = "fail-dev".into();
+        dev.chips = vec![chip(K::BLUETOOTH), chip(K::UWB)];
+        let c = DeviceClient::new(Box::new(mock));
+        check_isolated_error_stats(Some(Code::FrontendRollbackDelete), async {
+            assert!(FrontendClient::handle_create_device(c, req).await.is_err());
+        });
+    }
+
+    #[test]
+    fn test_handle_list_device_shutdown_records_no_error_stats() {
+        check_isolated_error_stats(None, async {
+            let c = crate::err::shutting_down_device_client().await;
+            let _ = FrontendClient::handle_list_device(c).await;
+        });
     }
 }

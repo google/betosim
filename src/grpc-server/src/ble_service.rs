@@ -26,7 +26,8 @@ use netsim_proto::{
     ble_service_grpc::BleService,
 };
 use tokio::sync::mpsc;
-use tracing::{error, warn};
+
+use crate::err::{Code, log_actor_error, warn_unless_client_disconnect};
 
 static SCANNER_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -113,7 +114,8 @@ impl BleService for BleServiceImpl {
             );
 
             if let Err(error) = device_client.add_chip(add_chip).await {
-                error!(%error, "Failed to create scanner chip");
+                let down = device_client.is_shutting_down();
+                log_actor_error(&error, down, Code::BleCreateScanner, "BLE scan create");
                 return;
             }
 
@@ -131,7 +133,7 @@ impl BleService for BleServiceImpl {
                 let mut resp = ScanResponse::new();
                 resp.packet = packet.to_vec();
                 if let Err(error) = stream_sink.send((resp, WriteFlags::default())).await {
-                    warn!(%error, "Scan stream disconnected or error");
+                    warn_unless_client_disconnect(&error, Code::BleScanStream, "BLE scan");
                     break;
                 }
             }
@@ -156,7 +158,8 @@ impl BleService for BleServiceImpl {
             );
 
             if let Err(error) = device_client.add_chip(add_chip).await {
-                error!(%error, "Failed to create sniffer chip");
+                let down = device_client.is_shutting_down();
+                log_actor_error(&error, down, Code::BleCreateSniffer, "BLE sniff create");
                 return;
             }
 
@@ -169,7 +172,7 @@ impl BleService for BleServiceImpl {
                     .unwrap_or_default();
                 resp.timestamp = now.as_micros() as i64;
                 if let Err(error) = stream_sink.send((resp, WriteFlags::default())).await {
-                    warn!(%error, "Sniff stream disconnected or error");
+                    warn_unless_client_disconnect(&error, Code::BleSniffStream, "BLE sniff");
                     break;
                 }
             }
@@ -180,7 +183,24 @@ impl BleService for BleServiceImpl {
 
 #[cfg(test)]
 mod tests {
+    use futures::StreamExt;
+    use netsim_proto::ble_service_grpc::{BleServiceClient, create_ble_service};
+
     use super::*;
+    use crate::err::*;
+
+    async fn check_ble(expected: Option<Code>, device: DeviceClient, scan: bool) {
+        assert_locked_error_stats(expected, async {
+            let (_s, ch) = start_grpc_service(create_ble_service(BleServiceImpl::new(device)));
+            let c = BleServiceClient::new(ch);
+            if scan {
+                let _ = c.scan(&ScanRequest::new()).unwrap().next().await;
+            } else {
+                let _ = c.sniff(&SniffRequest::new()).unwrap().next().await;
+            }
+        })
+        .await;
+    }
 
     #[tokio::test]
     async fn test_build_ble_chip_scanner_with_position() {
@@ -242,5 +262,19 @@ mod tests {
             .await
             .expect_err("send on closed rx should fail");
         assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_ble_create_failure_records_error_stats() {
+        for (s, c) in [(true, Code::BleCreateScanner), (false, Code::BleCreateSniffer)] {
+            check_ble(Some(c), dummy_device_client(), s).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_ble_shutdown_records_no_error_stats() {
+        for scan in [true, false] {
+            check_ble(None, shutting_down_device_client().await, scan).await;
+        }
     }
 }

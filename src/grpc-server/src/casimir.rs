@@ -30,6 +30,8 @@ use pdl_runtime::Packet;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::{error, info, warn};
 
+use crate::err::Code;
+
 // Hex helpers using the hex crate
 fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
     let clean_s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
@@ -81,7 +83,9 @@ async fn run_reader(mut reader: RfReader, state: Arc<Mutex<ServiceState>>) {
     loop {
         match reader.read().await {
             Ok(bytes) => {
-                if let Ok(packet) = rf::RfPacket::decode_full(&bytes) {
+                if let Ok(packet) = rf::RfPacket::decode_full(&bytes).inspect_err(|e| {
+                    warn!(code = Code::CasimirRfDecode as u32, %e, "Failed to decode RF");
+                }) {
                     let mut state = state.lock().await;
                     // If we are waiting for ANY packet (for broadcast timeout), resolve it
                     if let Some(responder) = state.pending_any.take() {
@@ -117,8 +121,6 @@ async fn run_reader(mut reader: RfReader, state: Arc<Mutex<ServiceState>>) {
                         }
                         _ => {}
                     }
-                } else {
-                    warn!("Failed to decode RF packet");
                 }
             }
             Err(e) => {
@@ -136,16 +138,30 @@ async fn run_reader(mut reader: RfReader, state: Arc<Mutex<ServiceState>>) {
     state.pending_any = None;
 }
 
+fn is_expected_rf_write_close<'a>(
+    mut chain: impl Iterator<Item = &'a (dyn std::error::Error + 'static)>,
+) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected};
+    chain.any(|c| {
+        c.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(e.kind(), BrokenPipe | ConnectionReset | ConnectionAborted | NotConnected)
+        })
+    })
+}
+
 // Central writer task to send RF packets.
 async fn run_writer(mut writer: RfWriter, mut rx: mpsc::UnboundedReceiver<rf::RfPacket>) {
     while let Some(packet) = rx.recv().await {
-        if let Ok(bytes) = packet.encode_to_vec() {
-            if let Err(error) = writer.write(&bytes).await {
-                error!(%error, "RF Writer error");
-                break;
+        if let Ok(bytes) = packet.encode_to_vec().inspect_err(|e| {
+            error!(code = Code::CasimirRfEncode as u32, %e, "Failed to encode RF packet");
+        }) && let Err(error) = writer.write(&bytes).await
+        {
+            if is_expected_rf_write_close(error.chain()) {
+                info!(%error, "RF Writer connection closed");
+            } else {
+                error!(code = Code::CasimirRfWrite as u32, %error, "RF Writer error");
             }
-        } else {
-            error!("Failed to encode RF packet");
+            break;
         }
     }
 }
@@ -706,5 +722,51 @@ impl CasimirControlService for CasimirControlServiceImpl {
             state.pending_any = None;
             let _ = sink.success(Void::new()).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::err::{check_isolated_error_stats, closed_resource_client};
+
+    #[test]
+    fn test_run_reader_decode_failure_records_error_stats() {
+        check_isolated_error_stats(Some(Code::CasimirRfDecode), async {
+            let (rh, wh) = tokio::io::duplex(1024);
+            RfWriter::new(wh).write(&[0xFF]).await.expect("write invalid packet");
+            let svc = CasimirControlServiceImpl::new(NfcClient::new(closed_resource_client()));
+            run_reader(RfReader::new(rh), svc.state).await;
+        });
+    }
+
+    fn poll_packet_rx() -> mpsc::UnboundedReceiver<rf::RfPacket> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let pkt = rf::FieldInfo {
+            sender: 0,
+            receiver: u16::MAX,
+            technology: rf::Technology::Raw,
+            protocol: rf::Protocol::Undetermined,
+            bitrate: rf::BitRate::BitRate106KbitS,
+            power_level: 1,
+            field_status: rf::FieldStatus::FieldOff,
+        };
+        tx.send(pkt.try_into().expect("valid packet")).unwrap();
+        rx
+    }
+
+    #[test]
+    fn test_run_writer_peer_drop_records_no_error_stats() {
+        check_isolated_error_stats(None, async {
+            let (rh, wh) = tokio::io::duplex(64);
+            drop(rh);
+            run_writer(RfWriter::new(wh), poll_packet_rx()).await;
+        });
+    }
+
+    #[test]
+    fn test_run_writer_io_failure_records_error_stats() {
+        let w = RfWriter::new(std::io::Cursor::new(Box::new([0u8; 0]) as Box<[u8]>));
+        check_isolated_error_stats(Some(Code::CasimirRfWrite), run_writer(w, poll_packet_rx()));
     }
 }

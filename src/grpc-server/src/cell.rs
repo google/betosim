@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use cell_actor::{CellAction, CellClient};
+use device_actor::DeviceClient;
 use grpcio::{RpcContext, UnarySink};
 use netsim_model::{ChipClient, MODEM_STATE_RINGING};
 use netsim_proto::{
@@ -20,16 +21,18 @@ use netsim_proto::{
     cell_grpc::CellService,
 };
 use protobuf::well_known_types::empty::Empty;
-use tracing::error;
+
+use crate::err::{Code, log_actor_error};
 
 #[derive(Clone)]
 pub(crate) struct CellServiceImpl {
     client: CellClient,
+    device_client: DeviceClient,
 }
 
 impl CellServiceImpl {
-    pub(crate) fn new(client: CellClient) -> Self {
-        Self { client }
+    pub(crate) fn new(client: CellClient, device_client: DeviceClient) -> Self {
+        Self { client, device_client }
     }
 }
 
@@ -144,6 +147,7 @@ fn map_model_to_proto_cell(chip_id: u32, cell_info: &netsim_model::Cell) -> Cell
 impl CellService for CellServiceImpl {
     fn get(&mut self, ctx: RpcContext, req: GetCellRequest, sink: UnarySink<Cell>) {
         let client = self.client.clone();
+        let dc = self.device_client.clone();
         ctx.spawn(async move {
             let chip_id = netsim_model::ChipId(req.id);
             match client.read(chip_id).await {
@@ -157,7 +161,7 @@ impl CellService for CellServiceImpl {
                     let _ = sink.success(cell).await;
                 }
                 Err(error) => {
-                    error!(%error, "Get cell failed");
+                    log_actor_error(&error, dc.is_shutting_down(), Code::CellGet, "Cell get");
                     let status = grpcio::RpcStatus::with_message(
                         grpcio::RpcStatusCode::NOT_FOUND,
                         format!("Failed to get cell: {error}"),
@@ -175,6 +179,7 @@ impl CellService for CellServiceImpl {
         sink: UnarySink<ListCellsResponse>,
     ) {
         let client = self.client.clone();
+        let dc = self.device_client.clone();
         ctx.spawn(async move {
             match client.list().await {
                 Ok(chips) => {
@@ -187,7 +192,7 @@ impl CellService for CellServiceImpl {
                     let _ = sink.success(response).await;
                 }
                 Err(error) => {
-                    error!(%error, "List cells failed");
+                    log_actor_error(&error, dc.is_shutting_down(), Code::CellList, "Cell list");
                     let status = grpcio::RpcStatus::with_message(
                         grpcio::RpcStatusCode::INTERNAL,
                         format!("Failed to list cells: {error}"),
@@ -200,6 +205,7 @@ impl CellService for CellServiceImpl {
 
     fn execute(&mut self, ctx: RpcContext, req: ExecuteCellRequest, sink: UnarySink<Empty>) {
         let client = self.client.clone();
+        let dc = self.device_client.clone();
         ctx.spawn(async move {
             let chip_id = netsim_model::ChipId(req.id);
 
@@ -291,7 +297,8 @@ impl CellService for CellServiceImpl {
                     let _ = sink.success(Empty::new()).await;
                 }
                 Err(error) => {
-                    error!(%error, "Execute cell action failed");
+                    let down = dc.is_shutting_down();
+                    log_actor_error(&error, down, Code::CellExecute, "Cell execute");
                     let _ = sink.fail(execute_error_to_rpc_status(&error)).await;
                 }
             }
@@ -322,8 +329,18 @@ mod tests {
     use cell_actor::CellError;
     use grpcio::RpcStatusCode;
     use netsim_model::{ChipError, ChipId, ClientError};
+    use netsim_proto::cell_grpc::{CellServiceClient, create_cell_service};
 
     use super::*;
+    use crate::err::*;
+
+    fn cell_client(
+        rc: actor_framework::ResourceClient<cell_actor::CellActor>,
+    ) -> (grpcio::Server, CellServiceClient) {
+        let svc = CellServiceImpl::new(CellClient(rc), dummy_device_client());
+        let (s, ch) = start_grpc_service(create_cell_service(svc));
+        (s, CellServiceClient::new(ch))
+    }
 
     #[test]
     fn test_execute_error_invalid_arguments_maps_to_invalid_argument() {
@@ -387,5 +404,27 @@ mod tests {
             status.message(),
             "Failed to execute action: Failed to send command: connection refused"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_cell_list_failure_records_error_stats() {
+        assert_locked_error_stats(Some(Code::CellList), async {
+            let (_s, c) = cell_client(closed_resource_client());
+            assert!(c.list(&ListCellsRequest::new()).is_err());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_cell_get_not_found_records_no_error_stats() {
+        assert_locked_error_stats(None, async {
+            let (_s, c) = cell_client(one_shot_client(|r| {
+                if let actor_framework::ResourceRequest::Get { respond_to, .. } = r {
+                    let _ = respond_to.send(Ok(None));
+                }
+            }));
+            assert!(c.get(&GetCellRequest { id: 99, ..Default::default() }).is_err());
+        })
+        .await;
     }
 }

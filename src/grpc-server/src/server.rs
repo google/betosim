@@ -31,8 +31,8 @@ use tracing::{error, info};
 
 use crate::{
     access_point::AccessPointServiceImpl, ble_service::BleServiceImpl, cell::CellServiceImpl,
-    frontend::FrontendClient, nfc::NfcServiceImpl, packet_streamer::PacketStreamerService,
-    wifi::WifiServiceImpl,
+    err::Code, frontend::FrontendClient, nfc::NfcServiceImpl,
+    packet_streamer::PacketStreamerService, wifi::WifiServiceImpl,
 };
 
 // Share a single gRPC Environment across all server instances within the same
@@ -63,12 +63,15 @@ pub fn start(
     let backend_service = create_packet_streamer(packet_streamer_service);
     let access_point_service =
         create_access_point_service(AccessPointServiceImpl::new(ap_client.clone()));
-    let cell_service = create_cell_service(CellServiceImpl::new(cell_client));
+    let cell_service =
+        create_cell_service(CellServiceImpl::new(cell_client, device_client.clone()));
     let casimir_service = create_casimir_control_service(
         crate::casimir::CasimirControlServiceImpl::new(nfc_client.clone()),
     );
-    let nfc_service = create_nfc_service(NfcServiceImpl::new(nfc_client));
-    let wifi_service = create_wifi_service(WifiServiceImpl::new(wifi_client));
+    let nfc_service =
+        create_nfc_service(NfcServiceImpl::with_device_client(nfc_client, device_client.clone()));
+    let wifi_service =
+        create_wifi_service(WifiServiceImpl::new(wifi_client, device_client.clone()));
 
     let ble_service = create_ble_service(BleServiceImpl::new(device_client.clone()));
     let reflection_service = netsim_proto::reflection_grpc::create_server_reflection(
@@ -115,16 +118,14 @@ pub fn start(
     if let Some(ref uds_path) = grpc_uds_path {
         let unix_addr = format!("unix:{uds_path}");
         match server.add_listening_port(&unix_addr, ServerCredentials::insecure()) {
-            Ok(0) | Err(_) => warn!("Failed to bind Rust gRPC on UDS {unix_addr}"),
-            Ok(_) => {
+            Ok(p) if p > 0 => {
                 info!("Rust gRPC listening on UDS {unix_addr}");
-                if let Err(error) = std::fs::set_permissions(
-                    uds_path,
-                    std::os::unix::fs::PermissionsExt::from_mode(0o777),
-                ) {
-                    warn!(%error, %unix_addr, "Failed to set permissions on UDS");
+                let perms = std::os::unix::fs::PermissionsExt::from_mode(0o777);
+                if let Err(e) = std::fs::set_permissions(uds_path, perms) {
+                    warn!(code = Code::UdsSetPermissions as u32, %e, %unix_addr, "UDS chmod");
                 }
             }
+            _ => warn!(code = Code::UdsBind as u32, %unix_addr, "Failed to bind UDS"),
         }
     }
 
@@ -135,7 +136,7 @@ pub fn start(
             Ok(p)
         }
         error => {
-            error!(?error, %addr, "Failed to bind Rust gRPC");
+            error!(code = Code::TcpBind as u32, ?error, %addr, "Failed to bind Rust gRPC");
             Err(grpcio::Error::BindFail(
                 std::ffi::CString::new("Failed to bind Rust gRPC server to any interface.")
                     .unwrap_or_default(),
@@ -161,6 +162,8 @@ mod tests {
         nfc_service_grpc::NfcServiceClient,
     };
     use tokio::sync::mpsc;
+
+    use crate::err::{closed_resource_client as rc, *};
 
     async fn setup_test_server() -> (
         grpcio::Server,
@@ -265,6 +268,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_cell_service_get_fail() {
+        let (_guard, before) = lock_global_error_stats().await;
         let (server, addr, mut cell_rx, _) = setup_test_server().await;
 
         let env = Arc::new(Environment::new(1));
@@ -294,6 +298,7 @@ mod tests {
             }
             err => panic!("Expected RpcFailure, got {:?}", err),
         }
+        assert_error_delta(Some(Code::CellGet), &before);
 
         drop(server);
     }
@@ -438,6 +443,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_cell_service_execute_fail() {
+        let (_guard, before) = lock_global_error_stats().await;
         let (server, addr, mut cell_rx, _) = setup_test_server().await;
 
         let env = Arc::new(Environment::new(1));
@@ -471,6 +477,7 @@ mod tests {
             }
             err => panic!("Expected RpcFailure, got {:?}", err),
         }
+        assert_error_delta(Some(Code::CellExecute), &before);
 
         drop(server);
     }
@@ -486,6 +493,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_cell_service_execute_invalid_number_returns_invalid_argument() {
+        let (_guard, before) = lock_global_error_stats().await;
         let (server, addr, mut cell_rx, _) = setup_test_server().await;
 
         let env = Arc::new(Environment::new(1));
@@ -511,6 +519,7 @@ mod tests {
             }
             err => panic!("Expected RpcFailure, got {:?}", err),
         }
+        assert_error_delta(None, &before);
 
         drop(server);
     }
@@ -550,6 +559,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_cell_service_execute_chip_not_found() {
+        let (_guard, before) = lock_global_error_stats().await;
         let (server, addr, mut cell_rx, _) = setup_test_server().await;
 
         let env = Arc::new(Environment::new(1));
@@ -583,6 +593,7 @@ mod tests {
             }
             err => panic!("Expected RpcFailure, got {:?}", err),
         }
+        assert_error_delta(None, &before);
 
         drop(server);
     }
@@ -656,6 +667,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_nfc_service_get_status_list_fail() {
+        let (_guard, before) = lock_global_error_stats().await;
         let (server, addr, _, mut nfc_rx) = setup_test_server().await;
 
         let env = Arc::new(Environment::new(1));
@@ -682,12 +694,14 @@ mod tests {
             }
             err => panic!("Expected RpcFailure, got {:?}", err),
         }
+        assert_error_delta(Some(Code::NfcGetStatusList), &before);
 
         drop(server);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_nfc_service_get_status_read_fail() {
+        let (_guard, before) = lock_global_error_stats().await;
         let (server, addr, _, mut nfc_rx) = setup_test_server().await;
 
         let env = Arc::new(Environment::new(1));
@@ -716,6 +730,7 @@ mod tests {
             }
             err => panic!("Expected RpcFailure, got {:?}", err),
         }
+        assert_error_delta(Some(Code::NfcGetStatusRead), &before);
 
         drop(server);
     }
@@ -796,6 +811,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_nfc_service_set_power_fail() {
+        let (_guard, before) = lock_global_error_stats().await;
         let (server, addr, _, mut nfc_rx) = setup_test_server().await;
 
         let env = Arc::new(Environment::new(1));
@@ -825,6 +841,7 @@ mod tests {
             }
             err => panic!("Expected RpcFailure, got {:?}", err),
         }
+        assert_error_delta(Some(Code::NfcSetPower), &before);
 
         drop(server);
     }
@@ -1029,5 +1046,81 @@ mod tests {
         }
 
         drop(server);
+    }
+
+    fn start_dummy(port: u32, uds: Option<String>) -> grpcio::Result<(super::Server, u16)> {
+        let _ = &uds;
+        super::start(
+            "127.0.0.1",
+            port,
+            #[cfg(unix)]
+            uds,
+            false,
+            dummy_device_client(),
+            link_actor::LinkClient::new(rc()),
+            ap_actor::ApClient::new(rc()),
+            cell_actor::CellClient(rc()),
+            nfc_actor::NfcClient::new(rc()),
+            wifi_actor::WifiClient::new(rc()),
+            capture_actor::CaptureClient::new(rc()),
+            crate::packet_streamer::PacketStreamerService::new(mpsc::channel(1).0),
+            "test".into(),
+            Arc::new(netsim_model::FrontendStats::default()),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_start_uds_bind_failure_records_error_stats() {
+        let dir = tempfile::tempdir().unwrap();
+        let uds = dir.path().join("missing/grpc.sock").to_string_lossy().into_owned();
+        check_isolated_error_stats(Some(Code::UdsBind), async {
+            assert!(start_dummy(0, Some(uds)).is_ok());
+        });
+    }
+
+    #[test]
+    fn test_start_tcp_bind_failure_records_error_stats() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = u32::from(occupied.local_addr().unwrap().port());
+        check_isolated_error_stats(Some(Code::TcpBind), async {
+            assert!(matches!(start_dummy(port, None), Err(grpcio::Error::BindFail(_))));
+        });
+    }
+
+    fn one_shot_nfc(
+        f: impl FnOnce(actor_framework::ResourceRequest<nfc_actor::NfcActor>) + Send + 'static,
+    ) -> (super::Server, NfcServiceClient) {
+        let svc = super::NfcServiceImpl::new(nfc_actor::NfcClient::new(one_shot_client(f)));
+        let (s, ch) = start_grpc_service(super::create_nfc_service(svc));
+        (s, NfcServiceClient::new(ch))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_nfc_get_status_not_found_records_no_error_stats() {
+        assert_locked_error_stats(None, async {
+            let (_s, c) = one_shot_nfc(|r| {
+                if let actor_framework::ResourceRequest::Get { respond_to, .. } = r {
+                    let _ = respond_to.send(Ok(None));
+                }
+            });
+            assert!(c.get_status(&GetStatusRequest { chip_id: 99, ..Default::default() }).is_err());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_nfc_set_power_not_found_records_no_error_stats() {
+        assert_locked_error_stats(None, async {
+            let (_s, c) = one_shot_nfc(|r| {
+                if let actor_framework::ResourceRequest::Update { id, respond_to, .. } = r {
+                    let e = nfc_actor::NfcError::Chip(netsim_model::ChipError::ChipNotFound(id));
+                    let _ = respond_to.send(Err(e));
+                }
+            });
+            let req = SetPowerRequest { chip_id: 99, power_on: true, ..Default::default() };
+            assert!(c.set_power(&req).is_err());
+        })
+        .await;
     }
 }
