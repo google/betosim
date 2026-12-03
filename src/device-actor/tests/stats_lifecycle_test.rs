@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::{
+    collections::HashMap,
+    sync::{Arc, atomic::Ordering},
+};
+
 use device_actor::err::Code;
 use netsim_model::{ChipKind, Pose};
 
@@ -854,4 +859,58 @@ async fn test_error_path_link_reset_failed() {
     // Then LinkResetFailed is recorded once
     World::then_error_stats_recorded(&table, &[Code::LinkResetFailed as u32]);
     world.when_shutdown_actor().await;
+}
+
+// Scenario: Session stats JSON round-trips as NetsimStats with error, radio, WiFi, and frontend stats
+#[tokio::test]
+async fn test_session_stats_json_round_trips_as_netsim_stats() {
+    const TEST_TYPED_ERROR_CODE: u32 = 36_999;
+
+    // Given the global ErrorStatsLayer and a Device Actor with primed WiFi and frontend stats
+    common::util::netsim_logger::init_for_test();
+    let before: HashMap<u32, u32> =
+        common::util::netsim_logger::snapshot_error_stats().into_iter().collect();
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let stats_path = dir.path().join("netsim_session_stats.json");
+    let frontend_stats = Arc::new(netsim_model::FrontendStats::default());
+    frontend_stats.create_device.store(3, Ordering::Relaxed);
+    let mut world = World::builder()
+        .stats_path(stats_path.clone())
+        .frontend_stats(frontend_stats)
+        .spawn()
+        .await;
+    let device_id = world.given_wifi_chip("wifi-roundtrip").await;
+    world.current_device_id = Some(device_id);
+    world.given_radio_stats_primed(netsim_model::RadioKind::Wifi, 120, 240).await;
+    world.given_wifi_tx_frames_primed(15).await;
+
+    // When a typed error event fires before actor shutdown flushes stats to disk
+    tracing::error!(target: "packet_stream", code = TEST_TYPED_ERROR_CODE, "round-trip test error");
+    world.when_shutdown_actor().await;
+
+    // Then persisted NetsimStats JSON round-trips error deltas and session stats intact
+    let content = std::fs::read_to_string(&stats_path).expect("read stats JSON");
+    let parsed: netsim_proto::stats::NetsimStats =
+        protobuf_json_mapping::parse_from_str(&content).expect("parse NetsimStats JSON");
+
+    let after: HashMap<u32, u32> =
+        parsed.error_stats.iter().map(|rec| (rec.error_code(), rec.count())).collect();
+    let delta = after
+        .get(&TEST_TYPED_ERROR_CODE)
+        .copied()
+        .unwrap_or(0)
+        .saturating_sub(before.get(&TEST_TYPED_ERROR_CODE).copied().unwrap_or(0));
+    assert_eq!(delta, 1);
+
+    assert_eq!(parsed.device_count(), 1);
+    let wifi_radio = parsed
+        .radio_stats
+        .iter()
+        .find(|s| s.device_id() == device_id.0)
+        .expect("persisted radio_stats for WiFi device");
+    assert_eq!(wifi_radio.kind(), netsim_proto::stats::netsim_radio_stats::Kind::WIFI);
+    assert_eq!(wifi_radio.tx_bytes(), 120);
+    assert_eq!(wifi_radio.rx_bytes(), 240);
+    assert_eq!(parsed.wifi_stats.hwsim_frames_tx(), 15);
+    assert_eq!(parsed.frontend_stats.create_device(), 3);
 }
