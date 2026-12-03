@@ -23,7 +23,8 @@ use std::{
 use actor_framework::{ActorService, Context, DynContext};
 use capture_api::CaptureSender;
 use device_api::{
-    DeviceAction, DeviceActionResult, DeviceAddChip, DeviceCreate, DeviceId, DeviceUpdate,
+    DeviceAction, DeviceActionResult, DeviceAddChip, DeviceChipCreate, DeviceCreate, DeviceId,
+    DeviceUpdate,
 };
 use link_api::LinkClient;
 use netsim_model::{
@@ -993,7 +994,8 @@ impl DeviceActor {
             Ok(DeviceActionResult::AddChipByGuidSuccess { device_id: id, chip_id })
         } else {
             // Create New Device
-            let chip_create_params = params.chip.clone().into();
+            let chip_create_params = DeviceChipCreate::try_from(params.chip)
+                .map_err(|e| DeviceError::ChipKindNotSupported(e.to_string()))?;
             let create_params =
                 DeviceCreate { device_config: params.device_config, chip: chip_create_params };
 

@@ -423,3 +423,162 @@ async fn test_named_stream_chip_coexists_with_different_kind_same_name_stream_ch
     world.then_device_has_chip(dev_id, cell_id, SHARED_NAME, ChipKind::CELLULAR).await;
     world.then_coexists(dev_id, cell_id, SHARED_NAME, ChipKind::WIFI).await;
 }
+
+/// Scenario: CELLULAR_DATA or ETHERNET arriving first creates that chip kind (not a BLE beacon)
+/// with a populated variant, so a subsequent Bluetooth chip can be patched without a chip name
+/// (b/585464987).
+#[tokio::test]
+async fn test_cellular_data_and_ethernet_first_chip_preserve_kind_and_allow_unnamed_bt_patch() {
+    for (first_kind, guid, dev_name) in [
+        (ChipKind::CELLULAR_DATA, "guid-cellular-data-first", "emu-cold-boot-cell"),
+        (ChipKind::ETHERNET, "guid-ethernet-first", "emu-cold-boot-eth"),
+    ] {
+        let mut first_mock = MockChipClient::new();
+        first_mock.expect_create().times(1).returning(move |_, params| {
+            assert_eq!(params.chip.kind, first_kind);
+            assert!(
+                matches!(
+                    (first_kind, &params.chip.variant),
+                    (ChipKind::CELLULAR_DATA, Some(netsim_model::ChipVariant::CellularData(_)))
+                        | (ChipKind::ETHERNET, Some(netsim_model::ChipVariant::Ethernet(_)))
+                ),
+                "expected populated variant for {first_kind:?}, got {:?}",
+                params.chip.variant
+            );
+            Ok(())
+        });
+        first_mock.expect_read().returning(move |id| {
+            Ok(netsim_model::Chip {
+                id: id.0,
+                kind: first_kind,
+                variant: Some(netsim_model::ChipVariant::try_from(first_kind).unwrap()),
+                ..Default::default()
+            })
+        });
+        first_mock.expect_read_statistics().returning(|| Ok(Box::from(Vec::new())));
+
+        let mut bt_mock = MockChipClient::new();
+        bt_mock.expect_create().times(1).returning(|_, params| {
+            assert_eq!(params.chip.kind, ChipKind::BLUETOOTH);
+            Ok(())
+        });
+        bt_mock.expect_read().returning(|id| {
+            Ok(netsim_model::Chip {
+                id: id.0,
+                kind: ChipKind::BLUETOOTH,
+                variant: Some(netsim_model::ChipVariant::try_from(ChipKind::BLUETOOTH).unwrap()),
+                ..Default::default()
+            })
+        });
+        bt_mock.expect_update().times(1).returning(|_, _| Ok(netsim_model::Chip::default()));
+        bt_mock.expect_read_statistics().returning(|| Ok(Box::from(Vec::new())));
+
+        let mut chip_clients: HashMap<ChipKind, Box<dyn netsim_model::ChipClient>> = HashMap::new();
+        chip_clients.insert(first_kind, Box::new(first_mock));
+        chip_clients.insert(ChipKind::BLUETOOTH, Box::new(bt_mock));
+
+        let mut link_mock = link_api::MockLinkClient::new();
+        link_mock.expect_notify_chip_added().returning(|_, _| Ok(()));
+
+        let world = World::with_clients(chip_clients, link_mock).await;
+
+        // When CELLULAR_DATA/ETHERNET (even with variant: None) arrives first and creates the device
+        let dev_id = world
+            .client
+            .add_chip(device_api::DeviceAddChip {
+                device_guid: guid.to_string(),
+                device_config: device_api::DeviceConfig {
+                    name: dev_name.to_string(),
+                    visible: true,
+                    ..Default::default()
+                },
+                chip: netsim_model::Chip { kind: first_kind, variant: None, ..Default::default() },
+                packet_stream: None,
+                packet_sink: None,
+            })
+            .await
+            .unwrap();
+
+        // Then the device has that chip kind, not a fallback BLUETOOTH beacon
+        let device = world.client.get(dev_id).await.unwrap().unwrap();
+        assert_eq!(device.chips.len(), 1);
+        assert_eq!(device.chips[0].kind, first_kind);
+
+        // When the real Bluetooth controller attaches afterwards on the same device
+        let bt_dev_id = world
+            .client
+            .add_chip(device_api::DeviceAddChip {
+                device_guid: guid.to_string(),
+                device_config: device_api::DeviceConfig {
+                    name: dev_name.to_string(),
+                    visible: true,
+                    ..Default::default()
+                },
+                chip: netsim_model::Chip {
+                    kind: ChipKind::BLUETOOTH,
+                    variant: Some(
+                        netsim_model::ChipVariant::try_from(ChipKind::BLUETOOTH).unwrap(),
+                    ),
+                    ..Default::default()
+                },
+                packet_stream: None,
+                packet_sink: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(dev_id, bt_dev_id);
+
+        // Then patching the Bluetooth chip without a chip name succeeds (no AmbiguousEmptyMatch)
+        let update = device_api::DeviceUpdate {
+            chips: Some(vec![netsim_model::ChipUpdate {
+                kind: Some(ChipKind::BLUETOOTH),
+                variant: Some(netsim_model::ChipVariantUpdate::Bluetooth(
+                    netsim_model::BluetoothUpdate {
+                        low_energy: netsim_model::RadioUpdate { state: Some(false) },
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        world.client.update(dev_id, update).await.unwrap();
+    }
+}
+
+/// Scenario: First chip with ChipKind::UNSPECIFIED and variant: None is rejected rather than
+/// falling back to a BLE beacon.
+#[tokio::test]
+async fn test_unspecified_first_chip_with_none_variant_returns_unsupported() {
+    let chip_clients: HashMap<ChipKind, Box<dyn netsim_model::ChipClient>> = HashMap::new();
+    let link_mock = link_api::MockLinkClient::new();
+    let world = World::with_clients(chip_clients, link_mock).await;
+
+    let err = world
+        .client
+        .add_chip(device_api::DeviceAddChip {
+            device_guid: "guid-unspecified".to_string(),
+            device_config: device_api::DeviceConfig {
+                name: "emu-bad-chip".to_string(),
+                visible: true,
+                ..Default::default()
+            },
+            chip: netsim_model::Chip {
+                kind: ChipKind::UNSPECIFIED,
+                variant: None,
+                ..Default::default()
+            },
+            packet_stream: None,
+            packet_sink: None,
+        })
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            device_actor::DeviceError::downcast_from(&err),
+            Some(device_actor::DeviceError::ChipKindNotSupported(_))
+        ),
+        "expected ChipKindNotSupported, got {err:?}"
+    );
+}

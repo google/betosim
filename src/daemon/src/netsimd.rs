@@ -127,6 +127,51 @@ fn cellular_chip_variant(
     })
 }
 
+async fn build_chip_variant(
+    chip: &mut packet_stream::Chip,
+    device_name: &str,
+    stream_device_info: Option<&packet_stream::DeviceInfo>,
+    model_device_info: Option<&netsim_model::DeviceInfo>,
+) -> Option<netsim_model::ChipVariant> {
+    match chip.kind {
+        ChipKind::BLUETOOTH => {
+            let bt_properties =
+                chip.bt_properties.take().map(netsim_model::Controller::from).unwrap_or_default();
+            let preset = bt_properties.config.preset.clone();
+            Some(netsim_model::ChipVariant::Bluetooth(Box::new(netsim_model::Bluetooth {
+                address: chip.address.clone(),
+                bt_properties,
+                preset,
+                mode: BluetoothMode::Device(DeviceParams {}),
+                ..Default::default()
+            })))
+        }
+        ChipKind::UWB => Some(netsim_model::ChipVariant::Uwb(netsim_model::Uwb::default())),
+        ChipKind::WIFI => {
+            Some(netsim_model::ChipVariant::Wifi(netsim_model::Wifi { radio: Default::default() }))
+        }
+        ChipKind::CELLULAR => {
+            let quirks = netsim_model::Quirks::from_device_info(model_device_info);
+            let network_configs = if quirks.is_cuttlefish {
+                crate::cuttlefish::resolve_cuttlefish_network_config(device_name)
+                    .await
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            Some(cellular_chip_variant(chip, stream_device_info, quirks, network_configs))
+        }
+        ChipKind::NFC => Some(netsim_model::ChipVariant::Nfc(netsim_model::Nfc::default())),
+        ChipKind::ETHERNET => Some(netsim_model::ChipVariant::Ethernet(Default::default())),
+        ChipKind::CELLULAR_DATA => {
+            Some(netsim_model::ChipVariant::CellularData(Default::default()))
+        }
+        ChipKind::UNSPECIFIED => None,
+    }
+}
+
 async fn handle_new_connection(
     device_client: DeviceClient,
     _capture_client: CaptureClient,
@@ -171,47 +216,16 @@ async fn handle_new_connection(
         chip.address = chip.id.clone();
     }
 
-    let chip_variant = match chip.kind {
-        ChipKind::BLUETOOTH => {
-            let bt_properties =
-                chip.bt_properties.take().map(netsim_model::Controller::from).unwrap_or_default();
-            let preset = bt_properties.config.preset.clone();
-            Some(netsim_model::ChipVariant::Bluetooth(Box::new(netsim_model::Bluetooth {
-                address: chip.address.clone(),
-                bt_properties,
-                preset,
-                mode: BluetoothMode::Device(DeviceParams {}),
-                ..Default::default()
-            })))
-        }
-        ChipKind::UWB => Some(netsim_model::ChipVariant::Uwb(netsim_model::Uwb::default())),
-        ChipKind::WIFI => {
-            Some(netsim_model::ChipVariant::Wifi(netsim_model::Wifi { radio: Default::default() }))
-        }
-        ChipKind::CELLULAR => {
-            let quirks = netsim_model::Quirks::from_device_info(device_config.device_info.as_ref());
-            let network_configs = if quirks.is_cuttlefish {
-                crate::cuttlefish::resolve_cuttlefish_network_config(&device_name)
-                    .await
-                    .into_iter()
-                    .collect()
-            } else {
-                Vec::new()
-            };
-
-            Some(cellular_chip_variant(
-                &chip,
-                chip_info.device_info.as_ref(),
-                quirks,
-                network_configs,
-            ))
-        }
-        ChipKind::NFC => Some(netsim_model::ChipVariant::Nfc(netsim_model::Nfc::default())),
-        ChipKind::ETHERNET | ChipKind::CELLULAR_DATA => None,
-        kind @ ChipKind::UNSPECIFIED => {
-            error!("Unsupported chip kind: {kind}");
-            return;
-        }
+    let Some(chip_variant) = build_chip_variant(
+        &mut chip,
+        &device_name,
+        chip_info.device_info.as_ref(),
+        device_config.device_info.as_ref(),
+    )
+    .await
+    else {
+        error!("Unsupported chip kind: {}", chip.kind);
+        return;
     };
 
     let chip_instance = netsim_model::Chip {
@@ -220,7 +234,7 @@ async fn handle_new_connection(
         name: chip.name.clone(),
         manufacturer: chip.manufacturer.clone(),
         product_name: chip.product_name.clone(),
-        variant: chip_variant,
+        variant: Some(chip_variant),
         ..Default::default()
     };
 
@@ -1457,6 +1471,54 @@ mod tests {
             "guid-3".to_string(),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn test_build_chip_variant_covers_all_chip_kinds() {
+        let mut bt = packet_stream::Chip::new(ChipKind::BLUETOOTH, "bt");
+        assert!(matches!(
+            build_chip_variant(&mut bt, "Pixel 9", None, None).await,
+            Some(netsim_model::ChipVariant::Bluetooth(_))
+        ));
+
+        let mut uwb = packet_stream::Chip::new(ChipKind::UWB, "uwb");
+        assert!(matches!(
+            build_chip_variant(&mut uwb, "Pixel 9", None, None).await,
+            Some(netsim_model::ChipVariant::Uwb(_))
+        ));
+
+        let mut wifi = packet_stream::Chip::new(ChipKind::WIFI, "wifi");
+        assert!(matches!(
+            build_chip_variant(&mut wifi, "Pixel 9", None, None).await,
+            Some(netsim_model::ChipVariant::Wifi(_))
+        ));
+
+        let mut cell = packet_stream::Chip::new(ChipKind::CELLULAR, "cell");
+        assert!(matches!(
+            build_chip_variant(&mut cell, "Pixel 9", None, None).await,
+            Some(netsim_model::ChipVariant::Cell(_))
+        ));
+
+        let mut nfc = packet_stream::Chip::new(ChipKind::NFC, "nfc");
+        assert!(matches!(
+            build_chip_variant(&mut nfc, "Pixel 9", None, None).await,
+            Some(netsim_model::ChipVariant::Nfc(_))
+        ));
+
+        let mut cell_data = packet_stream::Chip::new(ChipKind::CELLULAR_DATA, "cell-data");
+        assert!(matches!(
+            build_chip_variant(&mut cell_data, "Pixel 9", None, None).await,
+            Some(netsim_model::ChipVariant::CellularData(_))
+        ));
+
+        let mut ethernet = packet_stream::Chip::new(ChipKind::ETHERNET, "eth");
+        assert!(matches!(
+            build_chip_variant(&mut ethernet, "Pixel 9", None, None).await,
+            Some(netsim_model::ChipVariant::Ethernet(_))
+        ));
+
+        let mut unspecified = packet_stream::Chip::new(ChipKind::UNSPECIFIED, "bad");
+        assert!(build_chip_variant(&mut unspecified, "Pixel 9", None, None).await.is_none());
     }
 
     #[tokio::test]
