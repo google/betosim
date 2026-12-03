@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #![allow(clippy::unwrap_used)]
+#![deny(unsafe_code)]
 
 mod arp;
 pub mod dhcp;

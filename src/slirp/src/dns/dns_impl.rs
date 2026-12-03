@@ -410,7 +410,7 @@ pub async fn discover_host_dns_servers() -> Vec<IpAddr> {
 }
 
 #[cfg(windows)]
-#[allow(clippy::cast_ptr_alignment, clippy::ptr_as_ptr)]
+#[allow(unsafe_code, clippy::cast_ptr_alignment, clippy::ptr_as_ptr)]
 fn discover_host_dns_servers_windows() -> Vec<IpAddr> {
     use std::net::Ipv6Addr;
 

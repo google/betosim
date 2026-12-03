@@ -18,6 +18,7 @@
 #![allow(unreachable_pub)]
 #![allow(clippy::indexing_slicing)]
 #![allow(clippy::print_stdout, clippy::print_stderr)]
+#![deny(unsafe_code)]
 
 use std::{env, fs, process::ExitCode};
 
