@@ -58,27 +58,22 @@ impl ActorService for BluetoothActor {
             return Err(BluetoothError::invalid_arg("Expected Bluetooth variant"));
         };
 
-        // Validate Scanner constraints: No PacketStream, Must have PacketSink.
-        if let BluetoothMode::Scanner(_) = &bluetooth.mode {
+        // Validate Scanner/Sniffer constraints: no PacketStream, must have PacketSink.
+        let kind = match &bluetooth.mode {
+            BluetoothMode::Scanner(_) => Some("Scanner"),
+            BluetoothMode::Sniffer(_) => Some("Sniffer"),
+            _ => None,
+        };
+        if let Some(kind) = kind {
             if params.packet_stream.is_some() {
-                return Err(BluetoothError::invalid_arg(
-                    "Scanner chip cannot have a packet stream",
-                ));
+                return Err(BluetoothError::invalid_arg(format!(
+                    "{kind} chip cannot have a packet stream"
+                )));
             }
             if params.packet_sink.is_none() {
-                return Err(BluetoothError::invalid_arg("Scanner chip must have a packet sink"));
-            }
-        }
-
-        // Validate Sniffer constraints: No PacketStream, Must have PacketSink.
-        if let BluetoothMode::Sniffer(_) = &bluetooth.mode {
-            if params.packet_stream.is_some() {
-                return Err(BluetoothError::invalid_arg(
-                    "Sniffer chip cannot have a packet stream",
-                ));
-            }
-            if params.packet_sink.is_none() {
-                return Err(BluetoothError::invalid_arg("Sniffer chip must have a packet sink"));
+                return Err(BluetoothError::invalid_arg(format!(
+                    "{kind} chip must have a packet sink"
+                )));
             }
         }
 
@@ -127,14 +122,10 @@ impl ActorService for BluetoothActor {
         // Ensure radio states are enabled by default for initial state
         if let Some(netsim_model::ChipVariant::Bluetooth(ref mut bluetooth)) = chip.variant {
             bluetooth.address = address.to_string();
-            if bluetooth.low_energy.state.is_none() {
-                bluetooth.low_energy.state = Some(true);
-            }
-            if bluetooth.classic.state.is_none() {
-                // Beacons are BLE-only and must not respond to classic BR/EDR inquiries
-                let is_beacon = matches!(bluetooth.mode, BluetoothMode::Beacon(_));
-                bluetooth.classic.state = Some(!is_beacon);
-            }
+            bluetooth.low_energy.state.get_or_insert(true);
+            // Beacons are BLE-only and must not respond to classic BR/EDR inquiries
+            let is_beacon = matches!(bluetooth.mode, BluetoothMode::Beacon(_));
+            bluetooth.classic.state.get_or_insert(!is_beacon);
         }
 
         // 1. Register Stream
@@ -180,11 +171,12 @@ impl ActorService for BluetoothActor {
         // 4. Create Chip Info in Context
         match &mode {
             BluetoothMode::Beacon(params) => {
-                let device_name =
-                    if chip.product_name.is_empty() { &chip.name } else { &chip.product_name };
-                if let Some(handle) =
-                    crate::beacon::create(&self.rootcanal, chip_id, params, device_name)?
-                {
+                if let Some(handle) = crate::beacon::create(
+                    &self.rootcanal,
+                    chip_id,
+                    params,
+                    beacon_device_name(&chip),
+                )? {
                     self.beacon_timeouts.insert(chip_id, handle);
                 }
             }
@@ -251,9 +243,8 @@ impl ActorService for BluetoothActor {
             && let Some(ChipVariant::Bluetooth(bt)) = &chip.variant
             && let BluetoothMode::Beacon(params) = &bt.mode
         {
-            let device_name =
-                if chip.product_name.is_empty() { &chip.name } else { &chip.product_name };
-            let new_handle = crate::beacon::update(&self.rootcanal, id, params, device_name)?;
+            let new_handle =
+                crate::beacon::update(&self.rootcanal, id, params, beacon_device_name(&chip))?;
             if let Some(old_handle) = self.beacon_timeouts.remove(&id) {
                 old_handle.abort();
             }
@@ -335,14 +326,14 @@ impl ActorService for BluetoothActor {
                 };
                 if let Some(ChipVariant::Bluetooth(bt)) = &chip.variant
                     && let BluetoothMode::Beacon(params) = &bt.mode
+                    && let Some(handle) = crate::beacon::update(
+                        &self.rootcanal,
+                        id,
+                        params,
+                        beacon_device_name(&chip),
+                    )?
                 {
-                    let device_name =
-                        if chip.product_name.is_empty() { &chip.name } else { &chip.product_name };
-                    if let Some(handle) =
-                        crate::beacon::update(&self.rootcanal, id, params, device_name)?
-                    {
-                        self.beacon_timeouts.insert(id, handle);
-                    }
+                    self.beacon_timeouts.insert(id, handle);
                 }
                 Ok(BluetoothActionResult::Chip(Box::new(chip)))
             }
@@ -403,6 +394,10 @@ impl ActorService for BluetoothActor {
     }
 }
 
+fn beacon_device_name(chip: &Chip) -> &str {
+    if chip.product_name.is_empty() { &chip.name } else { &chip.product_name }
+}
+
 async fn sync_device_name_once(dc: DeviceClient, device_id: DeviceId, name: String) {
     let update = netsim_model::DeviceUpdate { name: Some(name), ..Default::default() };
     if let Err(error) = dc.update(device_id, update).await
@@ -447,13 +442,63 @@ mod tests {
     use device_actor::DeviceError;
     use netsim_model::{
         AdvertiseData, AdvertiseSettings, AdvertiseSettingsUpdate, BeaconParams, BleBeacon,
-        BleBeaconUpdate, BluetoothUpdate, ChipClient, ChipCreate, ChipUpdate, ChipVariantUpdate,
-        TxPower,
+        BleBeaconUpdate, Bluetooth, BluetoothUpdate, ChipClient, ChipCreate, ChipError, ChipUpdate,
+        ChipVariantUpdate, Radio, ScannerParams, SnifferParams, TxPower,
     };
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::err::Code;
+    use crate::{err::Code, utils::NoopContext};
+
+    fn test_actor() -> BluetoothActor {
+        let (device_tx, _device_rx) = mpsc::channel(10);
+        let device_client = DeviceClient::new(Box::new(ResourceClient::new(device_tx)));
+        BluetoothActor::new(device_client, false)
+    }
+
+    fn bt_chip(id: ChipId, name: &str, bt: Bluetooth) -> Chip {
+        let mut chip = Chip::new_test_ble(name);
+        chip.id = id.0;
+        chip.device_id = DeviceId(1);
+        chip.variant = Some(ChipVariant::Bluetooth(Box::new(bt)));
+        chip
+    }
+
+    async fn assert_invalid_create_arg(
+        actor: &mut BluetoothActor,
+        ctx: &mut NoopContext,
+        params: ChipCreate,
+        expected_msg: &str,
+    ) {
+        let err = actor
+            .handle_create(Some(ChipId(1)), params, ctx)
+            .await
+            .expect_err("expected InvalidArguments");
+        let BluetoothError::Chip(ChipError::InvalidArguments(source)) = err else {
+            panic!("expected InvalidArguments for '{expected_msg}', got {err:?}");
+        };
+        assert_eq!(source.to_string(), expected_msg);
+    }
+
+    async fn create_and_read_bt(
+        actor: &mut BluetoothActor,
+        ctx: &mut NoopContext,
+        id: ChipId,
+        bt: Bluetooth,
+    ) -> Bluetooth {
+        let params = ChipCreate {
+            packet_stream: None,
+            packet_sink: None,
+            chip: bt_chip(id, &format!("bt-{}", id.0), bt),
+        };
+        let created = actor.handle_create(Some(id), params, ctx).await.expect("create chip");
+        assert_eq!(created, id);
+        let stored = actor.handle_get(id, ctx).await.expect("get chip").expect("stored chip");
+        let Some(ChipVariant::Bluetooth(bt)) = stored.variant else {
+            panic!("expected Bluetooth variant for {id}");
+        };
+        *bt
+    }
 
     #[tokio::test]
     async fn test_beacon_lifecycle_update_reset_delete() {
@@ -586,5 +631,123 @@ mod tests {
         sync_device_name_once(device_client, DeviceId(1), "Beacon-1".to_string()).await;
 
         assert_eq!(table.snapshot(), vec![]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_scanner_and_sniffer_reject_packet_stream() {
+        let mut actor = test_actor();
+        let mut ctx = NoopContext;
+        for (mode, expected) in [
+            (
+                BluetoothMode::Scanner(ScannerParams::default()),
+                "Scanner chip cannot have a packet stream",
+            ),
+            (
+                BluetoothMode::Sniffer(SnifferParams::default()),
+                "Sniffer chip cannot have a packet stream",
+            ),
+        ] {
+            let (stream, _stream_tx) = netsim_testing::mock_stream();
+            let (sink, _sink_rx) = netsim_testing::mock_sink();
+            let params = ChipCreate {
+                packet_stream: Some(stream),
+                packet_sink: Some(sink),
+                chip: bt_chip(ChipId(1), "rx-chip", Bluetooth { mode, ..Default::default() }),
+            };
+            assert_invalid_create_arg(&mut actor, &mut ctx, params, expected).await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_scanner_and_sniffer_require_packet_sink() {
+        let mut actor = test_actor();
+        let mut ctx = NoopContext;
+        for (mode, expected) in [
+            (
+                BluetoothMode::Scanner(ScannerParams::default()),
+                "Scanner chip must have a packet sink",
+            ),
+            (
+                BluetoothMode::Sniffer(SnifferParams::default()),
+                "Sniffer chip must have a packet sink",
+            ),
+        ] {
+            let params = ChipCreate {
+                packet_stream: None,
+                packet_sink: None,
+                chip: bt_chip(ChipId(1), "rx-chip", Bluetooth { mode, ..Default::default() }),
+            };
+            assert_invalid_create_arg(&mut actor, &mut ctx, params, expected).await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_create_device_defaults_both_radios_enabled() {
+        let mut actor = test_actor();
+        let mut ctx = NoopContext;
+
+        let device =
+            create_and_read_bt(&mut actor, &mut ctx, ChipId(1), Bluetooth::default()).await;
+
+        assert_eq!(device.low_energy.state, Some(true));
+        assert_eq!(device.classic.state, Some(true));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_create_beacon_defaults_le_and_preserves_explicit_classic() {
+        let mut actor = test_actor();
+        let mut ctx = NoopContext;
+
+        let beacon = create_and_read_bt(
+            &mut actor,
+            &mut ctx,
+            ChipId(2),
+            Bluetooth {
+                mode: BluetoothMode::Beacon(Box::default()),
+                classic: Radio { state: Some(true), ..Default::default() },
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert_eq!(beacon.low_energy.state, Some(true));
+        assert_eq!(beacon.classic.state, Some(true));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_create_preserves_explicit_radio_states() {
+        let mut actor = test_actor();
+        let mut ctx = NoopContext;
+
+        let explicit = create_and_read_bt(
+            &mut actor,
+            &mut ctx,
+            ChipId(3),
+            Bluetooth {
+                low_energy: Radio { state: Some(false), ..Default::default() },
+                classic: Radio { state: Some(false), ..Default::default() },
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert_eq!(explicit.low_energy.state, Some(false));
+        assert_eq!(explicit.classic.state, Some(false));
+    }
+
+    #[test]
+    fn test_beacon_device_name_prefers_product_name() {
+        let mut chip = Chip::new_test_ble("chip-name");
+        chip.product_name = "BeaconProduct".to_string();
+
+        assert_eq!(beacon_device_name(&chip), "BeaconProduct");
+    }
+
+    #[test]
+    fn test_beacon_device_name_falls_back_to_chip_name_when_product_name_empty() {
+        let mut chip = Chip::new_test_ble("chip-fallback");
+        chip.product_name.clear();
+
+        assert_eq!(beacon_device_name(&chip), "chip-fallback");
     }
 }

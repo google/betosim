@@ -89,6 +89,34 @@ impl rootcanal::Callbacks for DummyCallbacks {
 }
 
 #[cfg(test)]
+pub(crate) struct NoopContext;
+
+#[cfg(test)]
+impl actor_framework::Context<crate::bluetooth_actor::BluetoothActor> for NoopContext {
+    fn set_interval(&mut self, _: std::time::Duration) {}
+    fn add_stream(&mut self, _: ChipId, _: actor_framework::BoxStream) {}
+    fn remove_stream(&mut self, _: ChipId) {}
+    fn add_typed_stream(
+        &mut self,
+        _: usize,
+        _: actor_framework::BoxTypedStream<crate::BluetoothEvent>,
+    ) {
+    }
+    fn remove_typed_stream(&mut self, _: usize) {}
+    fn spawn(&mut self, _: ChipId, _: futures::future::BoxFuture<'static, ChipId>) {}
+    fn abort(&mut self, _: ChipId) {}
+    fn shutdown(&mut self) {}
+    fn run_later(
+        &mut self,
+        _: std::time::Duration,
+        _: actor_framework::TimerCallback<crate::bluetooth_actor::BluetoothActor>,
+    ) -> actor_framework::TimerKey {
+        unreachable!("run_later is unused in bluetooth-actor unit tests")
+    }
+    fn cancel_timer(&mut self, _: actor_framework::TimerKey) {}
+}
+
+#[cfg(test)]
 mod tests {
     use netsim_packets::LeClearAdvertisingSets;
     use rootcanal::controller::Callbacks as ControllerCallbacks;

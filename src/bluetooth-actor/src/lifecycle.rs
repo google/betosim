@@ -104,37 +104,17 @@ impl ActorLifecycle for BluetoothActor {
 
 #[cfg(test)]
 mod tests {
-    use actor_framework::{
-        BoxStream, BoxTypedStream, Context, ResourceClient, TimerCallback, TimerKey,
-    };
+    use actor_framework::ResourceClient;
     use bytes::Bytes;
     use common::util::netsim_logger::isolated_error_stats;
     use device_actor::client::DeviceClient;
-    use futures::future::BoxFuture;
     use netsim_model::{Chip, ChipId};
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::err::Code;
+    use crate::{err::Code, utils::NoopContext};
 
     const HCI_RESET_CMD: [u8; 4] = [0x01, 0x03, 0x0c, 0x00];
-
-    struct NoopContext;
-
-    impl Context<BluetoothActor> for NoopContext {
-        fn set_interval(&mut self, _: Duration) {}
-        fn add_stream(&mut self, _: ChipId, _: BoxStream) {}
-        fn remove_stream(&mut self, _: ChipId) {}
-        fn add_typed_stream(&mut self, _: usize, _: BoxTypedStream<BluetoothEvent>) {}
-        fn remove_typed_stream(&mut self, _: usize) {}
-        fn spawn(&mut self, _: ChipId, _: BoxFuture<'static, ChipId>) {}
-        fn abort(&mut self, _: ChipId) {}
-        fn shutdown(&mut self) {}
-        fn run_later(&mut self, _: Duration, _: TimerCallback<BluetoothActor>) -> TimerKey {
-            unreachable!("run_later is unused in lifecycle error tests")
-        }
-        fn cancel_timer(&mut self, _: TimerKey) {}
-    }
 
     fn given_actor_with_unbacked_chip(id: ChipId) -> BluetoothActor {
         let (device_tx, _device_rx) = mpsc::channel(1);
