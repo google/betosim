@@ -189,11 +189,15 @@ impl Streams {
     }
 
     pub fn listener_names(&self) -> Vec<String> {
-        self.listener_tasks.keys().cloned().collect()
+        self.listener_tasks
+            .iter()
+            .filter(|(_, task)| !task.is_finished())
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     pub fn is_listener_running(&self, name: impl AsRef<str>) -> bool {
-        self.listener_tasks.contains_key(name.as_ref())
+        self.listener_tasks.get(name.as_ref()).is_some_and(|task| !task.is_finished())
     }
 
     pub fn stop_listener(&mut self, name: impl AsRef<str>) -> Result<()> {
@@ -213,15 +217,16 @@ impl Streams {
         info!("Shutting down all listeners...");
         let _ = self.shutdown_tx.send(());
         let tasks: Vec<_> = self.listener_tasks.drain().collect();
-        for (name, task) in tasks {
-            match tokio::time::timeout(timeout, task).await {
-                Ok(_) => info!("Listener {name} shutdown complete"),
-                Err(_) => {
-                    warn!(
-                        code = err::Code::ListenerShutdownTimeout as u32,
-                        "Listener {name} shutdown timed out, aborting"
-                    );
-                }
+        for (name, mut task) in tasks {
+            if tokio::time::timeout(timeout, &mut task).await.is_ok() {
+                info!("Listener {name} shutdown complete");
+            } else {
+                warn!(
+                    code = err::Code::ListenerShutdownTimeout as u32,
+                    "Listener {name} shutdown timed out, aborting"
+                );
+                task.abort();
+                let _ = task.await;
             }
         }
         Ok(())
@@ -261,7 +266,7 @@ impl Drop for Streams {
 mod tests {
     use std::sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     use async_trait::async_trait;
@@ -276,11 +281,27 @@ mod tests {
         assert!(!streams.is_listener_running("tcp"));
     }
 
+    #[derive(Default)]
+    struct DropTracker {
+        dropped: AtomicBool,
+        notify: Notify,
+    }
+
     struct MockListener {
         accept_error: Option<PacketStreamError>,
         hang_shutdown: bool,
         accept_notified: Option<Arc<Notify>>,
         shutdown_calls: Option<Arc<AtomicUsize>>,
+        drop_tracker: Option<Arc<DropTracker>>,
+    }
+
+    impl Drop for MockListener {
+        fn drop(&mut self) {
+            if let Some(tracker) = &self.drop_tracker {
+                tracker.dropped.store(true, Ordering::Release);
+                tracker.notify.notify_one();
+            }
+        }
     }
 
     #[async_trait]
@@ -324,6 +345,7 @@ mod tests {
                     hang_shutdown: false,
                     accept_notified: Some(Arc::clone(&notified)),
                     shutdown_calls: None,
+                    drop_tracker: None,
                 }),
             )
             .unwrap();
@@ -371,6 +393,7 @@ mod tests {
                     hang_shutdown: false,
                     accept_notified: None,
                     shutdown_calls: Some(Arc::clone(&shutdown_calls)),
+                    drop_tracker: None,
                 }),
             )
             .unwrap();
@@ -452,6 +475,7 @@ mod tests {
                     hang_shutdown: true,
                     accept_notified: None,
                     shutdown_calls: None,
+                    drop_tracker: None,
                 }),
             )
             .unwrap();
@@ -459,5 +483,76 @@ mod tests {
         streams.shutdown_all_with_timeout(std::time::Duration::from_millis(1)).await.unwrap();
 
         assert_eq!(table.snapshot(), vec![(err::Code::ListenerShutdownTimeout as u32, 1)]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_shutdown_all_timeout_aborts_hanging_listener() {
+        let accepted = Arc::new(Notify::new());
+        let accepted_waiter = accepted.notified();
+        let drop_tracker = Arc::new(DropTracker::default());
+        let mut streams = Streams::new();
+        streams
+            .add_listener(
+                "hanging",
+                Box::new(MockListener {
+                    accept_error: None,
+                    hang_shutdown: true,
+                    accept_notified: Some(Arc::clone(&accepted)),
+                    shutdown_calls: None,
+                    drop_tracker: Some(Arc::clone(&drop_tracker)),
+                }),
+            )
+            .unwrap();
+
+        accepted_waiter.await;
+        streams.shutdown_all_with_timeout(std::time::Duration::from_millis(1)).await.unwrap();
+
+        assert!(
+            drop_tracker.dropped.load(Ordering::Acquire),
+            "timed-out listener task should be aborted and dropped"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_exited_listener_not_reported_as_running() {
+        let active_accepted = Arc::new(Notify::new());
+        let active_waiter = active_accepted.notified();
+        let closed_dropped = Arc::new(DropTracker::default());
+        let mut streams = Streams::new();
+        streams
+            .add_listener(
+                "active",
+                Box::new(MockListener {
+                    accept_error: None,
+                    hang_shutdown: false,
+                    accept_notified: Some(Arc::clone(&active_accepted)),
+                    shutdown_calls: None,
+                    drop_tracker: None,
+                }),
+            )
+            .unwrap();
+        streams
+            .add_listener(
+                "closed",
+                Box::new(MockListener {
+                    accept_error: Some(PacketStreamError::ConnectionClosed),
+                    hang_shutdown: false,
+                    accept_notified: None,
+                    shutdown_calls: None,
+                    drop_tracker: Some(Arc::clone(&closed_dropped)),
+                }),
+            )
+            .unwrap();
+
+        active_waiter.await;
+        tokio::time::timeout(LISTENER_SHUTDOWN_TIMEOUT, closed_dropped.notify.notified())
+            .await
+            .expect("closed listener task should exit");
+
+        assert!(!streams.is_listener_running("closed"));
+        assert!(streams.is_listener_running("active"));
+        assert_eq!(streams.listener_names(), vec!["active".to_string()]);
+
+        streams.shutdown_all().await.unwrap();
     }
 }
