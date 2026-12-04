@@ -1141,11 +1141,15 @@ impl World {
         &mut self,
         patch_req: &netsim_proto::frontend::PatchDeviceRequest,
     ) {
-        self.frontend_client
-            .patch_device_async(patch_req)
-            .expect("PatchDevice failed")
-            .await
-            .expect("RPC failed");
+        self.when_try_patch_device(patch_req).await.expect("RPC failed");
+    }
+
+    /// When I attempt to patch a device and capture the raw gRPC result.
+    pub async fn when_try_patch_device(
+        &mut self,
+        patch_req: &netsim_proto::frontend::PatchDeviceRequest,
+    ) -> Result<netsim_proto::empty::Empty, grpcio::Error> {
+        self.frontend_client.patch_device_async(patch_req).expect("PatchDevice failed").await
     }
 
     /// Start the daemon in the background, handing it the discovery lock so

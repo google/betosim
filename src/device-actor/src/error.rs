@@ -34,7 +34,7 @@ pub enum DeviceError {
     InvalidInput(String),
     #[error("Chip {0} not found in device {1}")]
     ChipNotFound(String, String),
-    #[error("Multiple ambiguous matches were found with chip name {0}")]
+    #[error("Multiple ambiguous matches were found for '{0}'")]
     AmbiguousMatch(String),
     #[error("No chip name is supplied but multiple chips of chip kind {kind:?} exist.")]
     AmbiguousEmptyMatch { kind: ChipKind },

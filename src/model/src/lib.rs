@@ -87,7 +87,8 @@ pub use crate::device::api::{
 };
 // From device.rs
 pub use crate::device::{
-    Device, DeviceAddChip, DeviceConfig, DeviceId, DeviceInfo, Orientation, Pose, Position,
+    Device, DeviceAddChip, DeviceConfig, DeviceId, DeviceInfo, DeviceMatchError, Orientation, Pose,
+    Position, select_device_by_name_or_serial,
 };
 // From device_error.rs
 pub use crate::device_error::DeviceError;

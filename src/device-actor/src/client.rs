@@ -28,7 +28,7 @@ use std::{
 use actor_framework::ActorClient;
 use device_api::{DeviceAction, DeviceActionResult, DeviceCreate, DeviceId};
 use futures::TryFutureExt;
-use netsim_model::ClientError;
+use netsim_model::{ClientError, DeviceMatchError, select_device_by_name_or_serial};
 use tracing::debug;
 
 use crate::{DeviceActor, DeviceError};
@@ -68,24 +68,31 @@ impl DeviceClient {
         self.inner.list().err_into::<ClientError>().await
     }
 
-    /// Resolves a device ID from a name.
+    /// Resolves a unique device ID from a display name or ADB serial.
     ///
-    /// This method lists all devices and finds the one with the matching name.
-    /// If multiple devices have the same name, it returns the first one found.
+    /// Exact display-name matches take precedence over ADB serial matches.
+    /// Returns [`DeviceError::AmbiguousMatch`] when multiple devices match the
+    /// selected field, and [`DeviceError::NotFound`] when none match.
     pub async fn resolve_id_by_name(&self, name: &str) -> Result<DeviceId, ClientError> {
-        debug!("Resolving device ID for name: {}", name);
+        debug!("Resolving device ID for selector: {}", name);
         let devices = self.list().await?;
-        devices
-            .into_iter()
-            .find(|d| d.name == name)
-            .map(|d| DeviceId(d.id))
-            .ok_or_else(|| ClientError::Framework(Box::from("device not found".to_string())))
+        match select_device_by_name_or_serial(&devices, name) {
+            Ok(device) => Ok(DeviceId(device.id)),
+            Err(DeviceMatchError::AmbiguousName | DeviceMatchError::AmbiguousAdbSerial) => {
+                Err(ClientError::Framework(Box::new(DeviceError::AmbiguousMatch(name.to_string()))))
+            }
+            Err(DeviceMatchError::NotFound) => {
+                Err(ClientError::Framework(Box::new(DeviceError::NotFound(name.to_string()))))
+            }
+        }
     }
 
-    /// Patches a device by ID or Name.
+    /// Patches a device by ID or by display name / ADB serial.
     ///
     /// If `id` is provided (non-zero), it is used.
-    /// Otherwise, `name` is used to resolve the ID.
+    /// Otherwise, `name` is resolved via [`Self::resolve_id_by_name`], and a
+    /// matching `update.name` selector is cleared so patching by ADB serial
+    /// does not overwrite the device's canonical display name.
     pub async fn patch(
         &self,
         id: Option<u32>,
@@ -95,7 +102,11 @@ impl DeviceClient {
         let device_id = if let Some(id) = id.filter(|&v| v != 0) {
             DeviceId(id)
         } else if let Some(name) = name {
-            self.resolve_id_by_name(name).await?
+            let device_id = self.resolve_id_by_name(name).await?;
+            if update.name.as_deref() == Some(name) {
+                update.name = None;
+            }
+            device_id
         } else {
             return Err(ClientError::Send("Device ID or Name must be provided".to_string()));
         };

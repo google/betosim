@@ -1136,10 +1136,10 @@ async fn test_resolve_id_by_name_returns_created_device_id() {
     assert_eq!(resolved_id, device_id);
 }
 
-// Scenario: Resolving an unknown device name returns a framework not-found error
+// Scenario: Resolving an unknown device name returns DeviceError::NotFound
 //   Given a running Device Actor with an existing non-matching device
 //   When I try to resolve an unknown device name
-//   Then the call fails with the framework "device not found" error
+//   Then the call fails with DeviceError::NotFound for the unknown selector
 #[tokio::test]
 async fn test_resolve_id_by_name_unknown_returns_error() {
     const EXISTING_DEVICE_NAME: &str = "existing-dev";
@@ -1152,8 +1152,131 @@ async fn test_resolve_id_by_name_unknown_returns_error() {
     // When I try to resolve an unknown device name
     world.when_try_resolve_device_id(UNKNOWN_DEVICE_NAME).await;
 
-    // Then the call fails with the framework "device not found" error
-    world.then_error_is_framework_message("device not found");
+    // Then the call fails with DeviceError::NotFound for the unknown selector
+    world.then_error_is_not_found(UNKNOWN_DEVICE_NAME);
+}
+
+// Scenario: Resolving by ADB serial selects the matching device when display names collide
+//   Given two Pixel_6 emulators connected with distinct ADB serials
+//   When I resolve the device ID using the second emulator's ADB serial
+//   Then the returned DeviceId matches the second emulator
+#[tokio::test]
+async fn test_resolve_id_by_adb_serial_distinguishes_duplicate_display_names() {
+    const SHARED_NAME: &str = "Pixel_6";
+    const FIRST_SERIAL: &str = "emulator-5554";
+    const SECOND_SERIAL: &str = "emulator-5556";
+
+    // Given two Pixel_6 emulators connected with distinct ADB serials
+    let world = World::new().await;
+    let _first_id =
+        world.given_emulator_device("guid-1", SHARED_NAME, FIRST_SERIAL, "00:00:00:00:00:01").await;
+    let second_id = world
+        .given_emulator_device("guid-2", SHARED_NAME, SECOND_SERIAL, "00:00:00:00:00:02")
+        .await;
+
+    // When I resolve the device ID using the second emulator's ADB serial
+    let resolved_id = world.when_resolve_device_id(SECOND_SERIAL).await;
+
+    // Then the returned DeviceId matches the second emulator
+    assert_eq!(resolved_id, second_id);
+}
+
+// Scenario: Resolving prefers an exact display name over a matching ADB serial
+//   Given one emulator with ADB serial "emulator-5554" and another named "emulator-5554"
+//   When I resolve the device ID for "emulator-5554"
+//   Then the returned DeviceId matches the device whose display name is "emulator-5554"
+#[tokio::test]
+async fn test_resolve_id_by_name_prefers_exact_display_name_over_adb_serial() {
+    const SELECTOR: &str = "emulator-5554";
+
+    // Given one emulator with ADB serial "emulator-5554" and another named "emulator-5554"
+    let world = World::new().await;
+    let _serial_match_id =
+        world.given_emulator_device("guid-1", "Pixel_6", SELECTOR, "00:00:00:00:00:01").await;
+    let name_match_id =
+        world.given_emulator_device("guid-2", SELECTOR, "emulator-5556", "00:00:00:00:00:02").await;
+
+    // When I resolve the device ID for "emulator-5554"
+    let resolved_id = world.when_resolve_device_id(SELECTOR).await;
+
+    // Then the returned DeviceId matches the device whose display name is "emulator-5554"
+    assert_eq!(resolved_id, name_match_id);
+}
+
+// Scenario: Resolving a duplicated display name fails with AmbiguousMatch
+//   Given two Pixel_6 emulators connected with distinct ADB serials
+//   When I try to resolve the shared display name
+//   Then the call fails with DeviceError::AmbiguousMatch for that display name
+#[tokio::test]
+async fn test_resolve_id_by_name_rejects_duplicate_display_names_as_ambiguous() {
+    const SHARED_NAME: &str = "Pixel_6";
+
+    // Given two Pixel_6 emulators connected with distinct ADB serials
+    let world = World::new().await;
+    let _first_id = world
+        .given_emulator_device("guid-1", SHARED_NAME, "emulator-5554", "00:00:00:00:00:01")
+        .await;
+    let _second_id = world
+        .given_emulator_device("guid-2", SHARED_NAME, "emulator-5556", "00:00:00:00:00:02")
+        .await;
+
+    // When I try to resolve the shared display name
+    world.when_try_resolve_device_id(SHARED_NAME).await;
+
+    // Then the call fails with DeviceError::AmbiguousMatch for that display name
+    world.then_error_is_ambiguous_match(SHARED_NAME);
+}
+
+// Scenario: Resolving a duplicated ADB serial fails with AmbiguousMatch
+//   Given two emulators sharing the same ADB serial
+//   When I try to resolve that ADB serial
+//   Then the call fails with DeviceError::AmbiguousMatch for that ADB serial
+#[tokio::test]
+async fn test_resolve_id_by_name_rejects_duplicate_adb_serial_as_ambiguous() {
+    const SHARED_SERIAL: &str = "emulator-5554";
+
+    // Given two emulators sharing the same ADB serial
+    let world = World::new().await;
+    let _first_id =
+        world.given_emulator_device("guid-1", "Pixel_6", SHARED_SERIAL, "00:00:00:00:00:01").await;
+    let _second_id =
+        world.given_emulator_device("guid-2", "Pixel_7", SHARED_SERIAL, "00:00:00:00:00:02").await;
+
+    // When I try to resolve that ADB serial
+    world.when_try_resolve_device_id(SHARED_SERIAL).await;
+
+    // Then the call fails with DeviceError::AmbiguousMatch for that ADB serial
+    world.then_error_is_ambiguous_match(SHARED_SERIAL);
+}
+
+// Scenario: Patching by ADB serial updates only the matched emulator and preserves its display name
+//   Given two Pixel_6 emulators at the origin with distinct ADB serials
+//   When I patch position using the second emulator's ADB serial as the omitted-ID selector
+//   Then only the second emulator moves and its display name remains Pixel_6
+#[tokio::test]
+async fn test_patch_device_by_adb_serial_updates_target_and_preserves_display_name() {
+    const SHARED_NAME: &str = "Pixel_6";
+    const SECOND_SERIAL: &str = "emulator-5556";
+    const ORIGIN: f32 = 0.0;
+    let pos = device_api::Position { x: BROADCAST_POS_X, y: BROADCAST_POS_Y, z: BROADCAST_POS_Z };
+
+    // Given two Pixel_6 emulators at the origin with distinct ADB serials
+    let world = World::new().await;
+    let first_id = world
+        .given_emulator_device("guid-1", SHARED_NAME, "emulator-5554", "00:00:00:00:00:01")
+        .await;
+    let second_id = world
+        .given_emulator_device("guid-2", SHARED_NAME, SECOND_SERIAL, "00:00:00:00:00:02")
+        .await;
+
+    // When I patch position using the second emulator's ADB serial as the omitted-ID selector
+    world.when_patch_device_position_with_selector(SECOND_SERIAL, pos).await;
+
+    // Then only the second emulator moves and its display name remains Pixel_6
+    world.then_device_and_chips_pose_is(second_id, pos.x, pos.y, pos.z, DEFAULT_YAW).await;
+    world.then_device_name_is(second_id, SHARED_NAME).await;
+    world.then_device_and_chips_pose_is(first_id, ORIGIN, ORIGIN, ORIGIN, DEFAULT_YAW).await;
+    world.then_device_name_is(first_id, SHARED_NAME).await;
 }
 
 // Scenario: Patching a device by ID updates its position and chip positions

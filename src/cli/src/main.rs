@@ -86,12 +86,19 @@ fn find_device<'a>(
     response: &'a ListDeviceResponse,
     device_name: &str,
 ) -> Result<&'a netsim_model::Device> {
-    response
-        .devices
-        .iter()
-        .find(|device| device.name == device_name)
-        .or_else(|| response.devices.iter().find(|device| device.adb_serial() == Some(device_name)))
-        .ok_or_else(|| format!("Device not found: {device_name}").into())
+    match netsim_model::select_device_by_name_or_serial(&response.devices, device_name) {
+        Ok(device) => Ok(device),
+        Err(netsim_model::DeviceMatchError::AmbiguousName) => Err(format!(
+            "Multiple devices match name '{device_name}'; specify the ADB serial instead"
+        )
+        .into()),
+        Err(netsim_model::DeviceMatchError::AmbiguousAdbSerial) => {
+            Err(format!("Multiple devices match ADB serial '{device_name}'").into())
+        }
+        Err(netsim_model::DeviceMatchError::NotFound) => {
+            Err(format!("Device not found: {device_name}").into())
+        }
+    }
 }
 
 fn find_device_id(response: &ListDeviceResponse, device_name: &str) -> Result<u32> {
@@ -561,6 +568,65 @@ mod tests {
             ],
         };
         assert_eq!(find_device(&same_template, "emulator-5556").unwrap().id, 2);
+    }
+
+    #[test]
+    fn test_find_device_rejects_duplicate_display_name() {
+        let same_template = ListDeviceResponse {
+            devices: vec![
+                Device {
+                    id: 1,
+                    name: "Pixel_6".to_string(),
+                    device_info: Some(DeviceInfo {
+                        adb_serial: "emulator-5554".to_string(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                Device {
+                    id: 2,
+                    name: "Pixel_6".to_string(),
+                    device_info: Some(DeviceInfo {
+                        adb_serial: "emulator-5556".to_string(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+        };
+        let err = find_device(&same_template, "Pixel_6").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Multiple devices match name 'Pixel_6'; specify the ADB serial instead"
+        );
+    }
+
+    #[test]
+    fn test_find_device_rejects_duplicate_adb_serial() {
+        let duplicate_serials = ListDeviceResponse {
+            devices: vec![
+                Device {
+                    id: 1,
+                    name: "Pixel_6".to_string(),
+                    device_info: Some(DeviceInfo {
+                        adb_serial: "emulator-5554".to_string(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                Device {
+                    id: 2,
+                    name: "Pixel_7".to_string(),
+                    device_info: Some(DeviceInfo {
+                        adb_serial: "emulator-5554".to_string(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+        };
+        let err = find_device(&duplicate_serials, "emulator-5554").unwrap_err();
+        assert_eq!(err.to_string(), "Multiple devices match ADB serial 'emulator-5554'");
     }
 
     #[test]

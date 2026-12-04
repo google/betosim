@@ -324,6 +324,47 @@ impl Device {
     }
 }
 
+/// Error returned when selecting a single [`Device`] by display name or ADB serial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceMatchError {
+    NotFound,
+    AmbiguousName,
+    AmbiguousAdbSerial,
+}
+
+fn unique_device_match<'a>(
+    mut matches: impl Iterator<Item = &'a Device>,
+    ambiguous: DeviceMatchError,
+) -> Result<Option<&'a Device>, DeviceMatchError> {
+    let Some(first) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err(ambiguous);
+    }
+    Ok(Some(first))
+}
+
+/// Resolves a unique device by exact display name, falling back to exact ADB serial.
+pub fn select_device_by_name_or_serial<'a>(
+    devices: &'a [Device],
+    selector: &str,
+) -> Result<&'a Device, DeviceMatchError> {
+    if let Some(device) = unique_device_match(
+        devices.iter().filter(|d| d.name == selector),
+        DeviceMatchError::AmbiguousName,
+    )? {
+        return Ok(device);
+    }
+    if let Some(device) = unique_device_match(
+        devices.iter().filter(|d| d.adb_serial() == Some(selector)),
+        DeviceMatchError::AmbiguousAdbSerial,
+    )? {
+        return Ok(device);
+    }
+    Err(DeviceMatchError::NotFound)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeviceInfo {
@@ -901,5 +942,70 @@ mod tests {
             });
             assert_eq!(info.adb_serial, expected, "kind={kind:?}, port={adb_port}");
         }
+    }
+
+    fn test_emulator(id: u32, name: &str, adb_serial: &str) -> Device {
+        Device {
+            id,
+            name: name.to_string(),
+            device_info: Some(DeviceInfo {
+                name: name.to_string(),
+                kind: EMULATOR_DEVICE_KIND.to_string(),
+                adb_serial: adb_serial.to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_select_device_prefers_exact_name_over_adb_serial() {
+        let devices = [
+            test_emulator(1, "Pixel_6", "emulator-5554"),
+            test_emulator(2, "emulator-5554", "emulator-5556"),
+        ];
+        assert_eq!(select_device_by_name_or_serial(&devices, "emulator-5554").unwrap().id, 2);
+    }
+
+    #[test]
+    fn test_select_device_falls_back_to_unique_adb_serial() {
+        let devices = [
+            test_emulator(1, "Pixel_6", "emulator-5554"),
+            test_emulator(2, "Pixel_6", "emulator-5556"),
+        ];
+        assert_eq!(select_device_by_name_or_serial(&devices, "emulator-5556").unwrap().id, 2);
+    }
+
+    #[test]
+    fn test_select_device_rejects_ambiguous_name() {
+        let devices = [
+            test_emulator(1, "Pixel_6", "emulator-5554"),
+            test_emulator(2, "Pixel_6", "emulator-5556"),
+        ];
+        assert_eq!(
+            select_device_by_name_or_serial(&devices, "Pixel_6"),
+            Err(DeviceMatchError::AmbiguousName)
+        );
+    }
+
+    #[test]
+    fn test_select_device_rejects_ambiguous_adb_serial() {
+        let devices = [
+            test_emulator(1, "Pixel_6", "emulator-5554"),
+            test_emulator(2, "Pixel_7", "emulator-5554"),
+        ];
+        assert_eq!(
+            select_device_by_name_or_serial(&devices, "emulator-5554"),
+            Err(DeviceMatchError::AmbiguousAdbSerial)
+        );
+    }
+
+    #[test]
+    fn test_select_device_returns_not_found_for_unknown_selector() {
+        let devices = [test_emulator(1, "Pixel_6", "emulator-5554")];
+        assert_eq!(
+            select_device_by_name_or_serial(&devices, "no-such-device"),
+            Err(DeviceMatchError::NotFound)
+        );
     }
 }

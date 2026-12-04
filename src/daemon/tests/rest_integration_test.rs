@@ -419,3 +419,92 @@ async fn test_same_template_emulators_expose_adb_serial_over_rest_and_grpc() {
     world.then_rest_devices_have_adb_serials("Pixel_6", &["emulator-5554", "emulator-5556"]).await;
     world.then_grpc_devices_have_adb_serials("Pixel_6", &["emulator-5554", "emulator-5556"]).await;
 }
+
+fn make_patch_device_position_request(
+    selector: &str,
+    x: f32,
+) -> netsim_proto::frontend::PatchDeviceRequest {
+    let mut device = netsim_proto::frontend::patch_device_request::PatchDeviceFields::new();
+    device.name = Some(selector.to_string());
+    let mut pos = netsim_proto::model::Position::new();
+    pos.x = x;
+    device.position = netsim_proto::protobuf::MessageField::some(pos);
+    let mut req = netsim_proto::frontend::PatchDeviceRequest::new();
+    req.device = netsim_proto::protobuf::MessageField::some(device);
+    req
+}
+
+/// Scenario: gRPC PatchDevice Targets Same-Template Emulators by ADB Serial
+#[tokio::test]
+async fn test_same_template_emulators_patch_device_by_adb_serial() {
+    // Given a running Netsim Daemon with two Pixel_6 emulators connected
+    let mut world = World::new().await;
+    world.when_spawn_daemon().await;
+    world.when_connect_emulator_packet_stream("Pixel_6", "emulator-5554").await;
+    world.when_connect_emulator_packet_stream("Pixel_6", "emulator-5556").await;
+    world.then_grpc_devices_have_adb_serials("Pixel_6", &["emulator-5554", "emulator-5556"]).await;
+
+    // When I patch position by ADB serial without an explicit device ID
+    world.when_patch_device(&make_patch_device_position_request("emulator-5556", 12.5)).await;
+
+    // Then only emulator-5556 moves and keeps its canonical display name Pixel_6
+    let devices = world.when_list_devices().await;
+    let first = devices.iter().find(|d| d.adb_serial == "emulator-5554").unwrap();
+    let second = devices.iter().find(|d| d.adb_serial == "emulator-5556").unwrap();
+    assert_eq!(first.name, "Pixel_6");
+    assert_eq!(first.position.x, 0.0);
+    assert_eq!(second.name, "Pixel_6");
+    assert_eq!(second.position.x, 12.5);
+}
+
+/// Scenario: gRPC PatchDevice Rejects Duplicate Display Name with INVALID_ARGUMENT
+#[tokio::test]
+async fn test_same_template_emulators_patch_device_rejects_duplicate_name() {
+    // Given a running Netsim Daemon with two Pixel_6 emulators connected
+    let mut world = World::new().await;
+    world.when_spawn_daemon().await;
+    world.when_connect_emulator_packet_stream("Pixel_6", "emulator-5554").await;
+    world.when_connect_emulator_packet_stream("Pixel_6", "emulator-5556").await;
+    world.then_grpc_devices_have_adb_serials("Pixel_6", &["emulator-5554", "emulator-5556"]).await;
+
+    // When I patch position by the duplicated display name
+    let dup_err = world
+        .when_try_patch_device(&make_patch_device_position_request("Pixel_6", 1.0))
+        .await
+        .expect_err("duplicate display name must fail");
+
+    // Then gRPC returns INVALID_ARGUMENT
+    assert!(
+        matches!(
+            dup_err,
+            grpcio::Error::RpcFailure(ref s)
+                if s.code() == grpcio::RpcStatusCode::INVALID_ARGUMENT
+        ),
+        "expected INVALID_ARGUMENT, got: {dup_err:?}"
+    );
+}
+
+/// Scenario: gRPC PatchDevice Returns NOT_FOUND for Unknown Selector
+#[tokio::test]
+async fn test_patch_device_unknown_selector_returns_not_found() {
+    // Given a running Netsim Daemon with one emulator connected
+    let mut world = World::new().await;
+    world.when_spawn_daemon().await;
+    world.when_connect_emulator_packet_stream("Pixel_6", "emulator-5554").await;
+    world.then_grpc_devices_have_adb_serials("Pixel_6", &["emulator-5554"]).await;
+
+    // When I patch position with an unknown selector
+    let missing_err = world
+        .when_try_patch_device(&make_patch_device_position_request("unknown-emulator", 1.0))
+        .await
+        .expect_err("unknown selector must fail");
+
+    // Then gRPC returns NOT_FOUND
+    assert!(
+        matches!(
+            missing_err,
+            grpcio::Error::RpcFailure(ref s) if s.code() == grpcio::RpcStatusCode::NOT_FOUND
+        ),
+        "expected NOT_FOUND, got: {missing_err:?}"
+    );
+}

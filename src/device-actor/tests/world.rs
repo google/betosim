@@ -2754,6 +2754,52 @@ impl World {
         *self.last_error.lock().unwrap() = result.err();
     }
 
+    /// BDD Step: Given a simulated emulator device connected with a display name and ADB serial.
+    pub async fn given_emulator_device(
+        &self,
+        device_guid: &str,
+        device_name: &str,
+        adb_serial: &str,
+        bt_address: &str,
+    ) -> DeviceId {
+        let mut params = Self::create_device_add_chip_params(
+            device_guid.to_string(),
+            format!("bt-{device_guid}"),
+            bt_address.to_string(),
+        );
+        params.device_config.name = device_name.to_string();
+        params.device_config.device_info = Some(netsim_model::DeviceInfo {
+            name: device_name.to_string(),
+            kind: "EMULATOR".to_string(),
+            adb_serial: adb_serial.to_string(),
+            ..Default::default()
+        });
+        self.client.add_chip(params).await.expect("add_chip for emulator device should succeed")
+    }
+
+    /// BDD Step: When I patch a device position with `update.name` carrying the lookup selector,
+    /// matching how `FrontendService::PatchDevice` constructs `DeviceUpdate` when `id` is omitted.
+    pub async fn when_patch_device_position_with_selector(
+        &self,
+        selector: &str,
+        position: device_api::Position,
+    ) {
+        let mut update = Self::position_patch_update(position);
+        update.name = Some(selector.to_string());
+        self.client.patch(None, Some(selector), update).await.expect("patch should succeed");
+    }
+
+    /// BDD Step: Then the device keeps the expected display name.
+    pub async fn then_device_name_is(&self, id: DeviceId, expected_name: &str) {
+        let device = self
+            .client
+            .get(id)
+            .await
+            .expect("get device should succeed")
+            .expect("device should exist");
+        assert_eq!(device.name, expected_name);
+    }
+
     /// BDD Step: Then the last error is ClientError::Send with the expected message.
     pub fn then_error_is_client_send(&self, expected_msg: &str) {
         let err_guard = self.last_error.lock().unwrap();
@@ -2761,16 +2807,6 @@ impl World {
         assert!(
             matches!(err, ClientError::Send(msg) if msg == expected_msg),
             "Expected ClientError::Send({expected_msg}), got: {err:?}"
-        );
-    }
-
-    /// BDD Step: Then the last error is ClientError::Framework with the expected message.
-    pub fn then_error_is_framework_message(&self, expected_msg: &str) {
-        let err_guard = self.last_error.lock().unwrap();
-        let err = err_guard.as_ref().expect("Expected error, but last_error was None");
-        assert!(
-            matches!(err, ClientError::Framework(inner) if inner.to_string() == expected_msg),
-            "Expected ClientError::Framework({expected_msg}), got: {err:?}"
         );
     }
 }
