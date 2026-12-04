@@ -178,6 +178,33 @@ py_test(
 )
 
 py_test(
+    name = "crates_sync_test",
+    srcs = ["scripts/crates_sync_test.py"],
+    data = ["//cargo:local_rust_crates.bzl"],
+    env_inherit = ["ANDROID_CRATES_IO_DIR"],
+    local = True,
+    main = "scripts/crates_sync_test.py",
+    tags = ["external"],
+    target_compatible_with = select({
+        ":standalone": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+)
+
+py_test(
+    name = "test_task_test",
+    srcs = [
+        "scripts/tasks/task.py",
+        "scripts/tasks/test_task.py",
+        "scripts/tasks/test_task_test.py",
+        "scripts/time_formatter.py",
+        "scripts/utils.py",
+    ],
+    imports = ["scripts"],
+    main = "scripts/tasks/test_task_test.py",
+)
+
+py_test(
     name = "utils_and_environment_test",
     srcs = [
         "scripts/environment.py",
