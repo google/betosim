@@ -92,12 +92,12 @@ selects.config_setting_group(
     visibility = ["//visibility:public"],
 )
 
-selects.config_setting_group(
+# Native config_setting (implicitly manual) so //:all on non-Linux hosts does
+# not alias @platforms//os:linux (opt-noconfig) and clear bazel-bin.
+config_setting(
     name = "cuttlefish_linux",
-    match_all = [
-        "@platforms//os:linux",
-        ":cuttlefish_enabled",
-    ],
+    constraint_values = ["@platforms//os:linux"],
+    flag_values = {":cuttlefish": "True"},
     visibility = ["//visibility:public"],
 )
 
