@@ -18,7 +18,6 @@
 ///
 /// **Note:** This is not a general-purpose DNS response parser. It is
 /// designed to handle specific record types and response formats.
-use std::convert::TryFrom;
 use std::{
     io::{Cursor, Read, Seek, SeekFrom},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -27,60 +26,14 @@ use std::{
 
 // REGION CURSOR
 
-/// Extension trait providing convenient methods for reading primitive
-/// data types used by DNS messages from a `Cursor<&[u8]>`.
-trait CursorExt: Read + Seek + Clone {
-    fn read_u8(&mut self) -> std::io::Result<u8>;
-    fn read_u16(&mut self) -> std::io::Result<u16>;
-    fn read_u32(&mut self) -> std::io::Result<u32>;
-    fn read_ipv4addr(&mut self) -> std::io::Result<Ipv4Addr>;
-    fn read_ipv6addr(&mut self) -> std::io::Result<Ipv6Addr>;
-    fn get_ref(&self) -> &[u8];
-    fn position(&self) -> u64;
-    fn set_position(&mut self, pos: u64);
+fn read_bytes<const N: usize>(cursor: &mut Cursor<&[u8]>) -> std::io::Result<[u8; N]> {
+    let mut buf = [0; N];
+    cursor.read_exact(&mut buf)?;
+    Ok(buf)
 }
 
-impl CursorExt for Cursor<&[u8]> {
-    fn read_u8(&mut self) -> std::io::Result<u8> {
-        let mut buf = [0; 1];
-        self.read_exact(&mut buf)?;
-        let [byte] = buf;
-        Ok(byte)
-    }
-
-    fn read_u16(&mut self) -> std::io::Result<u16> {
-        let mut buf = [0; 2];
-        self.read_exact(&mut buf)?;
-        Ok(u16::from_be_bytes(buf))
-    }
-
-    fn read_u32(&mut self) -> std::io::Result<u32> {
-        let mut buf = [0; 4];
-        self.read_exact(&mut buf)?;
-        Ok(u32::from_be_bytes(buf))
-    }
-
-    fn read_ipv4addr(&mut self) -> std::io::Result<Ipv4Addr> {
-        let mut buf = [0; 4];
-        self.read_exact(&mut buf)?;
-        Ok(Ipv4Addr::from(buf))
-    }
-
-    fn read_ipv6addr(&mut self) -> std::io::Result<Ipv6Addr> {
-        let mut buf = [0; 16];
-        self.read_exact(&mut buf)?;
-        Ok(Ipv6Addr::from(buf))
-    }
-
-    fn get_ref(&self) -> &[u8] {
-        self.get_ref() // Call the original get_ref method
-    }
-    fn position(&self) -> u64 {
-        self.position()
-    }
-    fn set_position(&mut self, pos: u64) {
-        self.set_position(pos);
-    }
+fn read_u16(cursor: &mut Cursor<&[u8]>) -> std::io::Result<u16> {
+    Ok(u16::from_be_bytes(read_bytes(cursor)?))
 }
 
 // END REGION CURSOR
@@ -106,7 +59,7 @@ struct Message {
 }
 
 impl Message {
-    fn parse(cursor: &mut impl CursorExt) -> Result<Message> {
+    fn parse(cursor: &mut Cursor<&[u8]>) -> Result<Message> {
         let header = Header::parse(cursor)?;
 
         // Reject DNS messages that are not responses
@@ -130,7 +83,7 @@ impl Message {
         let mut answers = Vec::with_capacity(header.answer_count);
         for _i in 0..header.answer_count {
             let answer = ResourceRecord::split_once(cursor)?;
-            answers.push((answer.resource_data.into(), answer.name));
+            answers.push((answer.addr, answer.name));
         }
         Ok(Message { answers })
     }
@@ -259,13 +212,13 @@ impl Flag {
 
 impl Header {
     /// Parse the header into a header structure
-    fn parse(cursor: &mut impl CursorExt) -> Result<Header> {
-        let id = cursor.read_u16()?;
-        let f = cursor.read_u16()?;
-        let question_count = cursor.read_u16()? as usize;
-        let answer_count = cursor.read_u16()? as usize;
-        let nameserver_count = cursor.read_u16()? as usize;
-        let additional_count = cursor.read_u16()? as usize;
+    fn parse(cursor: &mut Cursor<&[u8]>) -> Result<Header> {
+        let id = read_u16(cursor)?;
+        let f = read_u16(cursor)?;
+        let question_count = usize::from(read_u16(cursor)?);
+        let answer_count = usize::from(read_u16(cursor)?);
+        let nameserver_count = usize::from(read_u16(cursor)?);
+        let additional_count = usize::from(read_u16(cursor)?);
         let flags = Flag::new(f);
         if flags.get(Flag::RESERVED_MASK) != 0 {
             return Err(DnsError::ReservedBitsAreNonZero);
@@ -310,10 +263,10 @@ impl Header {
 struct Question {}
 
 impl Question {
-    fn split_once(cursor: &mut impl CursorExt) -> Result<Question> {
+    fn split_once(cursor: &mut Cursor<&[u8]>) -> Result<Question> {
         let _name = Name::to_string(cursor)?;
-        let _qtype = cursor.read_u16()?;
-        let _qclass = cursor.read_u16()?;
+        let _qtype = read_u16(cursor)?;
+        let _qclass = read_u16(cursor)?;
         Ok(Question {})
     }
 }
@@ -393,52 +346,29 @@ impl TryFrom<u16> for ResourceType {
 #[derive(Debug)]
 struct ResourceRecord {
     name: String,
-    resource_data: ResourceData,
+    addr: IpAddr,
 }
 
 impl ResourceRecord {
-    fn split_once(cursor: &mut impl CursorExt) -> Result<ResourceRecord> {
+    fn split_once(cursor: &mut Cursor<&[u8]>) -> Result<ResourceRecord> {
         let name = Name::to_string(cursor)?;
-        let rtype = cursor.read_u16()?;
+        let rtype = read_u16(cursor)?;
         let resource_type = ResourceType::try_from(rtype)?;
-        let rclass = cursor.read_u16()?;
+        let rclass = read_u16(cursor)?;
         let _resource_class = ResourceClass::try_from(rclass)?;
-        let _ttl = cursor.read_u32()?;
-        let rdlength = u64::from(cursor.read_u16()?);
+        let _ttl: [u8; 4] = read_bytes(cursor)?;
+        let rdlength = u64::from(read_u16(cursor)?);
         let pos_before = cursor.position();
-        let resource_data = ResourceData::split_once(cursor, &resource_type)?;
+        let addr = match resource_type {
+            ResourceType::A => IpAddr::V4(Ipv4Addr::from(read_bytes(cursor)?)),
+            ResourceType::Aaaa => IpAddr::V6(Ipv6Addr::from(read_bytes(cursor)?)),
+        };
         let bytes_consumed = cursor.position() - pos_before;
-        if bytes_consumed > rdlength {
-            return Err(DnsError::InvalidLength);
+        let remaining = rdlength.checked_sub(bytes_consumed).ok_or(DnsError::InvalidLength)?;
+        if remaining > 0 {
+            cursor.seek(SeekFrom::Current(i64::try_from(remaining).unwrap_or(i64::MAX)))?;
         }
-        if bytes_consumed < rdlength {
-            cursor.seek(SeekFrom::Current(
-                i64::try_from(rdlength - bytes_consumed).unwrap_or(i64::MAX),
-            ))?;
-        }
-        Ok(ResourceRecord { name, resource_data })
-    }
-}
-
-// Only interested in IpAddr resource data
-#[derive(Debug, PartialEq)]
-struct ResourceData(IpAddr);
-
-impl From<ResourceData> for IpAddr {
-    fn from(resource_data: ResourceData) -> Self {
-        resource_data.0
-    }
-}
-
-impl ResourceData {
-    fn split_once(
-        cursor: &mut impl CursorExt,
-        resource_type: &ResourceType,
-    ) -> Result<ResourceData> {
-        match resource_type {
-            ResourceType::A => Ok(ResourceData(cursor.read_ipv4addr()?.into())),
-            ResourceType::Aaaa => Ok(ResourceData(cursor.read_ipv6addr()?.into())),
-        }
+        Ok(ResourceRecord { name, addr })
     }
 }
 
@@ -468,8 +398,6 @@ pub(crate) enum DnsError {
     InvalidResourceType,
     #[error("Invalid resource class")]
     InvalidResourceClass,
-    #[error("Address parse error: {0}")]
-    AddrParseError(#[from] std::net::AddrParseError),
     #[error("Invalid opcode: {0}")]
     InvalidOpcode(u16),
     #[error("Invalid response code: {0}")]
@@ -497,8 +425,8 @@ pub(crate) enum DnsError {
 ///  | 1  1|                OFFSET                   |
 ///  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 /// ```
-enum NamePart {
-    Label(String),
+enum NamePart<'a> {
+    Label(&'a str),
     Pointer(u64),
     Root,
 }
@@ -508,28 +436,45 @@ const MAX_LABEL_LENGTH: u8 = 63;
 const MAX_DOMAIN_NAME_LENGTH: usize = 255;
 const MAX_POINTER_JUMPS: usize = 2;
 
-impl NamePart {
-    fn split_once(cursor: &mut impl CursorExt) -> Result<NamePart> {
-        let size = cursor.read_u8()?;
+impl<'a> NamePart<'a> {
+    fn split_once(cursor: &mut Cursor<&'a [u8]>) -> Result<Self> {
+        let [size] = read_bytes(cursor)?;
         if size & PTR_MASK == PTR_MASK {
-            let second_byte = cursor.read_u8()?;
-            let offset: u64 = u16::from_be_bytes([size & !PTR_MASK, second_byte]).into();
-            return Ok(NamePart::Pointer(offset));
+            let [second_byte] = read_bytes(cursor)?;
+            let offset = u64::from(u16::from_be_bytes([size & !PTR_MASK, second_byte]));
+            return Ok(Self::Pointer(offset));
         }
         if size == 0 {
-            return Ok(NamePart::Root);
+            return Ok(Self::Root);
         }
         if size > MAX_LABEL_LENGTH {
             return Err(DnsError::InvalidLength);
         }
-        let end = size as usize;
-        let buffer_ref: &[u8] = cursor.get_ref();
-        let start = cursor.position() as usize;
-        let label_bytes = buffer_ref.get(start..start + end).ok_or(DnsError::InvalidLength)?;
-        let label = str::from_utf8(label_bytes)?.to_string();
+        let Ok(start) = usize::try_from(cursor.position()) else {
+            return Err(DnsError::InvalidLength);
+        };
+        let end = start.checked_add(usize::from(size)).ok_or(DnsError::InvalidLength)?;
+        let label_bytes = (*cursor.get_ref()).get(start..end).ok_or(DnsError::InvalidLength)?;
+        let label = str::from_utf8(label_bytes)?;
         cursor.seek(SeekFrom::Current(i64::from(size)))?;
-        Ok(NamePart::Label(label))
+        Ok(Self::Label(label))
     }
+}
+
+fn append_name_segment(name: &mut String, segment: &str) -> Result<()> {
+    if segment.is_empty() {
+        return Ok(());
+    }
+    let needs_dot = !name.is_empty();
+    let needed = segment.len() + usize::from(needs_dot);
+    if name.len() + needed > MAX_DOMAIN_NAME_LENGTH {
+        return Err(DnsError::InvalidLength);
+    }
+    if needs_dot {
+        name.push('.');
+    }
+    name.push_str(segment);
+    Ok(())
 }
 
 /// The Fully Qualified Domain Name from ANSWER and RR records
@@ -546,11 +491,11 @@ impl Name {
     // Limit the number of Pointers in malificient messages to avoid
     // looping.
     //
-    fn to_string(cursor: &mut impl CursorExt) -> Result<String> {
+    fn to_string(cursor: &mut Cursor<&[u8]>) -> Result<String> {
         Self::to_string_guard(cursor, 0)
     }
 
-    fn to_string_guard(cursor: &mut impl CursorExt, jumps: usize) -> Result<String> {
+    fn to_string_guard(cursor: &mut Cursor<&[u8]>, jumps: usize) -> Result<String> {
         if jumps > MAX_POINTER_JUMPS {
             return Err(DnsError::PointerLoop);
         }
@@ -562,28 +507,10 @@ impl Name {
                     let mut pointer_cursor = cursor.clone();
                     pointer_cursor.set_position(offset);
                     let pointer_name = Name::to_string_guard(&mut pointer_cursor, jumps + 1)?;
-                    let has_separator = !name.is_empty() && !pointer_name.is_empty();
-                    let needed =
-                        if has_separator { pointer_name.len() + 1 } else { pointer_name.len() };
-                    if name.len() + needed > MAX_DOMAIN_NAME_LENGTH {
-                        return Err(DnsError::InvalidLength);
-                    }
-                    if has_separator {
-                        name.push('.');
-                    }
-                    name.push_str(&pointer_name);
+                    append_name_segment(&mut name, &pointer_name)?;
                     return Ok(name);
                 }
-                NamePart::Label(label) => {
-                    let needed = if name.is_empty() { label.len() } else { label.len() + 1 };
-                    if name.len() + needed > MAX_DOMAIN_NAME_LENGTH {
-                        return Err(DnsError::InvalidLength);
-                    }
-                    if !name.is_empty() {
-                        name.push('.');
-                    }
-                    name.push_str(&label);
-                }
+                NamePart::Label(label) => append_name_segment(&mut name, label)?,
             }
         }
     }
@@ -598,7 +525,7 @@ mod test_message {
     use super::*;
 
     #[test]
-    fn test_dns_responses() -> Result<()> {
+    fn test_dns_responses() {
         let bytes: [u8; 81] = [
             0xc2, 0x87, 0x81, 0x80, 0x0, 0x1, 0x0, 0x2, 0x0, 0x0, 0x0, 0x0, 0x3, 0x69, 0x62, 0x6d,
             0x3, 0x63, 0x6f, 0x6d, 0x0, 0x0, 0x1c, 0x0, 0x1, 0xc0, 0xc, 0x0, 0x1c, 0x0, 0x1, 0x0,
@@ -607,17 +534,15 @@ mod test_message {
             0x10, 0x26, 0x0, 0x14, 0x6, 0x5e, 0x0, 0x2, 0xaa, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x38,
             0x31,
         ];
-        let bytes: &[u8] = &bytes;
-        let answers = parse_answers(bytes)?;
+        let answers = parse_answers(&bytes).unwrap();
         assert_eq!(
             *answers.first().unwrap(),
-            (Ipv6Addr::from_str("2600:1406:5e00:293::3831")?.into(), "ibm.com".to_string())
+            (Ipv6Addr::from_str("2600:1406:5e00:293::3831").unwrap().into(), "ibm.com".to_string())
         );
         assert_eq!(
             *answers.get(1).unwrap(),
-            (Ipv6Addr::from_str("2600:1406:5e00:2aa::3831")?.into(), "ibm.com".to_string())
+            (Ipv6Addr::from_str("2600:1406:5e00:2aa::3831").unwrap().into(), "ibm.com".to_string())
         );
-        Ok(())
     }
 
     #[test]
@@ -660,5 +585,72 @@ mod test_message {
         let name = Name::to_string(&mut cursor)?;
         assert_eq!(name, "sub");
         Ok(())
+    }
+
+    #[test]
+    fn test_parse_answers_rejects_short_rdlength() {
+        let bytes = [
+            0x12, 0x34, 0x81, 0x80, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, // Header
+            0x03, b'f', b'o', b'o', 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0a, 0x00,
+            0x02, 192, 0, 2, 1, // A record with rdlength=2 when A RDATA reads 4 bytes
+        ];
+        let result = parse_answers(&bytes);
+        assert!(matches!(result, Err(DnsError::InvalidLength)), "{result:?}");
+    }
+
+    #[test]
+    fn test_parse_answers_skips_trailing_rdata_padding() {
+        let bytes = [
+            0x12, 0x34, 0x81, 0x80, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, // Header
+            0x03, b'f', b'o', b'o', 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0a, 0x00,
+            0x06, 198, 51, 100, 7, 0xaa, 0xbb, // Answer 1: rdlength=6 (4-byte A + 2 trailing)
+            0x03, b'b', b'a', b'r', 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0a, 0x00,
+            0x04, 203, 0, 113, 9, // Answer 2: rdlength=4
+        ];
+        let answers = parse_answers(&bytes).unwrap();
+        assert_eq!(
+            answers,
+            vec![
+                (IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), "foo".into()),
+                (IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)), "bar".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_name_pointer_loop() {
+        let bytes = [0xc0, 0x00];
+        let mut cursor = Cursor::new(&bytes[..]);
+        let result = Name::to_string(&mut cursor);
+        assert!(matches!(result, Err(DnsError::PointerLoop)), "{result:?}");
+    }
+
+    #[test]
+    fn test_parse_name_truncated_label() {
+        let bytes = [0x0a, b'a', b'b', b'c'];
+        let mut cursor = Cursor::new(&bytes[..]);
+        let result = Name::to_string(&mut cursor);
+        assert!(matches!(result, Err(DnsError::InvalidLength)), "{result:?}");
+    }
+
+    #[test]
+    fn test_parse_name_rejects_name_exceeding_max_length() {
+        // 63 + 1 + 63 + 1 + 63 + 1 + 62 = 254 bytes; appending ".e" needs 256 (> 255),
+        // whereas ignoring the dot separator would fit at 255.
+        let bytes = [
+            &[63][..],
+            &[b'a'; 63],
+            &[63],
+            &[b'b'; 63],
+            &[63],
+            &[b'c'; 63],
+            &[62],
+            &[b'd'; 62],
+            &[1, b'e', 0],
+        ]
+        .concat();
+        let mut cursor = Cursor::new(&bytes[..]);
+        let result = Name::to_string(&mut cursor);
+        assert!(matches!(result, Err(DnsError::InvalidLength)), "{result:?}");
     }
 }
