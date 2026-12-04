@@ -164,6 +164,9 @@ build:windows --workspace_status_command="../../prebuilts/python/windows-x86/pyt
 
 common:standalone_windows --config=standalone
 common:standalone_windows --repo_env=BAZEL_LLVM="C:/Program Files/LLVM"
+# Windows tar restore in setup-bazel breaks symlinks (e.g. cxx-1.0.175
+# gen/cmd/src/gen -> ../../src) inside Bazel 9's {--repository_cache}/contents.
+common:standalone_windows --repo_contents_cache=
 build:standalone_windows --cxxopt=/std:c++20 --host_cxxopt=/std:c++20
 # clang-cl ignores build:standalone's GNU-style -std=c++20.
 build:standalone_windows --copt=-Wno-unknown-argument --host_copt=-Wno-unknown-argument
