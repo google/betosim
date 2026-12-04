@@ -27,7 +27,7 @@
 pub(crate) enum Code {
     // +0001..+1999: Config & Input (`+000..=+499`; `30_000` is reserved fallback)
     /// Invalid HCI H4 indicator byte triggered recovery; counted once per
-    /// `decode()` call that starts on an invalid byte.
+    /// continuous recovery episode until an HCI Reset resyncs the stream.
     H4InvalidType = 30001,
     /// `Streams` listener accept rejected a malformed `InitInfo` handshake or
     /// invalid configuration.

@@ -32,32 +32,37 @@ const HCI_SCO_PREAMBLE_SIZE: usize = 3;
 const HCI_EVT_PREAMBLE_SIZE: usize = 2;
 const HCI_ISO_PREAMBLE_SIZE: usize = 4;
 
-pub struct H4Codec;
+#[derive(Debug, Default)]
+pub struct H4Codec {
+    recovering: bool,
+}
 
 impl Decoder for H4Codec {
     type Item = Bytes;
     type Error = std::io::Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        if self.recovering && !self.scan_for_reset(src) {
+            return Ok(None);
+        }
+
         // 1. Peek at the Indicator byte
         let Some(&h4_type) = src.first() else {
             return Ok(None);
         };
 
         // 2. Check for valid H4 type
-        let preamble_size = match h4_type {
-            H4_CMD_TYPE => HCI_CMD_PREAMBLE_SIZE,
-            H4_ACL_TYPE => HCI_ACL_PREAMBLE_SIZE,
-            H4_SCO_TYPE => HCI_SCO_PREAMBLE_SIZE,
-            H4_EVT_TYPE => HCI_EVT_PREAMBLE_SIZE,
-            H4_ISO_TYPE => HCI_ISO_PREAMBLE_SIZE,
+        let (h4_type, preamble_size) = match h4_type {
+            H4_CMD_TYPE => (h4_type, HCI_CMD_PREAMBLE_SIZE),
+            H4_ACL_TYPE => (h4_type, HCI_ACL_PREAMBLE_SIZE),
+            H4_SCO_TYPE => (h4_type, HCI_SCO_PREAMBLE_SIZE),
+            H4_EVT_TYPE => (h4_type, HCI_EVT_PREAMBLE_SIZE),
+            H4_ISO_TYPE => (h4_type, HCI_ISO_PREAMBLE_SIZE),
             _ => {
-                let skip = self.recover(src);
-                if skip > 0 {
+                if !self.enter_recovery(src, h4_type) {
                     return Ok(None);
                 }
-                0 // This branch is practically unreachable if recover returns
-                // usize::MAX - 1
+                (H4_CMD_TYPE, HCI_CMD_PREAMBLE_SIZE)
             }
         };
 
@@ -98,49 +103,60 @@ impl Decoder for H4Codec {
 }
 
 impl H4Codec {
-    /// Skip all received bytes until the HCI Reset command is received.
+    /// Enter recovery on an invalid H4 indicator byte and discard bytes until
+    /// an HCI Reset command arrives.
     ///
     /// Cuttlefish sometimes sends invalid bytes in the virtio-console to
     /// rootcanal/netsim when the emulator is restarted in the middle of
     /// HCI exchanges. This function recovers from this situation.
-    fn recover(&mut self, src: &mut BytesMut) -> usize {
-        const RESET_COMMAND: [u8; 4] = [0x01, 0x03, 0x0c, 0x00];
-
-        let h4_type = src.first().copied().unwrap_or(0);
+    ///
+    /// Returns `true` if `src` already contained an HCI Reset command and has
+    /// been advanced to it for immediate decoding.
+    fn enter_recovery(&mut self, src: &mut BytesMut, h4_type: u8) -> bool {
         warn!(
             code = err::Code::H4InvalidType as u32,
             "Invalid H4 type {h4_type}, entering recovery"
         );
+        self.recovering = true;
+        self.scan_for_reset(src)
+    }
+
+    /// Skip received bytes until the HCI Reset command is present in `src`.
+    ///
+    /// Returns `true` once `src` has been advanced to the HCI Reset command so
+    /// the caller can decode it immediately in the current `decode()` call.
+    fn scan_for_reset(&mut self, src: &mut BytesMut) -> bool {
+        const RESET_COMMAND: [u8; 4] = [0x01, 0x03, 0x0c, 0x00];
 
         if let Some(pos) =
             src.windows(RESET_COMMAND.len()).position(|window| window == RESET_COMMAND)
         {
-            info!("Recovered at index {}", pos);
+            info!("Recovered at index {pos}");
             src.advance(pos);
-            // Return a large value to force `decode` to return `Ok(None)`.
-            // This restarts decoding with the now valid `src` buffer (starting with
-            // RESET_COMMAND).
-            usize::MAX - 1
+            self.recovering = false;
+            true
         } else {
             // No full header found. Keep partial match at the end if any.
             let keep = RESET_COMMAND.len() - 1;
             if src.len() > keep {
                 src.advance(src.len() - keep);
             }
-            // Request more data.
-            usize::MAX - 1
+            false
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use bytes::BufMut;
 
     use super::*;
 
+    const HCI_RESET: [u8; 4] = [0x01, 0x03, 0x0c, 0x00];
+
     #[test]
     fn test_decode_command() {
-        let mut codec = H4Codec;
+        let mut codec = H4Codec::default();
         let mut buf = BytesMut::new();
         // Command: Type(1), Opcode(0x0102), Len(1), Payload(0x03)
         buf.put_u8(H4_CMD_TYPE);
@@ -156,7 +172,7 @@ mod tests {
 
     #[test]
     fn test_decode_partial() {
-        let mut codec = H4Codec;
+        let mut codec = H4Codec::default();
         let mut buf = BytesMut::new();
         buf.put_u8(H4_CMD_TYPE);
         buf.put_u8(0x02);
@@ -168,30 +184,23 @@ mod tests {
 
     #[test]
     fn test_recovery() {
-        let mut codec = H4Codec;
+        let mut codec = H4Codec::default();
         let mut buf = BytesMut::new();
         // Invalid type followed by garbage then reset pattern
         buf.put_u8(0xFF);
         buf.put_slice(&[0xaa, 0xbb]);
         buf.put_slice(&[0x01, 0x03, 0x0c, 0x00]); // Reset command
 
-        // First decode should trigger recovery and return None, consuming up to reset
-        // pattern
-        let res = codec.decode(&mut buf).unwrap();
-        assert!(res.is_none());
-
-        // Buffer should now start with Reset command
-        assert_eq!(buf[0], 0x01);
-        assert_eq!(buf.len(), 4);
-
-        // Next decode should return the reset command
+        // Decode skips the invalid prefix and immediately yields the reset
+        // command so FramedRead does not stall waiting for more input.
         let packet = codec.decode(&mut buf).unwrap().unwrap();
         assert_eq!(packet.as_ref(), &[H4_CMD_TYPE, 0x03, 0x0c, 0x00]);
+        assert!(buf.is_empty());
     }
 
     #[test]
     fn test_decode_empty_buffer_returns_none() {
-        let mut codec = H4Codec;
+        let mut codec = H4Codec::default();
         let mut empty = BytesMut::new();
         assert!(codec.decode(&mut empty).unwrap().is_none());
     }
@@ -200,7 +209,7 @@ mod tests {
     fn test_decode_partial_acl_payload_returns_none() {
         const PARTIAL_ACL_PKT: &[u8] = &[H4_ACL_TYPE, 0x01, 0x20, 0x04, 0x00, 0xaa, 0xbb];
 
-        let mut codec = H4Codec;
+        let mut codec = H4Codec::default();
         // ACL header (1 + 4 bytes) claiming 4 payload bytes, with only 2 present.
         let mut partial_acl = BytesMut::from(PARTIAL_ACL_PKT);
         assert!(codec.decode(&mut partial_acl).unwrap().is_none());
@@ -218,7 +227,7 @@ mod tests {
 
         let test_cases = [("ACL", ACL_PKT), ("SCO", SCO_PKT), ("EVT", EVT_PKT), ("ISO", ISO_PKT)];
 
-        let mut codec = H4Codec;
+        let mut codec = H4Codec::default();
         for (label, expected_frame) in test_cases {
             let mut buf = BytesMut::from(expected_frame);
             let pkt = codec
@@ -237,7 +246,7 @@ mod tests {
         const ISO_LONG_HDR: &[u8] = &[H4_ISO_TYPE, 0x10, 0x20, 0x01, 0xc1];
         const ISO_EXTENDED_LEN: usize = 257;
 
-        let mut codec = H4Codec;
+        let mut codec = H4Codec::default();
         let mut iso_long = BytesMut::from(ISO_LONG_HDR);
         iso_long.put_slice(&vec![0x7e; ISO_EXTENDED_LEN]);
         let iso_long_pkt = codec.decode(&mut iso_long).unwrap().unwrap();
@@ -250,7 +259,7 @@ mod tests {
         const GARBAGE_PREFIX: &[u8] = &[0xff, 0xaa, 0xbb];
         const RESET_COMMAND: &[u8] = &[H4_CMD_TYPE, 0x03, 0x0c, 0x00];
 
-        let mut codec = H4Codec;
+        let mut codec = H4Codec::default();
         let mut buf = BytesMut::from(GARBAGE_PREFIX);
         buf.put_slice(&RESET_COMMAND[..3]);
 
@@ -267,10 +276,73 @@ mod tests {
     fn test_decode_invalid_type_records_error_code() {
         let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
 
-        let mut codec = H4Codec;
+        let mut codec = H4Codec::default();
         let mut buf = BytesMut::from(&[0xff, 0xaa, 0xbb, H4_CMD_TYPE, 0x03, 0x0c, 0x00][..]);
+        let packet = codec.decode(&mut buf).unwrap().unwrap();
+
+        assert_eq!(packet.as_ref(), &[H4_CMD_TYPE, 0x03, 0x0c, 0x00]);
+        assert_eq!(table.snapshot(), vec![(err::Code::H4InvalidType as u32, 1)]);
+    }
+
+    #[test]
+    fn test_multi_chunk_recovery_counts_error_code_once() {
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+
+        let mut codec = H4Codec::default();
+        let mut buf = BytesMut::from(&[0x5e, 0xaa, 0xbb, 0xcc][..]);
         assert!(codec.decode(&mut buf).unwrap().is_none());
 
+        buf.put_slice(&[0x40, 0x41, 0x42]);
+        assert!(codec.decode(&mut buf).unwrap().is_none());
+
+        buf.put_slice(&[0x43, 0x44]);
+        buf.put_slice(&HCI_RESET);
+        let recovered = codec.decode(&mut buf).unwrap().unwrap();
+        assert_eq!(recovered.as_ref(), HCI_RESET);
+        assert!(buf.is_empty());
         assert_eq!(table.snapshot(), vec![(err::Code::H4InvalidType as u32, 1)]);
+    }
+
+    #[test]
+    fn test_recovery_ignores_valid_h4_indicator_until_hci_reset() {
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+
+        let mut codec = H4Codec::default();
+        let mut buf = BytesMut::from(&[0xff, 0xaa, 0xbb, H4_CMD_TYPE, 0x02, 0x01][..]);
+        assert!(codec.decode(&mut buf).unwrap().is_none());
+
+        // Appending [0x01, 0x03] would form a fake 5-byte HCI command if
+        // recovery exited early, followed by another invalid indicator byte.
+        buf.put_slice(&[0x01, 0x03, 0xfe, 0xdd]);
+        assert!(codec.decode(&mut buf).unwrap().is_none());
+
+        buf.put_slice(&HCI_RESET);
+        let recovered = codec.decode(&mut buf).unwrap().unwrap();
+        assert_eq!(recovered.as_ref(), HCI_RESET);
+        assert!(buf.is_empty());
+        assert_eq!(table.snapshot(), vec![(err::Code::H4InvalidType as u32, 1)]);
+    }
+
+    #[test]
+    fn test_separate_recovery_episodes_increment_error_code_each() {
+        let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+
+        let mut codec = H4Codec::default();
+        // Episode 1: HCI Reset split across two chunks.
+        let mut buf = BytesMut::from(&[0xff, 0xaa, 0xbb][..]);
+        buf.put_slice(&HCI_RESET[..3]);
+        assert!(codec.decode(&mut buf).unwrap().is_none());
+
+        buf.put_u8(HCI_RESET[3]);
+        let first_reset = codec.decode(&mut buf).unwrap().unwrap();
+        assert_eq!(first_reset.as_ref(), HCI_RESET);
+
+        // Episode 2: fresh out-of-sync bytes after recovery completed.
+        buf.put_slice(&[0xfe, 0x11, 0x22]);
+        buf.put_slice(&HCI_RESET);
+        let second_reset = codec.decode(&mut buf).unwrap().unwrap();
+        assert_eq!(second_reset.as_ref(), HCI_RESET);
+        assert!(buf.is_empty());
+        assert_eq!(table.snapshot(), vec![(err::Code::H4InvalidType as u32, 2)]);
     }
 }

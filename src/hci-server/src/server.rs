@@ -87,7 +87,7 @@ async fn handle_hci_client(stream: TcpStream, addr: SocketAddr, device_client: D
     let (sink_tx, mut sink_rx) = mpsc::channel::<Bytes>(CHANNEL_BUFFER_CAPACITY);
 
     tokio::spawn(async move {
-        let mut framed = FramedRead::new(socket_rx, H4Codec);
+        let mut framed = FramedRead::new(socket_rx, H4Codec::default());
         while let Some(packet_result) = framed.next().await {
             match packet_result {
                 Ok(packet) => {

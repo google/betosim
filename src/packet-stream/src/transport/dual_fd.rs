@@ -415,7 +415,7 @@ fn create_stream_and_sink(
 
     let stream: PacketStream = match kind {
         ChipKind::BLUETOOTH => {
-            let framed = FramedRead::new(reader, H4Codec);
+            let framed = FramedRead::new(reader, H4Codec::default());
             Box::pin(framed.map(|item| item.map_err(PacketStreamError::Io)))
         }
         ChipKind::UWB => {
