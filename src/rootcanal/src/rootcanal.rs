@@ -115,7 +115,12 @@ const LOG_LEVEL_WARNING: std::os::raw::c_int = 2;
 const LOG_LEVEL_ERROR: std::os::raw::c_int = 3;
 const LOG_LEVEL_FATAL: std::os::raw::c_int = 4;
 
-extern "C" fn rootcanal_log_callback(
+/// Routes rootcanal C++ log messages through Rust's `tracing` framework.
+///
+/// # Safety
+/// `message`, when non-null, must point to a valid NUL-terminated C string for
+/// the duration of the call.
+unsafe extern "C" fn rootcanal_log_callback(
     level: std::os::raw::c_int,
     _file: *const std::os::raw::c_char,
     _line: std::os::raw::c_int,
@@ -125,8 +130,8 @@ extern "C" fn rootcanal_log_callback(
         return;
     }
     let _ = std::panic::catch_unwind(|| {
-        // SAFETY: Rootcanal passes a valid null-terminated C string pointing to the
-        // formatted log message.
+        // SAFETY: Null `message` is guarded above; caller guarantees a non-null `message` points
+        // to a valid NUL-terminated C string.
         let c_str = unsafe { std::ffi::CStr::from_ptr(message) };
         let msg = c_str.to_string_lossy();
 
@@ -161,8 +166,8 @@ extern "C" fn rootcanal_log_callback(
 pub(crate) fn init_rootcanal_logging() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        // SAFETY: `ffi_set_log_callback` registers a static extern "C" function
-        // pointer. The callback performs safe string conversion and
+        // SAFETY: `ffi_set_log_callback` registers an `unsafe extern "C"` function pointer
+        // (`rootcanal_log_callback`); the callback guards null `message`, catches unwinds, and
         // dispatches to `tracing` macros.
         unsafe {
             crate::ffi::ffi_set_log_callback(Some(rootcanal_log_callback));
@@ -614,8 +619,26 @@ mod tests {
 
     fn capture_log_callback_stats(level: c_int, message: &std::ffi::CStr) -> Vec<(u32, u32)> {
         let (stats, _guard) = common::util::netsim_logger::isolated_error_stats();
-        rootcanal_log_callback(level, std::ptr::null(), LOG_TEST_LINE, message.as_ptr());
+        // SAFETY: `message` is a valid C string for the duration of this call.
+        unsafe {
+            rootcanal_log_callback(level, std::ptr::null(), LOG_TEST_LINE, message.as_ptr());
+        }
         stats.snapshot()
+    }
+
+    #[test]
+    fn test_rootcanal_log_callback_null_message_records_no_error_stats() {
+        let (stats, _guard) = common::util::netsim_logger::isolated_error_stats();
+        // SAFETY: A null `message` pointer is explicitly ignored without dereferencing.
+        unsafe {
+            rootcanal_log_callback(
+                LOG_LEVEL_ERROR,
+                std::ptr::null(),
+                LOG_TEST_LINE,
+                std::ptr::null(),
+            );
+        }
+        assert!(stats.snapshot().is_empty());
     }
 
     #[test]

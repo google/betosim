@@ -63,11 +63,16 @@ pub(crate) trait BtOps: Send + Sync {
     ) -> u32;
 }
 
-// A wrapper around the raw C++ controller pointer.
-struct FfiController(*mut c_void);
+// A wrapper around the raw C++ controller pointer and its owned callback context.
+struct FfiController {
+    inner: *mut c_void,
+    context: *mut CallbackContext,
+}
 
-// SAFETY: This wrapper is only ever accessed through a Mutex in ControllerImpl,
-// which guarantees exclusive access and makes it safe to send across threads.
+// SAFETY: `inner` is accessed only while holding `ControllerImpl::controller: Mutex`.
+// `context` points to a `Weak<ControllerImpl>`, which is `Send + Sync`; synchronous C++
+// callbacks borrow it via shared references, and exclusive reclamation via
+// `Box::from_raw` happens once in `ControllerImpl::drop` after `ffi_controller_delete`.
 unsafe impl Send for FfiController {}
 
 /// The internal state of a Bluetooth controller.
@@ -152,11 +157,10 @@ impl ControllerImpl {
             };
 
             // Call the FFI to get the real controller pointer.
-            // SAFETY: The `address` pointer is valid for the duration of this call.
-            // The C++ side is expected to copy the address data, not store the pointer.
-            // We transfer ownership of `context_ptr` to the C++ library. The C++
-            // library is responsible for calling `ffi_controller_delete`, which
-            // will eventually drop the `CallbackContext` and its contents.
+            // SAFETY: `address` points to a valid 6-byte address for this call (C++ copies
+            // it synchronously). `FfiController` retains ownership of `context_ptr` and
+            // reclaims it in `ControllerImpl::drop` only after `ffi_controller_delete`
+            // destroys the C++ controller and its captured lambdas.
             let controller_ptr = unsafe {
                 ffi::ffi_controller_new(
                     address.as_bytes().as_ptr(),
@@ -171,7 +175,10 @@ impl ControllerImpl {
             };
 
             ControllerImpl {
-                controller: Mutex::new(FfiController(controller_ptr)),
+                controller: Mutex::new(FfiController {
+                    inner: controller_ptr,
+                    context: context_ptr,
+                }),
                 id,
                 address,
                 callbacks,
@@ -202,12 +209,12 @@ impl ControllerImpl {
         };
         let controller = self.controller.lock();
         let idc = c_int::from(*first);
-        // SAFETY: The `controller.0` pointer is guaranteed to be valid
+        // SAFETY: The `controller.inner` pointer is guaranteed to be valid
         // as long as `self` exists. `payload` is a valid slice, and we provide its
         // length to ensure the C++ side does not read out of bounds.
         unsafe {
             ffi::ffi_controller_receive_hci(
-                controller.0,
+                controller.inner,
                 idc,
                 payload.as_ptr(),
                 payload.len() as ffi::size_t,
@@ -231,12 +238,12 @@ impl ControllerImpl {
             }
         }
         let controller = self.controller.lock();
-        // SAFETY: The `controller.0` pointer is guaranteed to be valid
+        // SAFETY: The `controller.inner` pointer is guaranteed to be valid
         // as long as `self` exists. `data` is a valid slice, and we provide its
         // length to ensure the C++ side does not read out of bounds.
         unsafe {
             ffi::ffi_controller_receive_ll(
-                controller.0,
+                controller.inner,
                 data.as_ptr(),
                 data.len() as ffi::size_t,
                 phy as c_int,
@@ -256,21 +263,22 @@ impl ControllerImpl {
             (properties.as_ptr(), properties.len())
         };
 
-        // SAFETY: The `controller.0` pointer is guaranteed to be valid.
+        // SAFETY: The `controller.inner` pointer is guaranteed to be valid.
         // `ptr` is either null (with len 0) or points to a valid slice of bytes.
         // The C++ function parses the properties synchronously and does not retain the
         // pointer.
-        let success =
-            unsafe { ffi::ffi_controller_set_properties(controller.0, ptr, len as ffi::size_t) };
+        let success = unsafe {
+            ffi::ffi_controller_set_properties(controller.inner, ptr, len as ffi::size_t)
+        };
         if success { Ok(()) } else { Err(Error::SetPropertiesFailed) }
     }
 
     /// Advances the controller's state by one tick.
     pub(crate) fn tick(&self) {
         let controller = self.controller.lock();
-        // SAFETY: The `controller.0` pointer is guaranteed to be valid
+        // SAFETY: The `controller.inner` pointer is guaranteed to be valid
         // as long as `self` exists, as its lifetime is tied to the `ControllerImpl`.
-        unsafe { ffi::ffi_controller_tick(controller.0) };
+        unsafe { ffi::ffi_controller_tick(controller.inner) };
     }
 
     /// Returns true if the controller has a connection to the given address.
@@ -280,12 +288,12 @@ impl ControllerImpl {
         destination_addr: &[u8; 6],
     ) -> bool {
         let controller = self.controller.lock();
-        // SAFETY: The `controller.0` pointer is guaranteed to be valid
+        // SAFETY: The `controller.inner` pointer is guaranteed to be valid
         // as long as `self` exists, as its lifetime is tied to the `ControllerImpl`.
         // The address slices are also guaranteed to be valid.
         unsafe {
             ffi::ffi_controller_has_le_connection(
-                controller.0,
+                controller.inner,
                 source_addr.as_ptr(),
                 destination_addr.as_ptr(),
             )
@@ -348,49 +356,96 @@ impl ControllerImpl {
 
 impl Drop for ControllerImpl {
     fn drop(&mut self) {
-        let controller = self.controller.lock();
-        // SAFETY: This is called when the last `Arc<ControllerImpl>` is dropped,
-        // ensuring the C++ object is deleted exactly once. The `controller.0`
-        // pointer is valid at this point.
-        unsafe { ffi::ffi_controller_delete(controller.0) };
+        let controller = self.controller.get_mut();
+        // SAFETY: `Drop` runs once when the last `Arc<ControllerImpl>` drops. Deleting the
+        // C++ controller first ensures no C++ callback retains or reads `controller.context`
+        // before `Box::from_raw` frees the `Weak<ControllerImpl>`.
+        unsafe { ffi::ffi_controller_delete(controller.inner) };
+        // SAFETY: `controller.context` came from `Box::into_raw` in `ControllerImpl::new`,
+        // is reclaimed once here, and `ffi_controller_delete` has already destroyed the
+        // C++ controller so no callbacks can access it afterwards.
+        let context = unsafe { Box::from_raw(controller.context) };
+        drop(context);
     }
 }
 
-// A helper function to get the context back from the cookie.
-unsafe fn context_from_cookie<'a>(cookie: *mut c_void) -> &'a mut CallbackContext {
-    // SAFETY: The `cookie` is an opaque pointer passed to us from the C++ side.
-    // The FFI contract guarantees that this is the same pointer we provided
-    // during `ffi_controller_new` and that it points to a valid `CallbackContext`.
-    // The lifetime of the returned reference is tied to the scope of the calling
-    // trampoline function, which is safe.
-    unsafe { &mut *(cookie.cast::<CallbackContext>()) }
+/// Converts a non-null FFI cookie pointer into a shared [`CallbackContext`] reference.
+///
+/// # Safety
+/// `cookie` must be non-null and point to a valid, properly aligned `CallbackContext`
+/// that remains alive and unmutated for `'a`.
+unsafe fn context_from_cookie<'a>(cookie: *mut c_void) -> &'a CallbackContext {
+    // SAFETY: Caller guarantees `cookie` is non-null, aligned, and points to a live
+    // `CallbackContext` for `'a` with no mutable aliases.
+    unsafe { &*(cookie.cast::<CallbackContext>()) }
 }
 
-// The trampoline function that is called by the C++ code.
-extern "C" fn send_hci_trampoline(
+/// Converts a raw C++ byte pointer and length into a byte slice.
+///
+/// Treats `len == 0` as `&[]` even when `data` is null (as `std::vector::data()` on an
+/// empty vector may return null), and returns `None` when `len > 0` with a null pointer
+/// or `len > isize::MAX`.
+///
+/// # Safety
+/// When `0 < len <= isize::MAX as usize` and `data` is non-null, `data` must point to a
+/// single readable allocated object of at least `len` initialized bytes that is not mutated
+/// for `'a`.
+unsafe fn ffi_bytes<'a>(data: *const u8, len: ffi::size_t) -> Option<&'a [u8]> {
+    if len == 0 {
+        return Some(&[]);
+    }
+    if data.is_null() || isize::try_from(len).is_err() {
+        return None;
+    }
+    // SAFETY: `len` is in `1..=isize::MAX as usize`, `data` is non-null, `u8` has alignment
+    // 1, and caller guarantees `data` points to a single initialized, unmutated allocation of
+    // `len` bytes for `'a`.
+    Some(unsafe { std::slice::from_raw_parts(data, len) })
+}
+
+/// FFI callback invoked by C++ rootcanal to forward an HCI packet to the host.
+///
+/// # Safety
+/// When non-null, `cookie` must point to a live `CallbackContext` for the duration of the
+/// call. When `data` is non-null and `0 < data_len <= isize::MAX as usize`, `data` must
+/// point to a single readable allocated object of at least `data_len` initialized bytes that
+/// is not mutated for the duration of the call.
+unsafe extern "C" fn send_hci_trampoline(
     cookie: *mut c_void,
     idc: c_int,
     data: *const u8,
     data_len: ffi::size_t,
 ) {
-    // SAFETY: The FFI contract guarantees that the C++ side provides a valid
-    // `cookie`.
-    let context = unsafe { context_from_cookie(cookie) };
-
-    if let Some(controller) = context.upgrade() {
-        // SAFETY: The FFI contract guarantees that `data` points to a buffer of at
-        // least `data_len` bytes that is valid for the duration of this call.
-        let data_slice = unsafe { std::slice::from_raw_parts(data, data_len as ffi::size_t) };
-        controller.hci_events_out.fetch_add(1, Ordering::Relaxed);
-        let mut h4_buffer = BytesMut::with_capacity(data_len + 1);
-        h4_buffer.put_u8(idc as u8);
-        h4_buffer.extend_from_slice(data_slice);
-        controller.callbacks.send_hci(controller.get_id(), h4_buffer.into());
+    if cookie.is_null() {
+        return;
     }
+    // SAFETY: `cookie` is non-null and caller guarantees it points to a valid
+    // `CallbackContext` for the duration of this call.
+    let Some(controller) = (unsafe { context_from_cookie(cookie) }).upgrade() else {
+        return;
+    };
+    // SAFETY: Caller guarantees `data` points to a single initialized, unmutated allocation of
+    // `data_len` readable bytes when `data` is non-null and `0 < data_len <= isize::MAX as usize`.
+    let Some(data_slice) = (unsafe { ffi_bytes(data, data_len) }) else {
+        warn!("dropping HCI event with invalid FFI buffer");
+        return;
+    };
+    controller.hci_events_out.fetch_add(1, Ordering::Relaxed);
+    let mut h4_buffer = BytesMut::with_capacity(data_slice.len() + 1);
+    h4_buffer.put_u8(idc as u8);
+    h4_buffer.extend_from_slice(data_slice);
+    controller.callbacks.send_hci(controller.get_id(), h4_buffer.into());
 }
 
-// The trampoline function that is called by the C++ code.
-extern "C" fn invalid_packet_trampoline(
+/// FFI callback invoked by C++ rootcanal when an invalid packet is received.
+///
+/// # Safety
+/// When non-null, `cookie` must point to a live `CallbackContext`, `message` when
+/// non-null must point to a valid NUL-terminated C string, and `data` when non-null and
+/// `0 < data_len <= isize::MAX as usize` must point to a single readable allocated object
+/// of at least `data_len` initialized bytes that is not mutated for the duration of the
+/// call.
+unsafe extern "C" fn invalid_packet_trampoline(
     cookie: *mut c_void,
     reason: c_int,
     message: *const std::os::raw::c_char,
@@ -398,109 +453,124 @@ extern "C" fn invalid_packet_trampoline(
     data_len: ffi::size_t,
 ) {
     warn!("invalid packet received");
-    // SAFETY: The `cookie` is an opaque pointer passed to us from the C++ side.
-    let context = unsafe { context_from_cookie(cookie) };
-    if let Some(controller) = context.upgrade() {
-        controller.invalid_packets.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: The FFI contract guarantees that `message` is a valid,
-        // null-terminated C string.
-        let message_str = unsafe { std::ffi::CStr::from_ptr(message) }.to_str().unwrap_or("");
-        // SAFETY: The FFI contract guarantees that `data` points to a buffer of at
-        // least `data_len` bytes.
-        let data_slice = unsafe { std::slice::from_raw_parts(data, data_len as ffi::size_t) };
-        controller.callbacks.invalid_packet_received(
-            controller.get_id(),
-            reason,
-            message_str,
-            data_slice,
-        );
+    if cookie.is_null() {
+        return;
     }
+    // SAFETY: `cookie` is non-null and caller guarantees it points to a valid
+    // `CallbackContext` for the duration of this call.
+    let Some(controller) = (unsafe { context_from_cookie(cookie) }).upgrade() else {
+        return;
+    };
+    // SAFETY: Caller guarantees `data` points to a single initialized, unmutated allocation of
+    // `data_len` readable bytes when `data` is non-null and `0 < data_len <= isize::MAX as usize`.
+    let Some(data_slice) = (unsafe { ffi_bytes(data, data_len) }) else {
+        warn!("dropping invalid-packet notification with invalid FFI buffer");
+        return;
+    };
+    controller.invalid_packets.fetch_add(1, Ordering::Relaxed);
+    let message_str = if message.is_null() {
+        ""
+    } else {
+        // SAFETY: `message` is non-null and caller guarantees a valid NUL-terminated C
+        // string for the duration of this call.
+        unsafe { std::ffi::CStr::from_ptr(message) }.to_str().unwrap_or("")
+    };
+    controller.callbacks.invalid_packet_received(
+        controller.get_id(),
+        reason,
+        message_str,
+        data_slice,
+    );
 }
 
-// The trampoline function that is called by the C++ code.
-extern "C" fn send_ll_trampoline(
+/// FFI callback invoked by C++ rootcanal to broadcast a link-layer packet to peers.
+///
+/// # Safety
+/// When non-null, `cookie` must point to a live `CallbackContext` for the duration of the
+/// call. When `data` is non-null and `0 < data_len <= isize::MAX as usize`, `data` must
+/// point to a single readable allocated object of at least `data_len` initialized bytes that
+/// is not mutated for the duration of the call.
+unsafe extern "C" fn send_ll_trampoline(
     cookie: *mut c_void,
     data: *const u8,
     data_len: ffi::size_t,
     phy: c_int,
     tx_power: c_int,
 ) {
-    // SAFETY: The FFI contract guarantees that the C++ side provides a valid
-    // `cookie`.
-    let context = unsafe { context_from_cookie(cookie) };
-    if let Some(controller) = context.upgrade() {
-        let phy = match Phy::try_from(phy) {
-            Ok(phy) => phy,
-            Err(error) => {
-                warn!(
-                    code = crate::err::Code::UnknownPhy as u32,
-                    %error,
-                    "Unknown PHY"
-                );
-                return;
-            }
-        };
-        // SAFETY: The FFI contract guarantees that `data` points to a buffer of at
-        // least `data_len` bytes that is valid for the duration of this call.
-        let data_slice = unsafe { std::slice::from_raw_parts(data, data_len as ffi::size_t) };
-        controller.ll_packets_out.fetch_add(1, Ordering::Relaxed);
-        let is_p2p = netsim_packets::link_layer::fast_inspect_p2p_payload(data_slice);
-        if phy == Phy::LowEnergy {
-            controller.ll_packets_out_ble.fetch_add(1, Ordering::Relaxed);
-            if is_p2p {
-                controller.ble_p2p_tx_count.fetch_add(1, Ordering::Relaxed);
-            }
-        } else {
-            controller.ll_packets_out_classic.fetch_add(1, Ordering::Relaxed);
-            if is_p2p {
-                controller.classic_p2p_tx_count.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        // rootcanal request to send ll through bluetooth medium
-        controller.bt_ops.broadcast_rootcanal_ll_packet(
-            controller.get_id(),
-            data_slice,
-            phy,
-            tx_power,
-        );
+    if cookie.is_null() {
+        return;
     }
+    // SAFETY: `cookie` is non-null and caller guarantees it points to a valid
+    // `CallbackContext` for the duration of this call.
+    let Some(controller) = (unsafe { context_from_cookie(cookie) }).upgrade() else {
+        return;
+    };
+    let phy = match Phy::try_from(phy) {
+        Ok(phy) => phy,
+        Err(error) => {
+            warn!(
+                code = crate::err::Code::UnknownPhy as u32,
+                %error,
+                "Unknown PHY"
+            );
+            return;
+        }
+    };
+    // SAFETY: Caller guarantees `data` points to a single initialized, unmutated allocation of
+    // `data_len` readable bytes when `data` is non-null and `0 < data_len <= isize::MAX as usize`.
+    let Some(data_slice) = (unsafe { ffi_bytes(data, data_len) }) else {
+        warn!("dropping LL packet with invalid FFI buffer");
+        return;
+    };
+    controller.ll_packets_out.fetch_add(1, Ordering::Relaxed);
+    let is_p2p = netsim_packets::link_layer::fast_inspect_p2p_payload(data_slice);
+    if phy == Phy::LowEnergy {
+        controller.ll_packets_out_ble.fetch_add(1, Ordering::Relaxed);
+        if is_p2p {
+            controller.ble_p2p_tx_count.fetch_add(1, Ordering::Relaxed);
+        }
+    } else {
+        controller.ll_packets_out_classic.fetch_add(1, Ordering::Relaxed);
+        if is_p2p {
+            controller.classic_p2p_tx_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    // rootcanal request to send ll through bluetooth medium
+    controller.bt_ops.broadcast_rootcanal_ll_packet(controller.get_id(), data_slice, phy, tx_power);
 }
 
-// The trampoline function that is called by the C++ code for ranging.
-//
-// # Safety
-// `cookie` must be a valid pointer to a `CallbackContext` created by
-// `ControllerImpl::new`. The `source_addr` and `destination_addr` must be valid
-// pointers to 6-byte arrays representing Bluetooth addresses.
+const FALLBACK_RANGING_DISTANCE: u32 = 100;
+
+/// FFI callback invoked by C++ rootcanal to estimate distance between peers.
+///
+/// # Safety
+/// For the duration of the call, when non-null: `cookie` must point to a live
+/// `CallbackContext`, `source_addr` must point to a readable 6-byte Bluetooth address, and
+/// `destination_addr` must point to a readable 6-byte Bluetooth address.
 unsafe extern "C" fn ranging_estimator_trampoline(
     cookie: *mut c_void,
     source_addr: *const u8,
     destination_addr: *const u8,
 ) -> u32 {
-    if cookie.is_null() {
-        return 100;
+    if cookie.is_null() || source_addr.is_null() || destination_addr.is_null() {
+        return FALLBACK_RANGING_DISTANCE;
     }
 
-    // SAFETY: We verified `cookie` is not null. The C++ caller is contractually
-    // bound to pass back the exact, unmodified `cookie` pointer that was
-    // originally created by `Box::into_raw` and passed to `ffi_controller_new`.
-    // This guarantees it is a valid pointer to a `CallbackContext`
-    // (Weak<ControllerImpl>
-    let context = unsafe { context_from_cookie(cookie) };
+    // SAFETY: `cookie` is non-null and caller guarantees it points to a valid
+    // `CallbackContext` for the duration of this call.
+    let Some(controller) = (unsafe { context_from_cookie(cookie) }).upgrade() else {
+        return FALLBACK_RANGING_DISTANCE;
+    };
+    let source_id = controller.get_id();
 
-    if let Some(controller) = context.upgrade() {
-        let source_id = controller.get_id();
+    // SAFETY: `source_addr` is non-null and caller guarantees it points to a readable
+    // 6-byte MAC address (`[u8; 6]` has alignment 1).
+    let source = unsafe { &*(source_addr.cast::<[u8; 6]>()) };
+    // SAFETY: `destination_addr` is non-null and caller guarantees it points to a readable
+    // 6-byte MAC address (`[u8; 6]` has alignment 1).
+    let destination = unsafe { &*(destination_addr.cast::<[u8; 6]>()) };
 
-        // SAFETY: The C++ FFI layer guarantees that `source_addr` and
-        // `destination_addr` are valid, non-null pointers to 6-byte arrays
-        // containing MAC addresses.
-        let (source, destination): (&[u8; 6], &[u8; 6]) =
-            unsafe { (&*(source_addr.cast::<[u8; 6]>()), &*(destination_addr.cast::<[u8; 6]>())) };
-
-        controller.bt_ops.estimate_distance(source_id, source, destination)
-    } else {
-        100
-    }
+    controller.bt_ops.estimate_distance(source_id, source, destination)
 }
 
 #[cfg(test)]
@@ -684,13 +754,16 @@ mod tests {
         let mut weak = Arc::downgrade(&controller);
 
         let (stats, _guard) = common::util::netsim_logger::isolated_error_stats();
-        send_ll_trampoline(
-            (&raw mut weak).cast::<c_void>(),
-            [].as_ptr(),
-            0,
-            UNKNOWN_PHY_TYPE,
-            DEFAULT_TX_POWER,
-        );
+        // SAFETY: `weak` is live for this call; zero-length `data` requires no dereference.
+        unsafe {
+            send_ll_trampoline(
+                (&raw mut weak).cast::<c_void>(),
+                [].as_ptr(),
+                0,
+                UNKNOWN_PHY_TYPE,
+                DEFAULT_TX_POWER,
+            );
+        }
 
         assert_eq!(stats.snapshot(), vec![(crate::err::Code::UnknownPhy as u32, 1)]);
     }
@@ -701,14 +774,465 @@ mod tests {
         let mut weak = Arc::downgrade(&controller);
 
         let (stats, _guard) = common::util::netsim_logger::isolated_error_stats();
-        invalid_packet_trampoline(
-            (&raw mut weak).cast::<c_void>(),
-            INVALID_PACKET_REASON,
-            c"bad".as_ptr(),
-            [].as_ptr(),
-            0,
-        );
+        // SAFETY: `weak` and `c"bad"` are live for this call; zero-length `data` is safe.
+        unsafe {
+            invalid_packet_trampoline(
+                (&raw mut weak).cast::<c_void>(),
+                INVALID_PACKET_REASON,
+                c"bad".as_ptr(),
+                [].as_ptr(),
+                0,
+            );
+        }
 
         assert_eq!(stats.snapshot(), vec![]);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct RecordedInvalidPacket {
+        source_id: Id,
+        reason: c_int,
+        message: String,
+        data: Vec<u8>,
+    }
+
+    #[derive(Default)]
+    struct RecordedCallbacks {
+        hci_packets: Mutex<Vec<(Id, Bytes)>>,
+        invalid_packets: Mutex<Vec<RecordedInvalidPacket>>,
+    }
+
+    struct RecordingCallbacks {
+        recorded: Arc<RecordedCallbacks>,
+    }
+
+    impl Callbacks for RecordingCallbacks {
+        fn send_hci(&self, source_id: Id, h4_packet: Bytes) {
+            self.recorded.hci_packets.lock().push((source_id, h4_packet));
+        }
+
+        fn on_receive_ll(&self, _sender_id: Id, _packet: &[u8], _phy: Phy, _rssi: i32) {}
+
+        fn invalid_packet_received(
+            &self,
+            source_id: Id,
+            reason: c_int,
+            message: &str,
+            data: &[u8],
+        ) {
+            self.recorded.invalid_packets.lock().push(RecordedInvalidPacket {
+                source_id,
+                reason,
+                message: message.to_owned(),
+                data: data.to_vec(),
+            });
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct RecordedLlBroadcast {
+        send_id: ControllerId,
+        packet: Vec<u8>,
+        phy: Phy,
+        tx_power: i32,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct RecordedEstimateCall {
+        source_id: u32,
+        source_addr: [u8; 6],
+        destination_addr: [u8; 6],
+    }
+
+    #[derive(Default)]
+    struct RecordedBtOps {
+        ll_broadcasts: Mutex<Vec<RecordedLlBroadcast>>,
+        estimate_calls: Mutex<Vec<RecordedEstimateCall>>,
+    }
+
+    struct RecordingBtOps {
+        recorded: Arc<RecordedBtOps>,
+    }
+
+    impl BtOps for RecordingBtOps {
+        fn broadcast_rootcanal_ll_packet(
+            &self,
+            send_id: ControllerId,
+            packet: &[u8],
+            phy: Phy,
+            tx_power: i32,
+        ) {
+            self.recorded.ll_broadcasts.lock().push(RecordedLlBroadcast {
+                send_id,
+                packet: packet.to_vec(),
+                phy,
+                tx_power,
+            });
+        }
+
+        fn estimate_distance(
+            &self,
+            source_id: u32,
+            source_addr: &[u8; 6],
+            destination_addr: &[u8; 6],
+        ) -> u32 {
+            self.recorded.estimate_calls.lock().push(RecordedEstimateCall {
+                source_id,
+                source_addr: *source_addr,
+                destination_addr: *destination_addr,
+            });
+            42
+        }
+    }
+
+    fn new_recording_controller() -> (Controller, Arc<RecordedCallbacks>, Arc<RecordedBtOps>) {
+        let recorded_cbs = Arc::new(RecordedCallbacks::default());
+        let recorded_ops = Arc::new(RecordedBtOps::default());
+        let address = Address::from_str(TEST_ADDRESS).unwrap();
+        let controller = ControllerImpl::new(
+            TEST_CONTROLLER_ID,
+            address,
+            Box::new(RecordingCallbacks { recorded: Arc::clone(&recorded_cbs) }),
+            Box::new(RecordingBtOps { recorded: Arc::clone(&recorded_ops) }),
+            None,
+        );
+        (controller, recorded_cbs, recorded_ops)
+    }
+
+    const TEST_HCI_IDC_EVT: c_int = 0x04;
+    const TEST_INVALID_REASON: c_int = 7;
+    const TEST_TX_POWER: c_int = -12;
+    const TEST_INVALID_NONZERO_LEN: usize = 4;
+
+    #[test]
+    fn test_ffi_bytes_rejects_len_above_isize_max() {
+        // SAFETY: `len` is outside `0 < len <= isize::MAX as usize`, so `ffi_bytes` returns
+        // `None` before dereferencing `data`.
+        let slice = unsafe {
+            ffi_bytes(std::ptr::NonNull::<u8>::dangling().as_ptr(), isize::MAX as usize + 1)
+        };
+        assert!(slice.is_none());
+    }
+
+    #[test]
+    fn test_send_hci_trampoline_null_cookie_ignores_packet() {
+        let payload = [0x01u8, 0x02];
+        // SAFETY: Null cookie is explicitly guarded before dereferencing.
+        unsafe {
+            send_hci_trampoline(
+                std::ptr::null_mut(),
+                TEST_HCI_IDC_EVT,
+                payload.as_ptr(),
+                payload.len(),
+            );
+        }
+    }
+
+    #[test]
+    fn test_send_hci_trampoline_dropped_controller_ignores_packet() {
+        let (controller, cbs, _ops) = new_recording_controller();
+        let weak = Arc::downgrade(&controller);
+        drop(controller);
+        let payload = [0x01u8, 0x02];
+        // SAFETY: `weak` is a live `Weak<ControllerImpl>` whose strong count is 0.
+        unsafe {
+            send_hci_trampoline(
+                (&raw const weak).cast::<c_void>().cast_mut(),
+                TEST_HCI_IDC_EVT,
+                payload.as_ptr(),
+                payload.len(),
+            );
+        }
+        assert!(cbs.hci_packets.lock().is_empty());
+    }
+
+    #[test]
+    fn test_send_hci_trampoline_null_data_zero_len_forwards_idc_only() {
+        let (controller, cbs, _ops) = new_recording_controller();
+        let weak = Arc::downgrade(&controller);
+        // SAFETY: `weak` is live for this call; null `data` with `len == 0` yields `&[]`.
+        unsafe {
+            send_hci_trampoline(
+                (&raw const weak).cast::<c_void>().cast_mut(),
+                TEST_HCI_IDC_EVT,
+                std::ptr::null(),
+                0,
+            );
+        }
+        assert_eq!(controller.get_stats().hci_events_out, 1);
+        assert_eq!(
+            *cbs.hci_packets.lock(),
+            vec![(TEST_CONTROLLER_ID, Bytes::from_static(&[0x04]))]
+        );
+    }
+
+    #[test]
+    fn test_send_hci_trampoline_null_data_nonzero_len_drops_packet() {
+        let (controller, cbs, _ops) = new_recording_controller();
+        let weak = Arc::downgrade(&controller);
+        // SAFETY: `weak` is live; null `data` with non-zero length is rejected before reading.
+        unsafe {
+            send_hci_trampoline(
+                (&raw const weak).cast::<c_void>().cast_mut(),
+                TEST_HCI_IDC_EVT,
+                std::ptr::null(),
+                TEST_INVALID_NONZERO_LEN,
+            );
+        }
+        assert_eq!(controller.get_stats().hci_events_out, 0);
+        assert!(cbs.hci_packets.lock().is_empty());
+    }
+
+    #[test]
+    fn test_send_hci_trampoline_valid_payload_prepends_idc() {
+        let (controller, cbs, _ops) = new_recording_controller();
+        let weak = Arc::downgrade(&controller);
+        let payload = [0x0eu8, 0x04, 0x01, 0x03];
+        // SAFETY: `weak` and `payload` remain live and unmutated for this call.
+        unsafe {
+            send_hci_trampoline(
+                (&raw const weak).cast::<c_void>().cast_mut(),
+                TEST_HCI_IDC_EVT,
+                payload.as_ptr(),
+                payload.len(),
+            );
+        }
+        assert_eq!(controller.get_stats().hci_events_out, 1);
+        assert_eq!(
+            *cbs.hci_packets.lock(),
+            vec![(TEST_CONTROLLER_ID, Bytes::from_static(&[0x04, 0x0e, 0x04, 0x01, 0x03]))]
+        );
+    }
+
+    #[test]
+    fn test_send_ll_trampoline_null_cookie_ignores_packet() {
+        let payload = [0x0au8, 0x0b];
+        // SAFETY: Null cookie is explicitly guarded before dereferencing.
+        unsafe {
+            send_ll_trampoline(
+                std::ptr::null_mut(),
+                payload.as_ptr(),
+                payload.len(),
+                Phy::LowEnergy as c_int,
+                TEST_TX_POWER,
+            );
+        }
+    }
+
+    #[test]
+    fn test_send_ll_trampoline_null_data_zero_len_broadcasts_empty_packet() {
+        let (controller, _cbs, ops) = new_recording_controller();
+        let weak = Arc::downgrade(&controller);
+        // SAFETY: `weak` is live for this call; null `data` with `len == 0` yields `&[]`.
+        unsafe {
+            send_ll_trampoline(
+                (&raw const weak).cast::<c_void>().cast_mut(),
+                std::ptr::null(),
+                0,
+                Phy::BrEdr as c_int,
+                TEST_TX_POWER,
+            );
+        }
+        assert_eq!(controller.get_stats().ll_packets_out, 1);
+        assert_eq!(
+            *ops.ll_broadcasts.lock(),
+            vec![RecordedLlBroadcast {
+                send_id: TEST_CONTROLLER_ID,
+                packet: Vec::new(),
+                phy: Phy::BrEdr,
+                tx_power: TEST_TX_POWER,
+            }]
+        );
+    }
+
+    #[test]
+    fn test_send_ll_trampoline_null_data_nonzero_len_drops_packet() {
+        let (controller, _cbs, ops) = new_recording_controller();
+        let weak = Arc::downgrade(&controller);
+        // SAFETY: `weak` is live; null `data` with non-zero length is rejected before reading.
+        unsafe {
+            send_ll_trampoline(
+                (&raw const weak).cast::<c_void>().cast_mut(),
+                std::ptr::null(),
+                TEST_INVALID_NONZERO_LEN,
+                Phy::LowEnergy as c_int,
+                TEST_TX_POWER,
+            );
+        }
+        assert_eq!(controller.get_stats().ll_packets_out, 0);
+        assert!(ops.ll_broadcasts.lock().is_empty());
+    }
+
+    #[test]
+    fn test_send_ll_trampoline_valid_payload_broadcasts_packet() {
+        let (controller, _cbs, ops) = new_recording_controller();
+        let weak = Arc::downgrade(&controller);
+        let payload = [0x01u8, 0x02, 0x03];
+        // SAFETY: `weak` and `payload` remain live and unmutated for this call.
+        unsafe {
+            send_ll_trampoline(
+                (&raw const weak).cast::<c_void>().cast_mut(),
+                payload.as_ptr(),
+                payload.len(),
+                Phy::LowEnergy as c_int,
+                TEST_TX_POWER,
+            );
+        }
+        assert_eq!(controller.get_stats().ll_packets_out, 1);
+        assert_eq!(controller.get_stats().ll_packets_out_ble, 1);
+        assert_eq!(
+            *ops.ll_broadcasts.lock(),
+            vec![RecordedLlBroadcast {
+                send_id: TEST_CONTROLLER_ID,
+                packet: payload.to_vec(),
+                phy: Phy::LowEnergy,
+                tx_power: TEST_TX_POWER,
+            }]
+        );
+    }
+
+    #[test]
+    fn test_invalid_packet_trampoline_null_cookie_ignores_packet() {
+        let payload = [0x01u8];
+        // SAFETY: Null cookie is explicitly guarded before dereferencing.
+        unsafe {
+            invalid_packet_trampoline(
+                std::ptr::null_mut(),
+                TEST_INVALID_REASON,
+                c"bad".as_ptr(),
+                payload.as_ptr(),
+                payload.len(),
+            );
+        }
+    }
+
+    #[test]
+    fn test_invalid_packet_trampoline_null_message_reports_empty_str() {
+        let (controller, cbs, _ops) = new_recording_controller();
+        let weak = Arc::downgrade(&controller);
+        let payload = [0x11u8, 0x22];
+        // SAFETY: `weak` and `payload` are live; null `message` maps to `""`.
+        unsafe {
+            invalid_packet_trampoline(
+                (&raw const weak).cast::<c_void>().cast_mut(),
+                TEST_INVALID_REASON,
+                std::ptr::null(),
+                payload.as_ptr(),
+                payload.len(),
+            );
+        }
+        assert_eq!(controller.get_stats().invalid_packets, 1);
+        assert_eq!(
+            *cbs.invalid_packets.lock(),
+            vec![RecordedInvalidPacket {
+                source_id: TEST_CONTROLLER_ID,
+                reason: TEST_INVALID_REASON,
+                message: String::new(),
+                data: payload.to_vec(),
+            }]
+        );
+    }
+
+    #[test]
+    fn test_invalid_packet_trampoline_null_data_zero_len_reports_empty_slice() {
+        let (controller, cbs, _ops) = new_recording_controller();
+        let weak = Arc::downgrade(&controller);
+        // SAFETY: `weak` and `c"bad"` are live; zero-len null `data` maps to `&[]`.
+        unsafe {
+            invalid_packet_trampoline(
+                (&raw const weak).cast::<c_void>().cast_mut(),
+                TEST_INVALID_REASON,
+                c"bad".as_ptr(),
+                std::ptr::null(),
+                0,
+            );
+        }
+        assert_eq!(controller.get_stats().invalid_packets, 1);
+        assert_eq!(
+            *cbs.invalid_packets.lock(),
+            vec![RecordedInvalidPacket {
+                source_id: TEST_CONTROLLER_ID,
+                reason: TEST_INVALID_REASON,
+                message: "bad".to_owned(),
+                data: Vec::new(),
+            }]
+        );
+    }
+
+    #[test]
+    fn test_invalid_packet_trampoline_null_data_nonzero_len_drops_packet() {
+        let (controller, cbs, _ops) = new_recording_controller();
+        let weak = Arc::downgrade(&controller);
+        // SAFETY: `weak` is live; null `data` with non-zero length is rejected before reading.
+        unsafe {
+            invalid_packet_trampoline(
+                (&raw const weak).cast::<c_void>().cast_mut(),
+                TEST_INVALID_REASON,
+                c"bad".as_ptr(),
+                std::ptr::null(),
+                TEST_INVALID_NONZERO_LEN,
+            );
+        }
+        assert_eq!(controller.get_stats().invalid_packets, 0);
+        assert!(cbs.invalid_packets.lock().is_empty());
+    }
+
+    #[test]
+    fn test_ranging_estimator_trampoline_null_source_addr_returns_fallback() {
+        let (controller, _cbs, ops) = new_recording_controller();
+        let weak = Arc::downgrade(&controller);
+        let dest = [1u8, 2, 3, 4, 5, 6];
+        // SAFETY: `weak` is live; null `source_addr` triggers the null-pointer fallback guard.
+        let distance = unsafe {
+            ranging_estimator_trampoline(
+                (&raw const weak).cast::<c_void>().cast_mut(),
+                std::ptr::null(),
+                dest.as_ptr(),
+            )
+        };
+        assert_eq!(distance, FALLBACK_RANGING_DISTANCE);
+        assert!(ops.estimate_calls.lock().is_empty());
+    }
+
+    #[test]
+    fn test_ranging_estimator_trampoline_null_destination_addr_returns_fallback() {
+        let (controller, _cbs, ops) = new_recording_controller();
+        let weak = Arc::downgrade(&controller);
+        let source = [1u8, 2, 3, 4, 5, 6];
+        // SAFETY: `weak` is live; null `destination_addr` triggers the null-pointer fallback.
+        let distance = unsafe {
+            ranging_estimator_trampoline(
+                (&raw const weak).cast::<c_void>().cast_mut(),
+                source.as_ptr(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(distance, FALLBACK_RANGING_DISTANCE);
+        assert!(ops.estimate_calls.lock().is_empty());
+    }
+
+    #[test]
+    fn test_ranging_estimator_trampoline_valid_addresses_forwards_args_and_distance() {
+        let (controller, _cbs, ops) = new_recording_controller();
+        let weak = Arc::downgrade(&controller);
+        let source = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66];
+        let dest = [0xaau8, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+        // SAFETY: `weak`, `source`, and `dest` are valid and live for this call.
+        let distance = unsafe {
+            ranging_estimator_trampoline(
+                (&raw const weak).cast::<c_void>().cast_mut(),
+                source.as_ptr(),
+                dest.as_ptr(),
+            )
+        };
+        assert_eq!(distance, 42);
+        assert_eq!(
+            *ops.estimate_calls.lock(),
+            vec![RecordedEstimateCall {
+                source_id: TEST_CONTROLLER_ID,
+                source_addr: source,
+                destination_addr: dest,
+            }]
+        );
     }
 }
