@@ -36,6 +36,7 @@ const DELAYED_FRAME_READY_WAIT: Duration = EAPOL_M1_DELAY.saturating_add(Duratio
 
 pub const DEFAULT_AP_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
 const FC_MGMT_ASSOC_REQ: u16 = 0x0000;
+const FC_MGMT_REASSOC_REQ: u16 = 0x0020;
 const FC_MGMT_PROBE_REQ: u16 = 0x0040;
 const FC_MGMT_DISASSOC: u16 = 0x00A0;
 const FC_MGMT_DEAUTH: u16 = 0x00C0;
@@ -46,7 +47,7 @@ const DISASSOC_REASON_STA_LEAVING: u16 = 8;
 const BARRIER_TIMEOUT_SECS: u64 = 2;
 const ASSOC_REQ_CAPABILITIES: u16 = 0x0100;
 const ASSOC_REQ_LISTEN_INTERVAL: u16 = 0x000A;
-const ASSOC_STATUS_SUCCESS: u16 = 0;
+pub(crate) const ASSOC_STATUS_SUCCESS: u16 = 0;
 const MGMT_HEADER_LEN: usize = 24;
 
 pub fn generate_random_mac() -> [u8; 6] {
@@ -306,6 +307,17 @@ impl ApWorld {
         self.when_station_sends_assoc_req_to_bssid(src_mac, self.ap_bssid).await;
     }
 
+    fn send_assoc_req_frame(&mut self, fc: u16, src_mac: MacAddr, bssid: MacAddr, trailer: &[u8]) {
+        let header = self.header_to_bssid(fc, src_mac, bssid);
+        let fixed = AssociationRequestFixedFields {
+            capabilities: U16::new(ASSOC_REQ_CAPABILITIES),
+            listen_interval: U16::new(ASSOC_REQ_LISTEN_INTERVAL),
+        };
+        let frame = [header.as_bytes(), fixed.as_bytes(), trailer].concat();
+        let tx = self.tx_to_ap.as_mut().expect("AP not registered");
+        tx.send(bytes::Bytes::from(frame)).expect("Failed to send Assoc/Reassoc Req");
+    }
+
     pub(crate) async fn when_station_sends_assoc_req_to_bssid<M>(
         &mut self,
         src_mac: M,
@@ -316,17 +328,24 @@ impl ApWorld {
     {
         let src_mac = src_mac.try_into().expect("Invalid MAC address");
         info!("When a Station sends an Association Request from {}", src_mac);
-        let header = self.header_to_bssid(FC_MGMT_ASSOC_REQ, src_mac, bssid);
-        let fixed = AssociationRequestFixedFields {
-            capabilities: U16::new(ASSOC_REQ_CAPABILITIES),
-            listen_interval: U16::new(ASSOC_REQ_LISTEN_INTERVAL),
-        };
-        let mut frame = Vec::new();
-        frame.extend_from_slice(header.as_bytes());
-        frame.extend_from_slice(fixed.as_bytes());
+        self.send_assoc_req_frame(FC_MGMT_ASSOC_REQ, src_mac, bssid, &[]);
+    }
 
-        let tx = self.tx_to_ap.as_mut().expect("AP not registered");
-        tx.send(bytes::Bytes::from(frame)).expect("Failed to send Assoc Req");
+    pub(crate) async fn when_station_sends_reassoc_req_to_bssid<M>(
+        &mut self,
+        src_mac: M,
+        bssid: MacAddr,
+        current_ap: MacAddr,
+    ) where
+        M: TryInto<MacAddr>,
+        M::Error: std::fmt::Debug,
+    {
+        let src_mac = src_mac.try_into().expect("Invalid MAC address");
+        info!(
+            "When a Station sends a Reassociation Request from {src_mac} to {bssid} (current_ap \
+             {current_ap})"
+        );
+        self.send_assoc_req_frame(FC_MGMT_REASSOC_REQ, src_mac, bssid, &current_ap.bytes);
     }
 
     pub async fn then_station_receives_assoc_resp<M>(&mut self, dst_mac: M)
@@ -337,6 +356,31 @@ impl ApWorld {
         self.then_station_receives_assoc_resp_status(dst_mac, ASSOC_STATUS_SUCCESS).await;
     }
 
+    async fn then_station_receives_mgmt_assoc_resp<M>(
+        &mut self,
+        dst_mac: M,
+        expected_subtype: u8,
+        expected_status: u16,
+    ) where
+        M: TryInto<MacAddr>,
+        M::Error: std::fmt::Debug,
+    {
+        let dst_mac = dst_mac.try_into().expect("Invalid MAC address");
+        info!(
+            "Then the Station receives management subtype {expected_subtype} at {dst_mac} with \
+             status {expected_status}"
+        );
+        let msg = self
+            .recv_frame(|frame, _| {
+                frame.is_mgmt() && frame.stype() == expected_subtype && frame.get_addr1() == dst_mac
+            })
+            .await;
+        let payload = msg.get(MGMT_HEADER_LEN..).expect("Assoc/Reassoc Resp missing fixed fields");
+        let (fixed, _) = AssociationResponseFixedFields::read_from_prefix(payload)
+            .expect("Invalid Assoc/Reassoc Resp fixed fields");
+        assert_eq!(fixed.status.get(), expected_status);
+    }
+
     pub(crate) async fn then_station_receives_assoc_resp_status<M>(
         &mut self,
         dst_mac: M,
@@ -345,22 +389,28 @@ impl ApWorld {
         M: TryInto<MacAddr>,
         M::Error: std::fmt::Debug,
     {
-        let dst_mac = dst_mac.try_into().expect("Invalid MAC address");
-        info!(
-            "Then the Station receives an Association Response at {} with status {}",
-            dst_mac, expected_status
-        );
-        let msg = self
-            .recv_frame(|frame, _| {
-                frame.is_mgmt()
-                    && frame.stype() == management_subtype::ASSOCIATION_RESPONSE
-                    && frame.get_addr1() == dst_mac
-            })
-            .await;
-        let payload = msg.get(MGMT_HEADER_LEN..).expect("Assoc Resp missing fixed fields");
-        let (fixed, _) = AssociationResponseFixedFields::read_from_prefix(payload)
-            .expect("Invalid Assoc Resp fixed fields");
-        assert_eq!(fixed.status.get(), expected_status);
+        self.then_station_receives_mgmt_assoc_resp(
+            dst_mac,
+            management_subtype::ASSOCIATION_RESPONSE,
+            expected_status,
+        )
+        .await;
+    }
+
+    pub(crate) async fn then_station_receives_reassoc_resp_status<M>(
+        &mut self,
+        dst_mac: M,
+        expected_status: u16,
+    ) where
+        M: TryInto<MacAddr>,
+        M::Error: std::fmt::Debug,
+    {
+        self.then_station_receives_mgmt_assoc_resp(
+            dst_mac,
+            management_subtype::REASSOCIATION_RESPONSE,
+            expected_status,
+        )
+        .await;
     }
 
     fn send_open_auth(&mut self, src_mac: MacAddr, bssid: MacAddr) {

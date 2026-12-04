@@ -2147,20 +2147,45 @@ impl World {
         expected_bssid: [u8; 6],
         expected_status: u16,
     ) {
-        let ieee = self
-            .recv_mgmt_from_bssid(
-                chip_idx,
-                management_subtype::ASSOCIATION_RESPONSE,
-                expected_bssid,
-            )
-            .await;
+        self.then_chip_receives_mgmt_assoc_resp_status(
+            chip_idx,
+            management_subtype::ASSOCIATION_RESPONSE,
+            expected_bssid,
+            expected_status,
+        )
+        .await;
+    }
+
+    pub(crate) async fn then_chip_receives_reassoc_resp_status(
+        &mut self,
+        chip_idx: usize,
+        expected_bssid: [u8; 6],
+        expected_status: u16,
+    ) {
+        self.then_chip_receives_mgmt_assoc_resp_status(
+            chip_idx,
+            management_subtype::REASSOCIATION_RESPONSE,
+            expected_bssid,
+            expected_status,
+        )
+        .await;
+    }
+
+    async fn then_chip_receives_mgmt_assoc_resp_status(
+        &mut self,
+        chip_idx: usize,
+        expected_stype: u8,
+        expected_bssid: [u8; 6],
+        expected_status: u16,
+    ) {
+        let ieee = self.recv_mgmt_from_bssid(chip_idx, expected_stype, expected_bssid).await;
         let payload = ieee.get_payload();
         let (fixed, _) = AssociationResponseFixedFields::read_from_prefix(&payload)
-            .expect("Invalid AssocResp fixed fields");
+            .expect("Invalid mgmt assoc/reassoc response fixed fields");
         assert_eq!(
             fixed.status.get(),
             expected_status,
-            "Unexpected AssocResp status from {expected_bssid:02X?}"
+            "Unexpected mgmt subtype {expected_stype} status from {expected_bssid:02X?}"
         );
     }
 

@@ -32,6 +32,8 @@ use crate::{
 };
 
 const GTK_LEN: usize = 16;
+const FC_MGMT_ASSOC_RESP: u16 = (management_subtype::ASSOCIATION_RESPONSE as u16) << 4;
+const FC_MGMT_REASSOC_RESP: u16 = (management_subtype::REASSOCIATION_RESPONSE as u16) << 4;
 
 /// Responder-assigned dialog token for the first FTM frame (IEEE 802.11-2016 §9.6.8.33; FTM
 /// Request frames in §9.6.8.32 carry no dialog token).
@@ -208,7 +210,7 @@ impl Ieee80211Manager {
             management_subtype::AUTHENTICATION => {
                 self.handle_auth(ap, &ieee80211_frame, frame, shared_keys)
             }
-            management_subtype::ASSOCIATION_REQUEST => {
+            management_subtype::ASSOCIATION_REQUEST | management_subtype::REASSOCIATION_REQUEST => {
                 self.handle_assoc(ap, &ieee80211_frame, shared_keys, source_id)
             }
             management_subtype::PROBE_REQUEST => {
@@ -475,10 +477,12 @@ impl Ieee80211Manager {
         ap: &mut ApState,
         dest: netsim_packets::MacAddr,
         status: u16,
+        is_reassoc: bool,
     ) -> Vec<u8> {
         let mut resp = Vec::new();
+        let fc = if is_reassoc { FC_MGMT_REASSOC_RESP } else { FC_MGMT_ASSOC_RESP };
         let header = MacHeader3Addr {
-            frame_control: FrameControl::new(0x0010), // Mgmt, Assoc Resp
+            frame_control: FrameControl::new(fc),
             duration_id: U16::new(0),
             addr1: dest,
             addr2: ap.config.bssid,
@@ -515,24 +519,23 @@ impl Ieee80211Manager {
         _source_id: ChipId,
     ) -> Result<Vec<bytes::Bytes>, ApError> {
         let src = frame.get_source();
-        info!("ApActor: Received Assoc Req from {}", src);
+        let is_reassoc = frame.stype() == management_subtype::REASSOCIATION_REQUEST;
+        let req_kind = if is_reassoc { "Reassoc" } else { "Assoc" };
+        info!("ApActor: Received {req_kind} Req from {src}");
 
         // ACL Check
-        match ap.config.mac_acl_mode {
-            1 if ap.config.mac_acl_list.contains(&src) => {
-                info!("ApActor: ACL Deny Assoc {}", src);
-                let resp = self.build_assoc_resp(ap, src, 1);
-                return Ok(vec![bytes::Bytes::from(resp)]);
-            }
-            2 if !ap.config.mac_acl_list.contains(&src) => {
-                info!("ApActor: ACL Reject Assoc (Not Allowed) {}", src);
-                let resp = self.build_assoc_resp(ap, src, 1);
-                return Ok(vec![bytes::Bytes::from(resp)]);
-            }
-            _ => {}
+        let acl_rejected = match ap.config.mac_acl_mode {
+            1 => ap.config.mac_acl_list.contains(&src),
+            2 => !ap.config.mac_acl_list.contains(&src),
+            _ => false,
+        };
+        if acl_rejected {
+            info!("ApActor: ACL Reject {req_kind} {src} (mode={})", ap.config.mac_acl_mode);
+            let resp = self.build_assoc_resp(ap, src, 1, is_reassoc);
+            return Ok(vec![bytes::Bytes::from(resp)]);
         }
 
-        let msgs = vec![bytes::Bytes::from(self.build_assoc_resp(ap, src, 0))];
+        let msgs = vec![bytes::Bytes::from(self.build_assoc_resp(ap, src, 0, is_reassoc))];
 
         ap.wpa_sessions.remove(&src);
         ap.eap_sessions.remove(&src);

@@ -25,7 +25,8 @@ use tracing::info;
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::world::{
-    ApWorld, DEAUTH_REASON_STA_LEAVING, FC_DATA_TO_DS, TestApId, create_downlink_data_frame,
+    ASSOC_STATUS_SUCCESS, ApWorld, DEAUTH_REASON_STA_LEAVING, FC_DATA_TO_DS, TestApId,
+    create_downlink_data_frame,
 };
 
 // Helper: Calculate MIC (from wpa_auth.rs logic reversed/reused)
@@ -684,6 +685,55 @@ async fn test_roam_accepted_assoc_purges_prior_ap_delayed_m1() {
     world.then_ap_associations_are(old_id, &[]).await;
     world.then_ap_associations_are(new_id, &[TEST_STA_95]).await;
     world.then_station_port_state_is(TEST_STA_95, new_bssid, false);
+}
+
+// Scenario: Roaming with an accepted Reassociation Request and WPA2 handshake on
+// a target AP replies with Reassociation Response, clears the prior AP's state,
+// and installs a PTK on the target AP.
+#[tokio::test]
+async fn test_roam_accepted_reassoc_clears_prior_ap_and_session() {
+    // Given a station authorized on OldWpaAP and a target WPA2 AP (WpaAP)
+    let mut world = ApWorld::new().await;
+    let old_id = world.given_old_wpa_ap().await;
+    world.given_authorized_wpa_station(TEST_STA_95, "OldWpaAP", "OldPassword").await;
+    world.given_a_registered_ap_with_wpa("WpaAP", "CorrectPassword").await;
+    let (new_id, new_bssid) = (world.primary_ap_id(), world.ap_bssid);
+
+    // When the station reassociates to WpaAP and completes the WPA2 4-way handshake
+    world.when_station_sends_reassoc_req_to_bssid(TEST_STA_95, new_bssid, OLD_BSSID).await;
+    world.then_station_receives_reassoc_resp_status(TEST_STA_95, ASSOC_STATUS_SUCCESS).await;
+    world.when_station_completes_wpa_handshake(TEST_STA_95, "WpaAP", "CorrectPassword").await;
+
+    // Then OldWpaAP's state and PTK are cleared and the station holds an active PTK on WpaAP
+    world.then_ap_associations_are(old_id, &[]).await;
+    world.then_ap_associations_are(new_id, &[TEST_STA_95]).await;
+    world.then_station_port_state_is(TEST_STA_95, new_bssid, false);
+    world.then_station_has_ptk_session_on_bssid(TEST_STA_95, OLD_BSSID, false);
+    world.then_station_has_ptk_session_on_bssid(TEST_STA_95, new_bssid, true);
+}
+
+// Scenario: A MAC-ACL-rejected Reassociation Request replies with a rejected
+// Reassociation Response and preserves the prior AP's association and PTK session.
+#[tokio::test]
+async fn test_roam_acl_rejected_reassoc_preserves_prior_ap_and_session() {
+    // Given a station authorized on OldWpaAP and a target AP denying its MAC
+    let mut world = ApWorld::new().await;
+    let old_id = world.given_old_wpa_ap().await;
+    world.given_authorized_wpa_station(TEST_STA_95, "OldWpaAP", "OldPassword").await;
+    world.given_an_ap_with_acl("DenyAP", MAC_ACL_DENY_MODE, vec![parse_mac(TEST_STA_95)]).await;
+    let (deny_id, deny_bssid) = (world.primary_ap_id(), world.ap_bssid);
+
+    // When the station sends a Reassociation Request to the denying AP
+    world.when_station_sends_reassoc_req_to_bssid(TEST_STA_95, deny_bssid, OLD_BSSID).await;
+
+    // Then the target AP rejects reassociation while OldWpaAP keeps association and PTK
+    world
+        .then_station_receives_reassoc_resp_status(TEST_STA_95, ASSOC_STATUS_UNSPECIFIED_FAILURE)
+        .await;
+    world.then_ap_associations_are(deny_id, &[]).await;
+    world.then_ap_associations_are(old_id, &[TEST_STA_95]).await;
+    world.then_station_state_is(TEST_STA_95, OLD_BSSID);
+    world.then_station_has_ptk_session_on_bssid(TEST_STA_95, OLD_BSSID, true);
 }
 
 // Scenario: Disassociating an authorized WPA2 station clears its AP association,

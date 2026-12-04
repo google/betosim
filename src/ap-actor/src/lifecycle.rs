@@ -113,8 +113,12 @@ impl ActorLifecycle for ApActor {
             }
         } else {
             // Unicast - find matching AP by BSSID
-            let is_assoc_req = ieee_frame.is_mgmt()
-                && ieee_frame.stype() == management_subtype::ASSOCIATION_REQUEST;
+            let is_assoc_or_reassoc_req = ieee_frame.is_mgmt()
+                && matches!(
+                    ieee_frame.stype(),
+                    management_subtype::ASSOCIATION_REQUEST
+                        | management_subtype::REASSOCIATION_REQUEST
+                );
             let src = ieee_frame.get_source();
             let mut frames_to_send = Vec::new();
             let mut clear_other_aps = false;
@@ -131,9 +135,10 @@ impl ActorLifecycle for ApActor {
                             source_id,
                             ctx,
                         ) {
-                            // Infer AssocReq acceptance from post-state; rejected requests leave
-                            // target AP associations and SharedKeyStore binding unchanged.
-                            clear_other_aps = is_assoc_req
+                            // Infer AssocReq/ReassocReq acceptance from post-state; rejected
+                            // requests leave target AP associations and SharedKeyStore binding
+                            // unchanged.
+                            clear_other_aps = is_assoc_or_reassoc_req
                                 && ap.associations.contains(&src)
                                 && self.shared_keys.get_station_bssid(&src) == Some(dest);
                             frames_to_send = frames;

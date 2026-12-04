@@ -115,7 +115,8 @@ impl Medium {
             && self.enabled(client_id).unwrap_or(false)
             && bssid.is_some_and(|b| self.key_store.has_bssid(&b));
         // Remember which AP this station is sending infrastructure data frames to, and stage
-        // randomized-MAC hardware aliases on unicast AssocReq until ApActor accepts them.
+        // randomized-MAC hardware aliases on unicast AssocReq/ReassocReq until ApActor accepts
+        // them.
         if let Some(b) = bssid
             && !b.is_multicast()
             && (tx_state.infra_target != InfraTarget::None || is_hosted_to_ds_nodata)
@@ -127,7 +128,11 @@ impl Medium {
                 }
             } else if let Some(hwsim_addr) = tx_state.frame.transmitter
                 && routing_frame.is_mgmt()
-                && routing_frame.stype() == netsim_packets::management_subtype::ASSOCIATION_REQUEST
+                && matches!(
+                    routing_frame.stype(),
+                    netsim_packets::management_subtype::ASSOCIATION_REQUEST
+                        | netsim_packets::management_subtype::REASSOCIATION_REQUEST
+                )
                 && tx_state.infra_target == InfraTarget::Ap
                 && routing_frame.get_addr1() == b
             {
