@@ -141,7 +141,8 @@ Options:
       - Usage: `netsim capture list [PATTERNS]...`
       - Arguments:
         - [PATTERNS]...: Optional strings of pattern for captures to list.
-          Possible filter fields include ID, Device Name, and Chip Kind
+          Possible filter fields include ID, Device Name, ADB Serial, and Chip
+          Kind
       - Options:
         - `-c, --continuous`: Continuously print Capture information every
           second
@@ -150,12 +151,14 @@ Options:
       - Arguments:
         - \<STATE\>: Packet capture state [possible values: on, off]
         - [PATTERNS]...: Optional strings of pattern for captures to patch.
-          Possible filter fields include ID, Device Name, and Chip Kind
+          Possible filter fields include ID, Device Name, ADB Serial, and Chip
+          Kind
     - `get`: Download the packet capture content
       - Usage: `netsim capture get [OPTIONS] [PATTERNS]...`
       - Arguments:
         - [PATTERNS]...: Optional strings of pattern for captures to get.
-          Possible filter fields include ID, Device Name, and Chip Kind
+          Possible filter fields include ID, Device Name, ADB Serial, and Chip
+          Kind
       - Options:
         - `-o, --location`: Directory to store downloaded capture file(s)
     - `stream`: Stream live packet capture content over WebSocket

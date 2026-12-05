@@ -420,6 +420,19 @@ async fn test_same_template_emulators_expose_adb_serial_over_rest_and_grpc() {
     world.then_grpc_devices_have_adb_serials("Pixel_6", &["emulator-5554", "emulator-5556"]).await;
 }
 
+/// Scenario: Same-Template Emulator Captures Expose Distinct ADB Serials over REST
+#[tokio::test]
+async fn test_same_template_emulators_expose_adb_serial_on_rest_captures() {
+    // Given a running Netsim Daemon with two Pixel_6 emulators connected
+    let mut world = World::new().await;
+    world.when_spawn_daemon().await;
+    world.when_connect_emulator_packet_stream("Pixel_6", "emulator-5554").await;
+    world.when_connect_emulator_packet_stream("Pixel_6", "emulator-5556").await;
+
+    // Then REST GET /v1/captures reports both ADB serials on Pixel_6
+    world.then_rest_captures_have_adb_serials("Pixel_6", &["emulator-5554", "emulator-5556"]).await;
+}
+
 fn make_patch_device_position_request(
     selector: &str,
     x: f32,

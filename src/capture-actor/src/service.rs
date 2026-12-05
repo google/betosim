@@ -78,6 +78,7 @@ impl InternalCaptureInfo {
                 chip_id: id,
                 chip_kind: params.chip_kind,
                 device_name: params.device_name,
+                adb_serial: params.adb_serial,
                 enabled,
                 records_written: 0,
                 bytes_written: 0,

@@ -156,6 +156,7 @@ mod tests {
                         chip_id: id,
                         chip_kind: ChipKind::BLUETOOTH,
                         device_name: "test-dev".to_string(),
+                        adb_serial: String::new(),
                         enabled: true,
                         records_written: 0,
                         bytes_written: 0,

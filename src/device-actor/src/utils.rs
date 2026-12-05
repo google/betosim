@@ -77,6 +77,7 @@ pub(crate) async fn create_capture_and_wrap_streams(
     chip_id: ChipId,
     chip_kind: ChipKind,
     device_name: String,
+    adb_serial: String,
     packet_stream: Option<PacketStream>,
     packet_sink: Option<PacketSink>,
 ) -> (Option<PacketStream>, Option<PacketSink>, Option<Arc<StreamStats>>) {
@@ -84,8 +85,12 @@ pub(crate) async fn create_capture_and_wrap_streams(
     let enabled_flag = Arc::new(AtomicBool::new(false));
 
     if let Some(client) = &capture_client {
-        let capture_create =
-            CaptureCreate { chip_kind, device_name, enabled_flag: enabled_flag.clone() };
+        let capture_create = CaptureCreate {
+            chip_kind,
+            device_name,
+            adb_serial,
+            enabled_flag: enabled_flag.clone(),
+        };
         let _ = client.create_capture(chip_id, capture_create).await;
     }
 
@@ -384,6 +389,7 @@ mod tests {
             ChipId(7),
             ChipKind::WIFI,
             "test-device".to_string(),
+            String::new(),
             Some(in_stream),
             Some(in_sink),
         )
@@ -410,6 +416,7 @@ mod tests {
             ChipId(7),
             ChipKind::WIFI,
             "test-device".to_string(),
+            String::new(),
             Some(in_stream),
             Some(in_sink),
         )
@@ -460,6 +467,7 @@ mod tests {
             ChipId(7),
             ChipKind::BLUETOOTH,
             "dev-7".into(),
+            String::new(),
             Some(stream),
             Some(sink),
         )

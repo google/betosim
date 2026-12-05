@@ -542,7 +542,7 @@ pub(crate) enum Capture {
 #[derive(Debug, Args, PartialEq, Default)]
 pub(crate) struct ListCapture {
     /// Optional strings of pattern for captures to list. Possible filter fields
-    /// include Capture ID, Device Name, and Chip Kind
+    /// include Capture ID, Device Name, ADB Serial, and Chip Kind
     pub patterns: Vec<String>,
     /// Continuously print Capture information every second
     #[arg(short, long)]
@@ -555,14 +555,14 @@ pub(crate) struct PatchCapture {
     #[arg(value_enum, ignore_case = true)]
     pub state: OnOffState,
     /// Optional strings of pattern for captures to patch. Possible filter
-    /// fields include Capture ID, Device Name, and Chip Kind
+    /// fields include Capture ID, Device Name, ADB Serial, and Chip Kind
     pub patterns: Vec<String>,
 }
 
 #[derive(Debug, Args, PartialEq, Default)]
 pub(crate) struct GetCapture {
     /// Optional strings of pattern for captures to get. Possible filter fields
-    /// include Capture ID, Device Name, and Chip Kind
+    /// include Capture ID, Device Name, ADB Serial, and Chip Kind
     pub patterns: Vec<String>,
     /// Directory to store downloaded capture file(s)
     #[arg(short = 'o', long)]

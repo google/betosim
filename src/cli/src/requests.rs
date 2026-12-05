@@ -925,6 +925,7 @@ mod tests {
             chip_id: netsim_model::ChipId(1000),
             chip_kind: netsim_model::ChipKind::WIFI,
             device_name: "Pixel 8".to_string(),
+            adb_serial: String::new(),
             enabled: true,
             records_written: 2,
             bytes_written: 64,

@@ -22,7 +22,7 @@ use protobuf::MessageField;
 
 use crate::{
     args::{self, Beacon, BeaconCreate, Command, Link, OnOffState},
-    display::{format_link_chip_id, format_optional_link_chip_id},
+    display::{format_device_label, format_link_chip_id, format_optional_link_chip_id},
     grpc_client::{GrpcRequest, GrpcResponse},
 };
 
@@ -200,7 +200,8 @@ pub(crate) fn print_capture_list(captures: &[CaptureInfo], patterns: &[String], 
     let column_width = |hdr: &str, len: fn(&CaptureInfo) -> usize| {
         max(captures.iter().map(len).max().unwrap_or_default(), hdr.len())
     };
-    let name_width = column_width(name_hdr, |c| c.device_name.len());
+    let name_width =
+        column_width(name_hdr, |c| format_device_label(&c.device_name, &c.adb_serial).len());
     let records_width = column_width(records_hdr, |c| c.records_written.to_string().len());
     let size_width = column_width(size_hdr, |c| c.bytes_written.to_string().len());
     // Print header for capture list
@@ -218,6 +219,7 @@ pub(crate) fn print_capture_list(captures: &[CaptureInfo], patterns: &[String], 
     );
     // Print information of each Capture
     for capture in captures {
+        let device_label = format_device_label(&capture.device_name, &capture.adb_serial);
         let chip_kind_str = capture.chip_kind.as_str();
         let state_str = if capture.enabled { "on" } else { "off" };
         println!(
@@ -226,7 +228,7 @@ pub(crate) fn print_capture_list(captures: &[CaptureInfo], patterns: &[String], 
                 format!(
                     "{:id_width$} | {:name_width$} | {:chipkind_width$} | {:state_width$} | {:time_width$} | {:records_width$} | {:size_width$} |",
                     capture.chip_id.0.to_string(),
-                    capture.device_name,
+                    device_label,
                     chip_kind_str,
                     state_str,
                     TimeDisplay::new(capture.seconds, capture.nanos as u32).utc_display_hms(),
@@ -236,7 +238,7 @@ pub(crate) fn print_capture_list(captures: &[CaptureInfo], patterns: &[String], 
             } else {
                 format!(
                     "{:name_width$} | {:chipkind_width$} | {:state_width$} | {:records_width$} |",
-                    capture.device_name, chip_kind_str, state_str, capture.records_written,
+                    device_label, chip_kind_str, state_str, capture.records_written,
                 )
             }
         );
@@ -248,9 +250,13 @@ pub(crate) fn filter_captures(captures: &mut Vec<CaptureInfo>, keys: &[String]) 
     captures.retain(|capture| {
         let chip_id_str = capture.chip_id.0.to_string();
         let device_upper = capture.device_name.to_uppercase();
+        let adb_serial_upper = capture.adb_serial.to_uppercase();
         let chip_kind_str = capture.chip_kind.as_str();
         upper_keys.iter().all(|key| {
-            chip_id_str.contains(key) || device_upper.contains(key) || chip_kind_str.contains(key)
+            chip_id_str.contains(key)
+                || device_upper.contains(key)
+                || adb_serial_upper.contains(key)
+                || chip_kind_str.contains(key)
         })
     });
 }
@@ -277,10 +283,20 @@ mod tests {
     }
 
     fn make_capture(id: u32, chip_kind: ChipKind, device_name: &str) -> CaptureInfo {
+        make_capture_with_serial(id, chip_kind, device_name, "")
+    }
+
+    fn make_capture_with_serial(
+        id: u32,
+        chip_kind: ChipKind,
+        device_name: &str,
+        adb_serial: &str,
+    ) -> CaptureInfo {
         CaptureInfo {
             chip_id: ChipId(id),
             chip_kind,
             device_name: device_name.to_string(),
+            adb_serial: adb_serial.to_string(),
             enabled: false,
             records_written: 0,
             bytes_written: 0,
@@ -367,6 +383,33 @@ mod tests {
             vec!["device 1".to_string(), "wifi".to_string()],
             vec![capture_1_wifi()],
         );
+    }
+
+    #[test]
+    fn test_filter_captures_matches_adb_serial_case_insensitively() {
+        let first_bt =
+            make_capture_with_serial(5001, ChipKind::BLUETOOTH, "Pixel_6", "emulator-5554");
+        let second_bt =
+            make_capture_with_serial(5002, ChipKind::BLUETOOTH, "Pixel_6", "emulator-5556");
+        let second_wifi =
+            make_capture_with_serial(5003, ChipKind::WIFI, "Pixel_6", "emulator-5556");
+        let mut captures = vec![first_bt, second_bt.clone(), second_wifi.clone()];
+
+        filter_captures(&mut captures, &["EMULATOR-5556".to_string()]);
+        assert_eq!(captures, vec![second_bt, second_wifi]);
+    }
+
+    #[test]
+    fn test_filter_captures_combines_adb_serial_and_chip_kind() {
+        let first_wifi = make_capture_with_serial(5001, ChipKind::WIFI, "Pixel_6", "emulator-5554");
+        let second_bt =
+            make_capture_with_serial(5002, ChipKind::BLUETOOTH, "Pixel_6", "emulator-5556");
+        let second_wifi =
+            make_capture_with_serial(5003, ChipKind::WIFI, "Pixel_6", "emulator-5556");
+        let mut captures = vec![first_wifi, second_bt, second_wifi.clone()];
+
+        filter_captures(&mut captures, &["emulator-5556".to_string(), "wifi".to_string()]);
+        assert_eq!(captures, vec![second_wifi]);
     }
 
     const TEST_LINK_SENDER_ID: u32 = 101;

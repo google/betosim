@@ -2063,6 +2063,38 @@ impl World {
         assert_eq!(actual, expected);
     }
 
+    pub async fn then_rest_captures_have_adb_serials(
+        &mut self,
+        device_name: &str,
+        expected_serials: &[&str],
+    ) {
+        let rest_client = NetsimRestClient::new("localhost", self.http_port);
+        let mut expected: Vec<String> = expected_serials.iter().map(|s| (*s).to_string()).collect();
+        expected.sort();
+
+        let matched = timeout(Duration::from_secs(5), async {
+            loop {
+                let resp = rest_client
+                    .get_captures()
+                    .send()
+                    .await
+                    .expect("Failed to get captures via REST");
+                let captures: Vec<_> =
+                    resp.captures.into_iter().filter(|c| c.device_name == device_name).collect();
+                if captures.len() == expected.len() {
+                    break captures;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Timed out waiting for simulated emulator captures over REST");
+
+        let mut actual: Vec<String> = matched.into_iter().map(|c| c.adb_serial).collect();
+        actual.sort();
+        assert_eq!(actual, expected);
+    }
+
     /// Then SlirpActor reports `expected` as its configured DNS servers.
     pub async fn then_slirp_configured_dns_servers_are(&mut self, expected: &[IpAddr]) {
         let status = self.slirp_client.status().await.expect("Failed to query SlirpActor status");

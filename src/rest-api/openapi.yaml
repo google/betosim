@@ -260,6 +260,7 @@ components:
         chip_id: *int
         chip_kind: *ChipKind
         device_name: *str
+        adb_serial: *str
         enabled: *bool
         records_written: *int
         bytes_written: *int

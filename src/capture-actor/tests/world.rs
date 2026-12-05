@@ -74,8 +74,26 @@ impl World {
         device_name: &str,
         enabled: bool,
     ) -> Result<(), ClientError> {
-        let create_params = Self::build_capture_create(chip_kind, device_name, enabled);
-        CaptureSender::create_capture(&self.client, ChipId(chip_id), create_params).await
+        self.when_create_capture_with_adb_serial(
+            ChipId(chip_id),
+            chip_kind,
+            device_name,
+            "",
+            enabled,
+        )
+        .await
+    }
+
+    pub async fn when_create_capture_with_adb_serial(
+        &self,
+        chip_id: ChipId,
+        chip_kind: ChipKind,
+        device_name: &str,
+        adb_serial: &str,
+        enabled: bool,
+    ) -> Result<(), ClientError> {
+        let create_params = Self::build_capture_create(chip_kind, device_name, adb_serial, enabled);
+        CaptureSender::create_capture(&self.client, chip_id, create_params).await
     }
 
     pub async fn when_update_capture(
@@ -259,11 +277,13 @@ impl World {
     fn build_capture_create(
         chip_kind: ChipKind,
         device_name: &str,
+        adb_serial: &str,
         enabled: bool,
     ) -> CaptureCreate {
         CaptureCreate {
             chip_kind,
             device_name: device_name.to_string(),
+            adb_serial: adb_serial.to_string(),
             enabled_flag: Arc::new(AtomicBool::new(enabled)),
         }
     }
@@ -275,7 +295,7 @@ impl World {
         device_name: &str,
         enabled: bool,
     ) -> Result<ChipId, ClientError> {
-        let params = Self::build_capture_create(kind, device_name, enabled);
+        let params = Self::build_capture_create(kind, device_name, "", enabled);
         self.client.create(params).await.map_err(ClientError::from)
     }
 

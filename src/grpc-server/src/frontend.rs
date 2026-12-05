@@ -1079,6 +1079,7 @@ mod tests {
         let create = capture_actor::CaptureCreate {
             chip_kind: ChipKind::BLUETOOTH,
             device_name: "test-device".to_string(),
+            adb_serial: String::new(),
             enabled_flag,
         };
         capture_client.create_capture(ChipId(10), create).await.unwrap();
@@ -1121,6 +1122,7 @@ mod tests {
         let create = capture_actor::CaptureCreate {
             chip_kind: ChipKind::WIFI,
             device_name: "test-wifi".to_string(),
+            adb_serial: String::new(),
             enabled_flag,
         };
         let chip_id = ChipId(20);
@@ -1262,6 +1264,7 @@ mod tests {
         let create = capture_actor::CaptureCreate {
             chip_kind: ChipKind::BLUETOOTH,
             device_name: "test-bt".to_string(),
+            adb_serial: String::new(),
             enabled_flag,
         };
         let chip_id = ChipId(10);

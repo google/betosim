@@ -43,6 +43,7 @@ async fn create_capture_with_flag(world: &World, chip_id: u32) -> Arc<AtomicBool
     let create = CaptureCreate {
         chip_kind: ChipKind::BLUETOOTH,
         device_name: "stream_device".to_string(),
+        adb_serial: String::new(),
         enabled_flag: enabled_flag.clone(),
     };
     CaptureSender::create_capture(&world.client, ChipId(chip_id), create).await.unwrap();

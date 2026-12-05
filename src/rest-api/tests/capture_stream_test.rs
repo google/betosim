@@ -63,6 +63,7 @@ impl World {
             CaptureCreate {
                 chip_kind: ChipKind::BLUETOOTH,
                 device_name: "ws-test".to_string(),
+                adb_serial: String::new(),
                 enabled_flag: Default::default(),
             },
         )

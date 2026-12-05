@@ -828,6 +828,7 @@ impl DeviceActor {
             chip_id,
             chip_kind,
             entity.device.name.clone(),
+            entity.device.adb_serial().unwrap_or_default().to_string(),
             packet_stream,
             packet_sink,
         )

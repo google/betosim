@@ -107,6 +107,7 @@ struct WorldOptions {
     stats_file_to_cleanup: Option<std::path::PathBuf>,
     set_self_client: bool,
     frontend_stats: Option<Arc<netsim_model::FrontendStats>>,
+    capture_sender: Option<Arc<dyn capture_api::CaptureSender>>,
 }
 
 impl Default for WorldOptions {
@@ -119,6 +120,7 @@ impl Default for WorldOptions {
             stats_file_to_cleanup: None,
             set_self_client: true,
             frontend_stats: None,
+            capture_sender: None,
         }
     }
 }
@@ -150,6 +152,7 @@ pub(crate) struct WorldBuilder {
     set_self_client: bool,
     stats_path: Option<std::path::PathBuf>,
     frontend_stats: Option<Arc<netsim_model::FrontendStats>>,
+    capture_sender: Option<Arc<dyn capture_api::CaptureSender>>,
 }
 
 impl WorldBuilder {
@@ -190,6 +193,7 @@ impl WorldBuilder {
                 stats_file_to_cleanup: cleanup_path,
                 set_self_client: self.set_self_client,
                 frontend_stats: self.frontend_stats,
+                capture_sender: self.capture_sender,
                 ..Default::default()
             },
             state,
@@ -273,6 +277,10 @@ impl World {
 
     pub async fn new() -> Self {
         Self::builder().spawn().await
+    }
+
+    pub async fn new_with_capture(capture_sender: Arc<dyn capture_api::CaptureSender>) -> Self {
+        WorldBuilder { capture_sender: Some(capture_sender), ..Self::builder() }.spawn().await
     }
 
     pub async fn new_with_stats(
@@ -365,7 +373,7 @@ impl World {
         let mut actor = DeviceActor::new(
             chip_clients,
             Arc::new(AtomicU32::new(0)),
-            None,
+            options.capture_sender,
             Box::new(link_client),
             options.startup_timeout,
             options.idle_timeout,
@@ -412,6 +420,7 @@ impl World {
             set_self_client: true,
             stats_path: None,
             frontend_stats: None,
+            capture_sender: None,
         }
     }
 

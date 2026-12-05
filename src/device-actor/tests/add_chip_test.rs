@@ -582,3 +582,27 @@ async fn test_unspecified_first_chip_with_none_variant_returns_unsupported() {
         "expected ChipKindNotSupported, got {err:?}"
     );
 }
+
+/// Scenario: Emulator chip registration propagates adb_serial into capture creation
+#[tokio::test]
+async fn test_add_chip_propagates_emulator_adb_serial_to_capture() {
+    // Given a running Device Actor connected to a recording capture client
+    let capture_sender = std::sync::Arc::new(capture_api::RecordingCaptureSender::new());
+    let world = World::new_with_capture(capture_sender.clone()).await;
+
+    // When two Pixel_6 emulators connect with distinct ADB serials
+    let _first_id = world
+        .given_emulator_device("guid-1", "Pixel_6", "emulator-5554", "00:00:00:00:00:01")
+        .await;
+    let _second_id = world
+        .given_emulator_device("guid-2", "Pixel_6", "emulator-5556", "00:00:00:00:00:02")
+        .await;
+
+    // Then each capture creation request carries its emulator's display name and ADB serial
+    let created = capture_sender.created_captures();
+    assert_eq!(created.len(), 2);
+    assert_eq!(created[0].1.device_name, "Pixel_6");
+    assert_eq!(created[0].1.adb_serial, "emulator-5554");
+    assert_eq!(created[1].1.device_name, "Pixel_6");
+    assert_eq!(created[1].1.adb_serial, "emulator-5556");
+}

@@ -137,6 +137,9 @@ pub struct CaptureCreate {
     pub chip_kind: ChipKind,
     /// The name of the device.
     pub device_name: String,
+    /// The ADB serial of the device, if any.
+    #[serde(default)]
+    pub adb_serial: String,
     /// Optional flag to be updated when capture status changes.
     #[serde(skip)]
     pub enabled_flag: Arc<AtomicBool>,
@@ -180,6 +183,9 @@ pub struct CaptureInfo {
     pub chip_kind: ChipKind,
     /// The name of the device.
     pub device_name: String,
+    /// The ADB serial of the device, if any.
+    #[serde(default)]
+    pub adb_serial: String,
     /// Whether capture is enabled.
     pub enabled: bool,
     /// Number of records written.
@@ -193,4 +199,51 @@ pub struct CaptureInfo {
     /// Path to the capture file on the daemon host. Kept off the wire.
     #[serde(skip)]
     pub filepath: Option<std::path::PathBuf>,
+}
+
+/// Test double that records [`CaptureSender::create_capture`] calls.
+#[cfg(feature = "testing")]
+#[derive(Debug, Default)]
+pub struct RecordingCaptureSender {
+    created: std::sync::Mutex<Vec<(ChipId, CaptureCreate)>>,
+}
+
+#[cfg(feature = "testing")]
+impl RecordingCaptureSender {
+    /// Creates an empty recording sender.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns a snapshot of all `(ChipId, CaptureCreate)` pairs recorded so far.
+    pub fn created_captures(&self) -> Vec<(ChipId, CaptureCreate)> {
+        self.created.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+}
+
+#[cfg(feature = "testing")]
+#[async_trait]
+impl CaptureSender for RecordingCaptureSender {
+    async fn create_capture(
+        &self,
+        chip_id: ChipId,
+        create: CaptureCreate,
+    ) -> Result<(), ClientError> {
+        self.created
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((chip_id, create));
+        Ok(())
+    }
+
+    async fn packet_sender(
+        &self,
+        _chip_id: ChipId,
+    ) -> Result<
+        tokio::sync::mpsc::UnboundedSender<(std::time::SystemTime, Direction, Bytes)>,
+        ClientError,
+    > {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        Ok(tx)
+    }
 }

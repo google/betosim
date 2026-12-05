@@ -143,11 +143,16 @@ impl fmt::Display for Displayer<&ListDeviceResponse> {
     }
 }
 
-fn device_label(device: &Device) -> Cow<'_, str> {
-    match device.adb_serial() {
-        Some(serial) if serial != device.name => Cow::Owned(format!("{} ({serial})", device.name)),
-        _ => Cow::Borrowed(&device.name),
+pub(crate) fn format_device_label<'a>(name: &'a str, adb_serial: &str) -> Cow<'a, str> {
+    if !adb_serial.is_empty() && adb_serial != name {
+        Cow::Owned(format!("{name} ({adb_serial})"))
+    } else {
+        Cow::Borrowed(name)
     }
+}
+
+fn device_label(device: &Device) -> Cow<'_, str> {
+    format_device_label(&device.name, device.adb_serial().unwrap_or_default())
 }
 
 impl fmt::Display for Displayer<&Device> {

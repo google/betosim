@@ -221,3 +221,29 @@ async fn test_reenabling_disabled_capture_resumes_file_writes() {
     // Then: only the single packet sent after re-enabling is recorded on the new writer
     world.then_capture_stats_are(LIFECYCLE_CHIP_ID, 1, expected_record_bytes).await;
 }
+
+// Scenario: Fetching a capture preserves its device's ADB serial
+#[tokio::test]
+async fn test_get_capture_preserves_adb_serial() {
+    let world = World::new().await;
+    let chip_id = netsim_model::ChipId(101);
+
+    // Given: a capture created for an emulator with an ADB serial
+    world
+        .when_create_capture_with_adb_serial(
+            chip_id,
+            ChipKind::WIFI,
+            "Pixel_6",
+            "emulator-5556",
+            false,
+        )
+        .await
+        .unwrap();
+
+    // When: fetching that capture
+    let info = world.client.get_capture(chip_id).await.unwrap().unwrap();
+
+    // Then: CaptureInfo preserves both device_name and adb_serial
+    assert_eq!(info.device_name, "Pixel_6");
+    assert_eq!(info.adb_serial, "emulator-5556");
+}
