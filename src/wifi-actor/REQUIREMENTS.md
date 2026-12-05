@@ -335,26 +335,54 @@ WiFi-Actor sits at the center of the Wi-Fi simulation subsystem inside `netsim`:
 ### 4.6 Ranging: FTM & PMSR
 
 - **RQ-RNG-01 (IEEE 802.11mc FTM Action Frame Ranging)**: When a station
-  transmits a valid Public Action `FTM_REQUEST` frame (`category::PUBLIC`,
-  `public_action::FTM_REQUEST`, non-truncated `FtmRequest` body) to a known
-  peer station MAC:
-  - If either the initiator or responder chip is disabled, or the responder is
-    not reachable on the request's `HWSIM_ATTR_FREQ`
-    (`Medium::is_client_reachable_on_freq`), `WifiActor` returns an
-    unacknowledged `TxInfoFrame` (NACK) and emits no FTM response frames.
-  - If both chips are enabled, the responder is reachable on `HWSIM_ATTR_FREQ`,
-    and `trigger == 0`, `WifiActor` acknowledges the request (`TxInfoFrame`
-    ACK) and terminates the burst with no response frames.
-  - If both chips are enabled, the responder is reachable on `HWSIM_ATTR_FREQ`,
-    and `trigger != 0`, `WifiActor` acknowledges the request, computes the 3D
-    Euclidean distance (`f64`) and one-way time of flight (`distance / c`)
-    between the chip positions (`pose.position`), builds two
-    `FINE_TIMING_MEASUREMENT` Action frames via
-    `netsim_packets::build_ftm_response_frames` (an initial frame with
-    `dialog_token = 1`, `follow_up = 0`, zero timestamps, followed by a
-    measurement frame with `dialog_token = 0`, `follow_up = 1`, and 48-bit
-    `TOD`/`TOA` in 1 ps units encoding `TOA - TOD = 2 * ToF + SIFS`), and
-    delivers them to the initiator as `HwsimMsg` frames (`Medium::transmit_from_infra`).
+  transmits an unencrypted Public Action `FTM_REQUEST` frame (`category::PUBLIC`,
+  `public_action::FTM_REQUEST`, with `ToDS=0` and `FromDS=0`) to a hosted AP
+  BSSID (`InfraTarget::Ap`, intercepted via `try_intercept_ap_ftm` before
+  `ApActor` forwarding) or a valid non-truncated `FtmRequest` to a known peer
+  station MAC (`InfraTarget::None`):
+  - For station-to-AP FTM action frames (`is_ftm_action_frame`):
+    - If an AP-targeted (`InfraTarget::Ap`) FTM request has a
+      multicast/broadcast destination (`da.is_multicast()`), `WifiActor`
+      acknowledges according to `acked` and suppresses responses, `ApActor`
+      forwarding, and peer forwarding.
+    - If the initiator chip is disabled (`!acked`), the target AP is disabled
+      (`!ap_state.is_enabled()`), or the request source MAC is owned by another
+      chip (`Medium::get_station_chip_id(&src) != Some(chip_id)`), `WifiActor`
+      returns an unacknowledged `TxInfoFrame` (NACK) and suppresses `ApActor`
+      forwarding and responses.
+    - If the target AP has `ftm_responder_enabled == false`, the initiator chip
+      is missing from `active_chips`, the FTM request is truncated (missing
+      `trigger`), or `trigger == 0`, `WifiActor` acknowledges the request
+      (`TxInfoFrame` ACK) and emits no FTM responses without forwarding to
+      `ApActor`.
+    - If the target AP is enabled with `ftm_responder_enabled == true` and
+      `trigger != 0`, `WifiActor` acknowledges the request, computes the 3D
+      Euclidean distance (`f64`) and one-way time of flight (`distance / c`)
+      between `initiator.pose.position` and `ap_state.config.position`, builds
+      the initial + measurement `FINE_TIMING_MEASUREMENT` Action frames via
+      `netsim_packets::build_ftm_response_frames`, and delivers them as
+      `HwsimMsg` frames (`Medium::transmit_from_infra`) without forwarding to
+      `ApActor`.
+  - For station-to-station FTM requests:
+    - If either the initiator or responder chip is disabled, or the responder is
+      not reachable on the request's `HWSIM_ATTR_FREQ`
+      (`Medium::is_client_reachable_on_freq`), `WifiActor` returns an
+      unacknowledged `TxInfoFrame` (NACK) and emits no FTM response frames.
+    - If both chips are enabled, the responder is reachable on
+      `HWSIM_ATTR_FREQ`, and `trigger == 0`, `WifiActor` acknowledges the
+      request (`TxInfoFrame` ACK) and terminates the burst with no response
+      frames.
+    - If both chips are enabled, the responder is reachable on
+      `HWSIM_ATTR_FREQ`, and `trigger != 0`, `WifiActor` acknowledges the
+      request, computes the 3D Euclidean distance (`f64`) and one-way time of
+      flight (`distance / c`) between the chip positions (`pose.position`),
+      builds two `FINE_TIMING_MEASUREMENT` Action frames via
+      `netsim_packets::build_ftm_response_frames` (an initial frame with
+      `dialog_token = 1`, `follow_up = 0`, zero timestamps, followed by a
+      measurement frame with `dialog_token = 0`, `follow_up = 1`, and 48-bit
+      `TOD`/`TOA` in 1 ps units encoding `TOA - TOD = 2 * ToF + SIFS`), and
+      delivers them to the initiator as `HwsimMsg` frames
+      (`Medium::transmit_from_infra`).
 - **RQ-RNG-02 (`mac80211_hwsim` PMSR Command Ranging)**: When a guest sends a
   `HwsimCmd::StartPmsr` command (`HWSIM_CMD_START_PMSR`), `WifiActor` shall
   intercept it on the fast path before medium resolution, compute the distance
@@ -424,10 +452,15 @@ Unit and integration tests are located in `src/wifi-actor/src/` and
   - `slirp_dual_mapping_test.rs`: Dual MAC registration (`Addr2` and
     `hwsim_addr`) ensuring Slirp downlink frames addressed to `hwsim_addr` are
     not dropped (`test_slirp_does_not_drop_with_dual_mapping`).
-  - `ftm_test.rs`: Station-to-station FTM interception, `HwsimMsg` response
-    delivery with SIFS turnaround, `Trigger = 0` burst termination,
-    disabled-initiator/responder and off-channel peer NACK handling,
-    non-management frame filtering, and non-finite position clamping.
+  - `ftm_test.rs`: Station-to-AP FTM interception (`try_intercept_ap_ftm`,
+    Euclidean RTT delivery, disabled initiator/AP NACK, disabled responder /
+    `Trigger = 0` / truncated 26-byte request ACK without `ApActor` forwarding,
+    undecrypted Protected Action and `FromDS=1` passthrough without FTM
+    responses or flooding, broadcast suppression, and spoofed-source MAC NACK),
+    station-to-station FTM interception, `HwsimMsg` response delivery with SIFS
+    turnaround, `Trigger = 0` burst termination, disabled-initiator/responder
+    and off-channel peer NACK handling, non-management frame filtering, and
+    non-finite position clamping.
   - `pmsr_test.rs`: `HWSIM_CMD_START_PMSR` interception and
     `HWSIM_CMD_REPORT_PMSR` Netlink response verification
     (`test_pmsr_interception`).
@@ -475,7 +508,7 @@ Unit and integration tests are located in `src/wifi-actor/src/` and
 | **RQ-GW-04** | `TapGateway` `/dev/net/tun` Data Plane | `tests/veth_test.rs::test_udp_guest_to_host` (currently disabled in `tests/mod.rs`) | `bdd/performance/gateway_performance.feature` | **Gap** (Requires `CAP_NET_ADMIN` / root privileges) |
 | **RQ-MDNS-01** | Host Multicast Socket Subscription | `N/A` (Live UDP multicast socket loop in `run_mdns_forwarder`) | `bdd/network_services/forward_host_mdns.feature` | **Partial** (Covered by E2E BDD scenario) |
 | **RQ-MDNS-02** | Host mDNS Frame Synthesis & 802.11 Injection | `src/mdns_forwarder.rs::test_create_mdns_frame`, `test_mdns_forwarder_isolates_container_source_ip_to_slirp_gateway`, `src/lifecycle.rs::test_on_typed_stream_mdns_without_ap_drops_cleanly`, `test_on_typed_stream_mdns_malformed_packet_records_error_stat`, `packet_routing_test.rs::test_host_mdns_forwarded_to_open_ap_station`, `test_host_mdns_forwarded_to_wpa2_station_encrypted_with_ptk` | `bdd/network_services/forward_host_mdns.feature`, `bdd/wifi/NsdManager/wifi_service_discovery.feature` | **Full** |
-| **RQ-RNG-01** | IEEE 802.11mc FTM Action Frame Ranging | `src/ftm.rs` unit tests, `ftm_test.rs` (`test_handle_ftm_request`, `test_wifi_actor_ftm_request_interception`, `test_ftm_request_peer_chip_disabled_nacks_and_drops_responses`, `test_ftm_request_initiator_chip_disabled_nacks_and_drops_responses`, `test_ftm_request_off_channel_peer_nacks_and_drops_responses`, `test_ftm_request_trigger_zero_acks_without_responses`, `test_ftm_request_rtt_scales_with_distance`, `test_handle_ftm_request_ignores_non_mgmt_frame_with_action_subtype`) | `bdd/wifi/WifiRttManager/wifi_ranging.feature` | **Full** |
+| **RQ-RNG-01** | IEEE 802.11mc FTM Action Frame Ranging | `src/ftm.rs` unit tests, `ftm_test.rs` (`test_handle_ftm_request`, `test_station_ranging_to_ap_responder_enabled`, `test_station_ranging_to_ap_responder_disabled`, `test_station_ranging_to_ap_trigger_zero`, `test_station_ranging_to_disabled_ap`, `test_station_truncated_ftm_request_to_ap_does_not_fall_through`, `test_station_ranging_to_ap_initiator_chip_disabled`, `test_station_protected_action_frame_to_ap_emits_no_ftm_responses`, `test_station_broadcast_ftm_request_emits_no_responses`, `test_station_from_ds_ftm_request_emits_no_responses_or_flooding`, `test_station_spoofed_source_mac_ftm_request_to_ap_emits_no_responses`, `test_wifi_actor_ftm_request_interception`, `test_ftm_request_peer_chip_disabled_nacks_and_drops_responses`, `test_ftm_request_initiator_chip_disabled_nacks_and_drops_responses`, `test_ftm_request_off_channel_peer_nacks_and_drops_responses`, `test_ftm_request_trigger_zero_acks_without_responses`, `test_ftm_request_rtt_scales_with_distance`, `test_handle_ftm_request_ignores_non_mgmt_frame_with_action_subtype`) | `bdd/wifi/WifiRttManager/wifi_ranging.feature` | **Full** |
 | **RQ-RNG-02** | `mac80211_hwsim` PMSR Command Ranging | `pmsr_test.rs::test_pmsr_interception`, `src/pmsr.rs::test_handle_start_pmsr` | `bdd/wifi/WifiRttManager/wifi_ranging.feature` | **Full** |
 | **RQ-OBS-01** | Per-Chip Radio Statistics (`GetStatistics`) | `stats_test.rs::test_p2p_telemetry_in_routing`, `src/medium/core.rs::test_p2p_telemetry_counters` | `bdd/core/netsim_observables.feature`, `bdd/core/observables.feature` | **Full** |
 | **RQ-OBS-02** | Global IPC, Error & Frame Counters | `stats_test.rs::test_client_error_stat`, `test_tx_error_stat`, `test_hostapd_and_network_tx_stats` | `bdd/core/netsim_observables.feature` | **Full** |

@@ -20,7 +20,8 @@ use zerocopy::U16;
 
 use crate::ap_actor::ApState;
 
-/// Flight time in picoseconds for fallback FTM responses when distance is zero.
+/// Flight time in picoseconds reported by the direct `ApActor` fallback when
+/// `wifi-actor` medium position state is unavailable.
 const FALLBACK_FLIGHT_TIME_PS: u64 = 0;
 
 /// FTM Responder Logic
@@ -39,8 +40,10 @@ impl FtmResponder {
     /// 3. Send Follow-Up FTM Frame (Dialog Token=0,
     ///    Follow Up=dialog_token_1) with 0 ps flight time.
     ///
-    /// Station-to-AP FTM requests still reach `FtmResponder` (reporting 0 ps
-    /// flight time) until medium interception lands in ag/43292041.
+    /// Station-to-AP FTM requests routed through `wifi-actor` are intercepted
+    /// in the wireless medium for position-based RTT calculation.
+    /// `FtmResponder` is the 0 ps fallback for direct `ApActor` frames when
+    /// `wifi-actor` medium position state is unavailable.
     pub(crate) fn handle_ftm_request(
         ap: &mut ApState,
         src: MacAddr,

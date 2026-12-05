@@ -120,27 +120,60 @@ pub async fn recv_next_tx_info_ack(chip: &mut ChipChannels) -> bool {
     }
 }
 
-async fn recv_next_hwsim_msg(chip: &mut ChipChannels, context: &str) -> HwsimMsg {
+fn is_ap_beacon(msg: &HwsimMsg, ap_bssid: [u8; 6]) -> bool {
+    let bssid = MacAddress::new(ap_bssid);
+    msg.hwsim_hdr.hwsim_cmd == HwsimCmd::Frame
+        && HwsimFrame::parse(msg).is_ok_and(|frame| {
+            frame.ieee80211.is_mgmt()
+                && frame.ieee80211.stype() == management_subtype::BEACON
+                && frame.ieee80211.get_source() == bssid
+                && frame.ieee80211.get_bssid() == Some(bssid)
+        })
+}
+
+async fn recv_next_hwsim_msg_skipping_ap_beacons(
+    chip: &mut ChipChannels,
+    skip_ap_beacons: Option<[u8; 6]>,
+    context: &str,
+) -> HwsimMsg {
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        let pkt_bytes = chip
-            .stream_rx
-            .recv()
-            .await
-            .unwrap_or_else(|| panic!("stream closed while waiting for {context}"));
-        HwsimMsg::decode_full(&pkt_bytes)
-            .unwrap_or_else(|e| panic!("Failed to decode HwsimMsg for {context}: {e:?}"))
+        loop {
+            let pkt_bytes = chip
+                .stream_rx
+                .recv()
+                .await
+                .unwrap_or_else(|| panic!("stream closed while waiting for {context}"));
+            let msg = HwsimMsg::decode_full(&pkt_bytes)
+                .unwrap_or_else(|e| panic!("Failed to decode HwsimMsg for {context}: {e:?}"));
+            if skip_ap_beacons.is_some_and(|bssid| is_ap_beacon(&msg, bssid)) {
+                continue;
+            }
+            return msg;
+        }
     })
     .await
     .unwrap_or_else(|_| panic!("Timeout waiting for {context} on chip {}", chip.id))
 }
 
-/// Requires the immediate next frame to be `TxInfoFrame` so tests verify the
-/// ACK precedes FTM responses (unlike `recv_next_tx_info_ack`).
-async fn recv_tx_info_acked(chip: &mut ChipChannels, context: &str) -> bool {
-    let hwsim_msg = recv_next_hwsim_msg(chip, context).await;
+async fn recv_next_hwsim_msg(chip: &mut ChipChannels, context: &str) -> HwsimMsg {
+    recv_next_hwsim_msg_skipping_ap_beacons(chip, None, context).await
+}
+
+/// Requires the immediate next non-ignored frame to be `TxInfoFrame` so tests
+/// verify the ACK precedes FTM responses (unlike `recv_next_tx_info_ack`).
+async fn recv_tx_info_acked_skipping_ap_beacons(
+    chip: &mut ChipChannels,
+    skip_ap_beacons: Option<[u8; 6]>,
+    context: &str,
+) -> bool {
+    let hwsim_msg = recv_next_hwsim_msg_skipping_ap_beacons(chip, skip_ap_beacons, context).await;
     assert_eq!(hwsim_msg.hwsim_hdr.hwsim_cmd, HwsimCmd::TxInfoFrame, "Expected TxInfoFrame");
     let attrs = HwsimAttrSet::parse(&hwsim_msg.attributes).expect("Failed to parse attributes");
     (attrs.flags.expect("Expected flags attribute in TxInfoFrame") & HWSIM_TX_STAT_ACK) != 0
+}
+
+async fn recv_tx_info_acked(chip: &mut ChipChannels, context: &str) -> bool {
+    recv_tx_info_acked_skipping_ap_beacons(chip, None, context).await
 }
 
 pub(crate) fn decode_ftm_response(
@@ -186,6 +219,7 @@ pub const WIFI_CHANNEL_11_FREQ_MHZ: u32 = 2462;
 pub const BROADCAST_MAC: [u8; 6] = [0xFF; 6];
 pub const P2P_GROUP_CAP_NONE: u8 = 0x00;
 pub const P2P_GROUP_CAP_GO: u8 = 0x01;
+const TEST_AP_ID: TestApId = TestApId::new(1001);
 const P2P_ATTR_CAPABILITY: u8 = 2;
 const P2P_CAP_ATTR_LEN: u8 = 2;
 const P2P_DEV_CAP_NONE: u8 = 0x00;
@@ -200,6 +234,8 @@ const FTM_TRIGGER_STOP: u8 = 0;
 const FTM_TRIGGER_START: u8 = 1;
 const FC_TYPE_SHIFT: u16 = 2;
 const FC_SUBTYPE_SHIFT: u16 = 4;
+const FC_FROM_DS_BIT: u16 = 1 << 9;
+const FC_PROTECTED_BIT: u16 = 1 << 14;
 const RTM_NEWLINK: u16 = 16;
 
 fn build_p2p_mgmt_frame(
@@ -628,8 +664,7 @@ impl World {
     async fn given_an_ap_with_passphrase(&mut self, passphrase: Option<String>) -> u32 {
         let ap_config =
             ap_actor::ApConfig { wpa_passphrase: passphrase, ..Self::base_ap_config(AP_BSSID) };
-        let id = TestApId::new(1001); // WifiActor test AP ID
-        self.create_test_ap(id, ap_config).await
+        self.create_test_ap(TEST_AP_ID, ap_config).await
     }
 
     async fn create_chip_with_sink(
@@ -1124,8 +1159,17 @@ impl World {
     }
 
     pub async fn then_chip_receives_nothing_within(&mut self, chip_idx: usize, wait_ms: u64) {
+        self.assert_chip_receives_nothing_within(chip_idx, wait_ms, None).await;
+    }
+
+    async fn assert_chip_receives_nothing_within(
+        &mut self,
+        chip_idx: usize,
+        wait_ms: u64,
+        skip_ap_beacons: Option<[u8; 6]>,
+    ) {
         let chip = &mut self.chips[chip_idx];
-        // Wait for the requested duration to verify no data/management frames are received.
+        // Wait for the requested duration to verify no unexpected frames are received.
         let timeout = tokio::time::sleep(std::time::Duration::from_millis(wait_ms));
         tokio::pin!(timeout);
 
@@ -1136,13 +1180,24 @@ impl World {
                         && usize::try_from(msg.nl_hdr.nlmsg_len) == Ok(packet.len())
                     {
                         let hwsim_cmd = msg.hwsim_hdr.hwsim_cmd;
+                        if let Some(ap_bssid) = skip_ap_beacons {
+                            if is_ap_beacon(&msg, ap_bssid) {
+                                continue;
+                            }
+                            panic!(
+                                "Chip {} received an unexpected HwsimMsg ({hwsim_cmd:?}, len={}) but expected only AP beacons",
+                                chip.id,
+                                packet.len()
+                            );
+                        }
                         if hwsim_cmd == HwsimCmd::TxInfoFrame {
                             info!("Ignored TxInfoFrame (len={})", packet.len());
                             continue;
                         }
                         panic!(
-                            "Chip {} received an unexpected HwsimMsg ({:?}, len={}) but expected nothing",
-                            chip.id, hwsim_cmd, packet.len()
+                            "Chip {} received an unexpected HwsimMsg ({hwsim_cmd:?}, len={}) but expected nothing",
+                            chip.id,
+                            packet.len()
                         );
                     }
                     if let Ok((nl_hdr, _)) = NlMsgHdr::ref_from_prefix(&packet) {
@@ -1157,7 +1212,15 @@ impl World {
                     }
                     let len = packet.len();
                     let preview = if len > 10 { &packet[0..10] } else { &packet[..] };
-                    panic!("Chip {} received a packet (len={}, bytes={:?}) but expected nothing", chip.id, len, preview);
+                    let expected = if skip_ap_beacons.is_some() {
+                        "only AP beacons"
+                    } else {
+                        "nothing"
+                    };
+                    panic!(
+                        "Chip {} received a packet (len={len}, bytes={preview:?}) but expected {expected}",
+                        chip.id
+                    );
                 }
                 () = &mut timeout => {
                     // Success
@@ -1182,19 +1245,50 @@ impl World {
     async fn transmit_3addr_station_frame(
         &mut self,
         sender_idx: usize,
-        receiver_idx: usize,
+        da: MacAddress,
         frame_type: FrameType,
         subtype: u8,
         body: &[u8],
     ) {
         let sa = MacAddress::new(self.chips[sender_idx].mac);
-        let da = MacAddress::new(self.chips[receiver_idx].mac);
-        let bssid = da;
+        self.transmit_3addr_raw_frame(sender_idx, [da, sa, da], frame_type, subtype, 0, body).await;
+    }
 
-        let fc_val =
-            ((frame_type as u16) << FC_TYPE_SHIFT) | (u16::from(subtype) << FC_SUBTYPE_SHIFT);
+    async fn transmit_ftm_action_frame(
+        &mut self,
+        sender_idx: usize,
+        addrs: [MacAddress; 3],
+        fc_flags: u16,
+        body: &[u8],
+    ) {
+        self.transmit_3addr_raw_frame(
+            sender_idx,
+            addrs,
+            FrameType::Management,
+            management_subtype::ACTION,
+            fc_flags,
+            body,
+        )
+        .await;
+    }
+
+    async fn transmit_3addr_raw_frame(
+        &mut self,
+        sender_idx: usize,
+        addrs: [MacAddress; 3],
+        frame_type: FrameType,
+        subtype: u8,
+        fc_flags: u16,
+        body: &[u8],
+    ) {
+        let [addr1, addr2, addr3] = addrs;
+        let hwsim_tx = MacAddress::new(self.chips[sender_idx].mac);
+
+        let fc_val = ((frame_type as u16) << FC_TYPE_SHIFT)
+            | (u16::from(subtype) << FC_SUBTYPE_SHIFT)
+            | fc_flags;
         let fc = FrameControl::new(fc_val);
-        let header = MacHeader3Addr::new(fc, 0, da, sa, bssid, SequenceControl::new(0));
+        let header = MacHeader3Addr::new(fc, 0, addr1, addr2, addr3, SequenceControl::new(0));
 
         let mut frame_bytes =
             Vec::with_capacity(std::mem::size_of::<MacHeader3Addr>() + body.len());
@@ -1204,9 +1298,9 @@ impl World {
 
         let msg = wifi_actor::create_hwsim_msg_from_frame(
             &ieee80211,
-            &da,
+            &addr1,
             WIFI_CHANNEL_1_FREQ_MHZ,
-            Some(&sa),
+            Some(&hwsim_tx),
         )
         .expect("Failed to create HwsimMsg");
 
@@ -1218,11 +1312,11 @@ impl World {
             .expect("Failed to send 3-address station frame");
     }
 
-    async fn transmit_ftm_request(&mut self, sender_idx: usize, receiver_idx: usize, trigger: u8) {
+    async fn transmit_ftm_request(&mut self, sender_idx: usize, da: MacAddress, trigger: u8) {
         let body = [category::PUBLIC, public_action::FTM_REQUEST, trigger];
         self.transmit_3addr_station_frame(
             sender_idx,
-            receiver_idx,
+            da,
             FrameType::Management,
             management_subtype::ACTION,
             &body,
@@ -1235,7 +1329,8 @@ impl World {
         sender_idx: usize,
         receiver_idx: usize,
     ) {
-        self.transmit_ftm_request(sender_idx, receiver_idx, FTM_TRIGGER_START).await;
+        let da = MacAddress::new(self.chips[receiver_idx].mac);
+        self.transmit_ftm_request(sender_idx, da, FTM_TRIGGER_START).await;
     }
 
     pub(crate) async fn when_chip_transmits_ftm_stop_request(
@@ -1243,7 +1338,8 @@ impl World {
         sender_idx: usize,
         receiver_idx: usize,
     ) {
-        self.transmit_ftm_request(sender_idx, receiver_idx, FTM_TRIGGER_STOP).await;
+        let da = MacAddress::new(self.chips[receiver_idx].mac);
+        self.transmit_ftm_request(sender_idx, da, FTM_TRIGGER_STOP).await;
     }
 
     pub async fn then_chip_receives_ftm_measurement_rtt_ps(
@@ -1257,6 +1353,7 @@ impl World {
             expected_rtt_ps,
             tolerance_ps,
             None,
+            None,
         )
         .await;
     }
@@ -1266,10 +1363,11 @@ impl World {
         sender_idx: usize,
         receiver_idx: usize,
     ) {
+        let da = MacAddress::new(self.chips[receiver_idx].mac);
         let body = [category::PUBLIC, public_action::FTM_REQUEST, FTM_TRIGGER_START, 0];
         self.transmit_3addr_station_frame(
             sender_idx,
-            receiver_idx,
+            da,
             FrameType::Data,
             u8::from(DataSubType::QosCfAck),
             &body,
@@ -2657,8 +2755,112 @@ impl World {
         assert_eq!(stats.mdns_count(), 0);
     }
 
+    pub(crate) async fn given_an_ap_with_ftm(
+        &mut self,
+        ftm_responder_enabled: bool,
+        position: Position,
+    ) -> [u8; 6] {
+        let ap_config = ap_actor::ApConfig {
+            ftm_responder_enabled,
+            position,
+            ..Self::base_ap_config(AP_BSSID)
+        };
+        self.ap_client.create_ap(Some(TEST_AP_ID.0), ap_config).await.expect("Failed to create AP");
+        AP_BSSID
+    }
+
+    pub(crate) async fn given_ftm_ap_is_disabled(&mut self) {
+        self.ap_client
+            .update_ap_config(TEST_AP_ID.0, None, None, None, Some(false))
+            .await
+            .expect("Failed to disable FTM AP");
+    }
+
+    pub(crate) async fn when_chip_transmits_ftm_request_to_ap(
+        &mut self,
+        chip_idx: usize,
+        bssid: [u8; 6],
+        trigger: u8,
+    ) {
+        self.transmit_ftm_request(chip_idx, MacAddress::new(bssid), trigger).await;
+    }
+
+    pub(crate) async fn when_chip_transmits_truncated_ftm_request_to_ap(
+        &mut self,
+        chip_idx: usize,
+        ap_bssid: [u8; 6],
+    ) {
+        let da = MacAddress::new(ap_bssid);
+        let sa = MacAddress::new(self.chips[chip_idx].mac);
+        let body = [category::PUBLIC, public_action::FTM_REQUEST];
+        self.transmit_ftm_action_frame(chip_idx, [da, sa, da], 0, &body).await;
+    }
+
+    pub(crate) async fn when_chip_transmits_protected_action_frame_to_ap(
+        &mut self,
+        chip_idx: usize,
+        ap_bssid: [u8; 6],
+    ) {
+        let da = MacAddress::new(ap_bssid);
+        let sa = MacAddress::new(self.chips[chip_idx].mac);
+        let body = [category::PUBLIC, public_action::FTM_REQUEST, FTM_TRIGGER_START];
+        self.transmit_ftm_action_frame(chip_idx, [da, sa, da], FC_PROTECTED_BIT, &body).await;
+    }
+
+    pub(crate) async fn when_chip_transmits_broadcast_ftm_request_to_ap(
+        &mut self,
+        chip_idx: usize,
+        ap_bssid: [u8; 6],
+        trigger: u8,
+    ) {
+        let sa = MacAddress::new(self.chips[chip_idx].mac);
+        let addrs = [MacAddress::new(BROADCAST_MAC), sa, MacAddress::new(ap_bssid)];
+        let body = [category::PUBLIC, public_action::FTM_REQUEST, trigger];
+        self.transmit_ftm_action_frame(chip_idx, addrs, 0, &body).await;
+    }
+
+    pub(crate) async fn when_chip_transmits_from_ds_ftm_request_to_ap(
+        &mut self,
+        chip_idx: usize,
+        ap_bssid: [u8; 6],
+        trigger: u8,
+    ) {
+        let sta_mac = MacAddress::new(self.chips[chip_idx].mac);
+        let bssid = MacAddress::new(ap_bssid);
+        let body = [category::PUBLIC, public_action::FTM_REQUEST, trigger];
+        self.transmit_ftm_action_frame(chip_idx, [bssid, bssid, sta_mac], FC_FROM_DS_BIT, &body)
+            .await;
+    }
+
+    pub(crate) async fn when_chip_transmits_spoofed_ftm_request_to_ap(
+        &mut self,
+        sender_idx: usize,
+        spoofed_source_idx: usize,
+        ap_bssid: [u8; 6],
+        trigger: u8,
+    ) {
+        let spoofed_sa = MacAddress::new(self.chips[spoofed_source_idx].mac);
+        let bssid = MacAddress::new(ap_bssid);
+        let body = [category::PUBLIC, public_action::FTM_REQUEST, trigger];
+        self.transmit_ftm_action_frame(sender_idx, [bssid, spoofed_sa, bssid], 0, &body).await;
+    }
+
     pub(crate) async fn then_chip_receives_tx_info_ack(&mut self, chip_idx: usize) {
         let acked = recv_tx_info_acked(&mut self.chips[chip_idx], "TxInfoFrame ACK").await;
+        assert!(acked, "Expected TxInfoFrame ACK flag");
+    }
+
+    pub(crate) async fn then_chip_receives_ap_tx_info_ack(
+        &mut self,
+        chip_idx: usize,
+        ap_bssid: [u8; 6],
+    ) {
+        let acked = recv_tx_info_acked_skipping_ap_beacons(
+            &mut self.chips[chip_idx],
+            Some(ap_bssid),
+            "TxInfoFrame ACK",
+        )
+        .await;
         assert!(acked, "Expected TxInfoFrame ACK flag");
     }
 
@@ -2668,6 +2870,31 @@ impl World {
             !acked,
             "Expected TxInfoFrame NACK (HWSIM_TX_STAT_ACK cleared), but frame was ACKed"
         );
+    }
+
+    pub(crate) async fn then_chip_receives_ap_tx_info_nack(
+        &mut self,
+        chip_idx: usize,
+        ap_bssid: [u8; 6],
+    ) {
+        let acked = recv_tx_info_acked_skipping_ap_beacons(
+            &mut self.chips[chip_idx],
+            Some(ap_bssid),
+            "TxInfoFrame NACK",
+        )
+        .await;
+        assert!(
+            !acked,
+            "Expected TxInfoFrame NACK (HWSIM_TX_STAT_ACK cleared), but frame was ACKed"
+        );
+    }
+
+    pub(crate) async fn then_chip_receives_nothing_except_ap_beacons(
+        &mut self,
+        chip_idx: usize,
+        ap_bssid: [u8; 6],
+    ) {
+        self.assert_chip_receives_nothing_within(chip_idx, 1000, Some(ap_bssid)).await;
     }
 
     pub(crate) async fn then_chip_receives_beacon(&mut self, chip_idx: usize) {
@@ -2686,16 +2913,35 @@ impl World {
         );
     }
 
+    pub(crate) async fn then_chip_receives_ftm_responses_from_ap(
+        &mut self,
+        chip_idx: usize,
+        ap_bssid: [u8; 6],
+        expected_rtt_ps: u64,
+        tolerance_ps: u64,
+    ) {
+        self.then_chip_receives_ftm_responses_with_responder(
+            chip_idx,
+            expected_rtt_ps,
+            tolerance_ps,
+            Some(ap_bssid),
+            Some(ap_bssid),
+        )
+        .await;
+    }
+
     async fn recv_ftm_measurement_frame(
         &mut self,
         chip_idx: usize,
         context: &str,
         expected_responder_mac: Option<[u8; 6]>,
+        skip_ap_beacons: Option<[u8; 6]>,
     ) -> FineTimingMeasurement {
         let station_mac = self.chips[chip_idx].mac;
         let chip = &mut self.chips[chip_idx];
 
-        let hwsim_msg = recv_next_hwsim_msg(chip, context).await;
+        let hwsim_msg =
+            recv_next_hwsim_msg_skipping_ap_beacons(chip, skip_ap_beacons, context).await;
         assert_eq!(
             hwsim_msg.hwsim_hdr.hwsim_cmd,
             HwsimCmd::Frame,
@@ -2723,6 +2969,7 @@ impl World {
             expected_rtt_ps,
             tolerance_ps,
             Some(responder_mac),
+            None,
         )
         .await;
     }
@@ -2733,16 +2980,29 @@ impl World {
         expected_rtt_ps: u64,
         tolerance_ps: u64,
         expected_responder_mac: Option<[u8; 6]>,
+        skip_ap_beacons: Option<[u8; 6]>,
     ) {
-        let ftm1 =
-            self.recv_ftm_measurement_frame(chip_idx, "FTM frame 1", expected_responder_mac).await;
+        let ftm1 = self
+            .recv_ftm_measurement_frame(
+                chip_idx,
+                "FTM frame 1",
+                expected_responder_mac,
+                skip_ap_beacons,
+            )
+            .await;
         assert_eq!(ftm1.dialog_token, 1, "Expected initial FTM dialog_token = 1");
         assert_eq!(ftm1.follow_up_dialog_token, 0, "Expected initial FTM follow_up = 0");
         assert_eq!(ftm1.tod, [0u8; 6], "Initial FTM frame should have zero TOD");
         assert_eq!(ftm1.toa, [0u8; 6], "Initial FTM frame should have zero TOA");
 
-        let ftm2 =
-            self.recv_ftm_measurement_frame(chip_idx, "FTM frame 2", expected_responder_mac).await;
+        let ftm2 = self
+            .recv_ftm_measurement_frame(
+                chip_idx,
+                "FTM frame 2",
+                expected_responder_mac,
+                skip_ap_beacons,
+            )
+            .await;
         assert_eq!(ftm2.dialog_token, 0, "Expected measurement FTM dialog_token = 0");
         assert_eq!(ftm2.follow_up_dialog_token, 1, "Expected measurement FTM follow_up = 1");
 

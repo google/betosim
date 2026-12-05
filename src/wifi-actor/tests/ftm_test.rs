@@ -25,6 +25,7 @@ use crate::world::{WIFI_CHANNEL_6_FREQ_MHZ, World, decode_ftm_response};
 
 const INITIATOR_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
 const RESPONDER_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+const FTM_TRIGGER_STOP: u8 = 0;
 const FTM_TRIGGER_START: u8 = 1;
 
 fn build_ftm_frame(frame_control: FrameControl) -> Ieee80211 {
@@ -72,6 +73,263 @@ fn test_handle_ftm_request() {
     let diff = rtt.abs_diff(EXPECTED_300M_RTT_PS);
 
     assert!(diff < RTT_TOLERANCE_PS, "RTT {rtt} too far from expected {EXPECTED_300M_RTT_PS}");
+}
+
+const STA_POS_X_M: f32 = 10.0;
+const STA_POS_Y_M: f32 = 20.0;
+const STA_POS_Z_M: f32 = 30.0;
+const AP_POS_X_M: f32 = 40.0;
+const AP_POS_Y_M: f32 = 60.0;
+const AP_POS_Z_M: f32 = 150.0;
+/// Expected two-way RTT in picoseconds for station at (10, 20, 30) and AP at (40, 60, 150):
+/// sqrt(30^2 + 40^2 + 120^2) = 130.0 m
+/// floor(d / c * 1e12) = 433_633 ps -> 2 * 433_633 ps = 867_266 ps
+const EXPECTED_AP_RTT_PS: u64 = 867_266;
+/// Integer picosecond truncation bound during one-way ToF conversion (<= 2 ps).
+const FTM_TOF_TRUNCATION_TOLERANCE_PS: u64 = 2;
+
+enum ApFtmSetup {
+    ResponderEnabled,
+    ResponderDisabled,
+    ApDisabled,
+    InitiatorDisabled,
+}
+
+async fn setup_station_and_ap(setup: ApFtmSetup) -> (World, [u8; 6]) {
+    let mut world = World::new().await;
+    let _chip0 = world.given_a_chip(1).await;
+    world.then_chip_receives_tx_nack(0).await;
+    world.given_chip_position(0, Position { x: STA_POS_X_M, y: STA_POS_Y_M, z: STA_POS_Z_M }).await;
+    if matches!(setup, ApFtmSetup::InitiatorDisabled) {
+        world.given_chip_is_disabled(0).await;
+    }
+    let ftm_responder_enabled = !matches!(setup, ApFtmSetup::ResponderDisabled);
+    let ap_bssid = world
+        .given_an_ap_with_ftm(
+            ftm_responder_enabled,
+            Position { x: AP_POS_X_M, y: AP_POS_Y_M, z: AP_POS_Z_M },
+        )
+        .await;
+    if matches!(setup, ApFtmSetup::ApDisabled) {
+        world.given_ftm_ap_is_disabled().await;
+    }
+    world.when_chip_rx_is_drained(0).await;
+    world.when_global_stats_are_captured().await;
+    (world, ap_bssid)
+}
+
+// Scenario: A station performs 802.11mc FTM ranging to an AP with responder enabled
+#[tokio::test]
+async fn test_station_ranging_to_ap_responder_enabled() {
+    // Given a station at (10.0, 20.0, 30.0) and an AP with FTM responder enabled at (40.0, 60.0, 150.0)
+    let (mut world, ap_bssid) = setup_station_and_ap(ApFtmSetup::ResponderEnabled).await;
+
+    // When the station transmits an FTM Request frame with trigger 1 to the AP
+    world.when_chip_transmits_ftm_request_to_ap(0, ap_bssid, FTM_TRIGGER_START).await;
+
+    // Then the station receives an immediate TxInfoFrame ACK
+    world.then_chip_receives_ap_tx_info_ack(0, ap_bssid).await;
+
+    // And the station receives initial and measurement FTM response frames with accurate RTT
+    world
+        .then_chip_receives_ftm_responses_from_ap(
+            0,
+            ap_bssid,
+            EXPECTED_AP_RTT_PS,
+            FTM_TOF_TRUNCATION_TOLERANCE_PS,
+        )
+        .await;
+
+    // And hostapd frames transmitted count is unchanged (FTM intercepted, not forwarded to AP)
+    world.then_hostapd_frames_tx_increased_by(0).await;
+}
+
+// Scenario: A station attempts FTM ranging to an AP with responder disabled
+#[tokio::test]
+async fn test_station_ranging_to_ap_responder_disabled() {
+    // Given a station at (10.0, 20.0, 30.0) and an AP with FTM responder disabled at (40.0, 60.0, 150.0)
+    let (mut world, ap_bssid) = setup_station_and_ap(ApFtmSetup::ResponderDisabled).await;
+
+    // When the station transmits an FTM Request frame with trigger 1 to the AP
+    world.when_chip_transmits_ftm_request_to_ap(0, ap_bssid, FTM_TRIGGER_START).await;
+
+    // Then the station receives an immediate TxInfoFrame ACK
+    world.then_chip_receives_ap_tx_info_ack(0, ap_bssid).await;
+
+    // And the station receives no subsequent FTM response frames
+    world.then_chip_receives_nothing_except_ap_beacons(0, ap_bssid).await;
+
+    // And hostapd frames transmitted count is unchanged
+    world.then_hostapd_frames_tx_increased_by(0).await;
+}
+
+// Scenario: A station sends an FTM Request with trigger 0 to terminate ranging
+#[tokio::test]
+async fn test_station_ranging_to_ap_trigger_zero() {
+    // Given a station at (10.0, 20.0, 30.0) and an AP with FTM responder enabled at (40.0, 60.0, 150.0)
+    let (mut world, ap_bssid) = setup_station_and_ap(ApFtmSetup::ResponderEnabled).await;
+
+    // When the station transmits an FTM Request frame with trigger 0 to the AP
+    world.when_chip_transmits_ftm_request_to_ap(0, ap_bssid, FTM_TRIGGER_STOP).await;
+
+    // Then the station receives an immediate TxInfoFrame ACK
+    world.then_chip_receives_ap_tx_info_ack(0, ap_bssid).await;
+
+    // And the station receives no subsequent FTM response frames
+    world.then_chip_receives_nothing_except_ap_beacons(0, ap_bssid).await;
+
+    // And hostapd frames transmitted count is unchanged
+    world.then_hostapd_frames_tx_increased_by(0).await;
+}
+
+// Scenario: A station attempts FTM ranging to a disabled AP
+#[tokio::test]
+async fn test_station_ranging_to_disabled_ap() {
+    // Given a station at (10.0, 20.0, 30.0) and a disabled AP at (40.0, 60.0, 150.0)
+    let (mut world, ap_bssid) = setup_station_and_ap(ApFtmSetup::ApDisabled).await;
+
+    // When the station transmits an FTM Request frame with trigger 1 to the AP
+    world.when_chip_transmits_ftm_request_to_ap(0, ap_bssid, FTM_TRIGGER_START).await;
+
+    // Then the station receives an unacked TxInfoFrame (NACK)
+    world.then_chip_receives_ap_tx_info_nack(0, ap_bssid).await;
+
+    // And the station receives no subsequent FTM response frames
+    world.then_chip_receives_nothing_except_ap_beacons(0, ap_bssid).await;
+
+    // And hostapd frames transmitted count is unchanged
+    world.then_hostapd_frames_tx_increased_by(0).await;
+}
+
+// Scenario: A station transmits a truncated 26-byte FTM Request frame to an enabled FTM AP
+#[tokio::test]
+async fn test_station_truncated_ftm_request_to_ap_does_not_fall_through() {
+    // Given a station at (10.0, 20.0, 30.0) and an AP with FTM responder enabled at (40.0, 60.0, 150.0)
+    let (mut world, ap_bssid) = setup_station_and_ap(ApFtmSetup::ResponderEnabled).await;
+
+    // When the station transmits a truncated 26-byte FTM Request without trigger byte to the AP
+    world.when_chip_transmits_truncated_ftm_request_to_ap(0, ap_bssid).await;
+
+    // Then the station receives an immediate TxInfoFrame ACK
+    world.then_chip_receives_ap_tx_info_ack(0, ap_bssid).await;
+
+    // And the station receives no subsequent FTM response frames
+    world.then_chip_receives_nothing_except_ap_beacons(0, ap_bssid).await;
+
+    // And hostapd frames transmitted count is unchanged
+    world.then_hostapd_frames_tx_increased_by(0).await;
+}
+
+// Scenario: A disabled station attempts FTM ranging to an enabled AP
+#[tokio::test]
+async fn test_station_ranging_to_ap_initiator_chip_disabled() {
+    // Given a disabled station at (10.0, 20.0, 30.0) and an AP with FTM responder enabled at (40.0, 60.0, 150.0)
+    let (mut world, ap_bssid) = setup_station_and_ap(ApFtmSetup::InitiatorDisabled).await;
+
+    // When the station transmits an FTM Request frame with trigger 1 to the AP
+    world.when_chip_transmits_ftm_request_to_ap(0, ap_bssid, FTM_TRIGGER_START).await;
+
+    // Then the station receives an unacked TxInfoFrame (NACK)
+    world.then_chip_receives_tx_info_nack(0).await;
+
+    // And the station receives no subsequent FTM response frames
+    world.then_chip_receives_nothing(0).await;
+
+    // And hostapd frames transmitted count is unchanged
+    world.then_hostapd_frames_tx_increased_by(0).await;
+}
+
+// Scenario: An undecrypted Protected Management Action frame to an FTM AP is not answered with FTM
+#[tokio::test]
+async fn test_station_protected_action_frame_to_ap_emits_no_ftm_responses() {
+    // Given a station at (10.0, 20.0, 30.0) and an AP with FTM responder enabled at (40.0, 60.0, 150.0)
+    let (mut world, ap_bssid) = setup_station_and_ap(ApFtmSetup::ResponderEnabled).await;
+
+    // When the station transmits an undecrypted Protected Management Action frame with FTM bytes
+    world.when_chip_transmits_protected_action_frame_to_ap(0, ap_bssid).await;
+
+    // Then the station receives an immediate TxInfoFrame ACK
+    world.then_chip_receives_ap_tx_info_ack(0, ap_bssid).await;
+
+    // And the station receives no FTM response frames
+    world.then_chip_receives_nothing_except_ap_beacons(0, ap_bssid).await;
+
+    // And the frame was forwarded to ApActor instead of intercepted in wifi-actor
+    world.then_hostapd_frames_tx_increased_by(1).await;
+}
+
+async fn setup_two_stations_and_ap() -> (World, [u8; 6]) {
+    let mut world = setup_two_stations(
+        Position { x: STA_POS_X_M, y: STA_POS_Y_M, z: STA_POS_Z_M },
+        Position { x: STA_POS_X_M + 10.0, y: STA_POS_Y_M + 15.0, z: STA_POS_Z_M + 20.0 },
+    )
+    .await;
+    let ap_bssid = world
+        .given_an_ap_with_ftm(true, Position { x: AP_POS_X_M, y: AP_POS_Y_M, z: AP_POS_Z_M })
+        .await;
+    world.when_chip_rx_is_drained(0).await;
+    world.when_chip_rx_is_drained(1).await;
+    world.when_global_stats_are_captured().await;
+    (world, ap_bssid)
+}
+
+// Scenario: Broadcast FTM Request to AP BSSID is ACKed without forwarding or FTM responses
+#[tokio::test]
+async fn test_station_broadcast_ftm_request_emits_no_responses() {
+    // Given a station and an AP with FTM responder enabled
+    let (mut world, ap_bssid) = setup_station_and_ap(ApFtmSetup::ResponderEnabled).await;
+
+    // When the station transmits a broadcast FTM Request (addr1=ff:ff:ff:ff:ff:ff, addr3=ap_bssid)
+    world.when_chip_transmits_broadcast_ftm_request_to_ap(0, ap_bssid, FTM_TRIGGER_START).await;
+
+    // Then the station receives an immediate TxInfoFrame ACK
+    world.then_chip_receives_ap_tx_info_ack(0, ap_bssid).await;
+
+    // And the station receives no FTM response frames
+    world.then_chip_receives_nothing_except_ap_beacons(0, ap_bssid).await;
+
+    // And hostapd frames transmitted count is unchanged (suppressed before ApActor forwarding)
+    world.then_hostapd_frames_tx_increased_by(0).await;
+}
+
+// Scenario: Management Action FTM Request with FromDS=1 emits no FTM responses or unicast flooding
+#[tokio::test]
+async fn test_station_from_ds_ftm_request_emits_no_responses_or_flooding() {
+    // Given two registered stations and an AP with FTM responder enabled
+    let (mut world, ap_bssid) = setup_two_stations_and_ap().await;
+
+    // When chip 0 transmits a FromDS=1 Action FTM Request (addr1=ap_bssid, addr2=ap_bssid, addr3=chip0_mac)
+    world.when_chip_transmits_from_ds_ftm_request_to_ap(0, ap_bssid, FTM_TRIGGER_START).await;
+
+    // Then chip 0 receives an immediate TxInfoFrame ACK
+    world.then_chip_receives_ap_tx_info_ack(0, ap_bssid).await;
+
+    // And neither chip 0 nor chip 1 receives any FTM response or flooded unicast frame
+    world.then_chip_receives_nothing_except_ap_beacons(0, ap_bssid).await;
+    world.then_chip_receives_nothing_except_ap_beacons(1, ap_bssid).await;
+
+    // And the frame bypassed wifi-actor FTM interception and was rejected by ApActor
+    world.then_hostapd_frames_tx_increased_by(1).await;
+}
+
+// Scenario: FTM Request to AP with spoofed source MAC belonging to another chip is NACKed with no responses
+#[tokio::test]
+async fn test_station_spoofed_source_mac_ftm_request_to_ap_emits_no_responses() {
+    // Given two registered stations and an AP with FTM responder enabled
+    let (mut world, ap_bssid) = setup_two_stations_and_ap().await;
+
+    // When chip 0 transmits an FTM Request to ap_bssid spoofing chip 1's MAC in addr2
+    world.when_chip_transmits_spoofed_ftm_request_to_ap(0, 1, ap_bssid, FTM_TRIGGER_START).await;
+
+    // Then chip 0 receives an unacked TxInfoFrame (NACK)
+    world.then_chip_receives_ap_tx_info_nack(0, ap_bssid).await;
+
+    // And neither chip 0 nor victim chip 1 receives any injected FTM response frames
+    world.then_chip_receives_nothing_except_ap_beacons(0, ap_bssid).await;
+    world.then_chip_receives_nothing_except_ap_beacons(1, ap_bssid).await;
+
+    // And hostapd frames transmitted count is unchanged
+    world.then_hostapd_frames_tx_increased_by(0).await;
 }
 
 const DISTANCE_M: f32 = 300.0;

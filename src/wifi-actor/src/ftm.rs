@@ -28,6 +28,12 @@ const FTM_TRIGGER_TERMINATE: u8 = 0;
 /// (IEEE 802.11-2016 §9.6.8.33; §9.6.8.32 FTM Requests carry no dialog token).
 const INITIAL_DIALOG_TOKEN: u8 = 1;
 
+/// Checks if a frame is an 802.11 Public Action FTM Request header (26 bytes),
+/// even if the trailing `trigger` byte is absent.
+pub(crate) fn is_ftm_action_frame(packet: &Ieee80211) -> bool {
+    parse_ftm_action_body(packet).is_some()
+}
+
 /// Handles an FTM Request packet and generates responses.
 ///
 /// If the packet is a valid FTM Request, this function calculates the
@@ -55,9 +61,9 @@ pub fn handle_ftm_request(
     // Source/Dest are swapped for response
     // Initiator (Source of Request) -> Destination of Response
     // Responder (Dest of Request) -> Source of Response
-    let dest = packet.get_structure_addr2(); // SA of request
-    let src = packet.get_structure_addr1(); // DA of request (us)
-    let bssid = packet.get_structure_addr3();
+    let dest = packet.get_source(); // SA of request
+    let src = packet.get_destination(); // DA of request (us)
+    let bssid = packet.get_addr3();
 
     let header = MacHeader3Addr {
         frame_control: netsim_packets::FrameControl::new(FRAME_CONTROL_ACTION),
@@ -77,9 +83,17 @@ pub fn handle_ftm_request(
 }
 
 fn parse_ftm_action_body(packet: &Ieee80211) -> Option<&[u8]> {
-    // Ensure frame is Management and specifically an Action frame to avoid
-    // misinterpreting Data frames sharing numeric subtype 13.
-    if !packet.is_mgmt() || packet.stype() != management_subtype::ACTION {
+    // Ensure frame is an unencrypted Management Action frame with ToDS=0 and
+    // FromDS=0 (IEEE 802.11-2016 §9.2.4.1.4) to avoid misinterpreting Data
+    // frames sharing numeric subtype 13, undecrypted Protected Management frames
+    // (MFP) whose CCMP header starts with [0x04, 0x20], or DS-flagged frames
+    // whose address roles differ from (DA, SA, BSSID).
+    if !packet.is_mgmt()
+        || packet.stype() != management_subtype::ACTION
+        || packet.needs_decryption()
+        || packet.is_to_ds()
+        || packet.is_from_ds()
+    {
         return None;
     }
 
@@ -117,25 +131,6 @@ fn distance_to_tof_picoseconds(distance: f64) -> u64 {
     (distance / SPEED_OF_LIGHT * PICOSECONDS_PER_SECOND as f64) as u64
 }
 
-// Helpers for extracting addresses directly if inherent helpers are restrictive
-trait AddrHelpers {
-    fn get_structure_addr1(&self) -> netsim_packets::MacAddress;
-    fn get_structure_addr2(&self) -> netsim_packets::MacAddress;
-    fn get_structure_addr3(&self) -> netsim_packets::MacAddress;
-}
-
-impl AddrHelpers for Ieee80211 {
-    fn get_structure_addr1(&self) -> netsim_packets::MacAddress {
-        self.get_addr1()
-    }
-    fn get_structure_addr2(&self) -> netsim_packets::MacAddress {
-        self.get_addr2()
-    }
-    fn get_structure_addr3(&self) -> netsim_packets::MacAddress {
-        self.get_addr3()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::{
@@ -145,8 +140,8 @@ mod tests {
 
     use common::util::netsim_logger::{ErrorStatsLayer, ErrorStatsTable};
     use netsim_packets::{
-        FineTimingMeasurement, FrameControl, MacAddress, SIFS_DURATION_PICOSECONDS,
-        SequenceControl, decode_timestamp_48bit,
+        DataSubType, FineTimingMeasurement, FrameControl, FrameType, MacAddress,
+        SIFS_DURATION_PICOSECONDS, SequenceControl, decode_timestamp_48bit,
     };
     use tracing_subscriber::layer::SubscriberExt;
     use zerocopy::IntoBytes;
@@ -155,6 +150,11 @@ mod tests {
     use crate::err::Code;
 
     const FTM_TRIGGER_START: u8 = 1;
+    const FC_TYPE_SHIFT: u16 = 2;
+    const FC_SUBTYPE_SHIFT: u16 = 4;
+    const FC_TO_DS_BIT: u16 = 0x0100;
+    const FC_FROM_DS_BIT: u16 = 0x0200;
+    const FC_PROTECTED_BIT: u16 = 0x4000;
     const INITIATOR_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
     const RESPONDER_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
 
@@ -213,9 +213,9 @@ mod tests {
         (result, count)
     }
 
-    fn build_action_frame_with_body(body: &[u8]) -> Ieee80211 {
+    fn build_frame_with_fc_and_body(frame_control: FrameControl, body: &[u8]) -> Ieee80211 {
         let header = MacHeader3Addr {
-            frame_control: FrameControl::new(FRAME_CONTROL_ACTION),
+            frame_control,
             duration_id: zerocopy::U16::new(0),
             addr1: MacAddress::from(RESPONDER_MAC),
             addr2: MacAddress::from(INITIATOR_MAC),
@@ -223,7 +223,11 @@ mod tests {
             sequence_control: SequenceControl::new(0),
         };
         let frame_bytes = [header.as_bytes(), body].concat();
-        Ieee80211::decode(&frame_bytes).expect("valid action frame")
+        Ieee80211::decode(&frame_bytes).expect("valid 802.11 frame")
+    }
+
+    fn build_action_frame_with_body(body: &[u8]) -> Ieee80211 {
+        build_frame_with_fc_and_body(FrameControl::new(FRAME_CONTROL_ACTION), body)
     }
 
     fn build_test_ftm_request() -> Ieee80211 {
@@ -429,5 +433,77 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn test_is_ftm_action_frame_accepts_truncated_header_without_trigger() {
+        let packet = build_action_frame_with_body(&[category::PUBLIC, public_action::FTM_REQUEST]);
+        assert!(is_ftm_action_frame(&packet));
+        assert!(parse_ftm_request(&packet).is_none());
+    }
+
+    #[test]
+    fn test_is_ftm_action_frame_rejects_one_byte_action_body() {
+        let packet = build_action_frame_with_body(&[category::PUBLIC]);
+        assert!(!is_ftm_action_frame(&packet));
+        assert!(parse_ftm_request(&packet).is_none());
+    }
+
+    #[test]
+    fn test_is_ftm_action_frame_rejects_non_mgmt_action_subtype() {
+        // Construct Data frame sharing numeric subtype 13 (QoS CF-Ack) with Management Action.
+        let fc = FrameControl::new(
+            ((FrameType::Data as u16) << FC_TYPE_SHIFT)
+                | (u16::from(u8::from(DataSubType::QosCfAck)) << FC_SUBTYPE_SHIFT),
+        );
+        let packet = build_frame_with_fc_and_body(
+            fc,
+            &[category::PUBLIC, public_action::FTM_REQUEST, FTM_TRIGGER_START],
+        );
+
+        assert!(!packet.is_mgmt());
+        assert_eq!(packet.stype(), management_subtype::ACTION);
+        assert!(!is_ftm_action_frame(&packet));
+        assert!(parse_ftm_request(&packet).is_none());
+    }
+
+    #[test]
+    fn test_is_ftm_action_frame_rejects_protected_action_frame() {
+        let fc = FrameControl::new(FRAME_CONTROL_ACTION | FC_PROTECTED_BIT);
+        let packet = build_frame_with_fc_and_body(
+            fc,
+            &[category::PUBLIC, public_action::FTM_REQUEST, FTM_TRIGGER_START],
+        );
+
+        assert!(packet.needs_decryption());
+        assert!(!is_ftm_action_frame(&packet));
+        assert!(parse_ftm_request(&packet).is_none());
+    }
+
+    #[test]
+    fn test_is_ftm_action_frame_accepts_valid_request() {
+        let packet = build_test_ftm_request();
+        assert!(is_ftm_action_frame(&packet));
+        assert_eq!(parse_ftm_request(&packet), Some(FTM_TRIGGER_START));
+    }
+
+    fn assert_ftm_request_rejected(fc: FrameControl) {
+        let initiator_pos = Position { x: 10.0, y: 20.0, z: 30.0 };
+        let responder_pos = Position { x: 40.0, y: 60.0, z: 150.0 };
+        let body = [category::PUBLIC, public_action::FTM_REQUEST, FTM_TRIGGER_START];
+        let packet = build_frame_with_fc_and_body(fc, &body);
+        assert!(!is_ftm_action_frame(&packet));
+        assert!(parse_ftm_request(&packet).is_none());
+        assert!(handle_ftm_request(&packet, &initiator_pos, &responder_pos).is_none());
+    }
+
+    #[test]
+    fn test_is_ftm_action_frame_rejects_to_ds_flag() {
+        assert_ftm_request_rejected(FrameControl::new(FRAME_CONTROL_ACTION | FC_TO_DS_BIT));
+    }
+
+    #[test]
+    fn test_is_ftm_action_frame_rejects_from_ds_flag() {
+        assert_ftm_request_rejected(FrameControl::new(FRAME_CONTROL_ACTION | FC_FROM_DS_BIT));
     }
 }

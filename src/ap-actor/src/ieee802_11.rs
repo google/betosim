@@ -232,6 +232,13 @@ impl Ieee80211Manager {
         frame: &Ieee80211,
         raw_frame: &[u8],
     ) -> Option<Vec<bytes::Bytes>> {
+        if frame.needs_decryption()
+            || frame.is_to_ds()
+            || frame.is_from_ds()
+            || frame.is_multicast()
+        {
+            return None;
+        }
         let src = frame.get_source();
         let (_, body) = MacHeader3Addr::ref_from_prefix(raw_frame).ok()?;
         let (action_hdr, rest) = ActionHeader::ref_from_prefix(body).ok()?;
@@ -243,6 +250,7 @@ impl Ieee80211Manager {
 
         if action_hdr.category != category::PUBLIC
             || action_hdr.action != public_action::FTM_REQUEST
+            || !ap.is_enabled()
             || !ap.config.ftm_responder_enabled
         {
             return None;
@@ -1116,5 +1124,72 @@ mod tests {
         assert!(out.is_empty());
         assert!(ap.eap_sessions.is_empty());
         assert!(keys.is_uplink_port_blocked(&sta, &bssid));
+    }
+
+    const FC_TO_DS_BIT: u16 = 0x0100;
+    const FC_FROM_DS_BIT: u16 = 0x0200;
+    const FTM_AP_BSSID: netsim_packets::MacAddr = crate::EXPECTED_DEFAULT_AP_BSSID;
+
+    fn handle_ftm_action_frame_count(
+        enabled: bool,
+        fc: u16,
+        addr1: netsim_packets::MacAddr,
+    ) -> Option<usize> {
+        const FTM_TRIGGER_START: u8 = 1;
+        const STA_MAC: netsim_packets::MacAddr =
+            netsim_packets::MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x55]);
+        let mut mgr = Ieee80211Manager::new();
+        let mut ap = ApState::default();
+        ap.enabled = enabled;
+        let hdr = MacHeader3Addr::new(
+            FrameControl::new(fc),
+            0,
+            addr1,
+            STA_MAC,
+            ap.config.bssid,
+            netsim_packets::SequenceControl::new(0),
+        );
+        let body = [category::PUBLIC, public_action::FTM_REQUEST, FTM_TRIGGER_START];
+        let raw = [hdr.as_bytes(), &body].concat();
+        let frame = Ieee80211::decode(&raw).expect("valid FTM action frame");
+        mgr.handle_action(&mut ap, &frame, &raw).map(|frames| frames.len())
+    }
+
+    #[test]
+    fn test_handle_action_ftm_unicast_enabled_ap_returns_two_frames() {
+        let fc = netsim_packets::FRAME_CONTROL_ACTION;
+        assert_eq!(handle_ftm_action_frame_count(true, fc, FTM_AP_BSSID), Some(2));
+    }
+
+    #[test]
+    fn test_handle_action_ftm_rejects_disabled_ap() {
+        let fc = netsim_packets::FRAME_CONTROL_ACTION;
+        assert_eq!(handle_ftm_action_frame_count(false, fc, FTM_AP_BSSID), None);
+    }
+
+    #[test]
+    fn test_handle_action_ftm_rejects_broadcast_addr1() {
+        let fc = netsim_packets::FRAME_CONTROL_ACTION;
+        let broadcast = netsim_packets::MacAddr::new([0xFF; 6]);
+        assert_eq!(handle_ftm_action_frame_count(true, fc, broadcast), None);
+    }
+
+    #[test]
+    fn test_handle_action_ftm_rejects_multicast_addr1() {
+        let fc = netsim_packets::FRAME_CONTROL_ACTION;
+        let multicast = netsim_packets::MacAddr::new([0x01, 0x00, 0x5E, 0x00, 0x00, 0x01]);
+        assert_eq!(handle_ftm_action_frame_count(true, fc, multicast), None);
+    }
+
+    #[test]
+    fn test_handle_action_ftm_rejects_from_ds() {
+        let fc = netsim_packets::FRAME_CONTROL_ACTION | FC_FROM_DS_BIT;
+        assert_eq!(handle_ftm_action_frame_count(true, fc, FTM_AP_BSSID), None);
+    }
+
+    #[test]
+    fn test_handle_action_ftm_rejects_to_ds() {
+        let fc = netsim_packets::FRAME_CONTROL_ACTION | FC_TO_DS_BIT;
+        assert_eq!(handle_ftm_action_frame_count(true, fc, FTM_AP_BSSID), None);
     }
 }

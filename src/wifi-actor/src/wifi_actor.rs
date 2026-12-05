@@ -216,6 +216,81 @@ impl WifiActor {
         self.flush_out_queue();
     }
 
+    async fn try_intercept_ap_ftm(
+        &mut self,
+        chip_id: u32,
+        tx_state: &crate::medium::tx_packet_state::TxPacketState,
+        acked: bool,
+    ) -> bool {
+        let frame = tx_state.get_ieee80211();
+        if !crate::ftm::is_ftm_action_frame(frame) {
+            return false;
+        }
+
+        let da = frame.get_destination();
+        if da.is_multicast() {
+            debug!("Ignoring multicast FTM request from chip {chip_id}");
+            self.ack_and_flush_ftm(chip_id, &tx_state.frame, acked, Vec::new());
+            return true;
+        }
+        let Some(ap_client) = &self.ap_client else {
+            return false;
+        };
+        let aps = match ap_client.list_aps().await {
+            Ok(aps) => aps,
+            Err(error) => {
+                debug!(%error, "Failed to list APs for FTM interception");
+                return false;
+            }
+        };
+        let Some((_, ap_state)) = aps.into_iter().find(|(_, ap)| ap.config.bssid == da) else {
+            return false;
+        };
+
+        if !acked || !ap_state.is_enabled() {
+            self.ack_and_flush_ftm(chip_id, &tx_state.frame, false, Vec::new());
+            return true;
+        }
+
+        let src = frame.get_source();
+        if self.medium.get_station_chip_id(&src) != Some(chip_id) {
+            debug!(
+                "FTM request source {src} is not owned by chip {chip_id}; suppressing AP FTM response"
+            );
+            self.ack_and_flush_ftm(chip_id, &tx_state.frame, false, Vec::new());
+            return true;
+        }
+
+        if !ap_state.config.ftm_responder_enabled {
+            self.ack_and_flush_ftm(chip_id, &tx_state.frame, true, Vec::new());
+            return true;
+        }
+
+        let Some(initiator) = self.active_chips.get(&ChipId(chip_id)) else {
+            debug!("Unknown initiator chip {chip_id} for FTM; sending ACK only");
+            self.ack_and_flush_ftm(chip_id, &tx_state.frame, true, Vec::new());
+            return true;
+        };
+
+        let Some(responses) = crate::ftm::handle_ftm_request(
+            frame,
+            &initiator.pose.position,
+            &ap_state.config.position,
+        ) else {
+            debug!("Truncated FTM request for {:?}; sending ACK only", ap_state.config.bssid);
+            self.ack_and_flush_ftm(chip_id, &tx_state.frame, true, Vec::new());
+            return true;
+        };
+
+        debug!(
+            "Simulated {} AP FTM Response(s) from {:?} to {chip_id}",
+            responses.len(),
+            ap_state.config.bssid,
+        );
+        self.ack_and_flush_ftm(chip_id, &tx_state.frame, true, responses);
+        true
+    }
+
     pub(crate) async fn process_guest_packet(&mut self, chip_id: u32, packet: bytes::Bytes) {
         trace!("WifiActor: Packet from Guest (Chip {}) len {}", chip_id, packet.len());
 
@@ -271,6 +346,10 @@ impl WifiActor {
                 match tx_state.infra_target {
                     InfraTarget::Ap => {
                         debug!("ROUTING: Guest -> AP");
+                        if self.try_intercept_ap_ftm(chip_id, &tx_state, acked).await {
+                            return;
+                        }
+
                         if let Some(to_ap) = &self.to_ap {
                             self.medium.wifi_stats.log_outcome(
                                 to_ap.send(tx_state.get_ieee80211_bytes()).map_err(|e| {

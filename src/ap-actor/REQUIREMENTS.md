@@ -121,7 +121,11 @@ gRPC API. It maintains state for multiple virtual Access Points simultaneously.
 - **RQ-MGMT-03**: The system shall handle Association Requests and transmit
   Association Responses with appropriate Status Codes.
 - **RQ-MGMT-04**: The system shall support Fine Timing Measurement (FTM)
-  Responder functionality to enable WiFi Round Trip Time (RTT) ranging.
+  Responder functionality (exposing AP enablement state, ignoring disabled APs,
+  multicast destinations, `ToDS`/`FromDS`-flagged frames, and undecrypted
+  Protected Management Action frames, and providing a 0 ps direct `ApActor`
+  fallback when `wifi-actor` medium position interception is unavailable) to
+  enable WiFi Round Trip Time (RTT) ranging.
 - **RQ-MGMT-05**: The system shall process received Deauthentication and
   Disassociation frames by clearing the associated station state and valid
   sessions.

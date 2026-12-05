@@ -346,6 +346,10 @@ impl ApState {
         }
     }
 
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     pub(crate) fn reset(&mut self, config: ApConfig) {
         *self = Self { id: self.id, config, ..Self::default() };
     }
