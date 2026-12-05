@@ -38,11 +38,6 @@ impl WifiServiceImpl {
     }
 }
 
-fn is_wifi_chip_not_found(error: &netsim_model::ClientError, chip_id: u32) -> bool {
-    let suffix = format!("Chip {chip_id} not found");
-    matches!(error, netsim_model::ClientError::Send(msg) if msg.ends_with(&suffix))
-}
-
 impl WifiService for WifiServiceImpl {
     fn get_status(
         &mut self,
@@ -148,13 +143,8 @@ impl WifiService for WifiServiceImpl {
                         let _ = sink.success(resp).await;
                     }
                     Err(error) => {
-                        // TODO(b/590643700): drop once WifiClient::update preserves ChipNotFound.
-                        if is_wifi_chip_not_found(&error, req.chip_id) {
-                            tracing::debug!(%error, id = req.chip_id, "Wifi chip not found");
-                        } else {
-                            let down = dc.is_shutting_down();
-                            log_err(&error, down, Code::WifiSetPower, "Wifi set_power");
-                        }
+                        let down = dc.is_shutting_down();
+                        log_err(&error, down, Code::WifiSetPower, "Wifi set_power");
                         let _ = sink
                             .fail(grpcio::RpcStatus::with_message(
                                 grpcio::RpcStatusCode::NOT_FOUND,
@@ -438,8 +428,8 @@ mod tests {
         assert_locked_error_stats(None, async {
             let (_s, c) = one_shot_wifi(|r| {
                 if let ResourceRequest::Update { id, respond_to, .. } = r {
-                    let msg = format!("Chip {} not found", id.0);
-                    let _ = respond_to.send(Err(wifi_actor::WifiError::Internal(msg.into())));
+                    let e = wifi_actor::WifiError::Chip(netsim_model::ChipError::ChipNotFound(id));
+                    let _ = respond_to.send(Err(e));
                 }
             });
             let req = SetPowerRequest { chip_id: 99, power_on: true, ..Default::default() };

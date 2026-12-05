@@ -14,7 +14,9 @@
 
 use actor_framework::{ActorService, DynContext};
 use futures::{SinkExt, StreamExt};
-use netsim_model::{Chip, ChipId, ChipVariant, ChipVariantUpdate, RadioUpdate, WifiUpdate};
+use netsim_model::{
+    Chip, ChipError, ChipId, ChipVariant, ChipVariantUpdate, RadioUpdate, WifiUpdate,
+};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -105,10 +107,8 @@ impl ActorService for WifiActor {
         update: Self::Update,
         _ctx: &mut DynContext<Self>,
     ) -> Result<Self::Entity, Self::Error> {
-        let chip = self
-            .active_chips
-            .get_mut(&id)
-            .ok_or_else(|| WifiError::Internal(Box::from(format!("Chip {id} not found"))))?;
+        let chip =
+            self.active_chips.get_mut(&id).ok_or(WifiError::Chip(ChipError::ChipNotFound(id)))?;
 
         // Apply update to chip
         update.apply(chip);
@@ -179,13 +179,15 @@ impl ActorService for WifiActor {
                 Ok(WifiResponse::HostMdnsForwardingEnabled(self.forward_host_mdns))
             }
             WifiReq::Reset { id } => {
+                let initial_chip = self
+                    .initial_chips
+                    .get(&id)
+                    .ok_or(WifiError::Chip(ChipError::ChipNotFound(id)))?;
+                let chip = self
+                    .active_chips
+                    .get_mut(&id)
+                    .ok_or(WifiError::Chip(ChipError::ChipNotFound(id)))?;
                 self.medium.reset(id.0);
-                let initial_chip = self.initial_chips.get(&id).ok_or_else(|| {
-                    WifiError::Internal(Box::from(format!("Initial chip not found: {id}")))
-                })?;
-                let chip = self.active_chips.get_mut(&id).ok_or_else(|| {
-                    WifiError::Internal(Box::from(format!("Chip not found: {id}")))
-                })?;
                 *chip = initial_chip.clone();
                 let chip = chip.clone();
                 Ok(WifiResponse::Chip(Box::new(chip)))

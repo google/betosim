@@ -52,7 +52,7 @@ impl WifiClient {
             enabled: Some(enabled),
             ..Default::default()
         };
-        self.inner.update(id, patch).await.map(|_| ()).map_err(|e| ClientError::Send(e.to_string()))
+        self.update(id, patch).await.map(|_| ())
     }
 
     pub async fn get_global_stats_proto(
@@ -101,11 +101,11 @@ impl ChipClient for WifiClient {
     }
 
     async fn update(&self, id: ChipId, patch: ChipUpdate) -> Result<Chip, ClientError> {
-        self.inner.update(id, patch).await.map_err(|e| ClientError::Send(e.to_string()))
+        self.inner.update(id, patch).await.map_err(ClientError::from)
     }
 
     async fn delete(&self, id: ChipId) -> Result<(), ClientError> {
-        self.inner.delete(id).await.map_err(|e| ClientError::Send(e.to_string()))
+        self.inner.delete(id).await.map_err(ClientError::from)
     }
 
     async fn read_statistics(&self) -> Result<Box<[NetsimRadioStats]>, ClientError> {
@@ -132,7 +132,7 @@ impl ChipClient for WifiClient {
         match self.inner.perform_action(Some(id), crate::wifi_actor::WifiReq::Reset { id }).await {
             Ok(crate::wifi_actor::WifiResponse::Chip(chip)) => Ok(*chip),
             Ok(_) => Err(ClientError::Recv("Unexpected action result for reset".into())),
-            Err(e) => Err(ClientError::Send(e.to_string())),
+            Err(e) => Err(ClientError::from(e)),
         }
     }
 

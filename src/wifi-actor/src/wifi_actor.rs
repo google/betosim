@@ -16,7 +16,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use actor_framework::DynContext;
 use ap_actor::{ApClient, SharedKeyStore};
-use netsim_model::{Chip, ChipId, NetsimRadioStats};
+use netsim_model::{Chip, ChipError, ChipId, NetsimRadioStats};
 use netsim_packets::{HwsimCmd, HwsimFrame, HwsimMsg, HwsimMsgHdr, Ieee80211, NlMsgHdr};
 use netsim_proto::stats::WifiIpcStats as ProtoWifiIpcStats;
 use slirp_actor::SlirpClient;
@@ -186,7 +186,7 @@ impl WifiActor {
 
             Ok(())
         } else {
-            Err(WifiError::Internal(Box::from(format!("Chip {id} not found"))))
+            Err(WifiError::Chip(ChipError::ChipNotFound(id)))
         }
     }
 
