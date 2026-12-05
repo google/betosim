@@ -266,18 +266,16 @@ def _lrc_impl(module_ctx):
                 type = "tar.gz",
                 urls = ["https://static.crates.io/crates/{}/{}-{}.crate".format(crate, crate, version)],
             )
-        http_archive(
+        git_repository(
             name = "casimir",
-            integrity = "sha256-pocNW03OHJWYs7F3wmXsNS2U8OceIjiu0Flns/2Ft3c=",
-            strip_prefix = "casimir-50476e85f54349178c455844039b62ce9261e5f3",
-            urls = ["https://github.com/google/casimir/archive/50476e85f54349178c455844039b62ce9261e5f3.tar.gz"],
+            commit = "bd0c0a00e95969725b4f1f018eb5771818af0553",
+            remote = "https://github.com/google/casimir",
         )
-        http_archive(
+        git_repository(
             name = "pica",
             build_file = "@netsim//cargo/build:pica.BUILD.bazel",
-            integrity = "sha256-Uj5czPr6wUDEQIeFWsRlavZeL6qaf97vbZTBO8BL97g=",
-            strip_prefix = "pica-f6ce4d11cd132bdf5d0e7a767eebd47f0ed13025",
-            urls = ["https://github.com/google/pica/archive/f6ce4d11cd132bdf5d0e7a767eebd47f0ed13025.tar.gz"],
+            commit = "e10f57608453b199c45f6863137595e260c1ebd4",
+            remote = "https://github.com/google/pica",
         )
         git_repository(
             name = "rootcanal",
