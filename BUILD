@@ -118,6 +118,20 @@ alias(
 )
 
 cuttlefish_binary(
+    name = "netsim_cuttlefish",
+    src = "//src/cli:netsim",
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//visibility:public"],
+)
+
+stripped_binaries(
+    name = "netsim_cuttlefish_stripped",
+    srcs = [":netsim_cuttlefish"],
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//visibility:public"],
+)
+
+cuttlefish_binary(
     name = "netsimd_cuttlefish",
     src = "//src/daemon:netsimd",
     target_compatible_with = ["@platforms//os:linux"],
