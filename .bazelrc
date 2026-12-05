@@ -24,8 +24,6 @@ build --host_platform='@host_platform//:host'
 # Standalone / GitHub checkout configuration
 common:standalone --ignore_dev_dependency
 common:standalone --lockfile_mode=off
-# BCR yanked 1.34.6 (archive had 1.34.5 sources lacking CVE-2025-62408 fix), which MODULE.bazel still pins.
-common:standalone --allow_yanked_versions=c-ares@1.34.6
 common:standalone --define=standalone=true
 common:standalone --repo_env=NETSIM_STANDALONE=1
 common:standalone --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=0

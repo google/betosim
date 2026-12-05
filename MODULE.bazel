@@ -52,7 +52,7 @@ bazel_dep(name = "protoc-gen-validate", version = "1.3.0", repo_name = "com_envo
 # Patches live in registry/modules/grpc/1.81.1/patches/ so they apply under
 # --config=standalone (--ignore_dev_dependency).
 bazel_dep(name = "grpc", version = "1.81.1")
-bazel_dep(name = "c-ares", version = "1.34.6")
+bazel_dep(name = "c-ares", version = "1.34.9")
 
 # @rootcanal's BUILD file depends on @fmt, resolved through netsim's repo
 # mapping. fmt 11.x does not compile against the toolchain's libc++ because
