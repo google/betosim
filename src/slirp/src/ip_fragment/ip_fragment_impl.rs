@@ -19,9 +19,9 @@ use std::collections::HashMap;
 use netsim_packets::Ipv4Header;
 use zerocopy::{FromBytes, IntoBytes};
 
-pub const MTU: usize = 1500;
+pub(super) const MTU: usize = 1500;
 
-pub fn fragment(packet: &[u8]) -> Vec<Vec<u8>> {
+pub(super) fn fragment(packet: &[u8]) -> Vec<Vec<u8>> {
     let (ipv4_header, payload) = Ipv4Header::parse(packet).unwrap();
     let ipv4_header_len = ipv4_header.header_length();
     let max_payload_len = (MTU - ipv4_header_len) & !7;
@@ -106,17 +106,17 @@ impl FragmentCache {
 }
 
 #[derive(Default)]
-pub struct Reassembler {
+pub(crate) struct Reassembler {
     cache: HashMap<u16, FragmentCache>,
     access_counter: u64,
 }
 
 impl Reassembler {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    pub fn reassemble(&mut self, fragment: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn reassemble(&mut self, fragment: &[u8]) -> Option<Vec<u8>> {
         let (ipv4_header, payload) = Ipv4Header::parse(fragment)?;
         let identification = ipv4_header.identification.get();
         let more_fragments = ipv4_header.flags_fragment_offset.get() & 0x2000 != 0;

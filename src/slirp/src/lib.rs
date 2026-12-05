@@ -20,7 +20,7 @@ pub mod dhcp;
 mod dhcpv6;
 pub mod dns;
 pub mod icmp;
-pub mod ip_fragment;
+mod ip_fragment;
 mod ndp;
 pub mod packet;
 pub mod tcp;

@@ -17,7 +17,8 @@ mod ip_fragment_impl;
 mod tests;
 
 use bytes::Bytes;
-pub use ip_fragment_impl::{MTU, Reassembler, fragment};
+pub(super) use ip_fragment_impl::Reassembler;
+use ip_fragment_impl::{MTU, fragment};
 use netsim_packets::Ipv4Header;
 use zerocopy::FromBytes;
 
@@ -28,7 +29,7 @@ use crate::{
 
 /// Post-processes a list of SlirpResponses, fragmenting any outgoing IP packets
 /// that exceed the MTU.
-pub fn fragment_outgoing_packets(responses: &mut Vec<SlirpResponse>) {
+pub(super) fn fragment_outgoing_packets(responses: &mut Vec<SlirpResponse>) {
     let mut i = 0;
     while i < responses.len() {
         let parsed = match responses.get(i) {
