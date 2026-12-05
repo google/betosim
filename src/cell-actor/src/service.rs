@@ -336,6 +336,9 @@ impl ActorService for CellActor {
             CellAction::SetPhoneNumber { number } => {
                 ModemAction::SetPhoneNumber { id: chip_id, number }
             }
+            CellAction::SetNetworkTimezone { timezone } => {
+                ModemAction::SetNetworkTimezone { id: chip_id, timezone }
+            }
         };
 
         self.controller.perform_action(modem_action).map_err(|error| match error {

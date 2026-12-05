@@ -426,6 +426,14 @@ impl World {
         self.when_guest_sends(id, &format!("ATD{number};\r\n")).await;
     }
 
+    pub(crate) async fn when_set_network_timezone(&self, id: u32, timezone: &str) {
+        self.perform_cell_action(
+            id,
+            CellAction::SetNetworkTimezone { timezone: timezone.to_string() },
+        )
+        .await;
+    }
+
     pub(crate) async fn when_set_chip_enabled(&self, id: u32, enabled: bool) {
         let update = ChipUpdate { enabled: Some(enabled), ..Default::default() };
         self.client.update(ChipId(id), update).await.expect("update chip enabled");
@@ -731,12 +739,22 @@ impl World {
     }
 
     pub(crate) async fn then_guest_receives_packet_starting_with(&mut self, id: u32, prefix: &str) {
+        self.then_guest_receives_packet_starting_and_ending_with(id, prefix, "").await;
+    }
+
+    pub(crate) async fn then_guest_receives_packet_starting_and_ending_with(
+        &mut self,
+        id: u32,
+        prefix: &str,
+        suffix: &str,
+    ) {
         let packet = self.recv_guest_packet(id).await;
         let packet_str = std::str::from_utf8(&packet).expect("utf8 decode");
         assert!(
             packet_str.starts_with(prefix),
             "packet '{packet_str}' does not start with '{prefix}'"
         );
+        assert!(packet_str.ends_with(suffix), "packet '{packet_str}' does not end with '{suffix}'");
     }
 
     pub(crate) async fn then_guest_receives_cell_broadcast(

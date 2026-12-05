@@ -272,6 +272,9 @@ impl CellService for CellServiceImpl {
                 Some(netsim_proto::cell::execute_cell_request::Action::SetPhoneNumber(p)) => {
                     CellAction::SetPhoneNumber { number: p.number }
                 }
+                Some(netsim_proto::cell::execute_cell_request::Action::SetNetworkTimezone(tz)) => {
+                    CellAction::SetNetworkTimezone { timezone: tz.timezone }
+                }
                 Some(_) => {
                     let _ = sink
                         .fail(grpcio::RpcStatus::with_message(
@@ -426,5 +429,31 @@ mod tests {
             assert!(c.get(&GetCellRequest { id: 99, ..Default::default() }).is_err());
         })
         .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_cell_service_execute_set_network_timezone_forwards_action() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (_server, client) = cell_client(one_shot_client(move |req| {
+            let actor_framework::ResourceRequest::Action { id, action, respond_to } = req else {
+                panic!("Expected Action request");
+            };
+            let _ = tx.send((id, action));
+            let _ = respond_to.send(Ok(cell_actor::CellActionResult::Success));
+        }));
+
+        let mut req = ExecuteCellRequest::new();
+        req.id = 1;
+        let mut tz_action = netsim_proto::cell::SetNetworkTimezone::new();
+        tz_action.timezone = "America/New_York".to_string();
+        req.set_set_network_timezone(tz_action);
+        client.execute(&req).expect("execute set_network_timezone");
+
+        let (id, action) = rx.await.unwrap();
+        assert_eq!(id, Some(ChipId(1)));
+        let CellAction::SetNetworkTimezone { timezone } = action else {
+            panic!("Unexpected action: {action:?}");
+        };
+        assert_eq!(timezone, "America/New_York");
     }
 }

@@ -1035,6 +1035,42 @@ async fn test_cell_broadcast_sim_status_network_tech_and_operator_actions() {
     world.then_guest_receives_exact_packet(1, "+CPIN: READY\r\nOK\r\n").await;
 }
 
+/// Scenario: CellActor forwards SetNetworkTimezone and delivers the NITZ URC
+#[tokio::test]
+async fn test_set_network_timezone() {
+    let mut world = World::new().await;
+
+    // Given an active cellular chip 1
+    world.given_cell_chip(CHIP_1).await;
+
+    // When network timezone is set to "Asia/Tokyo"
+    world.when_set_network_timezone(CHIP_1, "Asia/Tokyo").await;
+
+    // Then the guest receives the %CTZV NITZ URC with UTC+9 offset (+36 quarter-hours, DST 0)
+    world.then_guest_receives_packet_starting_and_ending_with(CHIP_1, "%CTZV: ", "+36:0\r\n").await;
+}
+
+/// Scenario: Rejecting a SetNetworkTimezone action when the timezone is invalid
+#[tokio::test]
+async fn test_set_network_timezone_invalid_timezone() {
+    let mut world = World::new().await;
+
+    // Given an active cellular chip 1
+    world.given_cell_chip(CHIP_1).await;
+
+    // When SetNetworkTimezone is called with an unsupported timezone string
+    world
+        .when_try_action_on_chip(
+            CHIP_1,
+            CellAction::SetNetworkTimezone { timezone: "GMT-5".into() },
+        )
+        .await;
+
+    // Then the action fails with InvalidArguments and emits no guest packet
+    world.then_last_error_is_invalid_arguments();
+    world.then_guest_receives_no_packet(CHIP_1).await;
+}
+
 /// Scenario: Rejecting duplicate chip creation, missing packet streams/sinks, unknown chip IDs, and out-of-range action arguments
 #[tokio::test]
 async fn test_negative_create_duplicate_missing_streams_and_invalid_actions() {

@@ -33,6 +33,7 @@ pub enum CellAction {
     SetNetworkTechnology { tech: RadioTechnology },
     SetOperator { operator: String },
     SetPhoneNumber { number: String },
+    SetNetworkTimezone { timezone: String },
 }
 
 impl CellAction {
@@ -79,6 +80,10 @@ impl CellAction {
                 return Err(ChipError::InvalidArguments(
                     format!("Invalid PDU format (must be even-length hex string): {pdu}").into(),
                 ));
+            }
+            Self::SetNetworkTimezone { timezone } => {
+                hayes::parse_timezone(timezone)
+                    .map_err(|err| ChipError::InvalidArguments(err.into()))?;
             }
             _ => {}
         }
