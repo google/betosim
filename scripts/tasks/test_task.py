@@ -16,7 +16,6 @@
 #
 
 import logging
-import os
 from pathlib import Path
 import platform
 import shutil
@@ -25,7 +24,6 @@ import xml.etree.ElementTree as ET
 
 from tasks.task import Task
 from utils import (
-    AOSP_ROOT,
     NETSIM_ROOT,
     get_bazel_build_configs,
     get_bazel_path,
@@ -59,21 +57,15 @@ class TestTask(Task):
         if is_cross_compiling(self.args)
         else ["test", "--test_output=streamed"]
     )
-    test_env = dict(self.env)
-    crates_dir = (
-        AOSP_ROOT / "external" / "rust" / "android-crates-io" / "crates"
-    )
-    if (
-        crates_dir.is_dir()
-        and not test_env.get("ANDROID_CRATES_IO_DIR")
-        and not os.environ.get("ANDROID_CRATES_IO_DIR")
-    ):
-      test_env["ANDROID_CRATES_IO_DIR"] = str(crates_dir)
 
     try:
       run(
-          [bazel] + startup_options + test_cmd + targets + build_configs,
-          test_env,
+          [bazel]
+          + startup_options
+          + test_cmd
+          + targets
+          + build_configs,
+          self.env,
           "bazel test",
           NETSIM_ROOT,
       )
