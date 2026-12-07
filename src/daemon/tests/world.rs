@@ -62,6 +62,8 @@ const DEVICE_POLL_TIMEOUT: Duration = Duration::from_secs(5);
 const DEVICE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const SUBPROCESS_TEST_ENV: &str = "NETSIM_DAEMON_TEST_SUBPROCESS";
 const SUBPROCESS_DISCOVERY_DIR_ENV: &str = "NETSIM_DAEMON_TEST_DISCOVERY_DIR";
+const SUBPROCESS_FD_STARTUP_STR_ENV: &str = "NETSIM_DAEMON_TEST_FD_STARTUP_STR";
+const SUBPROCESS_GUEST_FDS_ENV: &str = "NETSIM_DAEMON_TEST_GUEST_FDS";
 const SUBPROCESS_USER: &str = "netsimtest";
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(15);
 const SUBPROCESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -78,6 +80,8 @@ const SCRUBBED_ENV_VARS: &[&str] = &[
     "NETSIM_WS_PORT",
     "NETSIM_TCP_PORT",
     "NETSIM_TEST_DATA_DIR",
+    SUBPROCESS_FD_STARTUP_STR_ENV,
+    SUBPROCESS_GUEST_FDS_ENV,
     "http_proxy",
     "XML_OUTPUT_FILE",
     "GUNIT_OUTPUT",
@@ -446,6 +450,8 @@ pub struct World {
     ws_port: Option<u16>,
     ws_client: Option<ManualWebSocketClient>,
     keepalive_streams: Vec<tokio::net::TcpStream>,
+    #[cfg(all(target_os = "linux", feature = "cuttlefish"))]
+    nfc_guests: Vec<cuttlefish_nfc::CuttlefishNfcGuest>,
     temp_dir: PathBuf,
 }
 
@@ -559,6 +565,8 @@ impl World {
             ws_port,
             ws_client: None,
             keepalive_streams: Vec::new(),
+            #[cfg(all(target_os = "linux", feature = "cuttlefish"))]
+            nfc_guests: Vec::new(),
             temp_dir,
         }
     }
@@ -776,6 +784,15 @@ impl World {
         test_name: &str,
         extra_env: &[(&str, &str)],
     ) -> IsolatedChildOutput {
+        Self::run_isolated_child_test_with_cmd(module_path, test_name, extra_env, |_| {})
+    }
+
+    fn run_isolated_child_test_with_cmd(
+        module_path: &str,
+        test_name: &str,
+        extra_env: &[(&str, &str)],
+        configure_cmd: impl FnOnce(&mut Command),
+    ) -> IsolatedChildOutput {
         let android_tmp = tempfile::tempdir().expect("Failed to create temp ANDROID_TMP");
         let discovery_dir = tempfile::tempdir().expect("Failed to create temp discovery_dir");
         let current_exe =
@@ -799,10 +816,13 @@ impl World {
         for &(key, value) in extra_env {
             cmd.env(key, value);
         }
+        configure_cmd(&mut cmd);
 
-        let mut child = ChildKillGuard::new(cmd.spawn().unwrap_or_else(|err| {
+        let spawned = cmd.spawn().unwrap_or_else(|err| {
             panic!("Failed to spawn isolated child test {exact_filter}: {err:?}")
-        }));
+        });
+        drop(cmd);
+        let mut child = ChildKillGuard::new(spawned);
 
         // Drain stdout and stderr on dedicated reader threads while polling
         // `try_wait` so verbose child logs cannot block on a full pipe buffer.
@@ -2112,5 +2132,340 @@ impl World {
             .await
             .expect("Failed to query WifiActor host mDNS forwarding state");
         assert_eq!(enabled, expected, "Unexpected daemon host mDNS forwarding state");
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "cuttlefish"))]
+mod cuttlefish_nfc {
+    use std::{
+        io::Write as _,
+        os::{
+            fd::{AsRawFd as _, OwnedFd},
+            unix::net::UnixStream as StdUnixStream,
+        },
+        path::PathBuf,
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+
+    use netsim_proto::{common::ChipKind, protobuf::EnumOrUnknown};
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        time::timeout,
+    };
+
+    use super::{
+        DEVICE_POLL_INTERVAL, DEVICE_POLL_TIMEOUT, SUBPROCESS_DISCOVERY_DIR_ENV,
+        SUBPROCESS_FD_STARTUP_STR_ENV, SUBPROCESS_GUEST_FDS_ENV, World,
+    };
+
+    const NCI_CORE_RSP_HDR: u8 = 0x40;
+    const NCI_CORE_NTF_HDR: u8 = 0x60;
+    const NCI_CORE_RESET_CMD: [u8; 4] = [0x20, 0x00, 0x01, 0x01];
+    const NCI_HEADER_LEN: usize = 3;
+    const NCI_OID_CORE_RESET: u8 = 0x00;
+    const NCI_STATUS_OK: u8 = 0x00;
+    const NCI_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+    const NO_NCI_PROBE_TIMEOUT: Duration = Duration::from_millis(75);
+
+    static CHILD_INHERITED_FDS_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+    pub(super) struct CuttlefishNfcGuest {
+        device_name: String,
+        tx: tokio::net::UnixStream,
+        rx: tokio::net::UnixStream,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct InheritedGuestNfcSpec {
+        device_name: String,
+        tx_fd: i32,
+        rx_fd: i32,
+    }
+
+    fn claim_nonblocking_unix_stream(fd: i32, label: &str) -> StdUnixStream {
+        let owned_fd = command_fds::inherited::take_fd_ownership(fd)
+            .unwrap_or_else(|err| panic!("Failed to claim guest NFC {label} FD {fd}: {err:?}"));
+        let stream = StdUnixStream::from(owned_fd);
+        stream
+            .set_nonblocking(true)
+            .unwrap_or_else(|err| panic!("Failed to set guest NFC {label} nonblocking: {err:?}"));
+        stream
+    }
+
+    fn assert_nci_core_reset_frame(pkt: &[u8], expected_hdr: u8, label: &str) {
+        assert!(
+            pkt.len() > NCI_HEADER_LEN,
+            "Expected {label} with non-empty payload (> {NCI_HEADER_LEN} bytes), got {pkt:?}"
+        );
+        assert_eq!(pkt[0], expected_hdr);
+        assert_eq!(pkt[1], NCI_OID_CORE_RESET);
+    }
+
+    async fn read_nci_frame_from_stream(stream: &mut tokio::net::UnixStream) -> Vec<u8> {
+        let mut header = [0u8; NCI_HEADER_LEN];
+        timeout(NCI_FRAME_TIMEOUT, stream.read_exact(&mut header))
+            .await
+            .expect("Timed out reading NCI header")
+            .expect("Failed to read NCI header");
+        let payload_len = usize::from(header[2]);
+        let mut payload = vec![0u8; payload_len];
+        if payload_len > 0 {
+            timeout(NCI_FRAME_TIMEOUT, stream.read_exact(&mut payload))
+                .await
+                .expect("Timed out reading NCI payload")
+                .expect("Failed to read NCI payload");
+        }
+        [&header[..], &payload[..]].concat()
+    }
+
+    impl World {
+        /// Spawns an isolated child process with inherited `DualFd` `fdIn`/`fdOut` descriptors and
+        /// passes `-s <fd_startup_str>` so `NetsimDaemon` exercises `init_dualfd_listener` and
+        /// `DualFdListener::new` (`command_fds::inherited::take_fd_ownership`).
+        ///
+        /// # Safety
+        ///
+        /// Must be called from a synchronous `#[test]` entry point so that when the isolated child
+        /// re-enters this test, no code in the child process has claimed ownership of any file
+        /// descriptor `> 2` (for example, before starting a Tokio runtime or opening files or
+        /// sockets).
+        pub unsafe fn when_run_isolated_cuttlefish_fd_startup_nfc_test<F, Fut>(
+            module_path: &str,
+            test_name: &str,
+            device_names: &[&str],
+            scenario: F,
+        ) where
+            F: FnOnce(World) -> Fut,
+            Fut: std::future::Future<Output = ()>,
+        {
+            if Self::is_isolated_child_for(test_name) {
+                assert!(
+                    tokio::runtime::Handle::try_current().is_err(),
+                    "when_run_isolated_cuttlefish_fd_startup_nfc_test must run outside a Tokio runtime"
+                );
+                assert!(
+                    !CHILD_INHERITED_FDS_INITIALIZED.swap(true, Ordering::AcqRel),
+                    "when_run_isolated_cuttlefish_fd_startup_nfc_test must be called at most once per child process"
+                );
+                // SAFETY: `run_isolated_child_test_with_cmd` spawns a fresh `libtest` child with
+                // `--exact ... --test-threads=1 --nocapture`, and `std`/`libtest` leave no FDs > 2
+                // open before this test body enters. The guards above verify no Tokio runtime
+                // context is entered on this thread and this runs once per child, and the caller
+                // guarantees no code in this process has claimed ownership of any FD > 2 yet,
+                // satisfying `command_fds::inherited::init_inherited_fds`'s `# Safety` contract.
+                unsafe {
+                    command_fds::inherited::init_inherited_fds()
+                        .expect("Failed to initialize inherited file descriptors in child");
+                }
+                let fd_startup_str = std::env::var(SUBPROCESS_FD_STARTUP_STR_ENV)
+                    .expect("SUBPROCESS_FD_STARTUP_STR_ENV must be set in child process");
+                let guest_specs_json = std::env::var(SUBPROCESS_GUEST_FDS_ENV)
+                    .expect("SUBPROCESS_GUEST_FDS_ENV must be set in child process");
+                let guest_specs: Vec<InheritedGuestNfcSpec> =
+                    serde_json::from_str(&guest_specs_json)
+                        .expect("Failed to parse SUBPROCESS_GUEST_FDS_ENV");
+                let claimed_guests: Vec<(String, StdUnixStream, StdUnixStream)> = guest_specs
+                    .into_iter()
+                    .map(|spec| {
+                        (
+                            spec.device_name,
+                            claim_nonblocking_unix_stream(spec.tx_fd, "tx"),
+                            claim_nonblocking_unix_stream(spec.rx_fd, "rx"),
+                        )
+                    })
+                    .collect();
+
+                let discovery_root = PathBuf::from(
+                    std::env::var_os(SUBPROCESS_DISCOVERY_DIR_ENV)
+                        .expect("SUBPROCESS_DISCOVERY_DIR_ENV must be set in child process"),
+                );
+                let owner_dir = discovery_root.join("owner");
+                std::fs::create_dir_all(&owner_dir).expect("Failed to create child owner_dir");
+
+                let parsed_args = Self::parse_cli_args_preserving_stdio(&[
+                    "-l",
+                    "--no-shutdown",
+                    "-s",
+                    &fd_startup_str,
+                ]);
+                let args = Self::with_isolated_owner_ports(parsed_args);
+
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("Failed to build child Tokio runtime");
+
+                runtime.block_on(async move {
+                    let mut world = Self::new_with_args_in_dir(owner_dir, args).await;
+                    world.nfc_guests = claimed_guests
+                        .into_iter()
+                        .map(|(device_name, tx, rx)| CuttlefishNfcGuest {
+                            device_name,
+                            tx: tokio::net::UnixStream::from_std(tx)
+                                .expect("Failed to wrap guest NFC tx stream in Tokio"),
+                            rx: tokio::net::UnixStream::from_std(rx)
+                                .expect("Failed to wrap guest NFC rx stream in Tokio"),
+                        })
+                        .collect();
+                    world.when_spawn_daemon().await;
+                    scenario(world).await;
+                });
+
+                let _ = std::io::stdout().flush();
+                let _ = std::io::stderr().flush();
+                runtime.shutdown_background();
+                return;
+            }
+
+            let mut preserved_fds: Vec<OwnedFd> = Vec::with_capacity(device_names.len() * 4);
+            let mut devices = Vec::with_capacity(device_names.len());
+            let mut guest_specs = Vec::with_capacity(device_names.len());
+
+            for &name in device_names {
+                let (guest_rx, host_in) =
+                    StdUnixStream::pair().expect("Failed to create DualFd fdIn UnixStream pair");
+                let (guest_tx, host_out) =
+                    StdUnixStream::pair().expect("Failed to create DualFd fdOut UnixStream pair");
+                let [guest_rx, host_in, guest_tx, host_out] =
+                    [guest_rx, host_in, guest_tx, host_out].map(OwnedFd::from);
+
+                let [guest_rx_fd, host_in_fd, guest_tx_fd, host_out_fd] =
+                    [&guest_rx, &host_in, &guest_tx, &host_out].map(OwnedFd::as_raw_fd);
+                assert_ne!(host_in_fd, host_out_fd, "DualFd fdIn and fdOut must be distinct FDs");
+
+                preserved_fds.extend([guest_rx, host_in, guest_tx, host_out]);
+                devices.push(serde_json::json!({
+                    "name": name,
+                    "device_info": { "name": name, "kind": "CUTTLEFISH" },
+                    "chips": [{ "kind": "NFC", "fdIn": host_in_fd, "fdOut": host_out_fd }],
+                }));
+                guest_specs.push(InheritedGuestNfcSpec {
+                    device_name: name.to_string(),
+                    tx_fd: guest_tx_fd,
+                    rx_fd: guest_rx_fd,
+                });
+            }
+
+            let fd_startup_str = serde_json::json!({ "devices": devices }).to_string();
+            let guest_specs_json =
+                serde_json::to_string(&guest_specs).expect("Failed to serialize guest NFC specs");
+
+            let _output = Self::run_isolated_child_test_with_cmd(
+                module_path,
+                test_name,
+                &[
+                    (SUBPROCESS_FD_STARTUP_STR_ENV, &fd_startup_str),
+                    (SUBPROCESS_GUEST_FDS_ENV, &guest_specs_json),
+                ],
+                |cmd| {
+                    command_fds::CommandFdExt::preserved_fds(cmd, preserved_fds);
+                },
+            );
+        }
+
+        fn nfc_guest_mut(&mut self, instance_idx: usize) -> &mut CuttlefishNfcGuest {
+            self.nfc_guests
+                .get_mut(instance_idx)
+                .unwrap_or_else(|| panic!("NFC guest {instance_idx} not found"))
+        }
+
+        pub async fn then_two_cuttlefish_nfc_chips_registered(&mut self) -> (u32, u32) {
+            assert_eq!(self.nfc_guests.len(), 2, "Expected 2 registered Cuttlefish NFC guests");
+            let name0 = self.nfc_guests[0].device_name.clone();
+            let name1 = self.nfc_guests[1].device_name.clone();
+            timeout(DEVICE_POLL_TIMEOUT, async {
+                loop {
+                    let devices = self.when_list_devices().await;
+                    let find_nfc_chip_id = |name: &str| {
+                        devices
+                            .iter()
+                            .find(|d| d.name == name)
+                            .and_then(|d| {
+                                d.chips.iter().find(|c| c.kind == EnumOrUnknown::new(ChipKind::NFC))
+                            })
+                            .map(|c| c.id)
+                    };
+                    if let (Some(chip0_id), Some(chip1_id)) =
+                        (find_nfc_chip_id(&name0), find_nfc_chip_id(&name1))
+                    {
+                        break (chip0_id, chip1_id);
+                    }
+                    tokio::time::sleep(DEVICE_POLL_INTERVAL).await;
+                }
+            })
+            .await
+            .expect("Timed out waiting for Cuttlefish NFC devices to register")
+        }
+
+        pub async fn when_guest_sends_nci_core_reset(&mut self, instance_idx: usize) {
+            self.nfc_guest_mut(instance_idx)
+                .tx
+                .write_all(&NCI_CORE_RESET_CMD)
+                .await
+                .expect("DualFd write_all failed");
+        }
+
+        pub async fn when_set_nfc_power(&mut self, chip_id: u32, enabled: bool) {
+            let mut req = netsim_proto::nfc_service::SetPowerRequest::new();
+            req.chip_id = chip_id;
+            req.power_on = enabled;
+            self.nfc_client
+                .set_power_async(&req)
+                .expect("Failed to call set_power_async")
+                .await
+                .expect("Failed to get set power response");
+        }
+
+        pub async fn then_nfc_chip_power_is(&mut self, chip_id: u32, expected: bool) {
+            let mut req = netsim_proto::nfc_service::GetStatusRequest::new();
+            req.chip_id = 0; // chip_id = 0 queries all NFC chips
+            let chips = self
+                .nfc_client
+                .get_status_async(&req)
+                .expect("Failed to call get_status_async")
+                .await
+                .expect("Failed to get status response")
+                .chips;
+            let chip = chips
+                .iter()
+                .find(|c| c.id == chip_id)
+                .unwrap_or_else(|| panic!("missing chip {chip_id} in get_status"));
+            assert!(chip.has_nfc());
+            assert_eq!(
+                chip.nfc().state,
+                Some(expected),
+                "NFC power state for chip {chip_id} should be {expected}"
+            );
+        }
+
+        pub async fn then_guest_receives_nci_reset(&mut self, instance_idx: usize) {
+            let guest = self.nfc_guest_mut(instance_idx);
+            let rsp = read_nci_frame_from_stream(&mut guest.rx).await;
+            assert_nci_core_reset_frame(&rsp, NCI_CORE_RSP_HDR, "NCI CORE_RESET_RSP");
+            assert_eq!(rsp[NCI_HEADER_LEN], NCI_STATUS_OK);
+            let ntf = read_nci_frame_from_stream(&mut guest.rx).await;
+            assert_nci_core_reset_frame(&ntf, NCI_CORE_NTF_HDR, "NCI CORE_RESET_NTF");
+        }
+
+        pub async fn then_guest_receives_no_nci(&mut self, instance_idx: usize) {
+            let guest = self.nfc_guest_mut(instance_idx);
+            let mut probe = [0u8; 1];
+            if let Ok(result) = timeout(NO_NCI_PROBE_TIMEOUT, guest.rx.read(&mut probe)).await {
+                match result {
+                    Ok(n) if n > 0 => panic!(
+                        "instance {instance_idx} expected silence on DualFd rx, got {n} byte(s) (first={:#04x})",
+                        probe[0]
+                    ),
+                    Ok(_) => panic!(
+                        "instance {instance_idx} expected silence on DualFd rx, got unexpected EOF"
+                    ),
+                    Err(err) => panic!(
+                        "instance {instance_idx} expected silence on DualFd rx, got read error: {err:?}"
+                    ),
+                }
+            }
+        }
     }
 }
