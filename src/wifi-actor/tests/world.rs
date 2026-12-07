@@ -921,7 +921,7 @@ impl World {
 
     pub async fn when_chip_transmits_probe_request(&mut self, sender_idx: usize) {
         let mut payload = Vec::new();
-        write_ie(&mut payload, tags::SSID, b"TestAP");
+        write_ie(&mut payload, tags::SSID, b"TestAP").unwrap();
         self.transmit_mgmt_to_ap(sender_idx, management_subtype::PROBE_REQUEST, &payload).await;
     }
 

@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::ieee80211::ie::write_ie;
+use zerocopy::{Immutable, IntoBytes};
+
+use crate::ieee80211::ie::{tags, write_ie_fixed};
 
 pub const OUI_MICROSOFT: [u8; 3] = [0x00, 0x50, 0xf2];
 pub const OUI_TYPE_WMM: u8 = 2;
@@ -36,6 +38,18 @@ const DEFAULT_AC_RECORDS: [[u8; 4]; 4] = [
     ac_param_record(3, 2, 2, 3, 47),
 ];
 
+#[repr(C)]
+#[derive(IntoBytes, Immutable)]
+struct WmmParamBody {
+    oui: [u8; 3],
+    oui_type: u8,
+    oui_subtype: u8,
+    version: u8,
+    qos_info: u8,
+    reserved: u8,
+    ac_records: [[u8; 4]; 4],
+}
+
 /// Writes the WMM Parameter Element to the buffer.
 ///
 /// Structure:
@@ -49,10 +63,17 @@ const DEFAULT_AC_RECORDS: [[u8; 4]; 4] = [
 pub fn write_wmm_param_element(buf: &mut Vec<u8>, uapsd: bool, param_set_count: u8) {
     let qos_info = (param_set_count & QOS_INFO_PARAM_SET_COUNT_MASK)
         | if uapsd { QOS_INFO_UAPSD_BIT } else { 0 };
-    let header = [OUI_TYPE_WMM, OUI_SUBTYPE_WMM_PARAM, WMM_VERSION, qos_info, WMM_RESERVED];
-    let body = [OUI_MICROSOFT.as_slice(), &header, DEFAULT_AC_RECORDS.as_flattened()].concat();
+    let body: [u8; size_of::<WmmParamBody>()] = zerocopy::transmute!(WmmParamBody {
+        oui: OUI_MICROSOFT,
+        oui_type: OUI_TYPE_WMM,
+        oui_subtype: OUI_SUBTYPE_WMM_PARAM,
+        version: WMM_VERSION,
+        qos_info,
+        reserved: WMM_RESERVED,
+        ac_records: DEFAULT_AC_RECORDS,
+    });
 
-    write_ie(buf, crate::ieee80211::ie::tags::VENDOR_SPECIFIC, &body);
+    write_ie_fixed(buf, tags::VENDOR_SPECIFIC, &body);
 }
 
 #[cfg(test)]

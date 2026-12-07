@@ -247,7 +247,10 @@ pub use ieee80211::{
         EAPOL_VERSION, EapHeader, EapolHeader, EapolKeyFrame,
     },
     frame::{DataSubType, FrameDirection, management_subtype},
-    ie::{IeIterator, set_ext_cap, tags, write_ie},
+    ie::{
+        CountrySubbandTriplet, IeIterator, IeLengthError, set_ext_cap, tags, write_country_ie,
+        write_ie, write_ie_fixed,
+    },
     wmm::write_wmm_param_element,
 };
 // IP headers and builders

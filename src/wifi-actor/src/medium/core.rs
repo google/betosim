@@ -551,7 +551,7 @@ mod tests {
         let mut raw_beacon = Vec::new();
         raw_beacon.extend_from_slice(header.as_bytes());
         raw_beacon.resize(raw_beacon.len() + size_of::<BeaconFixedFields>(), 0);
-        write_ie(&mut raw_beacon, tags::VENDOR_SPECIFIC, &p2p_ie_body);
+        write_ie(&mut raw_beacon, tags::VENDOR_SPECIFIC, &p2p_ie_body).unwrap();
 
         let ieee80211 = Ieee80211::decode(&raw_beacon).unwrap();
         let broadcast = MacAddress::new(BROADCAST_MAC);

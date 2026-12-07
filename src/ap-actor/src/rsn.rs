@@ -12,10 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use netsim_packets::{tags, write_ie};
-use zerocopy::{IntoBytes, LittleEndian, U16};
+use netsim_packets::{tags, write_ie_fixed};
+use zerocopy::{Immutable, IntoBytes, LittleEndian, U16};
 
 use crate::ap_actor::ApConfig;
+
+#[repr(C)]
+#[derive(IntoBytes, Immutable)]
+struct Wpa2PskRsnBody {
+    version: U16<LittleEndian>,
+    group_cipher: [u8; 4],
+    pairwise_count: U16<LittleEndian>,
+    pairwise_cipher: [u8; 4],
+    akm_count: U16<LittleEndian>,
+    akm_suite: [u8; 4],
+    capabilities: U16<LittleEndian>,
+}
+
+const WPA2_PSK_RSN_BODY: Wpa2PskRsnBody = Wpa2PskRsnBody {
+    version: U16::new(tags::RSN_VER),
+    group_cipher: tags::CIPHER_CCMP,
+    pairwise_count: U16::new(1),
+    pairwise_cipher: tags::CIPHER_CCMP,
+    akm_count: U16::new(1),
+    akm_suite: tags::AKM_PSK,
+    capabilities: U16::new(0),
+};
 
 /// Builds the RSN Information Element (IE) for WPA2-PSK-CCMP.
 pub(crate) fn build_rsn_ie(config: &ApConfig) -> Vec<u8> {
@@ -23,28 +45,9 @@ pub(crate) fn build_rsn_ie(config: &ApConfig) -> Vec<u8> {
         return Vec::new(); // Open network, no RSN IE.
     }
 
-    let mut body = Vec::new();
-    body.extend_from_slice(U16::<LittleEndian>::new(tags::RSN_VER).as_bytes()); // Version
-
-    // Group Cipher Suite: CCMP
-    body.extend_from_slice(tags::CIPHER_CCMP);
-
-    // Pairwise Cipher Suite Count: 1
-    body.extend_from_slice(U16::<LittleEndian>::new(1).as_bytes());
-    // Pairwise Cipher Suite: CCMP
-    body.extend_from_slice(tags::CIPHER_CCMP);
-
-    // AKM Suite Count: 1
-    body.extend_from_slice(U16::<LittleEndian>::new(1).as_bytes());
-    // AKM Suite: PSK
-    body.extend_from_slice(tags::AKM_PSK);
-
-    // RSN Capabilities: 0x0000 (No pre-auth, no pairwise pre-auth)
-    body.extend_from_slice(U16::<LittleEndian>::new(0).as_bytes());
-
-    // Element ID: RSN
+    let body: [u8; size_of::<Wpa2PskRsnBody>()] = zerocopy::transmute!(WPA2_PSK_RSN_BODY);
     let mut ie = Vec::new();
-    write_ie(&mut ie, tags::RSN, &body);
+    write_ie_fixed(&mut ie, tags::RSN, &body);
 
     ie
 }

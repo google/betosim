@@ -33,19 +33,73 @@ pub mod tags {
     pub const VENDOR_SPECIFIC: u8 = 221;
     pub const EXTENSION: u8 = 255;
 
-    /// Default supported rates for 802.11 b/g/n (all standard rates).
-    /// Values are in 500kbps units.
-    /// 0x02(1M), 0x04(2M), 0x0B(5.5M), 0x16(11M), 0x0C(6M), 0x12(9M),
-    /// 0x18(12M), 0x24(18M), 0x30(24M), 0x48(36M), 0x60(48M), 0x6C(54M)
-    pub const SUPPORTED_RATES_DEFAULT: &[u8] =
-        &[0x02, 0x04, 0x0B, 0x16, 0x0C, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6C];
+    /// Basic rate bit (bit 7) per IEEE 802.11-2020 §9.4.2.3.
+    const BASIC_RATE_FLAG: u8 = 0x80;
+    /// Maximum rate octets in Tag 1 (Supported Rates) per IEEE 802.11-2020 §9.4.2.3.
+    const MAX_SUPPORTED_RATES: usize = 8;
+
+    /// Country String environment bytes per IEEE 802.11-2020 §9.4.2.9.
+    pub const COUNTRY_ENV_ALL: u8 = b' ';
+    pub const COUNTRY_ENV_INDOOR: u8 = b'I';
+    pub const COUNTRY_ENV_OUTDOOR: u8 = b'O';
+
+    /// Supported Rates resolution (500 kbps per unit) per IEEE 802.11-2020 §9.4.2.3.
+    const RATE_UNIT_KBPS: u32 = 500;
+    const MAX_RATE_VALUE: u32 = (!BASIC_RATE_FLAG) as u32;
+
+    /// Encodes a data rate in kbps as an IEEE 802.11-2020 §9.4.2.3 rate octet (bits 0..=6).
+    const fn encode_rate_kbps(kbps: u32) -> u8 {
+        assert!(kbps.is_multiple_of(RATE_UNIT_KBPS));
+        let value = kbps / RATE_UNIT_KBPS;
+        assert!(value > 0 && value <= MAX_RATE_VALUE);
+        value as u8
+    }
+
+    /// Encodes a BSS basic rate in kbps (bit 7 set) per IEEE 802.11-2020 §9.4.2.3.
+    const fn encode_basic_rate_kbps(kbps: u32) -> u8 {
+        encode_rate_kbps(kbps) | BASIC_RATE_FLAG
+    }
+
+    /// 2.4 GHz Supported Rates (Tag 1; IEEE 802.11-2020 §9.4.2.3/§16/§18,
+    /// matching hostapd `basic_rates_g`).
+    pub const SUPPORTED_RATES_DEFAULT: [u8; MAX_SUPPORTED_RATES] = [
+        encode_basic_rate_kbps(1_000),
+        encode_basic_rate_kbps(2_000),
+        encode_basic_rate_kbps(5_500),
+        encode_basic_rate_kbps(11_000),
+        encode_rate_kbps(6_000),
+        encode_rate_kbps(9_000),
+        encode_rate_kbps(12_000),
+        encode_rate_kbps(18_000),
+    ];
+
+    /// 2.4 GHz Extended Supported Rates (Tag 50; IEEE 802.11-2020 §9.4.2.13).
+    pub const EXTENDED_SUPPORTED_RATES_DEFAULT: [u8; 4] = [
+        encode_rate_kbps(24_000),
+        encode_rate_kbps(36_000),
+        encode_rate_kbps(48_000),
+        encode_rate_kbps(54_000),
+    ];
+
+    /// 5 GHz Supported Rates (Tag 1; IEEE 802.11-2020 §9.4.2.3, §17.3.2.2 mandatory OFDM basic
+    /// set, matching hostapd `basic_rates_a`).
+    pub const SUPPORTED_RATES_5GHZ_DEFAULT: [u8; MAX_SUPPORTED_RATES] = [
+        encode_basic_rate_kbps(6_000),
+        encode_rate_kbps(9_000),
+        encode_basic_rate_kbps(12_000),
+        encode_rate_kbps(18_000),
+        encode_basic_rate_kbps(24_000),
+        encode_rate_kbps(36_000),
+        encode_rate_kbps(48_000),
+        encode_rate_kbps(54_000),
+    ];
 
     pub const HE_CAPABILITIES: u8 = 35;
 
     // RSN Constants
     pub const RSN_VER: u16 = 1;
-    pub const CIPHER_CCMP: &[u8] = &[0x00, 0x0F, 0xAC, 0x04];
-    pub const AKM_PSK: &[u8] = &[0x00, 0x0F, 0xAC, 0x02];
+    pub const CIPHER_CCMP: [u8; 4] = [0x00, 0x0F, 0xAC, 0x04];
+    pub const AKM_PSK: [u8; 4] = [0x00, 0x0F, 0xAC, 0x02];
 
     pub const EXTENDED_CAPABILITIES: u8 = 127;
     // Bit 70 is FTM Responder.
@@ -112,13 +166,120 @@ impl<'a> Iterator for IeIterator<'a> {
     }
 }
 
-/// Writes an Information Element to a byte vector.
-pub fn write_ie(buf: &mut Vec<u8>, id: u8, body: &[u8]) {
-    buf.push(id);
-    // Length is u8, so max 255 bytes.
-    // Ideally we should check body.len() <= 255 or panic/result.
-    // For now, simple truncation or cast (risky but matches current manual
-    // behavior).
-    buf.push(body.len() as u8);
+/// Error returned when an Information Element body exceeds the 255-octet IEEE 802.11 limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IeLengthError {
+    pub id: u8,
+    pub len: usize,
+}
+
+impl fmt::Display for IeLengthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { id, len } = self;
+        write!(f, "IE {id} body length {len} exceeds maximum {} octets", u8::MAX)
+    }
+}
+
+impl std::error::Error for IeLengthError {}
+
+/// Appends an IEEE 802.11 Information Element (`[id, len, body..]`) to `buf`.
+///
+/// Returns [`IeLengthError`] without modifying `buf` if `body.len()` exceeds `u8::MAX`.
+pub fn write_ie(buf: &mut Vec<u8>, id: u8, body: &[u8]) -> Result<(), IeLengthError> {
+    let Ok(len) = u8::try_from(body.len()) else {
+        return Err(IeLengthError { id, len: body.len() });
+    };
+    buf.reserve(2 + body.len());
+    buf.extend_from_slice(&[id, len]);
     buf.extend_from_slice(body);
+    Ok(())
+}
+
+/// Appends a fixed-size IEEE 802.11 Information Element whose length is checked at compile time.
+pub fn write_ie_fixed<const N: usize>(buf: &mut Vec<u8>, id: u8, body: &[u8; N]) {
+    const {
+        assert!(N <= u8::MAX as usize, "IE body length exceeds u8::MAX");
+    }
+    buf.reserve(2 + N);
+    buf.extend_from_slice(&[id, N as u8]);
+    buf.extend_from_slice(body);
+}
+
+/// IEEE 802.11-2020 §9.4.2.9 Country IE subband triplet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CountrySubbandTriplet {
+    pub first_channel: u8,
+    pub num_channels: u8,
+    pub max_tx_power_dbm: i8,
+}
+
+/// Writes a 6-octet IEEE 802.11-2020 §9.4.2.9 Country IE (3-octet Country String
+/// plus one 3-octet subband triplet; already even-length, so no pad byte is needed).
+pub fn write_country_ie(buf: &mut Vec<u8>, country: [u8; 3], triplet: CountrySubbandTriplet) {
+    let [c0, c1, env] = country;
+    write_ie_fixed(
+        buf,
+        tags::COUNTRY,
+        &[
+            c0,
+            c1,
+            env,
+            triplet.first_channel,
+            triplet.num_channels,
+            triplet.max_tx_power_dbm.cast_unsigned(),
+        ],
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_ie_accepts_max_length() {
+        let mut out = Vec::new();
+        let body = [0xAB; u8::MAX as usize];
+        write_ie(&mut out, tags::VENDOR_SPECIFIC, &body).unwrap();
+        assert_eq!(out.len(), 2 + u8::MAX as usize);
+        assert_eq!(&out[..2], &[tags::VENDOR_SPECIFIC, u8::MAX]);
+        assert_eq!(&out[2..], &body);
+    }
+
+    #[test]
+    fn write_ie_rejects_oversized_body_without_mutating_buf() {
+        let mut out = vec![0xAA, 0xBB];
+        let body = [0xCD; u8::MAX as usize + 1];
+        let err = write_ie(&mut out, tags::SSID, &body).unwrap_err();
+        assert_eq!(err, IeLengthError { id: tags::SSID, len: 256 });
+        assert_eq!(out, [0xAA, 0xBB]);
+    }
+
+    #[test]
+    fn write_ie_fixed_writes_header_and_body() {
+        let mut out = Vec::new();
+        write_ie_fixed(&mut out, tags::DS_PARAMETER_SET, &[6]);
+        assert_eq!(out, [tags::DS_PARAMETER_SET, 1, 6]);
+    }
+
+    #[test]
+    fn write_country_ie_wire_bytes() {
+        let mut out = Vec::new();
+        write_country_ie(
+            &mut out,
+            [b'U', b'S', tags::COUNTRY_ENV_ALL],
+            CountrySubbandTriplet { first_channel: 1, num_channels: 13, max_tx_power_dbm: 20 },
+        );
+        assert_eq!(out, [7, 6, b'U', b'S', b' ', 1, 13, 20]);
+    }
+
+    #[test]
+    fn write_country_ie_encodes_negative_tx_power() {
+        let mut out = Vec::new();
+        write_country_ie(
+            &mut out,
+            [b'U', b'S', tags::COUNTRY_ENV_INDOOR],
+            CountrySubbandTriplet { first_channel: 1, num_channels: 11, max_tx_power_dbm: -5 },
+        );
+        assert_eq!(out, [7, 6, b'U', b'S', b'I', 1, 11, 0xFB]);
+    }
 }

@@ -508,7 +508,7 @@ impl ApWorld {
     pub(crate) async fn await_probe_barrier(&mut self, sta: MacAddr, allow_eapol: bool) {
         let mut req =
             self.header_to_bssid(FC_MGMT_PROBE_REQ, sta, self.ap_bssid).as_bytes().to_vec();
-        write_ie(&mut req, tags::SSID, &[]);
+        write_ie(&mut req, tags::SSID, &[]).unwrap();
         self.tx_to_ap.as_mut().expect("AP").send(bytes::Bytes::from(req)).expect("send");
         let rx = self.rx_from_ap.as_mut().expect("AP registered");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(BARRIER_TIMEOUT_SECS);

@@ -412,10 +412,7 @@ async fn test_create_ap_with_country_and_tim() {
         if id == 7 {
             // Country
             found_country = true;
-            assert!(body.starts_with(b"US"));
-            assert_eq!(body[2], 1); // First Channel
-            assert_eq!(body[3], 13); // Num Channels
-            assert_eq!(body[4], 20); // Max Power
+            assert_eq!(body, &[b'U', b'S', b' ', 1, 13, 20]);
         } else if id == 5 {
             // TIM
             found_tim = true;
