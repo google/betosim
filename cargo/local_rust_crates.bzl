@@ -277,12 +277,17 @@ def _lrc_impl(module_ctx):
             commit = "e10f57608453b199c45f6863137595e260c1ebd4",
             remote = "https://github.com/google/pica",
         )
+
+        # Strip GitHub-owned subpackage BUILD files so rootcanal.BUILD.bazel can glob across them.
         git_repository(
             name = "rootcanal",
-            remote = "https://android.googlesource.com/platform/tools/rootcanal",
-            commit = "eb9752a1aa72d347a164bfb03ba223b0f6aee5ba",
-            patches = ["@netsim//cargo/build:rootcanal_windows.patch"],
+            build_file = "@netsim//cargo/build:rootcanal.BUILD.bazel",
+            commit = "f4b38b5595974bfc44bcb41f923f5640e699ae56",
             patch_args = ["-p1"],
+            patch_cmds = ["rm -f BUILD packets/BUILD rust/BUILD"],
+            patch_cmds_win = ["Remove-Item -Force -ErrorAction SilentlyContinue BUILD, packets/BUILD, rust/BUILD"],
+            patches = ["@netsim//cargo/build:rootcanal_windows.patch"],
+            remote = "https://github.com/google/rootcanal",
         )
         _empty_repo(
             name = "libslirp",
