@@ -25,9 +25,27 @@ This project follows
 
 ## Contribution process
 
-### Code reviews
+### Source of truth and code reviews
 
-All submissions, including submissions by project members, require review. We
-use GitHub pull requests for this purpose. Consult
-[GitHub Help](https://help.github.com/articles/about-pull-requests/) for more
-information on using pull requests.
+All submissions, including submissions by project members, require review.
+`platform/tools/netsim` (`main`) in the Android source tree is the source of
+truth for this repository, and <https://github.com/google/betosim> is a one-way
+mirror updated automatically from `platform/tools/netsim` (`main`).
+
+- Mirrored source, build, and doc files: contributors with Android Gerrit access
+  submit changes to `platform/tools/netsim` (`main`), and merged changes mirror
+  to GitHub automatically. We do not merge GitHub pull requests against mirrored
+  files because one-way sync overwrites `main` on GitHub.
+- GitHub-only workflow files: files under `.github/` are excluded from the
+  mirror and are updated through pull requests on
+  <https://github.com/google/betosim>.
+- Bug reports and proposals: external users without Android Gerrit access can
+  open an issue on <https://github.com/google/betosim/issues>.
+
+### Before submitting
+
+- Install the pre-commit formatting hook (`pre-commit install`; see
+  [README.md](README.md#development-setup)).
+- Verify code or build changes locally with standalone Bazel
+  (`bazel test --config=standalone --test_output=errors //...` on Linux) or
+  Cargo (`cd src && cargo test`).
