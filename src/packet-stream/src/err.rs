@@ -35,6 +35,10 @@ pub(crate) enum Code {
     /// `DualFdListener` skipped an endpoint with an unsupported chip kind or
     /// invalid configuration.
     DualFdInvalidConfig = 30003,
+    /// Invalid UCI packet header triggered recovery; counted once per
+    /// continuous recovery episode until `CORE_DEVICE_RESET_CMD` resyncs the
+    /// stream.
+    UciInvalidHeader = 30004,
 
     // +2000..+3999: OS & System I/O (`+000..=+499`)
     /// `Streams` listener `accept()` failed with an OS or socket I/O error.
@@ -63,6 +67,7 @@ mod tests {
         Code::H4InvalidType,
         Code::ListenerHandshakeInvalid,
         Code::DualFdInvalidConfig,
+        Code::UciInvalidHeader,
         Code::ListenerAcceptFailed,
         Code::StaticFdTransportCreateFailed,
         Code::DualFdAccept4Failed,
@@ -74,9 +79,10 @@ mod tests {
     // ALL_CODES so its range is checked.
     fn category_band(code: Code) -> RangeInclusive<u32> {
         match code {
-            Code::H4InvalidType | Code::ListenerHandshakeInvalid | Code::DualFdInvalidConfig => {
-                30_001..=31_999
-            }
+            Code::H4InvalidType
+            | Code::ListenerHandshakeInvalid
+            | Code::DualFdInvalidConfig
+            | Code::UciInvalidHeader => 30_001..=31_999,
             Code::ListenerAcceptFailed
             | Code::StaticFdTransportCreateFailed
             | Code::DualFdAccept4Failed

@@ -458,7 +458,7 @@ fn create_stream_and_sink(
             Box::pin(framed.map(|item| item.map_err(PacketStreamError::Io)))
         }
         ChipKind::UWB => {
-            let framed = FramedRead::new(reader, UciCodec);
+            let framed = FramedRead::new(reader, UciCodec::default());
             Box::pin(framed.map(|item| item.map_err(PacketStreamError::Io)))
         }
         ChipKind::NFC => {
