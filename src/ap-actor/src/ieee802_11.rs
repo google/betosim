@@ -45,14 +45,40 @@ const FALLBACK_INITIAL_DIALOG_TOKEN: u8 = 1;
 const FTM_TRIGGER_STOP: u8 = 0;
 /// 2.4 GHz ISM channel range (IEEE 802.11-2020 Table E-4).
 const CHANNELS_2GHZ: RangeInclusive<u8> = 1..=14;
-/// Default 2.4 GHz Country IE subband triplet (channels 1-13, 20 dBm max TX power;
+/// Valid non-2.4 GHz subband First Channel Number range per IEEE 802.11-2020 §9.4.2.9
+/// (values `>= 201` are reserved for Operating Extension Identifiers).
+const COUNTRY_SUBBAND_5GHZ_CHANNELS: RangeInclusive<u8> = 15..=200;
+/// Default maximum TX power (dBm) advertised in Country IE subband triplets
+/// (preserving the prior 20 dBm AP default).
+const DEFAULT_MAX_TX_POWER_DBM: i8 = 20;
+/// Default 2.4 GHz Country IE subband triplet (channels 1-13;
 /// IEEE 802.11-2020 §9.4.2.9, preserving the prior AP defaults).
-/// TODO(b/593523174): emit a default 5 GHz subband triplet on 5 GHz channels.
-const DEFAULT_COUNTRY_SUBBAND_TRIPLET: CountrySubbandTriplet =
-    CountrySubbandTriplet { first_channel: 1, num_channels: 13, max_tx_power_dbm: 20 };
+const DEFAULT_2GHZ_COUNTRY_SUBBAND_TRIPLET: CountrySubbandTriplet = CountrySubbandTriplet {
+    first_channel: 1,
+    num_channels: 13,
+    max_tx_power_dbm: DEFAULT_MAX_TX_POWER_DBM,
+};
 
 const fn is_2ghz_channel(channel: u8) -> bool {
     *CHANNELS_2GHZ.start() <= channel && channel <= *CHANNELS_2GHZ.end()
+}
+
+/// Returns the Country IE subband triplet for `channel`, or `None` when `channel` cannot be
+/// encoded as a subband First Channel Number (`0` or Operating Extension IDs `>= 201`).
+const fn country_subband_triplet_for_channel(channel: u8) -> Option<CountrySubbandTriplet> {
+    if is_2ghz_channel(channel) {
+        Some(DEFAULT_2GHZ_COUNTRY_SUBBAND_TRIPLET)
+    } else if *COUNTRY_SUBBAND_5GHZ_CHANNELS.start() <= channel
+        && channel <= *COUNTRY_SUBBAND_5GHZ_CHANNELS.end()
+    {
+        Some(CountrySubbandTriplet {
+            first_channel: channel,
+            num_channels: 1,
+            max_tx_power_dbm: DEFAULT_MAX_TX_POWER_DBM,
+        })
+    } else {
+        None
+    }
 }
 
 const fn supported_rates_for_channel(channel: u8) -> (&'static [u8; 8], Option<&'static [u8; 4]>) {
@@ -165,8 +191,10 @@ impl Ieee80211Manager {
         }
 
         // Country IE (Tag 7)
-        if let Some(country) = ap.config.country_code.as_deref().and_then(country_string) {
-            write_country_ie(body, country, DEFAULT_COUNTRY_SUBBAND_TRIPLET);
+        if let Some(country) = ap.config.country_code.as_deref().and_then(country_string)
+            && let Some(triplet) = country_subband_triplet_for_channel(ap.config.channel)
+        {
+            write_country_ie(body, country, triplet);
         }
 
         // TIM IE (Tag 5)
@@ -1032,6 +1060,31 @@ mod tests {
                 .find(|ie| ie.id == tags::COUNTRY)
                 .map(|ie| ie.body);
             assert_eq!(country_ie, expected, "country_code={country_code:?}");
+        }
+    }
+
+    #[test]
+    fn test_beacon_country_ie_subband_triplet_by_channel() {
+        let manager = Ieee80211Manager::new();
+        let cases: &[(u8, Option<&[u8]>)] = &[
+            (0, None),
+            (1, Some(&[b'U', b'S', b' ', 1, 13, 20])),
+            (14, Some(&[b'U', b'S', b' ', 1, 13, 20])),
+            (15, Some(&[b'U', b'S', b' ', 15, 1, 20])),
+            (36, Some(&[b'U', b'S', b' ', 36, 1, 20])),
+            (149, Some(&[b'U', b'S', b' ', 149, 1, 20])),
+            (200, Some(&[b'U', b'S', b' ', 200, 1, 20])),
+            (201, None),
+        ];
+        for &(channel, expected) in cases {
+            let mut ap = ApState::default();
+            ap.config.channel = channel;
+            ap.config.country_code = Some("US".to_string());
+            let beacon = manager.generate_beacon(&mut ap, 100).expect("beacon should build");
+            let country_ie = IeIterator::new(&beacon[0][36..])
+                .find(|ie| ie.id == tags::COUNTRY)
+                .map(|ie| ie.body);
+            assert_eq!(country_ie, expected, "channel={channel}");
         }
     }
 
