@@ -17,7 +17,7 @@ mod tests {
     use std::sync::Arc;
 
     use grpc_server::{casimir::CasimirControlServiceImpl, nfc::NfcServiceImpl};
-    use grpcio::{ChannelBuilder, Environment, ServerBuilder, ServerCredentials};
+    use grpcio::{ChannelBuilder, Environment};
     use netsim_proto::{
         casimir_control::{SendBroadcastRequest, Void},
         casimir_control_grpc::CasimirControlServiceClient,
@@ -128,19 +128,17 @@ mod tests {
         let casimir_service_impl = CasimirControlServiceImpl::new(nfc_client.clone());
         let nfc_service_impl = NfcServiceImpl::new(nfc_client.clone());
         let env = Arc::new(Environment::new(1));
-        let casimir_service = netsim_proto::casimir_control_grpc::create_casimir_control_service(
-            casimir_service_impl,
-        );
-        let nfc_grpc_service = create_nfc_service(nfc_service_impl);
-
-        let mut server = ServerBuilder::new(env.clone())
-            .register_service(casimir_service)
-            .register_service(nfc_grpc_service)
-            .build()
+        let (mut server, port) =
+            grpc_server::start_ephemeral_loopback_server(env.clone(), |builder| {
+                builder
+                    .register_service(
+                        netsim_proto::casimir_control_grpc::create_casimir_control_service(
+                            casimir_service_impl.clone(),
+                        ),
+                    )
+                    .register_service(create_nfc_service(nfc_service_impl.clone()))
+            })
             .unwrap();
-
-        let port = server.add_listening_port("localhost:0", ServerCredentials::insecure()).unwrap();
-        server.start();
         info!("Test gRPC server listening on localhost:{}", port);
 
         // 4. Create gRPC Clients connecting to our local server

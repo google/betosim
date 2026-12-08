@@ -1290,15 +1290,15 @@ mod tests {
         );
 
         let server_env = Arc::new(grpcio::Environment::new(1));
-        let service = netsim_proto::frontend_grpc::create_frontend_service(frontend);
-        let mut server =
-            grpcio::ServerBuilder::new(server_env).register_service(service).build().unwrap();
-        let port = server
-            .add_listening_port("127.0.0.1:0", grpcio::ServerCredentials::insecure())
+        let (mut server, port) =
+            crate::server::start_ephemeral_loopback_server(server_env, |builder| {
+                builder.register_service(netsim_proto::frontend_grpc::create_frontend_service(
+                    frontend.clone(),
+                ))
+            })
             .unwrap();
-        server.start();
         let client_env = Arc::new(grpcio::Environment::new(1));
-        let channel = grpcio::ChannelBuilder::new(client_env).connect(&format!("127.0.0.1:{port}"));
+        let channel = grpcio::ChannelBuilder::new(client_env).connect(&format!("localhost:{port}"));
         let client = netsim_proto::frontend_grpc::FrontendServiceClient::new(channel);
 
         let mut req = GetCaptureRequest::new();

@@ -230,10 +230,7 @@ mod tests {
         time::Duration,
     };
 
-    use grpcio::{
-        ChannelBuilder, Environment, Error, RpcStatus, RpcStatusCode, ServerBuilder,
-        ServerCredentials, WriteFlags,
-    };
+    use grpcio::{ChannelBuilder, Environment, Error, RpcStatus, RpcStatusCode, WriteFlags};
     use netsim_proto::{
         common as proto_common,
         hci_packet::{HCIPacket, hcipacket::PacketType},
@@ -363,14 +360,12 @@ mod tests {
     async fn test_stream_packets_abrupt_client_close_ends_stream_without_error() {
         let env = Arc::new(Environment::new(1));
         let (new_connection_tx, mut new_connection_rx) = mpsc::channel(1);
-        let service = create_packet_streamer(PacketStreamerService::new(new_connection_tx));
-        let mut server = ServerBuilder::new(env.clone())
-            .channel_args(ChannelBuilder::new(env.clone()).reuse_port(false).build_args())
-            .register_service(service)
-            .build()
+        let streamer = PacketStreamerService::new(new_connection_tx);
+        let (_server, port) =
+            crate::server::start_ephemeral_loopback_server(env.clone(), |builder| {
+                builder.register_service(create_packet_streamer(streamer.clone()))
+            })
             .unwrap();
-        let port = server.add_listening_port("localhost:0", ServerCredentials::insecure()).unwrap();
-        server.start();
 
         let channel = ChannelBuilder::new(env).connect(&format!("localhost:{port}"));
         let client = PacketStreamerClient::new(channel);

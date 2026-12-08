@@ -27,7 +27,6 @@ netsim_rust_library(
     test_deps = [
         "//src/actor-framework:testing",
         "//src/capture-api",
-        "//src/common",
         "@tempfile",
     ],
     deps = [
@@ -35,6 +34,7 @@ netsim_rust_library(
         "//src/ap-actor",
         "//src/capture-actor",
         "//src/cell-actor",
+        "//src/common",
         "//src/device-actor",
         "//src/device-api",
         "//src/link-actor",

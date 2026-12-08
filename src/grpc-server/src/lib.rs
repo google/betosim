@@ -31,4 +31,4 @@ pub(crate) mod packet_streamer;
 pub(crate) mod server;
 
 pub use packet_streamer::{ChannelTransportListener, PacketStreamerService};
-pub use server::start;
+pub use server::{start, start_ephemeral_loopback_server};

@@ -24,6 +24,7 @@ async-trait = "0.1"
 bytes = "1.0"
 capture-actor = { path = "../capture-actor" }
 cell-actor = { path = "../cell-actor" }
+common = { package = "netsim-common", path = "../common" }
 device-actor = { path = "../device-actor" }
 device-api = { path = "../device-api" }
 futures = "0.3"

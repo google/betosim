@@ -163,7 +163,7 @@ mod tests {
     use std::sync::Arc;
 
     use actor_framework::{ResourceClient, ResourceRequest};
-    use grpcio::{ChannelBuilder, Environment, ServerBuilder, ServerCredentials};
+    use grpcio::{ChannelBuilder, Environment};
     use netsim_model::Chip;
     use netsim_proto::{
         wifi_service::{GetStatusRequest, SetPowerRequest},
@@ -179,16 +179,14 @@ mod tests {
     -> (grpcio::Server, String, mpsc::Receiver<ResourceRequest<wifi_actor::WifiActor>>) {
         let (wifi_tx, wifi_rx) = mpsc::channel(100);
         let wifi_client = WifiClient::new(ResourceClient::new(wifi_tx));
-        let service = WifiServiceImpl::new(wifi_client, dummy_device_client());
         let env = Arc::new(Environment::new(1));
-        let wifi_service = create_wifi_service(service);
-
-        let args = ChannelBuilder::new(env.clone()).reuse_port(false).build_args();
-        let sb = ServerBuilder::new(env).channel_args(args).register_service(wifi_service);
-        let mut server = sb.build().unwrap();
-
-        let port = server.add_listening_port("localhost:0", ServerCredentials::insecure()).unwrap();
-        server.start();
+        let (server, port) = crate::server::start_ephemeral_loopback_server(env, |builder| {
+            builder.register_service(create_wifi_service(WifiServiceImpl::new(
+                wifi_client.clone(),
+                dummy_device_client(),
+            )))
+        })
+        .unwrap();
         let addr = format!("localhost:{port}");
 
         (server, addr, wifi_rx)

@@ -25,9 +25,9 @@ const WSAEAFNOSUPPORT: i32 = 10047;
 #[cfg(windows)]
 const WSAEPROTONOSUPPORT: i32 = 10043;
 
-/// Checks if an error indicates that IPv4 is unsupported on the host
-/// environment.
-fn is_ipv4_unsupported(err: &std::io::Error) -> bool {
+/// Checks if an error indicates that an address family is unsupported on the
+/// host environment.
+pub fn is_addr_family_unsupported(err: &std::io::Error) -> bool {
     if matches!(err.kind(), std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported)
     {
         return true;
@@ -75,7 +75,7 @@ where
 {
     match bind_fn(Domain::IPV4, SocketAddr::from((Ipv4Addr::LOCALHOST, port))) {
         Ok(l) => Ok(l),
-        Err(e) if is_ipv4_unsupported(&e) => {
+        Err(e) if is_addr_family_unsupported(&e) => {
             info!(error = %e, "IPv4 loopback unavailable on host, trying [::1]:{port}");
             bind_fn(Domain::IPV6, SocketAddr::from((Ipv6Addr::LOCALHOST, port)))
         }
@@ -155,36 +155,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_is_ipv4_unsupported_classification() {
-        assert!(is_ipv4_unsupported(&std::io::Error::new(
+    fn test_is_addr_family_unsupported_classification() {
+        assert!(is_addr_family_unsupported(&std::io::Error::new(
             std::io::ErrorKind::AddrNotAvailable,
             "test"
         )));
-        assert!(is_ipv4_unsupported(&std::io::Error::new(std::io::ErrorKind::Unsupported, "test")));
+        assert!(is_addr_family_unsupported(&std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "test"
+        )));
 
         #[cfg(unix)]
         {
-            assert!(is_ipv4_unsupported(&std::io::Error::from_raw_os_error(libc::EAFNOSUPPORT)));
-            assert!(is_ipv4_unsupported(&std::io::Error::from_raw_os_error(libc::EPROTONOSUPPORT)));
-            assert!(!is_ipv4_unsupported(&std::io::Error::from_raw_os_error(libc::EADDRINUSE)));
-            assert!(!is_ipv4_unsupported(&std::io::Error::from_raw_os_error(libc::ECONNREFUSED)));
+            assert!(is_addr_family_unsupported(&std::io::Error::from_raw_os_error(
+                libc::EAFNOSUPPORT
+            )));
+            assert!(is_addr_family_unsupported(&std::io::Error::from_raw_os_error(
+                libc::EPROTONOSUPPORT
+            )));
+            assert!(!is_addr_family_unsupported(&std::io::Error::from_raw_os_error(
+                libc::EADDRINUSE
+            )));
+            assert!(!is_addr_family_unsupported(&std::io::Error::from_raw_os_error(
+                libc::ECONNREFUSED
+            )));
+            assert!(!is_addr_family_unsupported(&std::io::Error::from_raw_os_error(libc::EMFILE)));
         }
 
         #[cfg(windows)]
         {
-            assert!(is_ipv4_unsupported(&std::io::Error::from_raw_os_error(WSAEAFNOSUPPORT)));
-            assert!(is_ipv4_unsupported(&std::io::Error::from_raw_os_error(WSAEPROTONOSUPPORT)));
-            assert!(!is_ipv4_unsupported(&std::io::Error::from_raw_os_error(10048)));
-            assert!(!is_ipv4_unsupported(&std::io::Error::from_raw_os_error(10061)));
+            assert!(is_addr_family_unsupported(&std::io::Error::from_raw_os_error(
+                WSAEAFNOSUPPORT
+            )));
+            assert!(is_addr_family_unsupported(&std::io::Error::from_raw_os_error(
+                WSAEPROTONOSUPPORT
+            )));
+            assert!(!is_addr_family_unsupported(&std::io::Error::from_raw_os_error(10048)));
+            assert!(!is_addr_family_unsupported(&std::io::Error::from_raw_os_error(10061)));
         }
 
         // Ensure non-fallback errors return false
-        assert!(!is_ipv4_unsupported(&std::io::Error::new(std::io::ErrorKind::AddrInUse, "test")));
-        assert!(!is_ipv4_unsupported(&std::io::Error::new(
+        assert!(!is_addr_family_unsupported(&std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            "test"
+        )));
+        assert!(!is_addr_family_unsupported(&std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "test"
         )));
-        assert!(!is_ipv4_unsupported(&std::io::Error::new(
+        assert!(!is_addr_family_unsupported(&std::io::Error::new(
             std::io::ErrorKind::ConnectionRefused,
             "test"
         )));
