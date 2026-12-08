@@ -15,7 +15,7 @@
 use std::{
     collections::VecDeque,
     io,
-    os::unix::io::{AsFd, AsRawFd, FromRawFd, OwnedFd},
+    os::unix::io::{AsFd, AsRawFd, OwnedFd},
     pin::Pin,
     str::FromStr,
     task::{Context, Poll},
@@ -27,11 +27,13 @@ use command_fds::inherited::take_fd_ownership;
 use futures::{SinkExt, ready, stream::StreamExt};
 use netsim_types::{CellularProperties, Chip, ChipInfo, ChipKind, DeviceInfo, non_empty_trimmed};
 use nix::{
+    errno::Errno,
     fcntl::{FcntlArg, OFlag, fcntl},
-    sys::socket::{SockFlag, accept4, getsockopt, sockopt},
+    sys::socket::{MsgFlags, SockType, getsockopt, recv, sockopt},
     unistd::{read, write},
 };
 use serde::{Deserialize, Serialize};
+use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, unix::AsyncFd};
 use tokio_util::codec::FramedRead;
 
@@ -121,6 +123,8 @@ fn claim_fd(fd: i32) -> Result<OwnedFd> {
 
 #[cfg(test)]
 fn claim_fd(fd: i32) -> Result<OwnedFd> {
+    use std::os::unix::io::FromRawFd;
+
     // SAFETY: In test configurations, we assume the provided raw file descriptor is
     // valid and that ownership can be safely transferred to OwnedFd.
     // WARNING: This transfers ownership, so the FD will be closed
@@ -130,7 +134,44 @@ fn claim_fd(fd: i32) -> Result<OwnedFd> {
 }
 
 fn is_listening_socket<T: AsFd>(fd: &T) -> bool {
-    getsockopt(fd, sockopt::AcceptConn).unwrap_or(false)
+    match getsockopt(fd, sockopt::AcceptConn) {
+        Ok(listening) => listening,
+        // macOS XNU declares SO_ACCEPTCONN but returns ENOPROTOOPT from getsockopt(2).
+        Err(Errno::ENOPROTOOPT) => is_listening_socket_without_acceptconn(fd),
+        Err(_) => false,
+    }
+}
+
+fn is_listening_socket_without_acceptconn<T: AsFd>(fd: &T) -> bool {
+    if !matches!(getsockopt(fd, sockopt::SockType), Ok(SockType::Stream | SockType::SeqPacket)) {
+        return false;
+    }
+
+    let sock = SockRef::from(fd);
+    if !matches!(sock.peer_addr(), Err(err) if err.kind() == io::ErrorKind::NotConnected) {
+        return false;
+    }
+
+    // Wait-free peek distinguishes listening sockets (ENOTCONN on XNU/TCP, EINVAL on Linux Unix
+    // sockets) from peer-closed static streams (EOF/ECONNRESET) and pending connects (EWOULDBLOCK)
+    // without consuming buffered bytes or mutating O_NONBLOCK.
+    let mut probe = [0u8; 1];
+    if !matches!(
+        recv(fd.as_fd().as_raw_fd(), &mut probe, MsgFlags::MSG_PEEK | MsgFlags::MSG_DONTWAIT),
+        Err(Errno::ENOTCONN | Errno::EINVAL)
+    ) {
+        return false;
+    }
+
+    // Bound-but-unlistening sockets are indistinguishable from listening sockets without
+    // SO_ACCEPTCONN and are not expected among inherited FDs.
+    let Ok(local_addr) = sock.local_addr() else {
+        return false;
+    };
+    if let Some(ip_addr) = local_addr.as_socket() {
+        return ip_addr.port() != 0;
+    }
+    local_addr.is_unix() && !local_addr.is_unnamed()
 }
 
 fn set_nonblocking<T: AsFd>(fd: &T) -> io::Result<()> {
@@ -365,13 +406,11 @@ async fn accept_one_connection(async_fd: &AsyncFd<OwnedFd>) -> Result<(OwnedFd, 
         let mut guard = async_fd.readable().await.map_err(PacketStreamError::Io)?;
 
         match guard.try_io(|inner| {
-            accept4(inner.as_raw_fd(), SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK)
-                .map_err(io::Error::from)
+            let (socket, _) = SockRef::from(inner.get_ref()).accept()?;
+            socket.set_nonblocking(true)?;
+            Ok(OwnedFd::from(socket))
         }) {
-            Ok(Ok(connected_raw_fd)) => {
-                // SAFETY: accept4 successfully returned a new file descriptor. We take
-                // ownership of this descriptor to ensure it is closed when dropped.
-                let connected_fd = unsafe { OwnedFd::from_raw_fd(connected_raw_fd) };
+            Ok(Ok(connected_fd)) => {
                 let cloned_fd = connected_fd.try_clone().map_err(PacketStreamError::Io)?;
                 return Ok((connected_fd, cloned_fd));
             }
@@ -538,13 +577,13 @@ impl DualFdListener {
                 Err(PacketStreamError::Io(error))
                     if super::adapters::is_transient_accept_error(&error) =>
                 {
-                    tracing::debug!(%error, "Transient accept4 error, continuing");
+                    tracing::debug!(%error, "Transient accept error, continuing");
                 }
                 Err(error) => {
                     tracing::warn!(
                         code = err::Code::DualFdAccept4Failed as u32,
                         %error,
-                        "accept4 failed, continuing"
+                        "accept failed, continuing"
                     );
                 }
             }
@@ -576,6 +615,7 @@ impl TransportListener for DualFdListener {
 mod tests {
     use std::{
         io::{Read, Write},
+        net::{TcpListener, TcpStream, UdpSocket},
         os::unix::{
             io::{IntoRawFd, OwnedFd},
             net::{UnixListener, UnixStream},
@@ -585,6 +625,7 @@ mod tests {
 
     use futures::FutureExt;
     use nix::unistd::pipe;
+    use socket2::{Domain, Socket, Type};
 
     use super::*;
 
@@ -1279,6 +1320,7 @@ mod tests {
         assert_eq!(table.snapshot(), vec![(err::Code::DualFdInvalidConfig as u32, 1)]);
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "current_thread")]
     async fn test_static_fd_transport_create_failed_records_error_code() {
         let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
@@ -1368,6 +1410,7 @@ mod tests {
         assert_eq!(table.snapshot(), expected_stats);
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "current_thread")]
     async fn test_accepted_fd_transport_create_failed_records_error_code() {
         let bad_in = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
@@ -1398,5 +1441,96 @@ mod tests {
             None,
         )
         .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_accept_one_connection_sets_cloexec_and_nonblocking() {
+        let sock_path = std::env::temp_dir().join(format!("dualfd_fl_{}.sock", std::process::id()));
+        let raw_listener = prepare_test_socket(&sock_path);
+        let _sock_guard = SocketGuard(&sock_path);
+        let listener_fd = OwnedFd::from(raw_listener);
+        set_nonblocking(&listener_fd).unwrap();
+        let async_fd = AsyncGenericFd::new(listener_fd).unwrap();
+
+        let connect_fut = tokio::net::UnixStream::connect(&sock_path);
+        let accept_fut = accept_one_connection(&async_fd.0);
+        let (client_res, accept_res) = tokio::join!(connect_fut, accept_fut);
+        let _client = client_res.unwrap();
+        let (accepted_fd, _cloned_fd) = accept_res.unwrap();
+
+        let fd_flags = fcntl(&accepted_fd, FcntlArg::F_GETFD).unwrap();
+        assert_ne!(fd_flags & nix::fcntl::FdFlag::FD_CLOEXEC.bits(), 0);
+        let status_flags = fcntl(&accepted_fd, FcntlArg::F_GETFL).unwrap();
+        assert_ne!(status_flags & OFlag::O_NONBLOCK.bits(), 0);
+    }
+
+    fn assert_listening_classification<T: AsFd>(fd: &T, expected: bool, label: &str) {
+        assert_eq!(is_listening_socket(fd), expected, "is_listening_socket mismatch for {label}");
+        assert_eq!(
+            is_listening_socket_without_acceptconn(fd),
+            expected,
+            "is_listening_socket_without_acceptconn mismatch for {label}",
+        );
+    }
+
+    #[test]
+    fn test_is_listening_socket_unix_listener_lifecycle() {
+        let sock_path =
+            std::env::temp_dir().join(format!("dualfd_cls_{}.sock", std::process::id()));
+        let unix_listener = prepare_test_socket(&sock_path);
+        let _sock_guard = SocketGuard(&sock_path);
+        assert_listening_classification(&unix_listener, true, "unix listener");
+
+        let mut client = UnixStream::connect(&sock_path).unwrap();
+        assert_listening_classification(&unix_listener, true, "unix listener with pending accept");
+        let (mut accepted, _) = unix_listener.accept().unwrap();
+        assert_listening_classification(&client, false, "connected unix client");
+        assert_listening_classification(&accepted, false, "accepted unix stream");
+
+        accepted.write_all(b"ping").unwrap();
+        drop(accepted);
+        assert_listening_classification(&client, false, "peer-closed unix stream with unread data");
+        let mut buf = [0u8; 4];
+        client.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
+    }
+
+    #[test]
+    fn test_is_listening_socket_unix_pair() {
+        let (pair_a, pair_b) = UnixStream::pair().unwrap();
+        assert_listening_classification(&pair_a, false, "unix pair");
+        drop(pair_b);
+        assert_listening_classification(&pair_a, false, "peer-closed unix pair");
+    }
+
+    #[test]
+    fn test_is_listening_socket_tcp_lifecycle() {
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_addr = tcp_listener.local_addr().unwrap();
+        assert_listening_classification(&tcp_listener, true, "tcp listener");
+
+        let tcp_client = TcpStream::connect(tcp_addr).unwrap();
+        let (tcp_accepted, _) = tcp_listener.accept().unwrap();
+        assert_listening_classification(&tcp_client, false, "connected tcp client");
+        drop(tcp_accepted);
+        assert_listening_classification(&tcp_client, false, "peer-closed tcp client");
+    }
+
+    #[test]
+    fn test_is_listening_socket_non_listening_fds() {
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let unbound_ip = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        let unbound_unix = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        let (pipe_read, pipe_write) = pipe().unwrap();
+
+        for (label, fd) in [
+            ("udp socket", OwnedFd::from(udp)),
+            ("unbound ipv4 stream", OwnedFd::from(unbound_ip)),
+            ("unbound unix stream", OwnedFd::from(unbound_unix)),
+            ("pipe read", pipe_read),
+            ("pipe write", pipe_write),
+        ] {
+            assert_listening_classification(&fd, false, label);
+        }
     }
 }

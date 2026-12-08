@@ -71,16 +71,16 @@ pub(crate) fn init_transport_listeners(
     args: &Args,
     streams: &mut Streams,
 ) -> std::future::Ready<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if let Some(fd_startup_str) = &args.fd_startup_str {
         init_dualfd_listener(fd_startup_str, streams);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     let _ = (args, streams);
     std::future::ready(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn init_dualfd_listener(fd_startup_str: &str, streams: &mut Streams) {
     if fd_startup_str.is_empty() {
         return;
@@ -464,7 +464,7 @@ mod tests {
         tasks.abort();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_cuttlefish_init_transport_listeners_ignores_empty_and_malformed_json() {
         let mut streams = Streams::new();

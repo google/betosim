@@ -44,8 +44,13 @@ tracing = "0.1"
 [features]
 cuttlefish = ["dep:command-fds"]
 
+[target.'cfg(unix)'.dependencies]
+socket2 = "0.6"
+
 [dev-dependencies]
-common = { package = "netsim-common", path = "../common", features = ["testing"] }
+common = { package = "netsim-common", path = "../common", features = [
+  "testing",
+] }
 tokio-test = "0.4.3"
 hmac = "0.12.1"
 sha2 = "0.10.8"

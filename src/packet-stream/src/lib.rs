@@ -83,7 +83,7 @@ pub use error::PacketStreamError;
 pub use streams::{InitInfo, Streams};
 // Core streaming types - public API only (transport internals hidden)
 pub use transport::TransportType;
-#[cfg(all(target_os = "linux", feature = "cuttlefish"))]
+#[cfg(all(unix, feature = "cuttlefish"))]
 pub use transport::dual_fd::{
     DualFdChipEndpoints, DualFdConfig, DualFdDeviceEndpoints, DualFdListener,
 };

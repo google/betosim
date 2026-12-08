@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(all(target_os = "linux", feature = "cuttlefish"))]
+#[cfg(all(unix, feature = "cuttlefish"))]
 mod tests {
     //=============================================================================
     // tests/test_dual_fd_final.rs - DualFd transport tests (Public API only)

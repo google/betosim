@@ -14,7 +14,7 @@
 
 use std::{env, process};
 
-#[cfg(all(target_os = "linux", feature = "cuttlefish"))]
+#[cfg(all(unix, feature = "cuttlefish"))]
 use command_fds::inherited::init_inherited_fds;
 use daemon::{RunResult, run};
 
@@ -22,7 +22,7 @@ use daemon::{RunResult, run};
 fn main() {
     // SAFETY: This is the first line of the main function before anything opens
     // files or otherwise, takes ownership of any file descriptors.
-    #[cfg(all(target_os = "linux", feature = "cuttlefish"))]
+    #[cfg(all(unix, feature = "cuttlefish"))]
     if let Err(e) = unsafe { init_inherited_fds() } {
         eprintln!("Failed to initialize inherited FDs: {e}");
         process::exit(1);

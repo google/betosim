@@ -43,6 +43,12 @@ SELECT_DEPS = select({
     "@platforms//os:linux": [
         "@command-fds",
         "@nix",
+        "@socket2",
+    ],
+    "@platforms//os:macos": [
+        "@command-fds",
+        "@nix",
+        "@socket2",
     ],
     "//conditions:default": [],
 })
@@ -52,6 +58,7 @@ netsim_rust_library(
     srcs = glob(["src/**/*.rs"]),
     crate_features = select({
         "@platforms//os:linux": ["cuttlefish"],
+        "@platforms//os:macos": ["cuttlefish"],
         "//conditions:default": [],
     }),
     crate_name = "packet_stream",

@@ -18,7 +18,7 @@
 //! Transport abstraction layer for packet streaming.
 
 // Public API modules
-#[cfg(all(target_os = "linux", feature = "cuttlefish"))]
+#[cfg(all(unix, feature = "cuttlefish"))]
 pub mod dual_fd;
 pub mod modem;
 pub mod nci;
@@ -40,7 +40,7 @@ mod types;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
-#[cfg(all(target_os = "linux", feature = "cuttlefish"))]
+#[cfg(all(unix, feature = "cuttlefish"))]
 pub use dual_fd::{DualFdChipEndpoints, DualFdConfig, DualFdDeviceEndpoints, DualFdListener};
 pub use h4::H4Codec;
 pub use modem::ModemCodec;
@@ -229,7 +229,7 @@ pub enum Listener {
     Tcp(adapters::TcpTransportListener),
     #[cfg(unix)]
     Uds(adapters::UdsTransportListener),
-    #[cfg(all(target_os = "linux", feature = "cuttlefish"))]
+    #[cfg(all(unix, feature = "cuttlefish"))]
     DualFd(DualFdListener),
 }
 
@@ -240,7 +240,7 @@ impl TransportListener for Listener {
             Listener::Tcp(l) => l.accept().await,
             #[cfg(unix)]
             Listener::Uds(l) => l.accept().await,
-            #[cfg(all(target_os = "linux", feature = "cuttlefish"))]
+            #[cfg(all(unix, feature = "cuttlefish"))]
             Listener::DualFd(l) => l.accept().await,
         }
     }
@@ -250,7 +250,7 @@ impl TransportListener for Listener {
             Listener::Tcp(l) => l.local_addr(),
             #[cfg(unix)]
             Listener::Uds(l) => l.local_addr(),
-            #[cfg(all(target_os = "linux", feature = "cuttlefish"))]
+            #[cfg(all(unix, feature = "cuttlefish"))]
             Listener::DualFd(l) => l.local_addr(),
         }
     }
@@ -260,7 +260,7 @@ impl TransportListener for Listener {
             Listener::Tcp(l) => l.shutdown().await,
             #[cfg(unix)]
             Listener::Uds(l) => l.shutdown().await,
-            #[cfg(all(target_os = "linux", feature = "cuttlefish"))]
+            #[cfg(all(unix, feature = "cuttlefish"))]
             Listener::DualFd(l) => l.shutdown().await,
         }
     }

@@ -139,6 +139,7 @@ netsim_rust_binary(
     ],
     select_deps = select({
         "//:cuttlefish_linux": ["@command-fds"],
+        "//:cuttlefish_macos": ["@command-fds"],
         "//conditions:default": [],
     }),
     tags = ["no-sandbox"],
