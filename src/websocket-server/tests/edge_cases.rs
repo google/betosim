@@ -238,3 +238,39 @@ async fn test_empty_json_text_config_ignored_for_bluetooth() {
     world.when_client_sends_text(bt, EMPTY_JSON_TEXT).await;
     world.then_text_frame_is_ignored_before_next_packet(bt).await;
 }
+
+// Scenario: Backend disconnect flushes queued outbound packets before Close
+#[tokio::test]
+async fn test_backend_close_flushes_queued_outbound_packets() {
+    // Given a connected WebSocket client
+    let mut world = TestWorld::new().await;
+    let client_idx = world.given_a_websocket_client_connected(None, None).await;
+
+    // When the backend queues two outbound packets and closes the connection
+    let first_packet = [0x04, 0x0E, 0x04, 0x01];
+    let second_packet = [0x04, 0x0E, 0x04, 0x02];
+    world.when_backend_sends_packet(client_idx, &first_packet).await;
+    world.when_backend_sends_packet(client_idx, &second_packet).await;
+    world.when_backend_closes_connection(client_idx).await;
+
+    // Then the backend removes the chip and the client receives both packets before Close
+    world.then_backend_deletes_chip(client_idx).await;
+    world.then_client_receives_packet(client_idx, &first_packet).await;
+    world.then_client_receives_packet(client_idx, &second_packet).await;
+    world.then_client_receives_eof(client_idx).await;
+}
+
+// Scenario: Client disconnect receives a reciprocal Close frame and removes the chip
+#[tokio::test]
+async fn test_client_close_receives_reciprocal_close_frame() {
+    // Given a connected WebSocket client
+    let mut world = TestWorld::new().await;
+    let client_idx = world.given_a_websocket_client_connected(None, None).await;
+
+    // When the client sends a WebSocket Close frame
+    world.when_client_closes_connection(client_idx).await;
+
+    // Then the client receives a reciprocal Close frame and the backend removes the chip
+    world.then_client_receives_eof(client_idx).await;
+    world.then_backend_deletes_chip(client_idx).await;
+}

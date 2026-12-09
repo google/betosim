@@ -17,7 +17,11 @@ use std::{
     future::ready,
     io,
     net::{SocketAddr, TcpStream},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -276,31 +280,63 @@ pub(crate) fn is_expected_write_close(error: &tungstenite::Error) -> bool {
         || matches!(error, Io(e) if is_expected_io_close(e))
 }
 
+pub(crate) fn is_read_poll_timeout(error: &tungstenite::Error) -> bool {
+    matches!(
+        error,
+        tungstenite::Error::Io(e)
+            if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+    )
+}
+
+// Bounds blocking socket reads so teardown observes shutdown on Windows within one poll.
+pub(crate) const READ_POLL_TIMEOUT: Duration = Duration::from_secs(1);
+// Bounds outbound packet/Close flushing on local sockets before forcing Shutdown::Both.
+const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+// Exceeds one READ_POLL_TIMEOUT so the reader exits on its next poll after local_shutdown.
+const TASK_DRAIN_TIMEOUT: Duration = READ_POLL_TIMEOUT.saturating_add(Duration::from_secs(1));
+
+enum ReaderExit {
+    CloseReceived,
+    StreamClosed,
+    Shutdown,
+    ReadClosed,
+}
+
+enum TransportTaskExit {
+    Reader(ReaderExit),
+    Writer,
+}
+
+struct ReaderContext {
+    addr: SocketAddr,
+    chip_kind: ChipKind,
+    stream_tx: mpsc::Sender<Result<Bytes, io::Error>>,
+    outbound_msg_tx: mpsc::UnboundedSender<Message>,
+    device: Option<Arc<RegisteredDevice>>,
+    rt_handle: tokio::runtime::Handle,
+    local_shutdown: Arc<AtomicBool>,
+}
+
+struct TransportShutdownGuard {
+    forward_abort: tokio::task::AbortHandle,
+    local_shutdown: Arc<AtomicBool>,
+    shutdown_stream: Option<TcpStream>,
+}
+
+impl Drop for TransportShutdownGuard {
+    fn drop(&mut self) {
+        self.forward_abort.abort();
+        self.local_shutdown.store(true, Ordering::Release);
+        if let Some(stream) = self.shutdown_stream.take() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 /// Spawns threads and tasks to manage WebSocket traffic and chip lifecycle.
 ///
 /// `device` is the registered chip to remove on close; `None` for loopback.
 pub(crate) async fn run_websocket_transport(
-    websocket_reader: WebSocket<TcpStream>,
-    websocket_writer: WebSocket<TcpStream>,
-    addr: SocketAddr,
-    chip_kind: ChipKind,
-    stream_tx: mpsc::Sender<Result<Bytes, io::Error>>,
-    sink_rx: mpsc::Receiver<Bytes>,
-    device: Option<Arc<RegisteredDevice>>,
-) {
-    let _ = run_transport_inner(
-        websocket_reader,
-        websocket_writer,
-        addr,
-        chip_kind,
-        stream_tx,
-        sink_rx,
-        device,
-    )
-    .await;
-}
-
-async fn run_transport_inner(
     mut websocket_reader: WebSocket<TcpStream>,
     mut websocket_writer: WebSocket<TcpStream>,
     addr: SocketAddr,
@@ -308,127 +344,49 @@ async fn run_transport_inner(
     stream_tx: mpsc::Sender<Result<Bytes, io::Error>>,
     mut sink_rx: mpsc::Receiver<Bytes>,
     device: Option<Arc<RegisteredDevice>>,
-) -> JoinSet<Result<(), tokio::task::JoinError>> {
-    // TODO(b/586144449): Drain both transport tasks with bounded close-flush/read timeouts and
-    // single Arc<TcpStream>.
+) {
     let (outbound_msg_tx, mut outbound_msg_rx) = mpsc::unbounded_channel::<Message>();
+    let local_shutdown = Arc::new(AtomicBool::new(false));
+    if let Err(error) = websocket_reader.get_ref().set_read_timeout(Some(READ_POLL_TIMEOUT)) {
+        debug!(%error, "Failed to set WebSocket read timeout for {addr}");
+    }
+    // Single cloned socket handle so cleanup can interrupt a blocked worker via Shutdown::Both;
+    // writer_task shuts down the read half directly on websocket_writer.
+    let shutdown_stream = match websocket_reader.get_ref().try_clone() {
+        Ok(stream) => Some(stream),
+        Err(error) => {
+            debug!(%error, "Failed to clone WebSocket shutdown stream for {addr}");
+            None
+        }
+    };
 
     // 1. Read Loop: WebSocket -> Packet Stream (HCI traffic from client)
-    let outbound_msg_tx_clone = outbound_msg_tx.clone();
-    let rt_handle = tokio::runtime::Handle::current();
     // Arc avoids invoking DeviceClient::clone() (which calls inner.clone_box(),
     // panicking on connection-scoped MockActorClient test mocks that only expect
     // a single clone_box() in server::run).
-    let reader_device = device.clone();
-    let reader_task = spawn_blocking_traced(move || {
-        let mut binary_seen = false;
-        loop {
-            // Ref: RFC 6455, Section 5.2 - Base Framing Protocol
-            match websocket_reader.read() {
-                Ok(Message::Binary(data)) => {
-                    binary_seen = true;
-                    if stream_tx.blocking_send(Ok(data)).is_err() {
-                        break;
-                    }
-                }
-                Ok(Message::Text(text)) => {
-                    if binary_seen {
-                        warn!(
-                            code = crate::err::Code::TextFrameAfterBinary as u32,
-                            "Ignoring WebSocket Text message after binary streaming started for {addr}"
-                        );
-                        continue;
-                    }
-                    if chip_kind != ChipKind::BLUETOOTH {
-                        warn!(
-                            code = crate::err::Code::TextFrameNonBluetooth as u32,
-                            "Ignoring WebSocket Text config frame for non-Bluetooth chip {chip_kind:?} from {addr}"
-                        );
-                        continue;
-                    }
-                    let bt_props = match parse_ws_bt_properties(text.as_str()) {
-                        Ok(props) if !props.is_empty() => props,
-                        Ok(_) => {
-                            warn!(
-                                code = crate::err::Code::TextFrameEmptyBtProps as u32,
-                                "Ignoring WebSocket Text config frame with empty or unrecognized bt_properties for {addr}"
-                            );
-                            continue;
-                        }
-                        Err(error) => {
-                            warn!(
-                                code = crate::err::Code::TextFrameParseFailed as u32,
-                                %error,
-                                "Failed to parse WebSocket Text config frame for {addr}"
-                            );
-                            continue;
-                        }
-                    };
-                    if let Some(device) = &reader_device {
-                        let update = DeviceUpdate {
-                            chips: Some(vec![ChipUpdate {
-                                id: None,
-                                variant: Some(ChipVariantUpdate::Bluetooth(BluetoothUpdate {
-                                    bt_properties: Some(bt_props),
-                                    ..Default::default()
-                                })),
-                                ..Default::default()
-                            }]),
-                            ..Default::default()
-                        };
-                        // Blocking the spawn_blocking thread here is intentional and deadlock-free:
-                        // DeviceActor::handle_update and BluetoothActor::handle_update only mutate
-                        // actor state and call rootcanal.set_properties without awaiting this WebSocket
-                        // reader task, and completing the update before reading the next frame ensures
-                        // RootCanal controller properties are applied prior to the first binary HCI packet.
-                        if let Err(error) =
-                            rt_handle.block_on(device.client.update(device.device_id, update))
-                        {
-                            if is_daemon_shutdown_client_error(&device.client, &error) {
-                                debug!(%error, "Skipping chip config during shutdown for {addr}");
-                            } else {
-                                warn!(
-                                    code = crate::err::Code::ApplyBtConfigFailed as u32,
-                                    %error,
-                                    "Failed to apply WebSocket chip config for {addr}"
-                                );
-                            }
-                        }
-                    }
-                }
-                Ok(Message::Ping(data)) => {
-                    let _ = outbound_msg_tx_clone.send(Message::Pong(data));
-                }
-                Ok(Message::Close(close_frame)) => {
-                    let _ = outbound_msg_tx_clone.send(Message::Close(close_frame));
-                    break;
-                }
-                Ok(_) => {} // Ignore Pong, Frame
-                Err(error) => {
-                    if is_expected_read_close(&error) {
-                        debug!(%error, "WebSocket reader closed for {addr}");
-                    } else {
-                        warn!(
-                            code = crate::err::Code::TransportReadFailed as u32,
-                            %error,
-                            "WebSocket read error for {addr}"
-                        );
-                    }
-                    break;
-                }
-            }
-        }
-        info!("WebSocket reader loop ended for {addr}");
-    });
+    let reader_ctx = ReaderContext {
+        addr,
+        chip_kind,
+        stream_tx,
+        outbound_msg_tx: outbound_msg_tx.clone(),
+        device: device.clone(),
+        rt_handle: tokio::runtime::Handle::current(),
+        local_shutdown: Arc::clone(&local_shutdown),
+    };
+    let reader_task =
+        spawn_blocking_traced(move || run_ws_reader_loop(&mut websocket_reader, &reader_ctx));
 
     // 2. Write Loop: ws_msg_rx -> WebSocket (HCI traffic to client)
+    let writer_shutdown = Arc::clone(&local_shutdown);
     let writer_task = spawn_blocking_traced(move || {
-        run_ws_writer_loop(&mut websocket_writer, addr, &mut outbound_msg_rx);
+        run_ws_writer_loop(&mut websocket_writer, addr, &mut outbound_msg_rx, &writer_shutdown);
+        writer_shutdown.store(true, Ordering::Release);
         let _ = websocket_writer.get_ref().shutdown(std::net::Shutdown::Read);
+        TransportTaskExit::Writer
     });
 
     // 3. Forward Task: Packet Sink -> WebSocket (Async to Sync bridge)
-    tokio::spawn(async move {
+    let mut forward_task = tokio::spawn(async move {
         while let Some(packet) = sink_rx.recv().await {
             if outbound_msg_tx.send(Message::Binary(packet)).is_err() {
                 break;
@@ -436,31 +394,171 @@ async fn run_transport_inner(
         }
         let _ = outbound_msg_tx.send(Message::Close(None));
     });
+    let shutdown_guard = TransportShutdownGuard {
+        forward_abort: forward_task.abort_handle(),
+        local_shutdown: Arc::clone(&local_shutdown),
+        shutdown_stream,
+    };
 
     // 4. Cleanup Task: Triggered when WebSocket reader or writer closes
     let mut tasks = JoinSet::from_iter([reader_task, writer_task]);
-    tasks.join_next().await;
-    let Some(device) = device else {
+    let first_exit = tasks.join_next().await;
+    if let Some(device) = device {
+        let RegisteredDevice { device_id, chip_id, client } = &*device;
+        info!("Cleaning up WebSocket chip {chip_id} on device {device_id} for {addr}");
+        if let Err(error) = client.notify_chip_removed(*device_id, *chip_id).await {
+            debug!(%error, "WebSocket chip {chip_id} on device {device_id} already removed");
+        }
+    } else {
         info!("WebSocket loopback stream for {addr} closed");
-        return tasks;
-    };
-    let RegisteredDevice { device_id, chip_id, client } = &*device;
-    info!("Cleaning up WebSocket chip {chip_id} on device {device_id} for {addr}");
-    if let Err(error) = client.notify_chip_removed(*device_id, *chip_id).await {
-        debug!(%error, "WebSocket chip {chip_id} on device {device_id} already removed");
     }
-    tasks
+    let (drain_forward, wait_writer_flush) = match first_exit {
+        Some(Ok(Ok(TransportTaskExit::Reader(ReaderExit::StreamClosed)))) => (true, true),
+        Some(Ok(Ok(TransportTaskExit::Reader(ReaderExit::CloseReceived)))) => (false, true),
+        _ => (false, false),
+    };
+    if !drain_forward || tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, &mut forward_task).await.is_err()
+    {
+        forward_task.abort();
+        let _ = forward_task.await;
+    }
+    if wait_writer_flush {
+        let _ = tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, tasks.join_next()).await;
+    }
+    drop(shutdown_guard);
+    let _ = tokio::time::timeout(TASK_DRAIN_TIMEOUT, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+}
+
+fn run_ws_reader_loop<R: io::Read + io::Write>(
+    websocket_reader: &mut WebSocket<R>,
+    ctx: &ReaderContext,
+) -> TransportTaskExit {
+    let addr = ctx.addr;
+    let chip_kind = ctx.chip_kind;
+    let mut binary_seen = false;
+    let exit = loop {
+        // Ref: RFC 6455, Section 5.2 - Base Framing Protocol
+        match websocket_reader.read() {
+            Ok(Message::Binary(data)) => {
+                binary_seen = true;
+                if ctx.stream_tx.blocking_send(Ok(data)).is_err() {
+                    break ReaderExit::StreamClosed;
+                }
+            }
+            Ok(Message::Text(text)) => {
+                if binary_seen {
+                    warn!(
+                        code = crate::err::Code::TextFrameAfterBinary as u32,
+                        "Ignoring WebSocket Text message after binary streaming started for {addr}"
+                    );
+                    continue;
+                }
+                if chip_kind != ChipKind::BLUETOOTH {
+                    warn!(
+                        code = crate::err::Code::TextFrameNonBluetooth as u32,
+                        "Ignoring WebSocket Text config frame for non-Bluetooth chip {chip_kind:?} from {addr}"
+                    );
+                    continue;
+                }
+                let bt_props = match parse_ws_bt_properties(text.as_str()) {
+                    Ok(props) if !props.is_empty() => props,
+                    Ok(_) => {
+                        warn!(
+                            code = crate::err::Code::TextFrameEmptyBtProps as u32,
+                            "Ignoring WebSocket Text config frame with empty or unrecognized bt_properties for {addr}"
+                        );
+                        continue;
+                    }
+                    Err(error) => {
+                        warn!(
+                            code = crate::err::Code::TextFrameParseFailed as u32,
+                            %error,
+                            "Failed to parse WebSocket Text config frame for {addr}"
+                        );
+                        continue;
+                    }
+                };
+                if let Some(device) = &ctx.device {
+                    let update = DeviceUpdate {
+                        chips: Some(vec![ChipUpdate {
+                            id: None,
+                            variant: Some(ChipVariantUpdate::Bluetooth(BluetoothUpdate {
+                                bt_properties: Some(bt_props),
+                                ..Default::default()
+                            })),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    };
+                    // Blocking the spawn_blocking thread here is intentional and deadlock-free:
+                    // DeviceActor::handle_update and BluetoothActor::handle_update only mutate
+                    // actor state and call rootcanal.set_properties without awaiting this WebSocket
+                    // reader task, and completing the update before reading the next frame ensures
+                    // RootCanal controller properties are applied prior to the first binary HCI
+                    // packet.
+                    if let Err(error) =
+                        ctx.rt_handle.block_on(device.client.update(device.device_id, update))
+                    {
+                        if is_daemon_shutdown_client_error(&device.client, &error) {
+                            debug!(%error, "Skipping chip config during shutdown for {addr}");
+                        } else {
+                            warn!(
+                                code = crate::err::Code::ApplyBtConfigFailed as u32,
+                                %error,
+                                "Failed to apply WebSocket chip config for {addr}"
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(Message::Ping(data)) => {
+                let _ = ctx.outbound_msg_tx.send(Message::Pong(data));
+            }
+            Ok(Message::Close(close_frame)) => {
+                let _ = ctx.outbound_msg_tx.send(Message::Close(close_frame));
+                break ReaderExit::CloseReceived;
+            }
+            Ok(_) => {} // Ignore Pong, Frame
+            Err(ref error) if is_read_poll_timeout(error) => {
+                // Exit only on explicit teardown shutdown; do not check stream_tx.is_closed()
+                // because backend-initiated close drops packet_stream before packet_sink finishes
+                // flushing queued outbound frames and Close.
+                if ctx.local_shutdown.load(Ordering::Acquire) {
+                    break ReaderExit::Shutdown;
+                }
+            }
+            Err(error) => {
+                if ctx.local_shutdown.load(Ordering::Acquire) || is_expected_read_close(&error) {
+                    debug!(%error, "WebSocket reader closed for {addr}");
+                } else {
+                    warn!(
+                        code = crate::err::Code::TransportReadFailed as u32,
+                        %error,
+                        "WebSocket read error for {addr}"
+                    );
+                }
+                break ReaderExit::ReadClosed;
+            }
+        }
+    };
+    info!("WebSocket reader loop ended for {addr}");
+    TransportTaskExit::Reader(exit)
 }
 
 fn run_ws_writer_loop<W: io::Read + io::Write>(
     websocket_writer: &mut WebSocket<W>,
     addr: SocketAddr,
     outbound_msg_rx: &mut mpsc::UnboundedReceiver<Message>,
+    local_shutdown: &AtomicBool,
 ) {
     while let Some(msg) = outbound_msg_rx.blocking_recv() {
         let is_close = matches!(msg, Message::Close(_));
         if let Err(error) = websocket_writer.send(msg) {
-            if is_close || is_expected_write_close(&error) {
+            if is_close || local_shutdown.load(Ordering::Acquire) || is_expected_write_close(&error)
+            {
                 debug!(%error, "WebSocket writer closed for {addr}");
             } else {
                 warn!(
@@ -494,12 +592,12 @@ fn parse_ws_bt_properties(text: &str) -> Result<BtControllerProperties, serde_js
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{collections::VecDeque, sync::atomic::AtomicUsize};
 
     use actor_framework::{FrameworkError, MockActorClient};
     use device_actor::{DeviceActor, DeviceError};
     use tokio::net::{TcpListener, TcpStream as AsyncTcpStream};
-    use tungstenite::protocol::Role;
+    use tungstenite::protocol::{CloseFrame, Role, frame::coding::CloseCode};
 
     use super::*;
     use crate::err::{Code, EXPECTED_IO_CLOSE_KINDS, ErrWriteStream, assert_error_stats_async};
@@ -708,13 +806,7 @@ mod tests {
     // RFC 6455 Section 5.1: unmasked client binary frame (FIN|Binary, len=1, 0xAA).
     const UNMASKED_CLIENT_BINARY_FRAME: &[u8] = &[0x82, 0x01, 0xAA];
 
-    async fn run_ws<R: Send + 'static>(
-        chip_kind: ChipKind,
-        device: Option<Arc<RegisteredDevice>>,
-        drop_sink: bool,
-        expected: Option<Code>,
-        client_fn: impl FnOnce(TcpStream) -> R + Send + 'static,
-    ) {
+    async fn connected_ws_tcp_pair() -> (TcpStream, TcpStream, SocketAddr) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (c, a) = tokio::join!(AsyncTcpStream::connect(addr), listener.accept());
@@ -725,15 +817,26 @@ mod tests {
         let (server_stream, client_addr) = a.unwrap();
         let server_std = server_stream.into_std().unwrap();
         server_std.set_nonblocking(false).unwrap();
+        (client_std, server_std, client_addr)
+    }
+
+    async fn run_ws<R: Send + 'static>(
+        chip_kind: ChipKind,
+        device: Option<Arc<RegisteredDevice>>,
+        drop_sink: bool,
+        expected: Option<Code>,
+        client_fn: impl FnOnce(TcpStream) -> R + Send + 'static,
+    ) {
+        let (client_std, server_std, client_addr) = connected_ws_tcp_pair().await;
         let writer =
             WebSocket::from_raw_socket(server_std.try_clone().unwrap(), Role::Server, None);
         let reader = WebSocket::from_raw_socket(server_std, Role::Server, None);
-        let (stream_tx, stream_rx) = mpsc::channel(4);
+        let (stream_tx, mut stream_rx) = mpsc::channel(4);
         let (sink_tx, sink_rx) = mpsc::channel(4);
         let keep_sink = (!drop_sink).then_some(sink_tx);
         let fut = async move {
             let client_task = tokio::task::spawn_blocking(move || client_fn(client_std));
-            let transport_task = run_transport_inner(
+            let transport_task = run_websocket_transport(
                 reader,
                 writer,
                 client_addr,
@@ -743,12 +846,18 @@ mod tests {
                 device,
             );
             let done = async {
-                let (mut tasks, res) = tokio::join!(transport_task, client_task);
+                let ((), res) = tokio::join!(transport_task, client_task);
                 res.unwrap();
+                assert!(
+                    keep_sink.as_ref().is_none_or(mpsc::Sender::is_closed),
+                    "forward_task must exit before run_websocket_transport returns"
+                );
+                while stream_rx.try_recv().is_ok() {}
+                assert!(
+                    matches!(stream_rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)),
+                    "reader_task must exit before run_websocket_transport returns"
+                );
                 drop((keep_sink, stream_rx));
-                while let Some(res) = tasks.join_next().await {
-                    res.unwrap().unwrap();
-                }
             };
             tokio::time::timeout(TRANSPORT_TEST_TIMEOUT, done).await.unwrap();
         };
@@ -851,12 +960,147 @@ mod tests {
             tx.send(msg).unwrap();
             drop(tx);
             let fut = async move {
-                spawn_blocking_traced(move || run_ws_writer_loop(&mut w, addr, &mut rx))
-                    .await
-                    .unwrap();
+                spawn_blocking_traced(move || {
+                    let shutdown = AtomicBool::new(false);
+                    run_ws_writer_loop(&mut w, addr, &mut rx, &shutdown);
+                })
+                .await
+                .unwrap();
             };
             assert_error_stats_async(fut, exp).await;
         }
+    }
+
+    #[tokio::test]
+    async fn test_writer_loop_suppresses_write_error_during_local_shutdown() {
+        let addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let mut w =
+            WebSocket::from_raw_socket(ErrWriteStream(io::ErrorKind::Other), Role::Server, None);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(Message::Binary(Bytes::from_static(&[0x04, 0x0E]))).unwrap();
+        drop(tx);
+        let fut = async move {
+            spawn_blocking_traced(move || {
+                let shutdown = AtomicBool::new(true);
+                run_ws_writer_loop(&mut w, addr, &mut rx, &shutdown);
+            })
+            .await
+            .unwrap();
+        };
+        assert_error_stats_async(fut, None).await;
+    }
+
+    struct ScriptedReadStream {
+        errors: VecDeque<io::ErrorKind>,
+        shutdown: Arc<AtomicBool>,
+        flip_shutdown_when_remaining: usize,
+        read_calls: Arc<AtomicUsize>,
+    }
+
+    impl io::Read for ScriptedReadStream {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            self.read_calls.fetch_add(1, Ordering::AcqRel);
+            if self.errors.len() == self.flip_shutdown_when_remaining {
+                self.shutdown.store(true, Ordering::Release);
+            }
+            match self.errors.pop_front() {
+                Some(kind) => Err(io::Error::from(kind)),
+                None => Ok(0),
+            }
+        }
+    }
+
+    impl io::Write for ScriptedReadStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_reader_loop_ignores_timeout_when_stream_closed_and_exits_on_shutdown() {
+        let addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let local_shutdown = Arc::new(AtomicBool::new(false));
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let stream = ScriptedReadStream {
+            errors: VecDeque::from([
+                io::ErrorKind::TimedOut,
+                io::ErrorKind::WouldBlock,
+                io::ErrorKind::TimedOut,
+            ]),
+            shutdown: Arc::clone(&local_shutdown),
+            flip_shutdown_when_remaining: 1,
+            read_calls: Arc::clone(&read_calls),
+        };
+        let mut reader = WebSocket::from_raw_socket(stream, Role::Server, None);
+        let (stream_tx, stream_rx) = mpsc::channel(4);
+        // Close stream_rx up front so poll timeouts verify the loop never exits
+        // early on stream_tx.is_closed().
+        drop(stream_rx);
+        let (outbound_msg_tx, _outbound_msg_rx) = mpsc::unbounded_channel();
+        let ctx = ReaderContext {
+            addr,
+            chip_kind: ChipKind::BLUETOOTH,
+            stream_tx,
+            outbound_msg_tx,
+            device: None,
+            rt_handle: tokio::runtime::Handle::current(),
+            local_shutdown,
+        };
+
+        let calls = Arc::clone(&read_calls);
+        assert_error_stats_async(
+            async move {
+                let exit = spawn_blocking_traced(move || run_ws_reader_loop(&mut reader, &ctx))
+                    .await
+                    .unwrap();
+                assert!(matches!(exit, TransportTaskExit::Reader(ReaderExit::Shutdown)));
+                assert_eq!(calls.load(Ordering::Acquire), 3);
+            },
+            None,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_reader_loop_suppresses_read_error_during_local_shutdown() {
+        let addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let local_shutdown = Arc::new(AtomicBool::new(true));
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let stream = ScriptedReadStream {
+            errors: VecDeque::from([io::ErrorKind::Other]),
+            shutdown: Arc::clone(&local_shutdown),
+            flip_shutdown_when_remaining: 0,
+            read_calls: Arc::clone(&read_calls),
+        };
+        let mut reader = WebSocket::from_raw_socket(stream, Role::Server, None);
+        let (stream_tx, _stream_rx) = mpsc::channel(4);
+        let (outbound_msg_tx, _outbound_msg_rx) = mpsc::unbounded_channel();
+        let ctx = ReaderContext {
+            addr,
+            chip_kind: ChipKind::BLUETOOTH,
+            stream_tx,
+            outbound_msg_tx,
+            device: None,
+            rt_handle: tokio::runtime::Handle::current(),
+            local_shutdown,
+        };
+
+        let calls = Arc::clone(&read_calls);
+        assert_error_stats_async(
+            async move {
+                let exit = spawn_blocking_traced(move || run_ws_reader_loop(&mut reader, &ctx))
+                    .await
+                    .unwrap();
+                assert!(matches!(exit, TransportTaskExit::Reader(ReaderExit::ReadClosed)));
+                assert_eq!(calls.load(Ordering::Acquire), 1);
+            },
+            None,
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -877,6 +1121,250 @@ mod tests {
         run_ws(ChipKind::BLUETOOTH, None, true, None, |s| {
             let mut ws = WebSocket::from_raw_socket(s, Role::Client, None);
             assert!(matches!(ws.read(), Ok(Message::Close(_))));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_run_websocket_transport_drains_reader_and_flushes_packets_on_writer_exit() {
+        let (client_std, server_std, client_addr) = connected_ws_tcp_pair().await;
+        let writer =
+            WebSocket::from_raw_socket(server_std.try_clone().unwrap(), Role::Server, None);
+        let reader = WebSocket::from_raw_socket(server_std, Role::Server, None);
+        let (stream_tx, mut stream_rx) = mpsc::channel(4);
+        let (sink_tx, sink_rx) = mpsc::channel(4);
+
+        let first = Bytes::from_static(&[0x04, 0x0E, 0x04, 0x01]);
+        let second = Bytes::from_static(&[0x04, 0x0E, 0x04, 0x02]);
+        sink_tx.send(first.clone()).await.unwrap();
+        sink_tx.send(second.clone()).await.unwrap();
+        drop(sink_tx);
+
+        // Keep client_std open and silent until transport teardown returns.
+        assert_error_stats_async(
+            async move {
+                tokio::time::timeout(
+                    TRANSPORT_TEST_TIMEOUT,
+                    run_websocket_transport(
+                        reader,
+                        writer,
+                        client_addr,
+                        ChipKind::BLUETOOTH,
+                        stream_tx,
+                        sink_rx,
+                        None,
+                    ),
+                )
+                .await
+                .expect("writer-first teardown must not hang with silent peer");
+
+                assert!(
+                    matches!(stream_rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)),
+                    "reader_task must exit before run_websocket_transport returns"
+                );
+            },
+            None,
+        )
+        .await;
+
+        let frames = tokio::task::spawn_blocking(move || {
+            let mut ws = WebSocket::from_raw_socket(client_std, Role::Client, None);
+            [ws.read().unwrap(), ws.read().unwrap(), ws.read().unwrap()]
+        })
+        .await
+        .unwrap();
+        assert_eq!(frames[0], Message::Binary(first));
+        assert_eq!(frames[1], Message::Binary(second));
+        assert!(matches!(frames[2], Message::Close(None)));
+    }
+
+    #[tokio::test]
+    async fn test_run_websocket_transport_drains_forward_and_flushes_reciprocal_close() {
+        let (client_std, server_std, client_addr) = connected_ws_tcp_pair().await;
+        let writer =
+            WebSocket::from_raw_socket(server_std.try_clone().unwrap(), Role::Server, None);
+        let reader = WebSocket::from_raw_socket(server_std, Role::Server, None);
+        let (stream_tx, _stream_rx) = mpsc::channel(4);
+        let (sink_tx, sink_rx) = mpsc::channel(4);
+
+        let close_frame = CloseFrame { code: CloseCode::Normal, reason: "client-done".into() };
+        let client_close = close_frame.clone();
+        let mut client_ws = tokio::task::spawn_blocking(move || {
+            let mut ws = WebSocket::from_raw_socket(client_std, Role::Client, None);
+            ws.send(Message::Close(Some(client_close))).unwrap();
+            ws
+        })
+        .await
+        .unwrap();
+
+        // Keep sink_tx open to verify forward_task is aborted and drained on teardown.
+        assert_error_stats_async(
+            async move {
+                tokio::time::timeout(
+                    TRANSPORT_TEST_TIMEOUT,
+                    run_websocket_transport(
+                        reader,
+                        writer,
+                        client_addr,
+                        ChipKind::BLUETOOTH,
+                        stream_tx,
+                        sink_rx,
+                        None,
+                    ),
+                )
+                .await
+                .expect("client-close teardown must complete within timeout");
+
+                assert!(
+                    sink_tx.is_closed(),
+                    "forward_task must exit before run_websocket_transport returns"
+                );
+            },
+            None,
+        )
+        .await;
+
+        let reply = tokio::task::spawn_blocking(move || client_ws.read().unwrap()).await.unwrap();
+        assert_eq!(reply, Message::Close(Some(close_frame)));
+    }
+
+    #[tokio::test]
+    async fn test_run_websocket_transport_flushes_packets_when_stream_closed_before_sink() {
+        let (client_std, server_std, client_addr) = connected_ws_tcp_pair().await;
+        let writer =
+            WebSocket::from_raw_socket(server_std.try_clone().unwrap(), Role::Server, None);
+        let reader = WebSocket::from_raw_socket(server_std, Role::Server, None);
+        let (stream_tx, stream_rx) = mpsc::channel(4);
+        let (sink_tx, sink_rx) = mpsc::channel(4);
+        drop(stream_rx);
+
+        let first = Bytes::from_static(&[0x04, 0x0E, 0x04, 0x11]);
+        let second = Bytes::from_static(&[0x04, 0x0E, 0x04, 0x12]);
+        let first_tx = first.clone();
+        let second_tx = second.clone();
+
+        let mut mock = MockActorClient::<DeviceActor>::new();
+        mock.expect_perform_action().times(1).return_once(move |_, _| {
+            sink_tx.try_send(first_tx).unwrap();
+            sink_tx.try_send(second_tx).unwrap();
+            drop(sink_tx);
+            Ok(device_api::DeviceActionResult::Success)
+        });
+        let device = Arc::new(RegisteredDevice {
+            device_id: DeviceId(1),
+            chip_id: ChipId(2),
+            client: DeviceClient::new(Box::new(mock)),
+        });
+
+        let mut client_ws = tokio::task::spawn_blocking(move || {
+            let mut ws = WebSocket::from_raw_socket(client_std, Role::Client, None);
+            ws.send(Message::Binary(Bytes::from_static(&[0x01]))).unwrap();
+            ws
+        })
+        .await
+        .unwrap();
+
+        assert_error_stats_async(
+            async move {
+                tokio::time::timeout(
+                    TRANSPORT_TEST_TIMEOUT,
+                    run_websocket_transport(
+                        reader,
+                        writer,
+                        client_addr,
+                        ChipKind::BLUETOOTH,
+                        stream_tx,
+                        sink_rx,
+                        Some(device),
+                    ),
+                )
+                .await
+                .expect("stream-closed teardown must flush queued packets within timeout");
+            },
+            None,
+        )
+        .await;
+
+        let frames = tokio::task::spawn_blocking(move || {
+            [client_ws.read().unwrap(), client_ws.read().unwrap(), client_ws.read().unwrap()]
+        })
+        .await
+        .unwrap();
+        assert_eq!(frames[0], Message::Binary(first));
+        assert_eq!(frames[1], Message::Binary(second));
+        assert!(matches!(frames[2], Message::Close(None)));
+    }
+
+    async fn assert_cancel_after_first_frame_exits_workers(
+        on_live: impl FnOnce(&TcpStream) + Send,
+    ) {
+        let (client_std, server_std, client_addr) = connected_ws_tcp_pair().await;
+        let server_probe = server_std.try_clone().unwrap();
+        let writer =
+            WebSocket::from_raw_socket(server_std.try_clone().unwrap(), Role::Server, None);
+        let reader = WebSocket::from_raw_socket(server_std, Role::Server, None);
+        let (stream_tx, mut stream_rx) = mpsc::channel(4);
+        let (sink_tx, sink_rx) = mpsc::channel(4);
+
+        let _client_ws = tokio::task::spawn_blocking(move || {
+            let mut ws = WebSocket::from_raw_socket(client_std, Role::Client, None);
+            ws.send(Message::Binary(Bytes::from_static(&[0x01]))).unwrap();
+            ws
+        })
+        .await
+        .unwrap();
+
+        assert_error_stats_async(
+            async move {
+                tokio::time::timeout(TRANSPORT_TEST_TIMEOUT, async move {
+                    {
+                        let mut transport = std::pin::pin!(run_websocket_transport(
+                            reader,
+                            writer,
+                            client_addr,
+                            ChipKind::BLUETOOTH,
+                            stream_tx,
+                            sink_rx,
+                            None,
+                        ));
+                        tokio::select! {
+                            () = &mut transport => panic!("transport exited before cancellation"),
+                            packet = stream_rx.recv() => {
+                                assert_eq!(packet.unwrap().unwrap(), Bytes::from_static(&[0x01]));
+                            }
+                        }
+                        on_live(&server_probe);
+                        drop(server_probe);
+                    }
+
+                    sink_tx.closed().await;
+                    assert!(
+                        stream_rx.recv().await.is_none(),
+                        "reader_task must exit after transport cancellation"
+                    );
+                })
+                .await
+                .expect("cancelled transport must shut down workers within timeout");
+            },
+            None,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_run_websocket_transport_cancel_sets_shutdown_and_exits_workers() {
+        assert_cancel_after_first_frame_exits_workers(|_| {}).await;
+    }
+
+    // Unix dup() shares SO_RCVTIMEO across cloned handles while the socket stays open
+    // (BSD/macOS sorflush() clears sb_timeo on shutdown(), and Winsock try_clone()
+    // snapshots SO_RCVTIMEO at duplication time; Windows exercises the 1s poll timeout
+    // live in test_run_websocket_transport_drains_reader_and_flushes_packets_on_writer_exit).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_run_websocket_transport_sets_read_poll_timeout() {
+        assert_cancel_after_first_frame_exits_workers(|probe| {
+            assert_eq!(probe.read_timeout().unwrap(), Some(Duration::from_secs(1)));
         })
         .await;
     }

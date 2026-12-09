@@ -44,7 +44,6 @@ const MAX_HTTP_RESPONSE_SIZE: usize = 2048;
 const MAX_RESPONSE_HEADERS: usize = 64;
 const CHANNEL_CAPACITY: usize = 100;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const READ_POLL_TIMEOUT: Duration = Duration::from_secs(1);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Read-only wrapper around [`StdTcpStream`] for the reader [`WebSocket`].
@@ -177,7 +176,7 @@ pub async fn connect(
     // ReaderStream and forwards Pong/Close replies over outbound_tx.
     let std_stream = stream.into_std()?;
     std_stream.set_nonblocking(false)?;
-    std_stream.set_read_timeout(Some(READ_POLL_TIMEOUT))?;
+    std_stream.set_read_timeout(Some(crate::transport::READ_POLL_TIMEOUT))?;
     std_stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let reader = WebSocket::from_partially_read(
         ReaderStream(std_stream.try_clone()?),
@@ -289,9 +288,7 @@ fn spawn_reader(
                     break;
                 }
                 Ok(_) => continue,
-                Err(tungstenite::Error::Io(ref e))
-                    if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
-                {
+                Err(ref e) if crate::transport::is_read_poll_timeout(e) => {
                     if tx.is_closed() {
                         break;
                     }
