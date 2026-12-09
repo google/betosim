@@ -102,6 +102,9 @@ rust_test_host {
         "libtokio_stream",
         "libtracing",
     ],
+    proc_macros: [
+        "libasync_trait",
+    ],
 }
 
 rust_test_host {
@@ -155,5 +158,8 @@ rust_test_host {
         "libtokio",
         "libtokio_stream",
         "libtracing",
+    ],
+    proc_macros: [
+        "libasync_trait",
     ],
 }

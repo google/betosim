@@ -24,7 +24,7 @@ use netsim_model::{ChipClient, ChipKind};
 use crate::DeviceClient;
 
 pub struct DeviceActor {
-    pub(crate) chip_clients: HashMap<ChipKind, Box<dyn ChipClient>>,
+    pub(crate) chip_clients: Arc<HashMap<ChipKind, Box<dyn ChipClient>>>,
     pub(crate) next_chip_id: Arc<AtomicU32>,
     pub(crate) capture_client: Option<Arc<dyn CaptureSender>>,
     pub(crate) devices: HashMap<device_api::DeviceId, crate::service::InternalDevice>,
@@ -63,7 +63,7 @@ impl DeviceActor {
         frontend_stats: std::sync::Arc<netsim_model::FrontendStats>,
     ) -> Self {
         Self {
-            chip_clients,
+            chip_clients: Arc::new(chip_clients),
             next_chip_id,
             capture_client,
             devices: HashMap::new(),

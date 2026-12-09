@@ -16,7 +16,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
 };
 
@@ -86,7 +86,148 @@ struct InitialChipMetadata {
     links: Vec<(ChipId, i8)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+static NEXT_STATS_FETCH_GEN: AtomicU64 = AtomicU64::new(1);
+
+type VersionedRadioStats = (u64, Vec<netsim_model::NetsimRadioStats>);
+
+#[derive(Clone, Debug, Default)]
+struct LastKnownChipStats(Arc<std::sync::Mutex<Option<VersionedRadioStats>>>);
+
+impl LastKnownChipStats {
+    fn get(&self) -> Option<Vec<netsim_model::NetsimRadioStats>> {
+        let guard = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().map(|(_, stats)| stats.clone())
+    }
+
+    /// Stores `stats` unless a fetch that started later already stored newer stats, so a slow
+    /// background save cannot overwrite counters from a later `GetRadioStats`.
+    fn set(&self, generation: u64, stats: Vec<netsim_model::NetsimRadioStats>) {
+        let mut guard = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.as_ref().is_none_or(|(stored_gen, _)| generation > *stored_gen) {
+            *guard = Some((generation, stats));
+        }
+    }
+}
+
+struct ChipStatsSnapshot {
+    device_id: u32,
+    chip: Chip,
+    stream_stats: Option<Arc<StreamStats>>,
+    last_known: LastKnownChipStats,
+}
+
+struct FetchedChipRadioData {
+    generation: u64,
+    chip_stats_map: HashMap<ChipId, Vec<netsim_model::NetsimRadioStats>>,
+    chip_state_map: HashMap<ChipId, Chip>,
+}
+
+impl FetchedChipRadioData {
+    async fn fetch(
+        chip_clients: &HashMap<ChipKind, Box<dyn ChipClient>>,
+        state_chips: Vec<(ChipKind, u32)>,
+    ) -> Self {
+        let generation = NEXT_STATS_FETCH_GEN.fetch_add(1, Ordering::Relaxed);
+        let stats_futures = chip_clients.values().map(|client| async move {
+            tokio::time::timeout(CHIP_READ_TIMEOUT, client.read_statistics())
+                .await
+                .ok()
+                .and_then(Result::ok)
+        });
+        let state_futures = state_chips.into_iter().filter_map(|(kind, id)| {
+            let client = chip_clients.get(&kind)?;
+            let id = ChipId(id);
+            Some(async move {
+                let res = tokio::time::timeout(CHIP_READ_TIMEOUT, client.read(id))
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                (id, res)
+            })
+        });
+
+        let (stats_results, state_results) = tokio::join!(
+            futures::future::join_all(stats_futures),
+            futures::future::join_all(state_futures),
+        );
+
+        let mut chip_stats_map: HashMap<ChipId, Vec<netsim_model::NetsimRadioStats>> =
+            HashMap::new();
+        for stats in stats_results.into_iter().flatten() {
+            for stat in stats {
+                chip_stats_map.entry(ChipId(stat.id)).or_default().push(stat);
+            }
+        }
+
+        let chip_state_map: HashMap<ChipId, Chip> =
+            state_results.into_iter().filter_map(|(id, res)| res.map(|chip| (id, chip))).collect();
+
+        Self { generation, chip_stats_map, chip_state_map }
+    }
+
+    fn resolve_chip_stats(
+        &self,
+        device_id: u32,
+        chip: &Chip,
+        stream_stats: Option<&Arc<StreamStats>>,
+        last_known: &LastKnownChipStats,
+    ) -> Vec<netsim_model::NetsimRadioStats> {
+        let chip_id = ChipId(chip.id);
+        let duration_secs = stream_stats.map_or(0, |s| s.start_time.elapsed().as_secs());
+
+        if let Some(client_stats) =
+            self.chip_stats_map.get(&chip_id).filter(|stats| !stats.is_empty())
+        {
+            let mut chip_stats: Vec<netsim_model::NetsimRadioStats> = client_stats
+                .iter()
+                .map(|stat| {
+                    let mut radio_stats = stat.clone();
+                    radio_stats.id = device_id;
+                    radio_stats.duration_secs = duration_secs;
+                    radio_stats
+                })
+                .collect();
+
+            last_known.set(self.generation, chip_stats.clone());
+            if let Some(stream_stats) = stream_stats {
+                crate::utils::distribute_stream_stats(&mut chip_stats, stream_stats);
+            }
+            return chip_stats;
+        }
+
+        if let Some(mut chip_stats) = last_known.get() {
+            for stat in &mut chip_stats {
+                stat.duration_secs = duration_secs;
+            }
+            if let Some(stream_stats) = stream_stats {
+                crate::utils::distribute_stream_stats(&mut chip_stats, stream_stats);
+            }
+            return chip_stats;
+        }
+
+        if let Some(ss) = stream_stats {
+            let radio_kind = if chip.kind == ChipKind::BLUETOOTH {
+                let chip_state = self.chip_state_map.get(&chip_id).unwrap_or(chip);
+                DeviceActor::resolve_bluetooth_kind(chip, Some(chip_state))
+            } else {
+                Some(netsim_model::chip_kind_to_radio_kind(chip.kind))
+            };
+
+            if let Some(kind) = radio_kind {
+                return vec![crate::utils::stream_to_model_stats(
+                    device_id,
+                    kind,
+                    duration_secs,
+                    ss,
+                )];
+            }
+        }
+
+        Vec::new()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct InternalDevice {
     device: device_api::Device,
     create_params: Option<DeviceCreate>,
@@ -96,7 +237,7 @@ pub(crate) struct InternalDevice {
     #[serde(skip)]
     chip_stats: HashMap<ChipId, Arc<StreamStats>>,
     #[serde(skip)]
-    last_known_stats: HashMap<ChipId, Vec<netsim_model::NetsimRadioStats>>,
+    last_known_stats: HashMap<ChipId, LastKnownChipStats>,
     #[serde(skip)]
     initial_chips: HashMap<ChipId, InitialChipMetadata>,
 }
@@ -149,58 +290,34 @@ impl DeviceActor {
         }
     }
 
-    /// Collects radio stats from local atomic counters (synchronous).
-    /// This is preferred for persistence as it doesn't require IPC to chip
-    /// actors.
-    pub(crate) async fn save_stats_async(&mut self) {
-        let active_model_stats = self.collect_radio_stats_async().await;
-        // Convert to Proto for persistence
-        let active_proto_stats = active_model_stats.into_iter().map(to_proto_stats).collect();
-
-        // Collect WiFi specific stats (Global)
-        let wifi_ipc_stats = self
-            .collect_chip_stats::<netsim_proto::stats::WifiIpcStats>(netsim_model::ChipKind::WIFI)
-            .await;
-        let mut wifi_stats = None;
-        let mut wifi_api = None;
-        if let Some(mut ipc) = wifi_ipc_stats {
-            wifi_stats = ipc.wifi_stats.take();
-            wifi_api = ipc.wifi_api_stats.take();
+    /// Snapshots actor-local stats state and schedules chip-stats collection
+    /// and disk persistence on a background task so the actor event loop does
+    /// not await chip RPCs or disk I/O.
+    pub(crate) fn schedule_stats_save(&mut self) {
+        let mut chip_snapshots = Vec::new();
+        for device_entry in self.devices.values_mut() {
+            let device_id = device_entry.device.id;
+            for chip in &device_entry.device.chips {
+                let chip_id = ChipId(chip.id);
+                let last_known = device_entry.last_known_stats.entry(chip_id).or_default().clone();
+                chip_snapshots.push(ChipStatsSnapshot {
+                    device_id,
+                    chip: chip.clone(),
+                    stream_stats: device_entry.chip_stats.get(&chip_id).cloned(),
+                    last_known,
+                });
+            }
         }
-        // Collect UWB specific stats (Global)
-        let uwb_api = self
-            .collect_chip_stats::<netsim_proto::stats::UwbApiStats>(netsim_model::ChipKind::UWB)
-            .await;
-        // Collect NFC specific stats (Global)
-        let nfc_ipc_stats = self
-            .collect_chip_stats::<netsim_proto::stats::NfcIpcStats>(netsim_model::ChipKind::NFC)
-            .await;
-        let mut nfc_stats = None;
-        let mut nfc_api = None;
-        if let Some(mut ipc) = nfc_ipc_stats {
-            nfc_stats = ipc.nfc_stats.take();
-            nfc_api = ipc.nfc_api_stats.take();
-        }
-        let nfc_service_stats = self.collect_nfc_service_stats_async().await;
 
-        let combined_stats = self.stats.get_combined_stats(crate::stats::CombinedStatsInputs {
-            active_stats: active_proto_stats,
-            wifi_stats,
-            wifi_api,
-            uwb_api,
-            nfc_api,
-            nfc_stats,
-            nfc_service_stats,
-        });
-        let path = self.stats.stats_path.clone();
-
+        let chip_clients = Arc::clone(&self.chip_clients);
+        let stats_snapshot = self.stats.clone();
         let previous_task = self.stats_write_task.take();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let task_dispatch = dispatch.clone();
 
-        // Spawn a background async task to prevent the actor from blocking on disk I/O.
-        // It awaits the previous write task to ensure sequential writes without race
-        // conditions.
+        // Spawn a background async task so the actor loop never awaits chip-stats
+        // RPCs or disk I/O. Awaiting the previous task preserves write ordering
+        // and bounds in-flight stats RPC batches to one at a time.
         let task = tokio::spawn(
             async move {
                 if let Some(t) = previous_task
@@ -212,6 +329,62 @@ impl DeviceActor {
                         "DeviceActor: Previous stats write failed"
                     );
                 }
+
+                let bt_state_chips = chip_snapshots
+                    .iter()
+                    .filter(|snap| snap.chip.kind == ChipKind::BLUETOOTH)
+                    .map(|snap| (snap.chip.kind, snap.chip.id))
+                    .collect();
+
+                let (fetched, wifi_ipc_stats, uwb_api, nfc_ipc_stats, nfc_service_stats) = tokio::join!(
+                    FetchedChipRadioData::fetch(&chip_clients, bt_state_chips),
+                    Self::collect_chip_stats::<netsim_proto::stats::WifiIpcStats>(
+                        &chip_clients,
+                        ChipKind::WIFI,
+                    ),
+                    Self::collect_chip_stats::<netsim_proto::stats::UwbApiStats>(
+                        &chip_clients,
+                        ChipKind::UWB,
+                    ),
+                    Self::collect_chip_stats::<netsim_proto::stats::NfcIpcStats>(
+                        &chip_clients,
+                        ChipKind::NFC,
+                    ),
+                    Self::collect_nfc_service_stats_async(&chip_clients),
+                );
+
+                let active_proto_stats = chip_snapshots
+                    .iter()
+                    .flat_map(|snap| {
+                        fetched.resolve_chip_stats(
+                            snap.device_id,
+                            &snap.chip,
+                            snap.stream_stats.as_ref(),
+                            &snap.last_known,
+                        )
+                    })
+                    .map(to_proto_stats)
+                    .collect();
+
+                let (wifi_stats, wifi_api) = match wifi_ipc_stats {
+                    Some(mut ipc) => (ipc.wifi_stats.take(), ipc.wifi_api_stats.take()),
+                    None => (None, None),
+                };
+                let (nfc_stats, nfc_api) = match nfc_ipc_stats {
+                    Some(mut ipc) => (ipc.nfc_stats.take(), ipc.nfc_api_stats.take()),
+                    None => (None, None),
+                };
+
+                let (combined_stats, path) =
+                    stats_snapshot.into_combined_stats(crate::stats::CombinedStatsInputs {
+                        active_stats: active_proto_stats,
+                        wifi_stats,
+                        wifi_api,
+                        uwb_api,
+                        nfc_api,
+                        nfc_stats,
+                        nfc_service_stats,
+                    });
 
                 // Spawn blocking write for disk I/O
                 let res = tokio::task::spawn_blocking(move || {
@@ -236,177 +409,87 @@ impl DeviceActor {
         self.stats_write_task = Some(task);
     }
 
-    async fn collect_radio_stats_async(&mut self) -> Vec<netsim_model::NetsimRadioStats> {
-        let mut stats_futures = Vec::new();
-        let mut state_futures = Vec::new();
-
-        for client in self.chip_clients.values() {
-            // Stats requests
-            stats_futures.push(async move {
-                tokio::time::timeout(CHIP_READ_TIMEOUT, client.read_statistics())
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-            });
+    fn apply_chip_packet_counts(chip: &mut Chip, client_stats: &[netsim_model::NetsimRadioStats]) {
+        for stat in client_stats {
+            match (&mut chip.variant, stat.kind) {
+                (Some(netsim_model::ChipVariant::Wifi(wifi)), netsim_model::RadioKind::Wifi) => {
+                    wifi.radio.tx_count = stat.tx_count;
+                    wifi.radio.rx_count = stat.rx_count;
+                }
+                (Some(netsim_model::ChipVariant::Uwb(uwb)), netsim_model::RadioKind::Uwb) => {
+                    uwb.radio.tx_count = stat.tx_count;
+                    uwb.radio.rx_count = stat.rx_count;
+                }
+                (
+                    Some(netsim_model::ChipVariant::Bluetooth(bt)),
+                    netsim_model::RadioKind::BluetoothLowEnergy,
+                ) => {
+                    bt.low_energy.tx_count = stat.tx_count;
+                    bt.low_energy.rx_count = stat.rx_count;
+                }
+                (
+                    Some(netsim_model::ChipVariant::Bluetooth(bt)),
+                    netsim_model::RadioKind::BluetoothClassic,
+                ) => {
+                    bt.classic.tx_count = stat.tx_count;
+                    bt.classic.rx_count = stat.rx_count;
+                }
+                (Some(netsim_model::ChipVariant::Nfc(nfc)), netsim_model::RadioKind::Nfc) => {
+                    nfc.radio.tx_count = stat.tx_count;
+                    nfc.radio.rx_count = stat.rx_count;
+                }
+                _ => {}
+            }
         }
+    }
 
-        // Identify BT and CELLULAR chips for state fetching
+    async fn collect_radio_stats_async(&mut self) -> Vec<netsim_model::NetsimRadioStats> {
         let mut state_chips = Vec::new();
         for device in self.devices.values() {
             for chip in &device.device.chips {
-                if matches!(
-                    chip.kind,
-                    netsim_model::ChipKind::BLUETOOTH | netsim_model::ChipKind::CELLULAR
-                ) {
+                if matches!(chip.kind, ChipKind::BLUETOOTH | ChipKind::CELLULAR) {
                     state_chips.push((chip.kind, chip.id));
                 }
             }
         }
 
-        for (kind, id) in state_chips {
-            if let Some(client) = self.chip_clients.get(&kind) {
-                let id = ChipId(id);
-                state_futures.push(async move {
-                    let res = tokio::time::timeout(CHIP_READ_TIMEOUT, client.read(id))
-                        .await
-                        .ok()
-                        .and_then(Result::ok);
-                    (id, res)
-                });
-            }
-        }
-
-        let stats_results = futures::future::join_all(stats_futures).await;
-        let state_results = futures::future::join_all(state_futures).await;
-
-        let mut chip_stats_map: HashMap<ChipId, Vec<netsim_model::NetsimRadioStats>> =
-            HashMap::new();
-        for stats in stats_results.into_iter().flatten() {
-            for stat in stats {
-                chip_stats_map.entry(ChipId(stat.id)).or_default().push(stat);
-            }
-        }
-
-        let mut chip_state_map: HashMap<ChipId, Chip> = HashMap::new();
-        for (id, res) in state_results {
-            if let Some(chip) = res {
-                chip_state_map.insert(id, chip);
-            }
-        }
+        let fetched = FetchedChipRadioData::fetch(&self.chip_clients, state_chips).await;
 
         let mut stats_list = Vec::new();
         for device_entry in self.devices.values_mut() {
             for chip in &mut device_entry.device.chips {
-                if chip.kind == netsim_model::ChipKind::CELLULAR
-                    && let Some(fresh_chip) = chip_state_map.get(&ChipId(chip.id))
+                let chip_id = ChipId(chip.id);
+                if chip.kind == ChipKind::CELLULAR
+                    && let Some(fresh_chip) = fetched.chip_state_map.get(&chip_id)
                 {
                     chip.enabled = fresh_chip.enabled;
                     chip.variant.clone_from(&fresh_chip.variant);
                 }
 
-                let stream_stats = device_entry.chip_stats.get(&ChipId(chip.id));
-                let duration_secs = stream_stats.map_or(0, |s| s.start_time.elapsed().as_secs());
-
                 if let Some(client_stats) =
-                    chip_stats_map.get(&ChipId(chip.id)).filter(|v| !v.is_empty())
+                    fetched.chip_stats_map.get(&chip_id).filter(|v| !v.is_empty())
                 {
-                    // Update in-memory model with fresh stats
-                    for stat in client_stats {
-                        match (&mut chip.variant, stat.kind) {
-                            (
-                                Some(netsim_model::ChipVariant::Wifi(wifi)),
-                                netsim_model::RadioKind::Wifi,
-                            ) => {
-                                wifi.radio.tx_count = stat.tx_count;
-                                wifi.radio.rx_count = stat.rx_count;
-                            }
-                            (
-                                Some(netsim_model::ChipVariant::Uwb(uwb)),
-                                netsim_model::RadioKind::Uwb,
-                            ) => {
-                                uwb.radio.tx_count = stat.tx_count;
-                                uwb.radio.rx_count = stat.rx_count;
-                            }
-                            (
-                                Some(netsim_model::ChipVariant::Bluetooth(bt)),
-                                netsim_model::RadioKind::BluetoothLowEnergy,
-                            ) => {
-                                bt.low_energy.tx_count = stat.tx_count;
-                                bt.low_energy.rx_count = stat.rx_count;
-                            }
-                            (
-                                Some(netsim_model::ChipVariant::Bluetooth(bt)),
-                                netsim_model::RadioKind::BluetoothClassic,
-                            ) => {
-                                bt.classic.tx_count = stat.tx_count;
-                                bt.classic.rx_count = stat.rx_count;
-                            }
-                            (
-                                Some(netsim_model::ChipVariant::Nfc(nfc)),
-                                netsim_model::RadioKind::Nfc,
-                            ) => {
-                                nfc.radio.tx_count = stat.tx_count;
-                                nfc.radio.rx_count = stat.rx_count;
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    let mut chip_stats: Vec<netsim_model::NetsimRadioStats> = client_stats
-                        .iter()
-                        .map(|stat| {
-                            let mut radio_stats = stat.clone();
-                            radio_stats.id = device_entry.device.id;
-                            radio_stats.duration_secs = duration_secs;
-                            radio_stats
-                        })
-                        .collect();
-
-                    device_entry.last_known_stats.insert(ChipId(chip.id), chip_stats.clone());
-                    if let Some(stream_stats) = stream_stats {
-                        crate::utils::distribute_stream_stats(&mut chip_stats, stream_stats);
-                    }
-                    stats_list.extend(chip_stats);
-                    continue;
+                    Self::apply_chip_packet_counts(chip, client_stats);
                 }
 
-                if let Some(cached_stats) = device_entry.last_known_stats.get(&ChipId(chip.id)) {
-                    let mut chip_stats = cached_stats.clone();
-                    for stat in &mut chip_stats {
-                        stat.duration_secs = duration_secs;
-                    }
-                    if let Some(stream_stats) = stream_stats {
-                        crate::utils::distribute_stream_stats(&mut chip_stats, stream_stats);
-                    }
-                    stats_list.extend(chip_stats);
-                    continue;
-                }
-
-                if let Some(ss) = stream_stats {
-                    // Resolve Kind Synchronously using pre-fetched state
-                    let radio_kind = if chip.kind == netsim_model::ChipKind::BLUETOOTH {
-                        let chip_state = chip_state_map.get(&ChipId(chip.id)).unwrap_or(chip);
-                        Self::resolve_bluetooth_kind(chip, Some(chip_state))
-                    } else {
-                        Some(netsim_model::chip_kind_to_radio_kind(chip.kind))
-                    };
-
-                    if let Some(kind) = radio_kind {
-                        stats_list.push(crate::utils::stream_to_model_stats(
-                            device_entry.device.id,
-                            kind,
-                            duration_secs,
-                            ss,
-                        ));
-                    }
-                }
+                let stream_stats = device_entry.chip_stats.get(&chip_id);
+                let last_known = device_entry.last_known_stats.entry(chip_id).or_default();
+                stats_list.extend(fetched.resolve_chip_stats(
+                    device_entry.device.id,
+                    chip,
+                    stream_stats,
+                    last_known,
+                ));
             }
         }
         stats_list
     }
 
-    async fn collect_chip_stats<T: Message>(&self, kind: netsim_model::ChipKind) -> Option<T> {
-        let client = self.chip_clients.get(&kind)?;
+    async fn collect_chip_stats<T: Message>(
+        chip_clients: &HashMap<ChipKind, Box<dyn ChipClient>>,
+        kind: netsim_model::ChipKind,
+    ) -> Option<T> {
+        let client = chip_clients.get(&kind)?;
         let stats_bytes = tokio::time::timeout(CHIP_READ_TIMEOUT, client.get_global_stats())
             .await
             .inspect_err(
@@ -436,9 +519,9 @@ impl DeviceActor {
     }
 
     async fn collect_nfc_service_stats_async(
-        &self,
+        chip_clients: &HashMap<ChipKind, Box<dyn ChipClient>>,
     ) -> Option<netsim_proto::stats::NfcServiceStats> {
-        let client = self.chip_clients.get(&netsim_model::ChipKind::NFC)?;
+        let client = chip_clients.get(&netsim_model::ChipKind::NFC)?;
         match tokio::time::timeout(CHIP_READ_TIMEOUT, client.get_service_stats()).await {
             Ok(Ok(Some(stats_bytes))) => {
                 match netsim_proto::stats::NfcServiceStats::parse_from_bytes(&stats_bytes) {
@@ -519,7 +602,10 @@ impl DeviceActor {
             for chip in &chips {
                 let chip_id = ChipId(chip.id);
                 let stream_stats = internal_device.chip_stats.get(&chip_id).cloned();
-                let cached_stats = internal_device.last_known_stats.get(&chip_id).cloned();
+                let cached_stats = internal_device
+                    .last_known_stats
+                    .get(&chip_id)
+                    .and_then(LastKnownChipStats::get);
                 stats_to_archive.push((chip.clone(), stream_stats, cached_stats));
             }
             stats_to_archive
@@ -558,7 +644,7 @@ impl DeviceActor {
         self.last_modified = std::time::SystemTime::now();
         self.stats.update_device_count(self.devices.len(), false);
         self.update_idle_state(ctx);
-        self.save_stats_async().await;
+        self.schedule_stats_save();
         Ok(())
     }
 
@@ -573,7 +659,8 @@ impl DeviceActor {
             let chip = entity.device.chips.remove(pos);
             entity.stream_backed_chips.remove(&chip_id);
             let stream_stats = entity.chip_stats.remove(&chip_id);
-            let cached_stats = entity.last_known_stats.remove(&chip_id);
+            let cached_stats =
+                entity.last_known_stats.remove(&chip_id).as_ref().and_then(LastKnownChipStats::get);
             entity.initial_chips.remove(&chip_id);
             (chip, stream_stats, cached_stats)
         };
@@ -617,7 +704,7 @@ impl DeviceActor {
         } else {
             self.last_modified = std::time::SystemTime::now();
             // Save stats if we didn't delete the device (partial update)
-            self.save_stats_async().await;
+            self.schedule_stats_save();
             info!("DeviceActor: Device {} is NOT empty after chip removal", device_id);
         }
 
@@ -990,7 +1077,7 @@ impl DeviceActor {
             self.last_modified = std::time::SystemTime::now();
 
             // Trigger immediate save
-            self.save_stats_async().await;
+            self.schedule_stats_save();
 
             Ok(DeviceActionResult::AddChipByGuidSuccess { device_id: id, chip_id })
         } else {
@@ -1028,7 +1115,7 @@ impl DeviceActor {
                 .id;
 
             // Trigger immediate save
-            self.save_stats_async().await;
+            self.schedule_stats_save();
 
             Ok(DeviceActionResult::AddChipByGuidSuccess { device_id: id, chip_id: ChipId(chip_id) })
         }
@@ -1056,23 +1143,14 @@ impl DeviceActor {
         self.idle_timer = None;
     }
 
-    /// Helper utility to initiate graceful shutdown, ensuring stats are
-    /// flushed.
+    /// Initiates graceful shutdown. Pending stats writes stay chained on
+    /// `stats_write_task`, and `on_shutdown` drains them before the final save
+    /// so later saves never run concurrently with an earlier write.
     fn trigger_shutdown(&mut self, ctx: &mut dyn Context<Self>) {
         self.shutting_down = true;
-        let stats_task = self.stats_write_task.take();
         if let Some(client) = self.self_client.clone() {
             tokio::spawn(
                 async move {
-                    if let Some(t) = stats_task
-                        && let Err(error) = t.await
-                    {
-                        warn!(
-                            code = err::Code::StatsShutdownFlushFailed as u32,
-                            %error,
-                            "DeviceActor: Stats write failed during shutdown flush"
-                        );
-                    }
                     if let Err(error) = client.shutdown().await {
                         if err::is_expected_shutdown_actor_error(
                             &error,
@@ -1209,7 +1287,7 @@ impl DeviceActor {
             None
         };
 
-        self.save_stats_async().await;
+        self.schedule_stats_save();
         self.last_modified = std::time::SystemTime::now();
 
         if chip_reset_errors.is_empty() {
@@ -1490,7 +1568,7 @@ impl ActorService for DeviceActor {
                 Ok(DeviceActionResult::LastModified(self.last_modified))
             }
             DeviceAction::SaveStats => {
-                self.save_stats_async().await;
+                self.schedule_stats_save();
                 Ok(DeviceActionResult::Success)
             }
             DeviceAction::Reset => {
@@ -1568,7 +1646,7 @@ impl ActorService for DeviceActor {
                 match chip_id_res {
                     Ok(chip_id) => {
                         self.last_modified = std::time::SystemTime::now();
-                        self.save_stats_async().await;
+                        self.schedule_stats_save();
                         Ok(DeviceActionResult::ChipId(chip_id))
                     }
                     Err(e) => Err(e),
@@ -2155,6 +2233,23 @@ mod tests {
         assert_eq!(snap, vec![(err::Code::ActorShutdownFailed as u32, 1)]);
     }
 
+    #[test]
+    fn test_last_known_chip_stats_keeps_stats_from_later_fetch() {
+        let stats_with_tx = |tx_bytes| {
+            let mut stat = netsim_model::NetsimRadioStats::default();
+            stat.tx_bytes = tx_bytes;
+            vec![stat]
+        };
+        let last_known = LastKnownChipStats::default();
+
+        last_known.set(2, stats_with_tx(200));
+        last_known.set(1, stats_with_tx(100));
+        assert_eq!(last_known.get().expect("stats stored")[0].tx_bytes, 200);
+
+        last_known.set(3, stats_with_tx(300));
+        assert_eq!(last_known.get().expect("updated stats")[0].tx_bytes, 300);
+    }
+
     fn aborted_task() -> tokio::task::JoinHandle<()> {
         let task = tokio::spawn(std::future::pending::<()>());
         task.abort();
@@ -2165,7 +2260,7 @@ mod tests {
         let mut actor = test_actor();
         actor.stats.stats_path = path;
         actor.stats_write_task = abort_prev.then(aborted_task);
-        actor.save_stats_async().await;
+        actor.schedule_stats_save();
         if let Some(task) = actor.stats_write_task.take() {
             let _ = task.await;
         }
@@ -2190,15 +2285,14 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn test_trigger_shutdown_records_flush_and_actor_shutdown_failed() {
-        use err::Code::{ActorShutdownFailed, StatsShutdownFlushFailed};
+    async fn test_on_shutdown_records_shutdown_flush_failed() {
         let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
+        let dir = tempfile::tempdir().expect("create temp dir");
         let mut actor = test_actor();
-        actor.set_self_client(crate::test_utils::closed_client_mock(None));
+        actor.stats.stats_path = dir.path().join("stats.json");
         actor.stats_write_task = Some(aborted_task());
-        actor.on_startup_timeout(&mut DummyContext);
-        let snap = crate::test_utils::wait_for_error_stats(&table, |s| s.len() >= 2).await;
-        assert_eq!(snap, [(ActorShutdownFailed as u32, 1), (StatsShutdownFlushFailed as u32, 1)]);
+        actor_framework::ActorLifecycle::on_shutdown(&mut actor).await;
+        assert_eq!(table.snapshot(), vec![(err::Code::StatsShutdownFlushFailed as u32, 1)]);
     }
 
     #[tokio::test(flavor = "current_thread")]

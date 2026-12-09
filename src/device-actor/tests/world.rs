@@ -23,7 +23,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     time,
 };
@@ -2817,5 +2817,266 @@ impl World {
             matches!(err, ClientError::Send(msg) if msg == expected_msg),
             "Expected ClientError::Send({expected_msg}), got: {err:?}"
         );
+    }
+
+    /// BDD Step: Given a running Device Actor whose WiFi `get_global_stats` RPC
+    /// signals `rpc_started`, blocks its runtime worker thread until `rpc_gate`
+    /// is released, and then returns `hwsim_frames_tx`. Blocking the thread
+    /// (rather than awaiting) keeps the RPC in flight even past `CHIP_READ_TIMEOUT`.
+    pub async fn given_with_blocking_wifi_stats(
+        hwsim_frames_tx: i32,
+    ) -> (Self, tokio::sync::watch::Receiver<bool>, Arc<BlockingGate>) {
+        use netsim_proto::protobuf::Message;
+
+        let (started_tx, started_rx) = tokio::sync::watch::channel(false);
+        let release = Arc::new(BlockingGate::default());
+        let mut wifi_stats = netsim_proto::stats::WifiStats::new();
+        wifi_stats.set_hwsim_frames_tx(hwsim_frames_tx);
+        let mut ipc = netsim_proto::stats::WifiIpcStats::new();
+        ipc.wifi_stats = netsim_proto::protobuf::MessageField::some(wifi_stats);
+        let bytes = ipc.write_to_bytes().unwrap();
+
+        let gate = Arc::clone(&release);
+        let mut wifi = MockChipClient::new();
+        wifi.expect_create().returning(|_, _| Ok(()));
+        wifi.expect_read_statistics().returning(|| Ok(Box::from([])));
+        wifi.expect_get_global_stats().returning(move || {
+            let _ = started_tx.send(true);
+            gate.wait();
+            Ok(Some(bytes.clone()))
+        });
+        let mut clients = Self::create_default_chip_clients();
+        clients.insert(ChipKind::WIFI, Box::new(wifi));
+        let world = Self::with_clients(clients, Self::create_default_link_client()).await;
+        (world, started_rx, release)
+    }
+
+    /// BDD Step: Given a running Device Actor whose 6 chip-stats RPC paths each record how
+    /// many of the 6 paths had started when they finished, and return distinct stats.
+    pub async fn given_with_concurrency_probed_chip_stats(
+        bt_tx_bytes: u64,
+        wifi_hwsim_tx: i32,
+        uwb_open_sessions: i32,
+        nfc_nci_errors: i32,
+        nfc_set_power: u32,
+    ) -> (Self, Arc<ConcurrencyProbe>) {
+        use netsim_proto::protobuf::Message;
+
+        let probe = Arc::new(ConcurrencyProbe::new());
+
+        let mut wifi_stats = netsim_proto::stats::WifiStats::new();
+        wifi_stats.set_hwsim_frames_tx(wifi_hwsim_tx);
+        let mut wifi_ipc = netsim_proto::stats::WifiIpcStats::new();
+        wifi_ipc.wifi_stats = netsim_proto::protobuf::MessageField::some(wifi_stats);
+
+        let mut uwb_mgr = netsim_proto::stats::UwbManagerStats::new();
+        uwb_mgr.set_open_ranging_session(uwb_open_sessions);
+        let mut uwb_api = netsim_proto::stats::UwbApiStats::new();
+        uwb_api.uwb_manager = netsim_proto::protobuf::MessageField::some(uwb_mgr);
+
+        let mut nfc_stats = netsim_proto::stats::NfcStats::new();
+        nfc_stats.set_nci_errors(nfc_nci_errors);
+        let mut nfc_ipc = netsim_proto::stats::NfcIpcStats::new();
+        nfc_ipc.nfc_stats = netsim_proto::protobuf::MessageField::some(nfc_stats);
+
+        let mut nfc_svc = netsim_proto::stats::NfcServiceStats::new();
+        nfc_svc.set_set_power(nfc_set_power);
+
+        let clients: HashMap<ChipKind, Box<dyn ChipClient>> = [
+            (
+                ChipKind::BLUETOOTH,
+                Box::new(FakeAsyncChipClient {
+                    probe: Some(Arc::clone(&probe)),
+                    radio_tx_bytes: Some(bt_tx_bytes),
+                    probe_read: true,
+                    ..FakeAsyncChipClient::new(ChipKind::BLUETOOTH)
+                }) as Box<dyn ChipClient>,
+            ),
+            (
+                ChipKind::WIFI,
+                Box::new(FakeAsyncChipClient {
+                    probe: Some(Arc::clone(&probe)),
+                    global_stats_bytes: Some(wifi_ipc.write_to_bytes().unwrap()),
+                    ..FakeAsyncChipClient::new(ChipKind::WIFI)
+                }),
+            ),
+            (
+                ChipKind::UWB,
+                Box::new(FakeAsyncChipClient {
+                    probe: Some(Arc::clone(&probe)),
+                    global_stats_bytes: Some(uwb_api.write_to_bytes().unwrap()),
+                    ..FakeAsyncChipClient::new(ChipKind::UWB)
+                }),
+            ),
+            (
+                ChipKind::NFC,
+                Box::new(FakeAsyncChipClient {
+                    probe: Some(Arc::clone(&probe)),
+                    global_stats_bytes: Some(nfc_ipc.write_to_bytes().unwrap()),
+                    service_stats_bytes: Some(nfc_svc.write_to_bytes().unwrap()),
+                    ..FakeAsyncChipClient::new(ChipKind::NFC)
+                }),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        (Self::with_clients(clients, Self::create_default_link_client()).await, probe)
+    }
+
+    /// BDD Step: When I trigger SaveStats on the Device Actor.
+    pub async fn when_save_stats(&self) {
+        self.client.save_stats().await.expect("save_stats should succeed");
+    }
+
+    /// BDD Step: Reads and parses the persisted `NetsimStats` JSON file.
+    pub fn read_persisted_stats(&self) -> netsim_proto::stats::NetsimStats {
+        let path = self.stats_path.as_ref().expect("stats_path must be set");
+        let content = std::fs::read_to_string(path).expect("read persisted stats JSON");
+        protobuf_json_mapping::parse_from_str(&content).expect("parse persisted NetsimStats JSON")
+    }
+}
+
+/// Test gate that blocks the calling thread until released, so a runtime timeout cannot
+/// cancel the gated RPC while the test inspects the actor.
+#[derive(Debug, Default)]
+pub struct BlockingGate {
+    released: std::sync::Mutex<bool>,
+    released_cv: std::sync::Condvar,
+}
+
+impl BlockingGate {
+    pub fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.released_cv.notify_all();
+    }
+
+    fn wait(&self) {
+        let released = self.released.lock().unwrap();
+        let _ = self
+            .released_cv
+            .wait_timeout_while(released, time::Duration::from_secs(10), |released| !*released)
+            .unwrap();
+    }
+}
+
+/// Records, for every probed RPC, how many probed RPCs had started by the time it finished.
+#[derive(Debug)]
+pub struct ConcurrencyProbe {
+    started: AtomicUsize,
+    min_started_at_finish: AtomicUsize,
+}
+
+impl ConcurrencyProbe {
+    fn new() -> Self {
+        Self { started: AtomicUsize::new(0), min_started_at_finish: AtomicUsize::new(usize::MAX) }
+    }
+
+    async fn enter(&self) {
+        self.started.fetch_add(1, Ordering::AcqRel);
+        tokio::task::yield_now().await;
+        self.min_started_at_finish
+            .fetch_min(self.started.load(Ordering::Acquire), Ordering::AcqRel);
+    }
+
+    pub fn min_started_at_finish(&self) -> usize {
+        self.min_started_at_finish.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct FakeAsyncChipClient {
+    kind: ChipKind,
+    probe: Option<Arc<ConcurrencyProbe>>,
+    created_chip_id: Arc<AtomicU32>,
+    radio_tx_bytes: Option<u64>,
+    probe_read: bool,
+    global_stats_bytes: Option<Vec<u8>>,
+    service_stats_bytes: Option<Vec<u8>>,
+}
+
+impl FakeAsyncChipClient {
+    fn new(kind: ChipKind) -> Self {
+        Self { kind, ..Self::default() }
+    }
+}
+
+#[async_trait::async_trait]
+impl ChipClient for FakeAsyncChipClient {
+    async fn create(
+        &self,
+        id: ChipId,
+        _params: netsim_model::ChipCreate,
+    ) -> Result<(), ClientError> {
+        self.created_chip_id.store(id.0, Ordering::Release);
+        Ok(())
+    }
+
+    async fn read(&self, id: ChipId) -> Result<netsim_model::Chip, ClientError> {
+        if let Some(probe) = self.probe.as_ref().filter(|_| self.probe_read) {
+            probe.enter().await;
+        }
+        Ok(netsim_model::Chip { id: id.0, kind: self.kind, ..Default::default() })
+    }
+
+    async fn update(
+        &self,
+        id: ChipId,
+        _patch: ChipUpdate,
+    ) -> Result<netsim_model::Chip, ClientError> {
+        Ok(netsim_model::Chip { id: id.0, kind: self.kind, ..Default::default() })
+    }
+
+    async fn delete(&self, _id: ChipId) -> Result<(), ClientError> {
+        Ok(())
+    }
+
+    async fn read_statistics(&self) -> Result<Box<[netsim_model::NetsimRadioStats]>, ClientError> {
+        let Some(tx_bytes) = self.radio_tx_bytes else {
+            return Ok(Vec::new().into_boxed_slice());
+        };
+        if let Some(probe) = &self.probe {
+            probe.enter().await;
+        }
+        let mut stat = netsim_model::NetsimRadioStats::default();
+        stat.id = self.created_chip_id.load(Ordering::Acquire);
+        stat.kind = netsim_model::RadioKind::BluetoothLowEnergy;
+        stat.tx_bytes = tx_bytes;
+        Ok(vec![stat].into_boxed_slice())
+    }
+
+    async fn read_count_for_testing(&self) -> Result<usize, ClientError> {
+        Ok(0)
+    }
+
+    async fn shutdown(&self) -> Result<(), ClientError> {
+        Ok(())
+    }
+
+    async fn reset(&self, id: ChipId) -> Result<netsim_model::Chip, ClientError> {
+        Ok(netsim_model::Chip { id: id.0, kind: self.kind, ..Default::default() })
+    }
+
+    fn clone_box(&self) -> Box<dyn ChipClient> {
+        Box::new(self.clone())
+    }
+
+    async fn get_global_stats(&self) -> Result<Option<Vec<u8>>, ClientError> {
+        let Some(bytes) = &self.global_stats_bytes else {
+            return Ok(None);
+        };
+        if let Some(probe) = &self.probe {
+            probe.enter().await;
+        }
+        Ok(Some(bytes.clone()))
+    }
+
+    async fn get_service_stats(&self) -> Result<Option<Vec<u8>>, ClientError> {
+        let Some(bytes) = &self.service_stats_bytes else {
+            return Ok(None);
+        };
+        if let Some(probe) = &self.probe {
+            probe.enter().await;
+        }
+        Ok(Some(bytes.clone()))
     }
 }

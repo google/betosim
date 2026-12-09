@@ -914,3 +914,128 @@ async fn test_session_stats_json_round_trips_as_netsim_stats() {
     assert_eq!(parsed.wifi_stats.hwsim_frames_tx(), 15);
     assert_eq!(parsed.frontend_stats.create_device(), 3);
 }
+
+// Scenario: SaveStats does not block DeviceActor requests while chip-stats RPCs are pending
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_save_stats_does_not_block_actor_requests_while_chip_rpcs_are_pending() {
+    const EXPECTED_WIFI_TX_FRAMES: i32 = 29;
+    // Bounds only the failure path, where a blocked actor would never answer.
+    const ACTOR_REPLY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    // Given a DeviceActor with a WiFi device whose stats RPC blocks until released
+    // (CreateDevice does not schedule a stats save, so only SaveStats below hits the gate)
+    let (world, mut rpc_started, rpc_gate) =
+        World::given_with_blocking_wifi_stats(EXPECTED_WIFI_TX_FRAMES).await;
+    let device_id =
+        world.given_device_with_chip("responsive-dev", "wifi-0", World::wifi_variant()).await;
+
+    // When SaveStats runs and the chip-stats RPC is blocked in flight
+    let save_client = world.client.clone();
+    let save_task = tokio::spawn(async move { save_client.save_stats().await });
+    rpc_started.wait_for(|&started| started).await.expect("stats RPC should start");
+    let get_result = tokio::time::timeout(ACTOR_REPLY_DEADLINE, world.client.get(device_id)).await;
+    rpc_gate.release();
+
+    // Then DeviceActor::get answers while the chip-stats RPC is still in flight
+    let device = get_result
+        .expect("DeviceActor::get should not wait for the chip-stats RPC")
+        .expect("get should succeed")
+        .expect("device");
+    assert_eq!(device.name, "responsive-dev");
+    save_task.await.expect("save task join").expect("SaveStats should succeed");
+
+    // And the released SaveStats persists the WiFi stats before shutdown
+    world
+        .then_wifi_stats_should_match(|wifi_stats| {
+            assert_eq!(
+                wifi_stats["hwsim_frames_tx"].as_i64(),
+                Some(i64::from(EXPECTED_WIFI_TX_FRAMES))
+            );
+        })
+        .await;
+    world.when_shutdown_actor().await;
+}
+
+// Scenario: SaveStats starts all chip-stats RPC paths before any of them finishes
+#[tokio::test(flavor = "current_thread")]
+async fn test_save_stats_runs_chip_stats_rpcs_concurrently() {
+    const CHIP_STATS_RPC_PATHS: usize = 6;
+    const BT_TX_BYTES: u64 = 512;
+    const WIFI_HWSIM_TX: i32 = 17;
+    const UWB_OPEN_SESSIONS: i32 = 3;
+    const NFC_NCI_ERRORS: i32 = 9;
+    const NFC_SET_POWER: u32 = 4;
+
+    // Given a DeviceActor whose 6 chip-stats RPC paths are probed for overlap
+    let (world, probe) = World::given_with_concurrency_probed_chip_stats(
+        BT_TX_BYTES,
+        WIFI_HWSIM_TX,
+        UWB_OPEN_SESSIONS,
+        NFC_NCI_ERRORS,
+        NFC_SET_POWER,
+    )
+    .await;
+    let device_id = world.given_device_created("concurrent-bt-dev").await;
+
+    // When the actor shuts down and runs its final stats save
+    world.when_shutdown_actor().await;
+
+    // Then every RPC path had started before any path finished, and all stats persist
+    assert_eq!(probe.min_started_at_finish(), CHIP_STATS_RPC_PATHS);
+    let parsed = world.read_persisted_stats();
+    let bt_radio = parsed
+        .radio_stats
+        .iter()
+        .find(|s| s.device_id() == device_id.0)
+        .expect("persisted Bluetooth radio_stats");
+    assert_eq!(bt_radio.tx_bytes(), i32::try_from(BT_TX_BYTES).unwrap());
+    assert_eq!(parsed.wifi_stats.hwsim_frames_tx(), WIFI_HWSIM_TX);
+    assert_eq!(parsed.api_stats.uwb.uwb_manager.open_ranging_session(), UWB_OPEN_SESSIONS);
+    assert_eq!(parsed.nfc_stats.nci_errors(), NFC_NCI_ERRORS);
+    assert_eq!(parsed.nfc_service_stats.set_power(), NFC_SET_POWER);
+}
+
+// Scenario: Background SaveStats refreshes last-known chip stats used as delete fallback
+#[tokio::test(flavor = "current_thread")]
+async fn test_save_stats_updates_last_known_stats_for_delete_fallback() {
+    const EXPECTED_TX_BYTES: u64 = 777;
+    const EXPECTED_RX_BYTES: u64 = 333;
+
+    // Given a Bluetooth device with primed radio stats on a running DeviceActor
+    let mut world = World::new().await;
+    let device_id = world.given_device_created("lkg-bt-dev").await;
+    world.current_device_id = Some(device_id);
+    world
+        .given_radio_stats_primed(
+            netsim_model::RadioKind::BluetoothLowEnergy,
+            EXPECTED_TX_BYTES,
+            EXPECTED_RX_BYTES,
+        )
+        .await;
+
+    // When SaveStats persists once without calling GetRadioStats, then chip stats become empty
+    // and the device is deleted
+    world.when_save_stats().await;
+    world
+        .verify_radio_stats_persisted(
+            Some(EXPECTED_TX_BYTES),
+            Some(EXPECTED_RX_BYTES),
+            None,
+            None,
+            Some("BLUETOOTH_LOW_ENERGY"),
+        )
+        .await;
+    world.radio_stats.lock().unwrap().clear();
+    world.when_delete_device(device_id).await;
+    world.when_shutdown_actor().await;
+
+    // Then the deleted chip's archived stats retain the last-known values from SaveStats
+    let parsed = world.read_persisted_stats();
+    let bt_radio = parsed
+        .radio_stats
+        .iter()
+        .find(|s| s.device_id() == device_id.0)
+        .expect("archived Bluetooth radio_stats");
+    assert_eq!(bt_radio.tx_bytes(), i32::try_from(EXPECTED_TX_BYTES).unwrap());
+    assert_eq!(bt_radio.rx_bytes(), i32::try_from(EXPECTED_RX_BYTES).unwrap());
+}

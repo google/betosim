@@ -17,6 +17,21 @@ use tracing::{debug, info, instrument::WithSubscriber, warn};
 
 use crate::{device_actor::DeviceActor, err};
 
+impl DeviceActor {
+    async fn await_stats_write_task(&mut self, description: &str) {
+        if let Some(task) = self.stats_write_task.take() {
+            info!("DeviceActor: Awaiting {description}");
+            if let Err(error) = task.await {
+                warn!(
+                    code = err::Code::StatsShutdownFlushFailed as u32,
+                    %error,
+                    "DeviceActor: Stats write failed during shutdown flush"
+                );
+            }
+        }
+    }
+}
+
 impl ActorLifecycle for DeviceActor {
     async fn on_start(&mut self, ctx: &mut DynContext<Self>) {
         if let Some(client) = self.self_client.clone() {
@@ -64,17 +79,11 @@ impl ActorLifecycle for DeviceActor {
 
     async fn on_shutdown(&mut self) {
         // Ensure any pending detached background write finishes safely.
-        if let Some(task) = self.stats_write_task.take() {
-            info!("DeviceActor: Awaiting pending background stats write prior to shutdown");
-            let _ = task.await;
-        }
+        self.await_stats_write_task("pending background stats write prior to shutdown").await;
 
-        // Create a final save task
-        self.save_stats_async().await;
-        if let Some(task) = self.stats_write_task.take() {
-            info!("DeviceActor: Awaiting final stats write");
-            let _ = task.await;
-        }
+        // Schedule and await the final stats save
+        self.schedule_stats_save();
+        self.await_stats_write_task("final stats write").await;
     }
 }
 

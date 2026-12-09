@@ -39,7 +39,7 @@ pub(crate) struct CombinedStatsInputs {
     pub(crate) nfc_service_stats: Option<netsim_proto::stats::NfcServiceStats>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Stats {
     proto: ProtoNetsimStats,
     start_time: Option<Instant>,
@@ -121,7 +121,15 @@ impl Stats {
         self.proto.device_stats.push(device_stats);
     }
 
-    pub(crate) fn get_combined_stats(&mut self, inputs: CombinedStatsInputs) -> ProtoNetsimStats {
+    #[cfg(test)]
+    fn get_combined_stats(&self, inputs: CombinedStatsInputs) -> ProtoNetsimStats {
+        self.clone().into_combined_stats(inputs).0
+    }
+
+    pub(crate) fn into_combined_stats(
+        self,
+        inputs: CombinedStatsInputs,
+    ) -> (ProtoNetsimStats, std::path::PathBuf) {
         let CombinedStatsInputs {
             mut active_stats,
             wifi_stats,
@@ -131,11 +139,11 @@ impl Stats {
             nfc_stats,
             nfc_service_stats,
         } = inputs;
+        let mut combined = self.proto;
         if let Some(start) = self.start_time {
-            self.proto.set_duration_secs(start.elapsed().as_secs());
+            combined.set_duration_secs(start.elapsed().as_secs());
         }
-        let mut combined = self.proto.clone();
-        combined.radio_stats.extend(self.archived_radio_stats.clone());
+        combined.radio_stats.extend(self.archived_radio_stats);
         combined.radio_stats.append(&mut active_stats);
         if wifi_api.is_some() || uwb_api.is_some() || nfc_api.is_some() {
             let mut api_stats = combined.api_stats.take().unwrap_or_default();
@@ -234,7 +242,7 @@ impl Stats {
             rec
         }));
 
-        combined
+        (combined, self.stats_path)
     }
 
     fn write_temp_file(
@@ -346,7 +354,7 @@ mod tests {
         frontend_stats.get_capture.store(10, Ordering::SeqCst);
         frontend_stats.delete_device.store(11, Ordering::SeqCst);
 
-        let mut stats = Stats::new("1.0.0".to_string(), None, frontend_stats);
+        let stats = Stats::new("1.0.0".to_string(), None, frontend_stats);
         let proto = stats.get_combined_stats(CombinedStatsInputs {
             active_stats: vec![],
             wifi_stats: None,
@@ -373,7 +381,7 @@ mod tests {
 
     #[test]
     fn test_nfc_stats_translation() {
-        let mut stats = Stats::new("1.0.0".to_string(), None, Arc::new(FrontendStats::default()));
+        let stats = Stats::new("1.0.0".to_string(), None, Arc::new(FrontendStats::default()));
 
         let mut nfc_api = netsim_proto::stats::NfcApiStats::new();
         let mut adapter = netsim_proto::stats::NfcAdapterStats::new();
@@ -411,7 +419,7 @@ mod tests {
 
     #[test]
     fn test_nfc_stats_legacy_translation() {
-        let mut stats = Stats::new("1.0.0".to_string(), None, Arc::new(FrontendStats::default()));
+        let stats = Stats::new("1.0.0".to_string(), None, Arc::new(FrontendStats::default()));
 
         let mut nfc_api = netsim_proto::stats::NfcApiStats::new();
         let mut core = netsim_proto::stats::NciCoreStats::new();
@@ -447,7 +455,7 @@ mod tests {
 
     #[test]
     fn test_nfc_stats_partial_framework() {
-        let mut stats = Stats::new("1.0.0".to_string(), None, Arc::new(FrontendStats::default()));
+        let stats = Stats::new("1.0.0".to_string(), None, Arc::new(FrontendStats::default()));
 
         // Test with only tag present
         let mut nfc_api = netsim_proto::stats::NfcApiStats::new();
@@ -486,7 +494,7 @@ mod tests {
 
     #[test]
     fn test_nfc_stats_partial_legacy() {
-        let mut stats = Stats::new("1.0.0".to_string(), None, Arc::new(FrontendStats::default()));
+        let stats = Stats::new("1.0.0".to_string(), None, Arc::new(FrontendStats::default()));
 
         // Test with only core present
         let mut nfc_api = netsim_proto::stats::NfcApiStats::new();

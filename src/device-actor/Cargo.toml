@@ -46,6 +46,7 @@ testing = ["actor-framework/testing", "dep:mockall"]
 
 [dev-dependencies]
 actor-framework = { path = "../actor-framework", features = ["testing"] }
+async-trait = "0.1"
 capture-api = { path = "../capture-api", features = ["testing"] }
 common = { package = "netsim-common", path = "../common", features = ["testing"] }
 device-actor = { path = ".", features = ["testing"] }
