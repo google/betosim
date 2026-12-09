@@ -206,6 +206,52 @@ py_test(
     main = "scripts/credential_helper_test.py",
 )
 
+# Manual so android-crates-io drift never blocks CI; a weekday monitor runs
+# scripts/crates_sync_test.py and alerts on _CRATES drift (b/593587695).
+py_test(
+    name = "crates_sync_test",
+    srcs = [
+        "scripts/crates_sync.py",
+        "scripts/crates_sync_test.py",
+    ],
+    data = ["//cargo:local_rust_crates.bzl"],
+    env_inherit = ["ANDROID_CRATES_IO_DIR"],
+    imports = ["scripts"],
+    local = True,
+    main = "scripts/crates_sync_test.py",
+    tags = [
+        "external",
+        "manual",
+    ],
+    target_compatible_with = select({
+        ":standalone": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+)
+
+py_test(
+    name = "crates_sync_unit_test",
+    srcs = [
+        "scripts/crates_sync.py",
+        "scripts/crates_sync_unit_test.py",
+    ],
+    imports = ["scripts"],
+    main = "scripts/crates_sync_unit_test.py",
+)
+
+py_test(
+    name = "test_task_test",
+    srcs = [
+        "scripts/tasks/task.py",
+        "scripts/tasks/test_task.py",
+        "scripts/tasks/test_task_test.py",
+        "scripts/time_formatter.py",
+        "scripts/utils.py",
+    ],
+    imports = ["scripts"],
+    main = "scripts/tasks/test_task_test.py",
+)
+
 py_test(
     name = "task_test",
     srcs = [
