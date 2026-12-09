@@ -16,7 +16,7 @@
 #![deny(unsafe_code)]
 
 mod arp;
-pub mod dhcp;
+mod dhcp;
 mod dhcpv6;
 pub mod dns;
 pub mod icmp;

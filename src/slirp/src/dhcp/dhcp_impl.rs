@@ -27,13 +27,13 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Ref, Unaligned};
 
 use crate::{Config, SlirpResponse, clock::Clock, dns::create_dns_search_option};
 
-pub(crate) const DHCP_MAGIC_COOKIE: [u8; 4] = [99, 130, 83, 99];
+pub const DHCP_MAGIC_COOKIE: [u8; 4] = [99, 130, 83, 99];
 const LEASE_TIME: Duration = Duration::from_secs(24 * 3600);
 const MAX_LEASES: usize = 16;
 
 #[derive(FromBytes, KnownLayout, Unaligned, Immutable, IntoBytes)]
 #[repr(C)]
-pub(crate) struct DhcpPacket<O: ?Sized = [u8; 308]> {
+pub struct DhcpPacket<O: ?Sized = [u8; 308]> {
     pub op: u8,
     pub htype: u8,
     pub hlen: u8,
@@ -52,14 +52,14 @@ pub(crate) struct DhcpPacket<O: ?Sized = [u8; 308]> {
     pub options: O,
 }
 
-pub(crate) type DhcpPacketRef<'a> = Ref<&'a [u8], DhcpPacket<[u8]>>;
+pub type DhcpPacketRef<'a> = Ref<&'a [u8], DhcpPacket<[u8]>>;
 
 impl DhcpPacket {
-    pub(crate) fn parse(bytes: &[u8]) -> Option<(DhcpPacketRef<'_>, &[u8])> {
+    pub fn parse(bytes: &[u8]) -> Option<(DhcpPacketRef<'_>, &[u8])> {
         Ref::from_prefix(bytes).ok()
     }
 
-    pub(super) fn new_reply(
+    pub fn new_reply(
         xid: [u8; 4],
         flags: [u8; 2],
         ciaddr: [u8; 4],
@@ -87,7 +87,7 @@ impl DhcpPacket {
         }
     }
 
-    pub(super) fn set_options(&mut self, options: DhcpOptionBuilder) {
+    pub fn set_options(&mut self, options: DhcpOptionBuilder) {
         self.options.fill(0);
         let bytes = options.options;
         let len = bytes.len().min(MAX_OPTIONS_LEN);
@@ -106,16 +106,16 @@ const MAX_OPTIONS_LEN: usize = 307;
 
 /// Builder for constructing DHCP options.
 #[derive(Default, Debug, Clone)]
-pub(super) struct DhcpOptionBuilder {
+pub struct DhcpOptionBuilder {
     options: Vec<u8>,
 }
 
 impl DhcpOptionBuilder {
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
-    pub(super) fn add_option(mut self, code: u8, data: &[u8]) -> Self {
+    pub fn add_option(mut self, code: u8, data: &[u8]) -> Self {
         if code == 0 || code == 255 {
             return self;
         }
@@ -138,17 +138,17 @@ impl DhcpOptionBuilder {
         self
     }
 
-    pub(super) fn message_type(self, msg_type: DhcpMessageType) -> Self {
+    pub fn message_type(self, msg_type: DhcpMessageType) -> Self {
         self.add_option(53, &[msg_type as u8])
     }
 
-    pub(super) fn network_config(self, host_ipv4: Ipv4Addr) -> Self {
+    pub fn network_config(self, host_ipv4: Ipv4Addr) -> Self {
         self.add_option(1, &[255, 255, 255, 0]) // Subnet mask
             .add_option(3, &host_ipv4.octets()) // Router
             .add_option(6, &host_ipv4.octets()) // DNS server
     }
 
-    pub(super) fn domain_options(mut self, config: &Config) -> Self {
+    pub fn domain_options(mut self, config: &Config) -> Self {
         if let Some(domain_name) = &config.domain_name {
             self = self.add_option(15, domain_name.as_bytes());
         }
@@ -160,14 +160,14 @@ impl DhcpOptionBuilder {
         self
     }
 
-    pub(super) fn hostname(mut self, config: &Config) -> Self {
+    fn hostname(mut self, config: &Config) -> Self {
         if let Some(hostname) = &config.client_hostname {
             self = self.add_option(12, hostname.as_bytes());
         }
         self
     }
 
-    pub(super) fn boot_options(mut self, config: &Config) -> Self {
+    pub fn boot_options(mut self, config: &Config) -> Self {
         if let Some(tftp_server_name) = &config.tftp_server_name {
             self = self.add_option(66, tftp_server_name.as_bytes());
         }
@@ -179,7 +179,7 @@ impl DhcpOptionBuilder {
 }
 
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
-pub(crate) enum DhcpMessageType {
+pub enum DhcpMessageType {
     Discover = 1,
     Offer = 2,
     Request = 3,
@@ -190,9 +190,9 @@ pub(crate) enum DhcpMessageType {
 }
 
 #[derive(Clone)]
-pub(super) struct DhcpLease {
+pub struct DhcpLease {
     mac_addr: MacAddr,
-    pub(super) ip_addr: Ipv4Addr,
+    pub ip_addr: Ipv4Addr,
     expires_at: Instant,
 }
 
@@ -220,7 +220,7 @@ impl<'de> Deserialize<'de> for DhcpLease {
 
 #[derive(Serialize, Deserialize)]
 pub struct DhcpManager {
-    pub(super) leases: Vec<DhcpLease>,
+    pub leases: Vec<DhcpLease>,
 }
 
 impl Default for DhcpManager {
@@ -280,7 +280,7 @@ impl DhcpManager {
         MacAddr::from([a, b, c, d, e, f])
     }
 
-    pub(super) fn find_lease_by_mac(&self, mac: &MacAddr, clock: &dyn Clock) -> Option<&DhcpLease> {
+    pub fn find_lease_by_mac(&self, mac: &MacAddr, clock: &dyn Clock) -> Option<&DhcpLease> {
         self.leases.iter().find(|l| l.mac_addr == *mac && l.expires_at > clock.now())
     }
 
