@@ -230,12 +230,18 @@ mod tests {
     #[tokio::test]
     async fn test_bind_tcp_loopback_reuseaddr() {
         let listener = bind_tcp_loopback(0).expect("Failed to bind ephemeral port");
-        let port = listener.local_addr().unwrap().port();
+        let addr = listener.local_addr().unwrap();
+        // Hold an accepted connection on `addr` so the port stays in the kernel
+        // bind table across listener drop (avoiding ephemeral port theft) and
+        // rebinding genuinely requires SO_REUSEADDR.
+        let (_client_stream, (_server_stream, _)) =
+            tokio::try_join!(tokio::net::TcpStream::connect(addr), listener.accept())
+                .expect("Failed to establish loopback connection");
         drop(listener);
-        // Immediately rebinding to the recently closed port should succeed due to
-        // SO_REUSEADDR on Unix
-        let rebound = bind_tcp_loopback(port);
-        assert!(rebound.is_ok());
+
+        let rebound = bind_tcp_loopback(addr.port()).expect("Rebind with SO_REUSEADDR failed");
+        assert_eq!(rebound.local_addr().unwrap().port(), addr.port());
+        assert!(socket2::SockRef::from(&rebound).reuse_address().unwrap());
     }
 
     #[tokio::test]
