@@ -18,6 +18,7 @@ use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     path::PathBuf,
+    rc::Rc,
 };
 
 use tracing::warn;
@@ -157,6 +158,10 @@ pub(crate) struct SlirpConfigs {
     _c_vdomainname: Option<CString>,
     _c_vhostname: Option<CString>,
     _c_tftp_path: Option<CString>,
+    // Use `Rc` rather than `Box` so moving `SlirpConfigs` does not invalidate
+    // the read-only raw pointers stored in `Slirp` until `slirp_cleanup`.
+    c_outbound_addr: Option<Rc<libslirp_sys::sockaddr_in>>,
+    c_outbound_addr6: Option<Rc<libslirp_sys::sockaddr_in6>>,
     _c_host_dns: [libslirp_sys::sockaddr_storage; MAX_DNS_SERVERS],
     // TODO: add other fields
 }
@@ -266,6 +271,10 @@ fn to_socketaddr_storage(dns: &[SocketAddr]) -> [libslirp_sys::sockaddr_storage;
     result
 }
 
+fn rc_as_mut_ptr<T>(storage: Option<&Rc<T>>) -> *mut T {
+    storage.map_or(std::ptr::null_mut(), |addr| Rc::as_ptr(addr).cast_mut())
+}
+
 impl SlirpConfigs {
     /// Creates a new `SlirpConfigs` instance from a Rust `SlirpConfig`.
     ///
@@ -287,6 +296,10 @@ impl SlirpConfigs {
         let c_tftp_server_name = as_cstring(&config.tftp_server_name);
         let c_bootfile = as_cstring(&config.bootfile);
         let c_vdomainname = as_cstring(&config.vdomainname);
+        let c_outbound_addr =
+            config.outbound_addr.map(|addr| Rc::new(libslirp_sys::sockaddr_in::from(addr)));
+        let c_outbound_addr6 =
+            config.outbound_addr6.map(|addr| Rc::new(libslirp_sys::sockaddr_in6::from(addr)));
 
         let c_host_dns = to_socketaddr_storage(&config.host_dns);
 
@@ -295,6 +308,8 @@ impl SlirpConfigs {
         // this code must have a Rust member is `SlirpConfigs` that
         // holds the storage.
         let as_ptr = |p: &Option<CString>| p.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        let outbound_addr_ptr = rc_as_mut_ptr(c_outbound_addr.as_ref());
+        let outbound_addr6_ptr = rc_as_mut_ptr(c_outbound_addr6.as_ref());
 
         let c_slirp_config = libslirp_sys::SlirpConfig {
             version: config.version,
@@ -321,10 +336,8 @@ impl SlirpConfigs {
             if_mru: config.if_mru,
             disable_host_loopback: config.disable_host_loopback,
             enable_emu: config.enable_emu,
-            // TODO: add field
-            outbound_addr: std::ptr::null_mut(),
-            // TODO: add field
-            outbound_addr6: std::ptr::null_mut(),
+            outbound_addr: outbound_addr_ptr,
+            outbound_addr6: outbound_addr6_ptr,
             disable_dns: config.disable_dns,
             disable_dhcp: config.disable_dhcp,
             mfr_id: config.mfr_id,
@@ -343,12 +356,23 @@ impl SlirpConfigs {
             _c_bootfile: c_bootfile,
             _c_vdomainname: c_vdomainname,
             _c_tftp_path: c_tftp_path,
+            c_outbound_addr,
+            c_outbound_addr6,
             _c_host_dns: c_host_dns,
         }
     }
 
     /// Returns a reference to the C SlirpConfig.
     pub(crate) fn c_slirp_config(&self) -> &libslirp_sys::SlirpConfig {
+        // Guard the FFI invariant that C's outbound_addr pointers reference storage owned here.
+        debug_assert_eq!(
+            self.c_slirp_config.outbound_addr,
+            rc_as_mut_ptr(self.c_outbound_addr.as_ref())
+        );
+        debug_assert_eq!(
+            self.c_slirp_config.outbound_addr6,
+            rc_as_mut_ptr(self.c_outbound_addr6.as_ref())
+        );
         &self.c_slirp_config
     }
 }
@@ -413,6 +437,27 @@ mod tests {
         // Check string conversions and null pointers
         assert_eq!(c_configs.c_slirp_config().vhostname, std::ptr::null());
         assert_eq!(c_configs.c_slirp_config().tftp_server_name, std::ptr::null());
+        assert!(c_configs.c_slirp_config().outbound_addr.is_null());
+        assert!(c_configs.c_slirp_config().outbound_addr6.is_null());
+    }
+
+    #[test]
+    fn test_slirp_configs_outbound_addrs() {
+        let v4 = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 5353);
+        let v6 = SocketAddrV6::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 5353, 1, 2);
+
+        let configs = SlirpConfigs::new(&SlirpConfig {
+            outbound_addr: Some(v4),
+            outbound_addr6: Some(v6),
+            ..Default::default()
+        });
+
+        let stored_v4 = configs.c_outbound_addr.as_ref().expect("outbound_addr storage");
+        let stored_v6 = configs.c_outbound_addr6.as_ref().expect("outbound_addr6 storage");
+        assert_eq!(configs.c_slirp_config().outbound_addr, Rc::as_ptr(stored_v4).cast_mut());
+        assert_eq!(configs.c_slirp_config().outbound_addr6, Rc::as_ptr(stored_v6).cast_mut());
+        assert_eq!(SocketAddrV4::from(**stored_v4), v4);
+        assert_eq!(SocketAddrV6::from(**stored_v6), v6);
     }
 
     /// Tests the `lookup_host_dns` function with different inputs.

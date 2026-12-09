@@ -25,10 +25,14 @@ use std::{
 use bytes::Bytes;
 use libslirp_rs::{LibSlirp, SlirpConfig};
 use netsim_packets::{
-    ArpPacket, EthernetPacket, IP_P_ICMPV6, IP_P_UDP, Icmpv6Header, Icmpv6Type, IpPacket,
+    ArpPacket, EthernetPacket, IP_P_ICMPV6, IP_P_UDP, IcmpType, Icmpv6Header, Icmpv6Type, IpPacket,
     Ipv6Header, MacAddr, NDP_HOP_LIMIT, PacketBuilder, TransportPacket, arp_op, ether_type,
     na_flags, ndp_option, parse,
 };
+
+/// RFC 4443 §2.1 reserves ICMPv6 types 0..=127 for error messages and 128..=255
+/// for informational messages.
+const ICMPV6_INFO_TYPE_MIN: u8 = 128;
 
 pub const PAYLOAD: &[u8; 23] = b"Hello, UDP echo server!";
 pub const PAYLOAD_PONG: &[u8; 23] = b"Hello, UDP echo client!";
@@ -162,6 +166,9 @@ pub struct World {
     pub rx: Option<mpsc::Receiver<Bytes>>,
     pub servers: Vec<MockServer>,
     pub replies: Vec<UdpReply>,
+    icmpv4_unreach_codes: Vec<u8>,
+    icmpv6_error_count: usize,
+    icmpv6_ns_targets: Vec<Ipv6Addr>,
     initial_fd_count: usize,
     next_guest_port: u16,
 }
@@ -190,6 +197,9 @@ impl World {
             rx: None,
             servers: Vec::new(),
             replies: Vec::new(),
+            icmpv4_unreach_codes: Vec::new(),
+            icmpv6_error_count: 0,
+            icmpv6_ns_targets: Vec::new(),
             initial_fd_count,
             next_guest_port: Self::EPHEMERAL_PORT_START,
         }
@@ -313,8 +323,18 @@ impl World {
     /// When collecting multiple UDP replies from the network stack within a
     /// timeout.
     pub fn when_collect_replies(&mut self, expected_count: usize, timeout: Duration) {
+        self.when_collect_until(timeout, |w| w.replies.len() >= expected_count);
+    }
+
+    /// When waiting for at least one ICMPv4 Destination Unreachable packet
+    /// within a timeout.
+    pub fn when_wait_for_icmpv4_unreach(&mut self, timeout: Duration) {
+        self.when_collect_until(timeout, |w| !w.icmpv4_unreach_codes.is_empty());
+    }
+
+    fn when_collect_until(&mut self, timeout: Duration, mut stop: impl FnMut(&Self) -> bool) {
         let start = Instant::now();
-        while start.elapsed() < timeout && self.replies.len() < expected_count {
+        while start.elapsed() < timeout && !stop(self) {
             let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
                 break;
@@ -352,6 +372,12 @@ impl World {
                                             payload: udp_payload.to_vec(),
                                         });
                                     }
+                                    if let Some(TransportPacket::Icmp(icmp_header, _)) =
+                                        &packet.transport
+                                        && icmp_header.icmp_type == IcmpType::DestUnreachable as u8
+                                    {
+                                        self.icmpv4_unreach_codes.push(icmp_header.icmp_code);
+                                    }
                                 }
                                 IpPacket::V6(ipv6_header, _) => {
                                     if let Some(TransportPacket::Udp(udp_header, udp_payload)) =
@@ -375,6 +401,16 @@ impl World {
                                         && let EthernetPacket::Untagged { frame, .. } =
                                             &packet.ethernet
                                     {
+                                        if icmpv6_header.icmpv6_type < ICMPV6_INFO_TYPE_MIN {
+                                            self.icmpv6_error_count += 1;
+                                        } else if icmpv6_header.icmpv6_type
+                                            == Icmpv6Type::NeighborSolicitation as u8
+                                            && let Some(target) = icmpv6_payload
+                                                .get(..16)
+                                                .and_then(|addr| <[u8; 16]>::try_from(addr).ok())
+                                        {
+                                            self.icmpv6_ns_targets.push(Ipv6Addr::from(target));
+                                        }
                                         self.handle_ndp_request(
                                             frame.src_addr,
                                             ipv6_header,
@@ -511,6 +547,40 @@ impl World {
             "Expected no UDP replies, but received {} reply/replies: {:?}",
             self.replies.len(),
             self.replies
+        );
+    }
+
+    /// Then at least one ICMPv4 Destination Unreachable with `expected_code`
+    /// was received.
+    pub fn then_received_icmpv4_unreach_code(&self, expected_code: u8) {
+        assert!(
+            self.icmpv4_unreach_codes.contains(&expected_code),
+            "Expected ICMPv4 Destination Unreachable code {expected_code}, got {:?}",
+            self.icmpv4_unreach_codes
+        );
+    }
+
+    /// Then no ICMPv4 Destination Unreachable packets were received.
+    pub fn then_no_icmpv4_unreach_received(&self) {
+        assert!(
+            self.icmpv4_unreach_codes.is_empty(),
+            "Expected no ICMPv4 Destination Unreachable packets, but received codes {:?}",
+            self.icmpv4_unreach_codes
+        );
+    }
+
+    /// Then no ICMPv6 error packets (type < 128) or unexpected Neighbor
+    /// Solicitations were received.
+    pub fn then_no_icmpv6_errors_or_ns_received(&self) {
+        assert_eq!(
+            self.icmpv6_error_count, 0,
+            "Expected no ICMPv6 error packets, but received {}",
+            self.icmpv6_error_count
+        );
+        assert!(
+            self.icmpv6_ns_targets.is_empty(),
+            "Expected no ICMPv6 Neighbor Solicitations, but received targets {:?}",
+            self.icmpv6_ns_targets
         );
     }
 
