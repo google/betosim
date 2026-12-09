@@ -174,6 +174,21 @@ pub enum DataResponse {
     },
 }
 
+fn write_qos_list(
+    f: &mut std::fmt::Formatter<'_>,
+    command: &str,
+    qos_list: &[(u8, Qos)],
+) -> std::fmt::Result {
+    for (cid, qos) in qos_list {
+        write!(
+            f,
+            "{command}: {cid},{},{},{},{},{}\r\n",
+            qos.precedence, qos.delay, qos.reliability, qos.peak, qos.mean
+        )?;
+    }
+    Ok(())
+}
+
 impl std::fmt::Display for DataResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -187,46 +202,10 @@ impl std::fmt::Display for DataResponse {
                 }
                 Ok(())
             }
-            DataResponse::QosMinimum(qos_list) => {
-                for (cid, qos) in qos_list {
-                    write!(
-                        f,
-                        "+CGEQMIN: {cid},{},{},{},{},{}\r\n",
-                        qos.precedence, qos.delay, qos.reliability, qos.peak, qos.mean
-                    )?;
-                }
-                Ok(())
-            }
-            DataResponse::QosRequested(qos_list) => {
-                for (cid, qos) in qos_list {
-                    write!(
-                        f,
-                        "+CGEQREQ: {cid},{},{},{},{},{}\r\n",
-                        qos.precedence, qos.delay, qos.reliability, qos.peak, qos.mean
-                    )?;
-                }
-                Ok(())
-            }
-            DataResponse::QosMinimumGprs(qos_list) => {
-                for (cid, qos) in qos_list {
-                    write!(
-                        f,
-                        "+CGQMIN: {cid},{},{},{},{},{}\r\n",
-                        qos.precedence, qos.delay, qos.reliability, qos.peak, qos.mean
-                    )?;
-                }
-                Ok(())
-            }
-            DataResponse::QosRequestedGprs(qos_list) => {
-                for (cid, qos) in qos_list {
-                    write!(
-                        f,
-                        "+CGQREQ: {cid},{},{},{},{},{}\r\n",
-                        qos.precedence, qos.delay, qos.reliability, qos.peak, qos.mean
-                    )?;
-                }
-                Ok(())
-            }
+            DataResponse::QosMinimum(qos_list) => write_qos_list(f, "+CGEQMIN", qos_list),
+            DataResponse::QosRequested(qos_list) => write_qos_list(f, "+CGEQREQ", qos_list),
+            DataResponse::QosMinimumGprs(qos_list) => write_qos_list(f, "+CGQMIN", qos_list),
+            DataResponse::QosRequestedGprs(qos_list) => write_qos_list(f, "+CGQREQ", qos_list),
             DataResponse::PsAttach(attached) => {
                 let state = i32::from(*attached);
                 write!(f, "+CGATT: {state}\r\n")
