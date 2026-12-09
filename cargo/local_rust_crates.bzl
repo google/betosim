@@ -42,7 +42,7 @@ _CRATES = {
     "clap_derive": ("4.6.3", "32f2392eae7f16557a3d727ef3a12e57b2b2ca6f98566a5f4fb41ffe305df077"),
     "clap_lex": ("1.1.2", "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"),
     "codespan-reporting": ("0.13.1", "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"),
-    "command-fds": ("0.3.3", "1b60b5124979fccd9addd89d8b97a1d6eebb4950694520c75ddd722535ea443f"),
+    "command-fds": ("0.3.4", "7f7cac61f94c3dde1a995a8819fa609572d309118648f02d166c21ed1bdfd977"),
     "cpufeatures": ("0.3.1", "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"),
     "crc32fast": ("1.5.5", "2b929dd2a135771f40afabd1073f85eed59c800b7c61901e5c254270497dad64"),
     "data-encoding": ("2.11.1", "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"),
