@@ -35,7 +35,8 @@ class Task:
       if self.do_run():
         logging.info("%s completed!", self.name)
       else:
-        logging.info("%s incomplete", self.name)
+        logging.error("%s incomplete", self.name)
+        raise RuntimeError(f"Task {self.name} did not complete successfully")
     else:
       logging.info("Skipping %s", self.name)
 

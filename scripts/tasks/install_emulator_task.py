@@ -36,11 +36,6 @@ from utils import (
 )
 
 OBJS_DIR = AOSP_ROOT / "tools" / "netsim" / "objs"
-BAZEL_OUT_DIR = (
-    NETSIM_ROOT / "bazel-bin"
-    if (NETSIM_ROOT / "bazel-bin").is_dir()
-    else AOSP_ROOT / "bazel-bin" / "external" / "netsim+"
-)
 PLATFORM_SYSTEM = platform.system()
 PLATFORM_MACHINE = platform.machine()
 
@@ -119,26 +114,25 @@ class InstallEmulatorManager:
         return "darwin_aarch64"
     elif PLATFORM_SYSTEM == "Windows":
       return "windows"
-    else:
-      logging.info("Unsupported OS:", PLATFORM_SYSTEM, ",", PLATFORM_MACHINE)
-      return None
+    logging.error("Unsupported OS: %s, %s", PLATFORM_SYSTEM, PLATFORM_MACHINE)
+    return None
 
   def __prerequisites(self) -> bool:
     """Prerequisite checks for invalid cases"""
     if self.buildbot:
       # out_dir is not provided
       if not self.out_dir:
-        logging.info("Error: please specify '--out_dir' when using buildbots")
+        logging.error("Error: please specify '--out_dir' when using buildbots")
         return False
       # If out_dir does not exist
       elif not Path(self.out_dir).exists():
-        logging.info(f"Error: {self.out_dir} does not exist")
+        logging.error(f"Error: {self.out_dir} does not exist")
         return False
     else:
       # Without buildbots, this scripts is only runnable on Linux
       # TODO: support local builds for Mac and Windows (if needed beyond local_emulator_dir)
       if PLATFORM_SYSTEM != "Linux" and not self.local_emulator_dir:
-        logging.info(
+        logging.error(
             "The local case only works for Linux if you don't have"
             " --local_emulator_dir specified"
         )
@@ -151,7 +145,7 @@ class InstallEmulatorManager:
               for binary in self.binaries.keys()
           )
       ):
-        logging.info(
+        logging.error(
             "Please run 'scripts/build_tools.py --task Build' or"
             " 'scripts/build_tools.py --task CompileInstall' before running"
             " InstallEmulator"
@@ -180,7 +174,7 @@ class InstallEmulatorManager:
               os.chmod(filename, original_permissions)
     # Log and return False if the artifact does not exist
     if not zip_file_exists:
-      logging.info("Emulator artifact prebuilt is not found!")
+      logging.error("Emulator artifact prebuilt is not found!")
       return False
     # Remove all zip files
     files = glob.glob(
@@ -202,6 +196,31 @@ class InstallEmulatorManager:
 
     Note that the downloaded netsim artifacts are removed before copying.
     """
+    if not (emulator_filepath / binary_extension("emulator")).is_file():
+      raise FileNotFoundError(
+          f"Emulator binary not found in {emulator_filepath}"
+      )
+
+    copies = []
+    if self.buildbot:
+      bazel_out_dir = NETSIM_ROOT / "bazel-bin"
+      if not bazel_out_dir.is_dir():
+        legacy_dir = AOSP_ROOT / "bazel-bin" / "external" / "netsim+"
+        if legacy_dir.is_dir():
+          bazel_out_dir = legacy_dir
+      for binary, src in self.binaries.items():
+        binary_name = binary_extension(binary)
+        src_name = binary_extension(src)
+        staged_file = self.local_netsim_dir / binary_name
+        fallback_file = bazel_out_dir / src_name
+        src_file = staged_file if staged_file.is_file() else fallback_file
+        if not src_file.is_file():
+          raise FileNotFoundError(
+              f"Required netsim binary '{binary_name}' not found at"
+              f" {staged_file} or {fallback_file}"
+          )
+        copies.append((src_file, emulator_filepath / binary_name))
+
     # Remove all downloaded netsim artifacts
     files = glob.glob(str(emulator_filepath / "netsim*"))
     for fname in files:
@@ -212,17 +231,8 @@ class InstallEmulatorManager:
         os.remove(file)
     # Copy artifacts
     if self.buildbot:
-      # Copy netsim binaries
-      for binary, src in self.binaries.items():
-        binary_name = binary_extension(binary)
-        src_name = binary_extension(src)
-        src_file = self.local_netsim_dir / binary_name
-        if not src_file.exists():
-          src_file = BAZEL_OUT_DIR / src_name
-        if src_file.exists():
-          shutil.copy(src_file, emulator_filepath / binary_name)
-        else:
-          logging.warning(f"Binary not found: {src_file}")
+      for src_file, dest_file in copies:
+        shutil.copy(src_file, dest_file)
 
     else:
       shutil.copytree(

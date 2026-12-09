@@ -17,6 +17,7 @@
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import stat
 import tempfile
@@ -574,6 +575,105 @@ class CompileInstallTaskTest(unittest.TestCase):
             ],
         )
 
+  def test_compile_install_raises_when_bazel_bin_missing(self):
+    with tempfile.TemporaryDirectory() as tmp_dir_str:
+      sandbox_root = Path(tmp_dir_str)
+      sandbox_tmp = sandbox_root / "tmpdir"
+      sandbox_tmp.mkdir(parents=True, exist_ok=True)
+      sandbox_netsim = sandbox_root / "netsim"
+      sandbox_aosp = sandbox_root / "aosp"
+      out_dir = sandbox_root / "out"
+      dist_dir = sandbox_root / "dist"
+
+      args = _TestArgs(out_dir, dist_dir)
+      with (
+          mock.patch.dict(os.environ, {"TMPDIR": str(sandbox_tmp)}),
+          mock.patch.object(
+              platform, "system", autospec=True, return_value="Linux"
+          ),
+          mock.patch.object(
+              compile_install_task, "NETSIM_ROOT", sandbox_netsim
+          ),
+          mock.patch.object(compile_install_task, "AOSP_ROOT", sandbox_aosp),
+          mock.patch.object(
+              compile_install_task, "run", autospec=True, return_value=0
+          ),
+          mock.patch.object(
+              compile_install_task,
+              "get_bazel_path",
+              autospec=True,
+              return_value=Path("/bin/bazel"),
+          ),
+          mock.patch.object(
+              compile_install_task,
+              "get_bazel_build_configs",
+              autospec=True,
+              return_value=[],
+          ),
+          mock.patch.object(
+              compile_install_task,
+              "get_bazel_startup_options",
+              autospec=True,
+              return_value=[],
+          ),
+          mock.patch.object(
+              compile_install_task,
+              "get_bazel_targets",
+              autospec=True,
+              return_value=["//:all"],
+          ),
+      ):
+        task = CompileInstallTask(args, {})
+        with self.assertRaisesRegex(
+            FileNotFoundError, "Bazel output directory not found"
+        ):
+          task.do_run()
+
+      self.assertFalse(
+          (dist_dir / "installed-files-linux-x86_64.json").exists()
+      )
+
+  def test_generate_installed_files_json_raises_when_artifact_dir_missing(self):
+    with tempfile.TemporaryDirectory() as tmp_dir_str:
+      sandbox_root = Path(tmp_dir_str)
+      out_dir = sandbox_root / "out"
+      dist_dir = sandbox_root / "dist"
+      args = _TestArgs(out_dir, dist_dir)
+      with mock.patch.object(
+          platform, "system", autospec=True, return_value="Linux"
+      ):
+        task = CompileInstallTask(args, {})
+        with self.assertRaisesRegex(
+            FileNotFoundError, "Artifact directory not found"
+        ):
+          task._generate_installed_files_json()
+      self.assertFalse(
+          (dist_dir / "installed-files-linux-x86_64.json").exists()
+      )
+
+  def test_generate_installed_files_json_raises_when_binary_missing(self):
+    with tempfile.TemporaryDirectory() as tmp_dir_str:
+      sandbox_root = Path(tmp_dir_str)
+      out_dir = sandbox_root / "out"
+      dist_dir = sandbox_root / "dist"
+      staged_dir = out_dir / "distribution" / "emulator"
+      staged_dir.mkdir(parents=True, exist_ok=True)
+      (staged_dir / "netsim").write_text("dummy netsim")
+
+      args = _TestArgs(out_dir, dist_dir)
+      with mock.patch.object(
+          platform, "system", autospec=True, return_value="Linux"
+      ):
+        task = CompileInstallTask(args, {})
+        with self.assertRaisesRegex(
+            FileNotFoundError,
+            "Expected binary not found for size report: .*netsimd",
+        ):
+          task._generate_installed_files_json()
+      self.assertFalse(
+          (dist_dir / "installed-files-linux-x86_64.json").exists()
+      )
+
 
 class ZipArtifactTaskTest(unittest.TestCase):
 
@@ -911,6 +1011,179 @@ class ZipArtifactTaskTest(unittest.TestCase):
             str(ctx.exception),
         )
       self.assertFalse((dist_dir / "netsim-linux-x86_64-12345.zip").exists())
+
+  def test_zip_artifact_raises_when_artifact_dir_missing(self):
+    with tempfile.TemporaryDirectory() as tmp_dir_str:
+      sandbox_root = Path(tmp_dir_str)
+      out_dir = sandbox_root / "out"
+      dist_dir = sandbox_root / "dist"
+      args = _TestArgs(
+          out_dir, dist_dir, build_id="12345", target="linux_x86_64"
+      )
+      with mock.patch.object(
+          platform, "system", autospec=True, return_value="Linux"
+      ):
+        task = ZipArtifactTask(args)
+        task.enable(True)
+        with self.assertRaisesRegex(
+            FileNotFoundError, "Artifact directory not found"
+        ):
+          task.run()
+      self.assertFalse(dist_dir.exists())
+
+  def test_zip_artifact_raises_when_required_binary_missing(self):
+    with tempfile.TemporaryDirectory() as tmp_dir_str:
+      sandbox_root = Path(tmp_dir_str)
+      sandbox_netsim = sandbox_root / "netsim"
+      out_dir = sandbox_root / "out"
+      dist_dir = sandbox_root / "dist"
+      dest_dir = out_dir / "distribution" / "emulator"
+      dest_dir.mkdir(parents=True, exist_ok=True)
+      (dest_dir / "netsim").write_text("binary")
+
+      dest_netsim_proto = dest_dir / "proto" / "netsim"
+      dest_netsim_proto.mkdir(parents=True, exist_ok=True)
+      (dest_netsim_proto / "common.proto").write_text("// common")
+      dest_rc = dest_dir / "proto" / "rootcanal" / "configuration.proto"
+      dest_rc.parent.mkdir(parents=True, exist_ok=True)
+      dest_rc.write_text("// rc")
+
+      src_netsim_proto = sandbox_netsim / "proto" / "netsim"
+      src_netsim_proto.mkdir(parents=True, exist_ok=True)
+      (src_netsim_proto / "common.proto").write_text("// common")
+
+      args = _TestArgs(
+          out_dir, dist_dir, build_id="12345", target="linux_x86_64"
+      )
+      with (
+          mock.patch.object(
+              platform, "system", autospec=True, return_value="Linux"
+          ),
+          mock.patch.object(zip_artifact_task, "NETSIM_ROOT", sandbox_netsim),
+      ):
+        task = ZipArtifactTask(args)
+        task.enable(True)
+        with self.assertRaisesRegex(
+            FileNotFoundError,
+            "Missing required binaries in release distribution: netsimd",
+        ):
+          task.run()
+      self.assertFalse(dist_dir.exists())
+
+  def _stage_zip_inputs(self, sandbox_root, binaries):
+    sandbox_netsim = sandbox_root / "netsim"
+    out_dir = sandbox_root / "out"
+    dist_dir = sandbox_root / "dist"
+    dest_dir = out_dir / "distribution" / "emulator"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    for name, content in binaries.items():
+      (dest_dir / name).write_bytes(content)
+
+    (dest_dir / "proto" / "netsim").mkdir(parents=True, exist_ok=True)
+    (dest_dir / "proto" / "netsim" / "common.proto").write_text("// common")
+    (dest_dir / "proto" / "rootcanal").mkdir(parents=True, exist_ok=True)
+    (dest_dir / "proto" / "rootcanal" / "configuration.proto").write_text(
+        "// rc"
+    )
+    (sandbox_netsim / "proto" / "netsim").mkdir(parents=True, exist_ok=True)
+    (sandbox_netsim / "proto" / "netsim" / "common.proto").write_text(
+        "// common"
+    )
+    return sandbox_netsim, out_dir, dist_dir
+
+  def test_zip_artifact_raises_when_binary_is_empty(self):
+    with tempfile.TemporaryDirectory() as tmp_dir_str:
+      sandbox_netsim, out_dir, dist_dir = self._stage_zip_inputs(
+          Path(tmp_dir_str), {"netsim": b"binary", "netsimd": b""}
+      )
+      args = _TestArgs(
+          out_dir, dist_dir, build_id="12345", target="linux_x86_64"
+      )
+      with (
+          mock.patch.object(
+              platform, "system", autospec=True, return_value="Linux"
+          ),
+          mock.patch.object(zip_artifact_task, "NETSIM_ROOT", sandbox_netsim),
+      ):
+        task = ZipArtifactTask(args)
+        task.enable(True)
+        with self.assertRaisesRegex(
+            ValueError,
+            r"Empty required binaries in zip archive .*: netsimd$",
+        ):
+          task.run()
+      self.assertEqual(list(dist_dir.iterdir()), [])
+
+  def test_zip_artifact_raises_when_windows_binary_is_empty(self):
+    with tempfile.TemporaryDirectory() as tmp_dir_str:
+      sandbox_netsim, out_dir, dist_dir = self._stage_zip_inputs(
+          Path(tmp_dir_str),
+          {"netsim.exe": b"binary", "netsimd.exe": b"", "netsimd": b"bare"},
+      )
+      args = _TestArgs(
+          out_dir, dist_dir, build_id="12345", target="windows_x86_64"
+      )
+      with (
+          mock.patch.object(
+              platform, "system", autospec=True, return_value="Windows"
+          ),
+          mock.patch.object(zip_artifact_task, "NETSIM_ROOT", sandbox_netsim),
+      ):
+        task = ZipArtifactTask(args)
+        task.enable(True)
+        with self.assertRaisesRegex(
+            ValueError,
+            r"Empty required binaries in zip archive .*: netsimd\.exe$",
+        ):
+          task.run()
+      self.assertEqual(list(dist_dir.iterdir()), [])
+
+  def test_zip_artifact_verifies_windows_exe_binaries_succeeds(self):
+    with tempfile.TemporaryDirectory() as tmp_dir_str:
+      sandbox_netsim, out_dir, dist_dir = self._stage_zip_inputs(
+          Path(tmp_dir_str),
+          {"netsim.exe": b"cli-bin", "netsimd.exe": b"daemon-bin"},
+      )
+      args = _TestArgs(
+          out_dir, dist_dir, build_id="12345", target="windows_x86_64"
+      )
+      with (
+          mock.patch.object(
+              platform, "system", autospec=True, return_value="Windows"
+          ),
+          mock.patch.object(zip_artifact_task, "NETSIM_ROOT", sandbox_netsim),
+      ):
+        task = ZipArtifactTask(args)
+        task.enable(True)
+        task.run()
+      zip_path = dist_dir / "netsim-windows_msvc-x86_64-12345.zip"
+      self.assertTrue(zip_path.is_file())
+      with zipfile.ZipFile(zip_path, "r") as zf:
+        self.assertEqual(zf.read("netsim.exe"), b"cli-bin")
+        self.assertEqual(zf.read("netsimd.exe"), b"daemon-bin")
+
+  def test_zip_artifact_verify_archive_raises_when_binary_missing(self):
+    with tempfile.TemporaryDirectory() as tmp_dir_str:
+      sandbox_root = Path(tmp_dir_str)
+      zip_path = sandbox_root / "incomplete.zip"
+      with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("netsim.exe", b"cli-bin")
+        zf.writestr("netsimd", b"bare-without-exe")
+      args = _TestArgs(
+          sandbox_root / "out",
+          sandbox_root / "dist",
+          build_id="12345",
+          target="windows_x86_64",
+      )
+      with mock.patch.object(
+          platform, "system", autospec=True, return_value="Windows"
+      ):
+        task = ZipArtifactTask(args)
+        with self.assertRaisesRegex(
+            FileNotFoundError,
+            r"Missing required binaries in zip archive .*: netsimd\.exe$",
+        ):
+          task._verify_zip_archive(zip_path)
 
 
 if __name__ == "__main__":

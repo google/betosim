@@ -207,6 +207,21 @@ py_test(
 )
 
 py_test(
+    name = "task_test",
+    srcs = [
+        "scripts/environment.py",
+        "scripts/tasks/install_emulator_task.py",
+        "scripts/tasks/run_pytest_task.py",
+        "scripts/tasks/task.py",
+        "scripts/tasks/task_test.py",
+        "scripts/time_formatter.py",
+        "scripts/utils.py",
+    ],
+    imports = ["scripts"],
+    main = "scripts/tasks/task_test.py",
+)
+
+py_test(
     name = "utils_and_environment_test",
     srcs = [
         "scripts/environment.py",

@@ -168,32 +168,26 @@ class CompileInstallTask(Task):
     """Generates installed-files.json for size tracking."""
     search_dir = self.out / "distribution" / "emulator"
     if not search_dir.is_dir():
-      logging.warning(
-          f"Artifact directory not found: {search_dir}. Skipping JSON"
-          " generation."
-      )
-      return
+      raise FileNotFoundError(f"Artifact directory not found: {search_dir}")
 
     installed_files = []
     for bin_name in self.binaries:
       actual_name = binary_extension(bin_name)
       bin_path = search_dir / actual_name
-      if bin_path.is_file():
-        size = bin_path.stat().st_size
-
-        # Calculate SHA256
-        sha256_hash = hashlib.sha256()
-        with open(bin_path, "rb") as f:
-          while byte_block := f.read(4096):
-            sha256_hash.update(byte_block)
-        sha256 = sha256_hash.hexdigest()
-
-        installed_files.append(
-            {"Name": bin_name, "Size": size, "SHA256": sha256}
+      if not bin_path.is_file():
+        raise FileNotFoundError(
+            f"Expected binary not found for size report: {bin_path}"
         )
+      size = bin_path.stat().st_size
 
-    if not installed_files:
-      logging.warning("No binaries found to track for size report.")
+      # Calculate SHA256
+      sha256_hash = hashlib.sha256()
+      with open(bin_path, "rb") as f:
+        while byte_block := f.read(4096):
+          sha256_hash.update(byte_block)
+      sha256 = sha256_hash.hexdigest()
+
+      installed_files.append({"Name": bin_name, "Size": size, "SHA256": sha256})
 
     target_str = platform_to_target_name(self.args.target or platform.system())
     dist_dir = Path(self.args.dist_dir).absolute()
@@ -232,11 +226,10 @@ class CompileInstallTask(Task):
     dest_dir = self.out / "distribution" / "emulator"
     logging.info(f"Installing artifacts from {search_dir} to {dest_dir}")
 
-    try:
-      if not search_dir.is_dir():
-        logging.error(f"Bazel output directory not found: {search_dir}")
-        return False
+    if not search_dir.is_dir():
+      raise FileNotFoundError(f"Bazel output directory not found: {search_dir}")
 
+    try:
       dest_dir.mkdir(exist_ok=True, parents=True)
 
       # Copy netsim binaries

@@ -106,8 +106,8 @@ class RunPytestManager:
     and run the run_tests.sh script.
     """
     emulator_bin = self.dir / binary_extension("emulator")
-    if not (self.dir.exists() and emulator_bin.exists()):
-      logging.info(
+    if not (self.dir.is_dir() and emulator_bin.is_file()):
+      logging.error(
           "Please run 'scripts/build_tools.py --task InstallEmulator' "
           "before running RunPyTest"
       )
