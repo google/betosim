@@ -278,3 +278,13 @@ py_test(
     imports = ["scripts"],
     main = "scripts/utils_and_environment_test.py",
 )
+
+py_test(
+    name = "wifi_rx_bench_test",
+    srcs = [
+        "scripts/wifi_rx_bench.py",
+        "scripts/wifi_rx_bench_test.py",
+    ],
+    imports = ["scripts"],
+    main = "scripts/wifi_rx_bench_test.py",
+)

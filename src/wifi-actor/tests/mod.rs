@@ -19,6 +19,7 @@ mod lifecycle_test;
 mod multiclient_nullfunc_test;
 mod packet_routing_test;
 mod pmsr_test;
+mod rx_perf_bench;
 mod slirp_dual_mapping_test;
 mod stats_test;
 mod veth_test;

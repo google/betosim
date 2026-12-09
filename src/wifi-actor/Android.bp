@@ -138,6 +138,7 @@ rust_test_host {
         "tests/multiclient_nullfunc_test.rs",
         "tests/packet_routing_test.rs",
         "tests/pmsr_test.rs",
+        "tests/rx_perf_bench.rs",
         "tests/slirp_dual_mapping_test.rs",
         "tests/stats_test.rs",
         "tests/veth_test.rs",
