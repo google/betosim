@@ -137,7 +137,12 @@ impl World {
     }
 
     pub(crate) async fn given_chip(&mut self, id: u32, kind: ChipKind) -> &mut Self {
-        let params = ChipCreate { packet_stream: None, packet_sink: None, chip: chip(kind) };
+        let params = ChipCreate {
+            packet_stream: None,
+            packet_sink: None,
+            chip: chip(kind),
+            device_name: None,
+        };
         self.client.create(ChipId(id), params).await.expect("given_chip create");
         self
     }
@@ -181,6 +186,7 @@ impl World {
             packet_stream: Some(Box::new(ReceiverStream::new(uplink_rx))),
             packet_sink: Some(packet_sink),
             chip,
+            device_name: None,
         };
         self.client.create(id, params).await.expect("given_guest_chip create");
         self.guests.insert(id, Guest { mac, ip, uplink, downlink });
@@ -188,7 +194,12 @@ impl World {
     }
 
     pub(crate) async fn when_create_chip(&mut self, id: u32, kind: ChipKind) -> &mut Self {
-        let params = ChipCreate { packet_stream: None, packet_sink: None, chip: chip(kind) };
+        let params = ChipCreate {
+            packet_stream: None,
+            packet_sink: None,
+            chip: chip(kind),
+            device_name: None,
+        };
         self.last_error = self.client.create(ChipId(id), params).await.err();
         self
     }

@@ -98,6 +98,8 @@ pub enum DeviceAction {
     GetRadioStats,
     GetLastModified,
     NotifyChipRemoved(DeviceId, ChipId),
+    /// Updates a Bluetooth chip's assigned MAC address on its owning device.
+    NotifyChipAddress(DeviceId, ChipId, String),
     AddChip {
         chip_config: Box<DeviceChipCreate>,
         packet_stream: Option<PacketStream>,
@@ -137,6 +139,9 @@ impl fmt::Debug for DeviceAction {
             DeviceAction::GetLastModified => write!(f, "GetLastModified"),
             DeviceAction::NotifyChipRemoved(device_id, chip_id) => {
                 f.debug_tuple("NotifyChipRemoved").field(device_id).field(chip_id).finish()
+            }
+            DeviceAction::NotifyChipAddress(d, c, a) => {
+                f.debug_tuple("NotifyChipAddress").field(d).field(c).field(a).finish()
             }
             DeviceAction::AddChip { chip_config, .. } => f
                 .debug_struct("AddChip")

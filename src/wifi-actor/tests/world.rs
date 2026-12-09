@@ -690,8 +690,12 @@ impl World {
             ..Default::default()
         };
 
-        let params =
-            ChipCreate { packet_stream: Some(packet_stream), packet_sink: Some(packet_sink), chip };
+        let params = ChipCreate {
+            packet_stream: Some(packet_stream),
+            packet_sink: Some(packet_sink),
+            chip,
+            device_name: None,
+        };
 
         self.wifi_client.create(ChipId(chip_id), params).await.expect("Failed to create chip");
 

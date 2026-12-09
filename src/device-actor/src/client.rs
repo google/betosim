@@ -182,6 +182,20 @@ impl DeviceClient {
         }
     }
 
+    /// Updates the assigned Bluetooth MAC address stored for a chip on its device.
+    pub async fn notify_chip_address(
+        &self,
+        id: DeviceId,
+        chip_id: netsim_model::ChipId,
+        address: String,
+    ) -> Result<(), ClientError> {
+        let action = DeviceAction::NotifyChipAddress(id, chip_id, address);
+        match self.inner.perform_action(Some(id), action).err_into::<ClientError>().await? {
+            DeviceActionResult::Success => Ok(()),
+            _other => Err(ClientError::Recv("Unexpected action result".to_string())),
+        }
+    }
+
     /// Fetches the latest radio statistics from all associated chip clients.
     pub async fn get_radio_stats(
         &self,

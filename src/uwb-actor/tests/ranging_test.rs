@@ -221,7 +221,8 @@ async fn test_anchor_rejects_packet_stream() {
     // Given anchor create params carrying a packet stream
     let (stream, _tx) = mock_stream();
     let chip = Chip::new_test_uwb_anchor("uwb_anchor".to_string(), None);
-    let params = ChipCreate { packet_stream: Some(stream), packet_sink: None, chip };
+    let params =
+        ChipCreate { packet_stream: Some(stream), packet_sink: None, chip, device_name: None };
     // When creating the anchor
     let err = world.client.create(ANCHOR_CHIP, params).await.expect_err("stream fails");
     // Then creation fails with InvalidArguments

@@ -12,10 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use actor_framework::ActorLifecycle;
+use std::{collections::HashSet, io};
+
+use actor_framework::{ActorLifecycle, FrameworkError};
+use bluetooth_actor::BluetoothError;
 use bytes::Bytes;
-use common::util::netsim_logger::isolated_error_stats;
-use netsim_model::{ChipClient, ChipId};
+use common::util::{bluetooth_mac::is_valid_mac_address, netsim_logger::isolated_error_stats};
+use netsim_model::{ChipClient, ChipError, ChipId, DeviceId};
 use netsim_packets::Reset;
 use tokio::time::Duration;
 
@@ -293,4 +296,100 @@ async fn test_on_task_closed_for_absent_chip_skips_delete_without_error_stats() 
     // Then the packet stream for that chip ID is removed and no error stats are recorded
     assert_eq!(ctx.removed_streams, [ABSENT_CHIP_ID]);
     World::then_error_stats_are(&table, &[]);
+}
+
+// Scenario: Overlapping emulators receive distinct MACs and reclaim on reboot
+#[tokio::test]
+async fn test_duplicate_in_memory_devices_assign_distinct_macs_and_reclaim() {
+    // Given a BluetoothActor with address reuse disabled and device-action capture enabled
+    let mut world = World::new_with_device_actions(false);
+    // When two emulators with the same name are active together
+    let (c1, m1) = world.when_create_stream_device_chip("", Some("Pixel_9")).await.unwrap();
+    let (c2, m2) = world.when_create_stream_device_chip("", Some("Pixel_9")).await.unwrap();
+    // Then both get distinct valid MACs and emit async NotifyChipAddress back-updates
+    assert!(is_valid_mac_address(&m1), "invalid first MAC: {m1}");
+    assert!(is_valid_mac_address(&m2), "invalid second MAC: {m2}");
+    assert_ne!(m1, m2);
+    let synced = HashSet::from([
+        world.then_device_receives_chip_address().await,
+        world.then_device_receives_chip_address().await,
+    ]);
+    assert_eq!(synced, HashSet::from([(DeviceId(1), c1, m1.clone()), (DeviceId(2), c2, m2)]));
+    // When the first emulator disconnects and reconnects
+    world.client.delete(c1).await.unwrap();
+    // Then the reconnecting emulator reclaims its primary MAC
+    assert_eq!(world.when_create_stream_device_chip("", Some("Pixel_9")).await.unwrap().1, m1);
+}
+
+// Scenario: Stream-backed duplicate emulator passing an active explicit MAC gets an ephemeral MAC
+#[tokio::test]
+async fn test_stream_backed_duplicate_explicit_mac_gets_distinct_ephemeral_mac() {
+    // Given a BluetoothActor with address reuse disabled and one live emulator with an explicit MAC
+    let mut world = World::new_with_device_actions(false);
+    let persisted = "AA:BB:CC:DD:EE:01";
+    let (c1, m1) = world.when_create_stream_device_chip(persisted, Some("Pixel_9")).await.unwrap();
+    assert_eq!(m1, persisted);
+    // When a second concurrent emulator connects with the same explicit MAC
+    let (_, m2) =
+        world.when_create_stream_device_chip("aa-bb-cc-dd-ee-01", Some("Pixel_9")).await.unwrap();
+    // Then it receives a distinct valid MAC and the primary MAC remains reclaimable on reboot
+    assert!(is_valid_mac_address(&m2), "invalid ephemeral MAC: {m2}");
+    assert_ne!(m2, persisted);
+    world.client.delete(c1).await.unwrap();
+    assert_eq!(
+        world.when_create_stream_device_chip("", Some("Pixel_9")).await.unwrap().1,
+        persisted
+    );
+}
+
+// Scenario: Ephemeral websocket-device-* and hci-server socket-* clients fall back to legacy MACs
+#[tokio::test]
+async fn test_ephemeral_stream_devices_leave_no_reservation() {
+    // Given a BluetoothActor in default mode
+    let mut world = World::new_with_device_actions(true);
+    // When ephemeral synthesized websocket-device-* and socket-* clients connect without addresses
+    let (_, ws) = world
+        .when_create_stream_device_chip("", Some("websocket-device-127.0.0.1:40001"))
+        .await
+        .unwrap();
+    let (_, sock) =
+        world.when_create_stream_device_chip("", Some("socket-127.0.0.1:40002")).await.unwrap();
+    // Then both bypass in-memory reservation and use distinct legacy chip-ID addresses
+    assert!(ws.starts_with("00:00:00:00:"), "expected legacy MAC, got {ws}");
+    assert!(sock.starts_with("00:00:00:00:"), "expected legacy MAC, got {sock}");
+    assert_ne!(ws, sock);
+}
+
+// Scenario: Non-stream explicit duplicate MAC is rejected when address reuse is disabled
+#[tokio::test]
+async fn test_explicit_duplicate_mac_rejected_for_non_stream_when_reuse_disabled() {
+    // Given a BluetoothActor with address reuse disabled and one non-stream chip with explicit MAC
+    let mut world = World::new_with_device_actions(false);
+    let explicit = "11:22:33:44:55:66";
+    let (_, m1) = world.when_create_device_chip(explicit, Some("BtStrict1")).await.unwrap();
+    assert_eq!(m1, explicit);
+    // When a second non-stream chip requests the same explicit MAC
+    let dup = world.when_create_device_chip(explicit, Some("BtStrict2")).await;
+    // Then creation fails with AlreadyExists
+    assert!(
+        matches!(dup, Err(FrameworkError::ServiceError(BluetoothError::Chip(ChipError::Io(ref e)))) if e.kind() == io::ErrorKind::AlreadyExists),
+        "got {dup:?}"
+    );
+}
+
+// Scenario: Malformed explicit MAC on a stream-backed device chip fails with InvalidAddress
+#[tokio::test]
+async fn test_malformed_explicit_mac_returns_invalid_address() {
+    // Given a BluetoothActor with address reuse disabled
+    let mut world = World::new_with_device_actions(false);
+    // When a stream-backed device chip is created with a malformed explicit MAC address
+    let err = world.when_create_stream_device_chip("not-a-mac", Some("Pixel_9")).await;
+    // Then the request fails with ChipError::InvalidAddress
+    assert!(
+        matches!(
+            err,
+            Err(FrameworkError::ServiceError(BluetoothError::Chip(ChipError::InvalidAddress(_))))
+        ),
+        "expected InvalidAddress, got {err:?}"
+    );
 }

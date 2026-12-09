@@ -17,6 +17,7 @@ use std::{
     sync::Arc,
 };
 
+use common::util::bluetooth_mac::BluetoothMacAllocator;
 use device_actor::DeviceClient;
 use netsim_model::{Chip, ChipId};
 use parking_lot::{Mutex, RwLock};
@@ -122,6 +123,8 @@ pub struct BluetoothActor {
     /// Shared with HciCallbacks so synchronous Rootcanal callbacks can record
     /// invalid packets for GetStatistics.
     pub(crate) invalid_packets: HashMap<ChipId, Arc<Mutex<VecDeque<netsim_model::InvalidPacket>>>>,
+    pub(crate) mac_allocator: BluetoothMacAllocator,
+    pub(crate) disable_address_reuse: bool,
 }
 
 impl BluetoothActor {
@@ -151,6 +154,8 @@ impl BluetoothActor {
             device_client,
             event_rx: Mutex::new(Some(event_rx)),
             invalid_packets: HashMap::new(),
+            mac_allocator: BluetoothMacAllocator::default(),
+            disable_address_reuse,
         }
     }
 }

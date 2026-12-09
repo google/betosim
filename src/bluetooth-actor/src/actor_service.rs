@@ -12,9 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::Arc,
+};
 
 use actor_framework::{ActorService, DynContext};
+use common::util::bluetooth_mac::{is_valid_mac_address, normalize_mac_address};
 use device_actor::DeviceClient;
 use netsim_model::{BluetoothMode, Chip, ChipCreate, ChipId, ChipUpdate, ChipVariant, DeviceId};
 use parking_lot::Mutex;
@@ -77,6 +81,11 @@ impl ActorService for BluetoothActor {
             }
         }
 
+        // Reject duplicate ChipId before side effects (sync_device_name, allocator, streams/tasks).
+        if self.chips.read().contains_key(&chip_id) {
+            return Err(BluetoothError::Chip(netsim_model::ChipError::ChipExists(chip_id.0)));
+        }
+
         let name =
             if params.chip.name.is_empty() && matches!(bluetooth.mode, BluetoothMode::Beacon(_)) {
                 let name = crate::beacon_utils::generate_default_name(chip_id.0);
@@ -86,19 +95,51 @@ impl ActorService for BluetoothActor {
                 params.chip.name.clone()
             };
 
-        let raw_address = if !bluetooth.address.is_empty() {
-            bluetooth.address.clone()
-        } else if let BluetoothMode::Beacon(ref beacon_params) = bluetooth.mode
-            && !beacon_params.ble_beacon.address.is_empty()
-        {
-            beacon_params.ble_beacon.address.clone()
-        } else {
-            crate::beacon_utils::generate_legacy_address(chip_id.into())
+        let input_address = bluetooth.address.as_str();
+        let has_packet_stream = params.packet_stream.is_some();
+        let device_key = params.device_name.as_deref().unwrap_or("");
+        let active_macs: HashSet<String> = self
+            .chips
+            .read()
+            .values()
+            .filter_map(|c| match &c.variant {
+                Some(ChipVariant::Bluetooth(bt)) if !bt.address.is_empty() => {
+                    Some(normalize_mac_address(&bt.address))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut staged_allocator = None;
+        let raw_address = match &bluetooth.mode {
+            BluetoothMode::Device(_) if has_packet_stream => {
+                if !input_address.is_empty() {
+                    validate_mac_address(input_address)?;
+                }
+                let mut next_allocator = self.mac_allocator.clone();
+                let allocated = next_allocator.allocate(device_key, input_address, &active_macs);
+                staged_allocator = Some(next_allocator);
+                allocated
+                    .unwrap_or_else(|| crate::beacon_utils::generate_legacy_address(chip_id.into()))
+            }
+            BluetoothMode::Beacon(bp)
+                if input_address.is_empty() && !bp.ble_beacon.address.is_empty() =>
+            {
+                bp.ble_beacon.address.clone()
+            }
+            _ if !input_address.is_empty() => input_address.to_string(),
+            _ => crate::beacon_utils::generate_legacy_address(chip_id.into()),
         };
 
         let address: rootcanal::Address = raw_address.parse().map_err(|e| {
             BluetoothError::Chip(netsim_model::ChipError::InvalidAddress(Box::new(e)))
         })?;
+        let assigned_address = address.to_string();
+        if self.disable_address_reuse
+            && active_macs.contains(&normalize_mac_address(&assigned_address))
+        {
+            Err(rootcanal::error::Error::AddressInUse(address)).to_chip_error()?;
+        }
+        let address_changed = assigned_address != input_address;
 
         let mut mode = bluetooth.mode.clone();
         if let BluetoothMode::Beacon(ref mut beacon_params) = mode
@@ -121,7 +162,7 @@ impl ActorService for BluetoothActor {
 
         // Ensure radio states are enabled by default for initial state
         if let Some(netsim_model::ChipVariant::Bluetooth(ref mut bluetooth)) = chip.variant {
-            bluetooth.address = address.to_string();
+            bluetooth.address.clone_from(&assigned_address);
             bluetooth.low_energy.state.get_or_insert(true);
             // Beacons are BLE-only and must not respond to classic BR/EDR inquiries
             let is_beacon = matches!(bluetooth.mode, BluetoothMode::Beacon(_));
@@ -163,10 +204,12 @@ impl ActorService for BluetoothActor {
         }
         .with_invalid_packets(invalid_packets.clone());
 
+        let mut cleanup = CreateCleanup { rootcanal: None, ctx, chip_id, armed: true };
         // 3. Create Rootcanal Controller
         self.rootcanal
             .new_controller(chip_id.0, address, Box::new(callback), Some(&config_bytes))
             .to_chip_error()?;
+        cleanup.rootcanal = Some(self.rootcanal.clone());
 
         // 4. Create Chip Info in Context
         match &mode {
@@ -190,12 +233,25 @@ impl ActorService for BluetoothActor {
                 crate::sniffer::create(&self.rootcanal, chip_id, params)?;
             }
         }
+        cleanup.armed = false;
+        drop(cleanup);
         if let Some(netsim_model::ChipVariant::Bluetooth(ref mut bluetooth)) = chip.variant {
             bluetooth.mode = mode;
+        }
+        let device_id = chip.device_id;
+        if let Some(allocator) = staged_allocator {
+            self.mac_allocator = allocator;
         }
         self.chips.write().insert(chip_id, chip.clone());
         self.initial_chips.insert(chip_id, chip);
         self.invalid_packets.insert(chip_id, invalid_packets);
+        if is_device && address_changed && device_id.0 != 0 {
+            let dc = self.device_client.clone();
+            tokio::spawn(
+                sync_chip_address_once(dc, device_id, chip_id, assigned_address)
+                    .with_current_subscriber(),
+            );
+        }
         Ok(chip_id)
     }
 
@@ -394,6 +450,40 @@ impl ActorService for BluetoothActor {
     }
 }
 
+struct CreateCleanup<'a> {
+    rootcanal: Option<Arc<rootcanal::Rootcanal>>,
+    ctx: &'a mut DynContext<BluetoothActor>,
+    chip_id: ChipId,
+    armed: bool,
+}
+
+impl Drop for CreateCleanup<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ctx.abort(self.chip_id);
+            self.ctx.remove_stream(self.chip_id);
+            if let Some(rc) = &self.rootcanal
+                && let Err(error) = rc.remove_controller(self.chip_id.0)
+            {
+                warn!(
+                    ?error,
+                    chip_id = %self.chip_id,
+                    "Failed to remove RootCanal controller during create cleanup"
+                );
+            }
+        }
+    }
+}
+
+fn validate_mac_address(raw: &str) -> Result<(), BluetoothError> {
+    if !is_valid_mac_address(raw) {
+        return Err(BluetoothError::Chip(netsim_model::ChipError::InvalidAddress(
+            format!("invalid Bluetooth MAC address: {raw}").into(),
+        )));
+    }
+    Ok(())
+}
+
 fn beacon_device_name(chip: &Chip) -> &str {
     if chip.product_name.is_empty() { &chip.name } else { &chip.product_name }
 }
@@ -407,6 +497,23 @@ async fn sync_device_name_once(dc: DeviceClient, device_id: DeviceId, name: Stri
             ?error,
             code = crate::err::Code::SyncDeviceNameFailed as u32,
             "Failed to sync device name for device {device_id}"
+        );
+    }
+}
+
+async fn sync_chip_address_once(
+    dc: DeviceClient,
+    device_id: DeviceId,
+    chip_id: ChipId,
+    address: String,
+) {
+    if let Err(error) = dc.notify_chip_address(device_id, chip_id, address).await
+        && !dc.is_expected_teardown_error(&error)
+    {
+        warn!(
+            ?error,
+            code = crate::err::Code::SyncChipAddressFailed as u32,
+            "Failed to sync Bluetooth address for device {device_id} chip {chip_id}"
         );
     }
 }
@@ -437,7 +544,10 @@ impl BluetoothActor {
 
 #[cfg(test)]
 mod tests {
-    use actor_framework::{ResourceClient, ResourceRequest};
+    use actor_framework::{
+        BoxStream, BoxTypedStream, Context, ResourceClient, ResourceRequest, TimerCallback,
+        TimerKey,
+    };
     use common::util::netsim_logger::isolated_error_stats;
     use device_actor::DeviceError;
     use netsim_model::{
@@ -490,6 +600,7 @@ mod tests {
             packet_stream: None,
             packet_sink: None,
             chip: bt_chip(id, &format!("bt-{}", id.0), bt),
+            device_name: None,
         };
         let created = actor.handle_create(Some(id), params, ctx).await.expect("create chip");
         assert_eq!(created, id);
@@ -538,7 +649,7 @@ mod tests {
             })),
             ..Default::default()
         })));
-        let params = ChipCreate { packet_stream: None, packet_sink: None, chip };
+        let params = ChipCreate { packet_stream: None, packet_sink: None, chip, device_name: None };
 
         let created = client.0.create_with_id(id, params).await.expect("create beacon");
         assert_eq!(created, id);
@@ -633,6 +744,160 @@ mod tests {
         assert_eq!(table.snapshot(), vec![]);
     }
 
+    // Scenario: Failed NotifyChipAddress sync records SyncChipAddressFailed error stat
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sync_chip_address_failed_records_error_stat() {
+        // Given a DeviceClient whose actor channel is closed without shutdown
+        let ((table, _guard), (tx, rx)) = (isolated_error_stats(), mpsc::channel(1));
+        drop(rx);
+        let c = DeviceClient::new(Box::new(ResourceClient::new(tx)));
+        // When syncing an assigned Bluetooth address back to DeviceActor
+        sync_chip_address_once(c, DeviceId(1), ChipId(2), "BB:BB:BB:00:00:01".into()).await;
+        // Then SyncChipAddressFailed is recorded once
+        assert_eq!(table.snapshot(), vec![(Code::SyncChipAddressFailed as u32, 1)]);
+    }
+
+    // Scenario: NotifyChipAddress DeviceNotFound teardown race records no error stat
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sync_chip_address_device_not_found_suppressed() {
+        // Given a DeviceClient whose actor responds with DeviceNotFound
+        let ((table, _guard), (tx, mut rx)) = (isolated_error_stats(), mpsc::channel(1));
+        tokio::spawn(async move {
+            if let Some(ResourceRequest::Action { respond_to, .. }) = rx.recv().await {
+                let _ = respond_to.send(Err(DeviceError::DeviceNotFound("1".into())));
+            }
+        });
+        let c = DeviceClient::new(Box::new(ResourceClient::new(tx)));
+        // When syncing an assigned Bluetooth address for the already-removed device
+        sync_chip_address_once(c, DeviceId(1), ChipId(2), "BB:BB:BB:00:00:01".into()).await;
+        // Then no error stat is recorded
+        assert_eq!(table.snapshot(), vec![]);
+    }
+
+    #[derive(Default)]
+    struct RecordingContext {
+        add_streams: usize,
+        remove_streams: usize,
+        spawns: usize,
+        aborts: usize,
+    }
+
+    impl Context<BluetoothActor> for RecordingContext {
+        fn set_interval(&mut self, _: std::time::Duration) {}
+        fn add_stream(&mut self, _: ChipId, _: BoxStream) {
+            self.add_streams += 1;
+        }
+        fn remove_stream(&mut self, _: ChipId) {
+            self.remove_streams += 1;
+        }
+        fn add_typed_stream(&mut self, _: usize, _: BoxTypedStream<BluetoothEvent>) {}
+        fn remove_typed_stream(&mut self, _: usize) {}
+        fn spawn(&mut self, _: ChipId, _: futures::future::BoxFuture<'static, ChipId>) {
+            self.spawns += 1;
+        }
+        fn abort(&mut self, _: ChipId) {
+            self.aborts += 1;
+        }
+        fn shutdown(&mut self) {}
+        fn run_later(
+            &mut self,
+            _: std::time::Duration,
+            _: TimerCallback<BluetoothActor>,
+        ) -> TimerKey {
+            unreachable!("run_later is unused in bluetooth-actor unit tests")
+        }
+        fn cancel_timer(&mut self, _: TimerKey) {}
+    }
+
+    fn io_create(
+        id: ChipId,
+        name: &str,
+        bt: Bluetooth,
+        device_name: Option<&str>,
+    ) -> (ChipCreate, impl Sized) {
+        let ((stream, tx), (sink, rx)) =
+            (netsim_testing::mock_stream(), netsim_testing::mock_sink());
+        let chip = bt_chip(id, name, bt);
+        (
+            ChipCreate {
+                packet_stream: Some(stream),
+                packet_sink: Some(sink),
+                chip,
+                device_name: device_name.map(str::to_string),
+            },
+            (tx, rx),
+        )
+    }
+
+    // Scenario: Duplicate ChipId is rejected before registering streams or spawning sink tasks
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_duplicate_chip_id_rejected_before_stream_or_task_setup() {
+        // Given a BluetoothActor with ChipId(1) already created
+        let (mut actor, mut noop_ctx) = (test_actor(), NoopContext);
+        let _ =
+            create_and_read_bt(&mut actor, &mut noop_ctx, ChipId(1), Bluetooth::default()).await;
+        let dup_bt = Bluetooth { address: "11:22:33:44:55:66".into(), ..Default::default() };
+        let (dup_req, _io) = io_create(ChipId(1), "avd", dup_bt, Some("Pixel_9"));
+        let mut rec_ctx = RecordingContext::default();
+        // When another create arrives with the same ChipId(1)
+        let failed = actor.handle_create(Some(ChipId(1)), dup_req, &mut rec_ctx).await;
+        // Then it fails with ChipExists and registers no stream or sink task
+        assert!(matches!(
+            failed,
+            Err(BluetoothError::Chip(netsim_model::ChipError::ChipExists(1)))
+        ));
+        assert_eq!(
+            (rec_ctx.add_streams, rec_ctx.spawns, rec_ctx.remove_streams, rec_ctx.aborts),
+            (0, 0, 0, 0)
+        );
+    }
+
+    // Scenario: Legacy chip-ID fallback collision is rejected before stream/task setup when reuse is disabled
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_generated_legacy_mac_collision_rejected_before_io() {
+        // Given an actor with address reuse disabled and an active chip holding 00:00:00:00:00:0a
+        let (tx, _rx) = mpsc::channel(10);
+        let mut actor =
+            BluetoothActor::new(DeviceClient::new(Box::new(ResourceClient::new(tx))), true);
+        let first = Bluetooth { address: "00:00:00:00:00:0a".into(), ..Default::default() };
+        let _ = create_and_read_bt(&mut actor, &mut NoopContext, ChipId(1), first).await;
+        let mut rec_ctx = RecordingContext::default();
+        let empty_bt = Bluetooth { address: String::new(), ..Default::default() };
+        let (req, _io) = io_create(ChipId(10), "legacy-dup", empty_bt, None);
+        // When unnamed ChipId(10) falls back to legacy address 00:00:00:00:00:0a
+        let err = actor.handle_create(Some(ChipId(10)), req, &mut rec_ctx).await;
+        // Then creation fails with AlreadyExists before adding streams or spawning sink tasks
+        assert!(
+            matches!(err, Err(BluetoothError::Chip(ChipError::Io(ref e))) if e.kind() == std::io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!((rec_ctx.add_streams, rec_ctx.spawns), (0, 0));
+    }
+
+    // Scenario: Step-4 beacon setup failure cleans up the RootCanal controller, stream, and sink task
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_step4_beacon_error_cleans_up_controller_stream_and_task() {
+        // Given a BluetoothActor and a beacon request with an oversized 40-byte scan response
+        let (mut actor, mut rec_ctx) = (test_actor(), RecordingContext::default());
+        let mut bad_beacon = Bluetooth::default();
+        bad_beacon.mode = BluetoothMode::Beacon(Box::new(BeaconParams {
+            ble_beacon: BleBeacon {
+                scan_response: Some(AdvertiseData {
+                    manufacturer_data: vec![0u8; 40],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        }));
+        let (req, _io) = io_create(ChipId(1), "bad-beacon", bad_beacon, None);
+        // When handle_create fails in step 4 after controller, stream, and sink setup
+        let res = actor.handle_create(Some(ChipId(1)), req, &mut rec_ctx).await;
+        // Then InvalidArguments is returned, stream/task are torn down, and ChipId(1) is reusable
+        assert!(matches!(res, Err(BluetoothError::Chip(ChipError::InvalidArguments(_)))));
+        assert_eq!((rec_ctx.remove_streams, rec_ctx.aborts), (1, 1));
+        let _ =
+            create_and_read_bt(&mut actor, &mut NoopContext, ChipId(1), Bluetooth::default()).await;
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn test_scanner_and_sniffer_reject_packet_stream() {
         let mut actor = test_actor();
@@ -653,6 +918,7 @@ mod tests {
                 packet_stream: Some(stream),
                 packet_sink: Some(sink),
                 chip: bt_chip(ChipId(1), "rx-chip", Bluetooth { mode, ..Default::default() }),
+                device_name: None,
             };
             assert_invalid_create_arg(&mut actor, &mut ctx, params, expected).await;
         }
@@ -676,6 +942,7 @@ mod tests {
                 packet_stream: None,
                 packet_sink: None,
                 chip: bt_chip(ChipId(1), "rx-chip", Bluetooth { mode, ..Default::default() }),
+                device_name: None,
             };
             assert_invalid_create_arg(&mut actor, &mut ctx, params, expected).await;
         }

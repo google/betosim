@@ -19,6 +19,7 @@ package(default_visibility = ["//visibility:public"])
 
 BLUETOOTH_DEPS = [
     "//src/actor-framework",
+    "//src/common",
     "//src/device-actor",
     "//src/model",
     "//src/rootcanal",
@@ -45,7 +46,6 @@ netsim_rust_library(
         "@async-trait",
     ],
     test_deps = [
-        "//src/common:testing",
         "//src/testing",
     ],
     deps = BLUETOOTH_DEPS,

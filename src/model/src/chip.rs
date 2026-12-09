@@ -156,11 +156,16 @@ pub struct ChipCreate {
     pub packet_sink: Option<PacketSink>,
     /// The standard Chip representation.
     pub chip: Chip,
+    /// Optional parent device name for create-time resource allocation.
+    pub device_name: Option<String>,
 }
 
 impl fmt::Debug for ChipCreate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ChipCreate").field("chip", &self.chip).finish_non_exhaustive()
+        f.debug_struct("ChipCreate")
+            .field("chip", &self.chip)
+            .field("device_name", &self.device_name)
+            .finish_non_exhaustive()
     }
 }
 

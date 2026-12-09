@@ -22,13 +22,14 @@ use std::{
     task::Poll,
 };
 
-use actor_framework::{Context, ResourceClient};
+use actor_framework::{Context, FrameworkError, ResourceClient, ResourceRequest};
 use bluetooth_actor::{BluetoothActor, BluetoothClient, BluetoothError};
+use bytes::Bytes;
 use common::util::{
     netsim_logger::ErrorStatsTable,
     scanner_util::{ScanResult, parse_hci_scan_report},
 };
-use device_actor::client::DeviceClient;
+use device_actor::{DeviceAction, DeviceActionResult, DeviceActor, client::DeviceClient};
 use netsim_model::{
     AdvertiseData, AdvertiseDataUpdate, AdvertiseSettings, AdvertiseSettingsUpdate,
     AdvertiseTxPower, BeaconParams, BleBeacon, BleBeaconUpdate, BluetoothMode, BluetoothUpdate,
@@ -160,26 +161,35 @@ pub struct World {
     pub sinks: HashMap<String, mpsc::Receiver<Vec<u8>>>,
     /// Map of chip names to flags recording whether their packet sink was closed.
     sink_closed: HashMap<String, Arc<AtomicBool>>,
+    /// Optional receiver capturing async back-update requests sent to `DeviceActor`.
+    device_rx: Option<mpsc::Receiver<ResourceRequest<DeviceActor>>>,
+    /// Keeps mock stream senders alive for stream-backed device chip tests.
+    mock_stream_txs: Vec<mpsc::Sender<Bytes>>,
 }
 
 impl World {
     /// Creates a new World instance.
     pub fn new() -> Self {
+        Self::new_configured(true, false)
+    }
+
+    pub fn new_with_device_actions(allow_address_reuse: bool) -> Self {
+        Self::new_configured(allow_address_reuse, true)
+    }
+
+    fn new_configured(allow_address_reuse: bool, capture_device_actions: bool) -> Self {
         netsim_testing::setup(None);
-        let (device_tx, mut _device_rx) = mpsc::channel(10);
+        let (device_tx, device_rx) = mpsc::channel(32);
         // Use real DeviceClient for integration testing.
         let resource_client = DeviceClient::new(Box::new(ResourceClient::new(device_tx)));
         let (actor, client) = bluetooth_actor::new();
         let resource_client_clone = resource_client.clone();
         let _client_clone = client.clone();
-        // Dropping _device_rx causes the channel to close, which prevents blocking
-        // (sends fail immediately). BluetoothActor handles these failures
-        // gracefully (ignoring them), so explicit draining is not needed.
 
         let actor_task = tokio::spawn(async move {
             actor
                 .with_stall_threshold(std::time::Duration::from_secs(60))
-                .run(BluetoothActor::new(resource_client_clone, false))
+                .run(BluetoothActor::new(resource_client_clone, !allow_address_reuse))
                 .await;
         });
 
@@ -193,6 +203,77 @@ impl World {
             streams: HashMap::new(),
             sinks: HashMap::new(),
             sink_closed: HashMap::new(),
+            device_rx: capture_device_actions.then_some(device_rx),
+            mock_stream_txs: Vec::new(),
+        }
+    }
+
+    async fn create_device_chip_on(
+        client: &BluetoothClient,
+        id: ChipId,
+        address: &str,
+        device_name: Option<&str>,
+        packet_stream: Option<PacketStream>,
+    ) -> Result<String, FrameworkError<BluetoothError>> {
+        let mut chip = Chip::new_test_ble(format!("dev-{}", id.0));
+        (chip.id, chip.device_id) = (id.0, DeviceId(id.0));
+        let mut bt = netsim_model::Bluetooth { address: address.into(), ..Default::default() };
+        bt.mode = BluetoothMode::Device(DeviceParams {});
+        chip.variant = Some(ChipVariant::Bluetooth(Box::new(bt)));
+        let req = ChipCreate {
+            packet_stream,
+            packet_sink: None,
+            chip,
+            device_name: device_name.map(str::to_string),
+        };
+        client.0.create_with_id(id, req).await?;
+        match client.0.get(id).await?.and_then(|c| c.variant) {
+            Some(ChipVariant::Bluetooth(bt)) => Ok(bt.address),
+            other => panic!("expected Bluetooth variant, got {other:?}"),
+        }
+    }
+
+    pub async fn when_create_device_chip(
+        &mut self,
+        address: &str,
+        device_name: Option<&str>,
+    ) -> Result<(ChipId, String), FrameworkError<BluetoothError>> {
+        let id = self.next_chip_id();
+        let addr =
+            Self::create_device_chip_on(&self.client, id, address, device_name, None).await?;
+        Ok((id, addr))
+    }
+
+    pub async fn when_create_stream_device_chip(
+        &mut self,
+        address: &str,
+        device_name: Option<&str>,
+    ) -> Result<(ChipId, String), FrameworkError<BluetoothError>> {
+        let id = self.next_chip_id();
+        let (stream, tx) = netsim_testing::mock_stream();
+        self.mock_stream_txs.push(tx);
+        let addr =
+            Self::create_device_chip_on(&self.client, id, address, device_name, Some(stream))
+                .await?;
+        Ok((id, addr))
+    }
+
+    pub async fn then_device_receives_chip_address(&mut self) -> (DeviceId, ChipId, String) {
+        let rx = self.device_rx.as_mut().expect("device_rx not enabled");
+        let req = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timed out waiting for NotifyChipAddress")
+            .expect("device_rx closed");
+        match req {
+            ResourceRequest::Action {
+                action: DeviceAction::NotifyChipAddress(d, c, a),
+                respond_to,
+                ..
+            } => {
+                let _ = respond_to.send(Ok(DeviceActionResult::Success));
+                (d, c, a)
+            }
+            other => panic!("expected NotifyChipAddress, got {other:?}"),
         }
     }
 
@@ -230,7 +311,7 @@ impl World {
             mode,
         })));
 
-        let params = ChipCreate { packet_stream, packet_sink, chip };
+        let params = ChipCreate { packet_stream, packet_sink, chip, device_name: None };
 
         if let Err(e) = self.client.0.create_with_id(id, params).await {
             panic!("Failed to create chip {}: {:?}", name, e);
@@ -449,7 +530,7 @@ impl World {
             ..Default::default()
         })));
 
-        let params = ChipCreate { packet_stream: None, packet_sink: None, chip };
+        let params = ChipCreate { packet_stream: None, packet_sink: None, chip, device_name: None };
 
         if let Err(e) = self.client.0.create_with_id(id, params).await {
             panic!("Failed to create default beacon: {:?}", e);
@@ -568,7 +649,10 @@ impl World {
 
         self.client
             .0
-            .create_with_id(id, ChipCreate { packet_stream: None, packet_sink: None, chip })
+            .create_with_id(
+                id,
+                ChipCreate { packet_stream: None, packet_sink: None, chip, device_name: None },
+            )
             .await
             .unwrap_or_else(|e| panic!("Failed to create non-scannable beacon '{name}': {e:?}"));
 

@@ -783,6 +783,7 @@ mod tests {
             packet_stream: Some(packet_stream),
             packet_sink: Some(packet_sink),
             chip: Default::default(),
+            device_name: None,
         };
         wifi_client.create(ChipId(1), params).await.unwrap();
 

@@ -39,6 +39,8 @@ pub(crate) enum Code {
     SinkTaskFailed = 54003,
     /// Failed to sync a beacon's default name to `DeviceActor`.
     SyncDeviceNameFailed = 54004,
+    /// Failed to sync a chip's assigned Bluetooth address to `DeviceActor`.
+    SyncChipAddressFailed = 54005,
 
     // +6000..+7999: Internal & State (`+000..=+499`)
     /// Failed to forward an inbound HCI packet to `RootCanal`.
@@ -60,6 +62,7 @@ mod tests {
         Code::LlPacketSendFailed,
         Code::SinkTaskFailed,
         Code::SyncDeviceNameFailed,
+        Code::SyncChipAddressFailed,
         Code::ReceiveHciError,
         Code::StreamClosedChipDeleteFailed,
         Code::SinkClosedChipDeleteFailed,
@@ -78,6 +81,7 @@ mod tests {
                 | Code::LlPacketSendFailed
                 | Code::SinkTaskFailed
                 | Code::SyncDeviceNameFailed
+                | Code::SyncChipAddressFailed
                 | Code::ReceiveHciError
                 | Code::StreamClosedChipDeleteFailed
                 | Code::SinkClosedChipDeleteFailed => {}

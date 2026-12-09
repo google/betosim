@@ -438,6 +438,7 @@ mod tests {
                 enabled: true,
                 ..Default::default()
             },
+            device_name: None,
         };
         (params, stream_tx)
     }

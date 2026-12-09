@@ -24,6 +24,7 @@ path = "tests/mod.rs"
 
 [dependencies]
 bytes = "1.4"
+common = { package = "netsim-common", path = "../common" }
 device-actor = { path = "../device-actor" }
 device-api = { path = "../device-api" }
 futures = "0.3"
@@ -36,7 +37,6 @@ tracing = "0.1"
 
 [dev-dependencies]
 actor-framework = { path = "../actor-framework", features = ["testing"] }
-common = { package = "netsim-common", path = "../common" }
 hci-server = { path = ".", features = ["testing"] }
 tracing-subscriber = "0.3"
 

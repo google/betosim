@@ -23,6 +23,7 @@ use std::{
     fmt::Write as _,
     fs,
     io::Read as _,
+    ops::RangeInclusive,
     path::{Path, PathBuf},
 };
 
@@ -79,6 +80,12 @@ fn list_avd_ini_files(avd_root: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>> {
     Ok(ini_files)
 }
 
+/// Prefix used by `websocket-server` for synthesized unnamed client device names.
+pub const UNNAMED_WEBSOCKET_DEVICE_PREFIX: &str = "websocket-device-";
+
+/// Prefix used by `hci-server` for ephemeral TCP client device names.
+pub const UNNAMED_HCI_SOCKET_DEVICE_PREFIX: &str = "socket-";
+
 /// Validates that a Bluetooth MAC address consists of 6 two-digit hex octets
 /// separated by colons or hyphens (e.g. "00:11:22:33:44:55" or "00-11-22-33-44-55").
 pub fn is_valid_mac_address(addr: &str) -> bool {
@@ -94,7 +101,8 @@ pub fn is_valid_mac_address(addr: &str) -> bool {
         && parts.iter().all(|part| part.len() == 2 && part.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
-fn normalize_mac_address(addr: &str) -> String {
+/// Normalizes a validated MAC address to uppercase colon-separated form.
+pub fn normalize_mac_address(addr: &str) -> String {
     addr.to_ascii_uppercase().replace('-', ":")
 }
 
@@ -190,12 +198,120 @@ fn read_all_bluetooth_addresses(avd_root: &Path) -> Result<HashSet<String>, Box<
     Ok(used_addresses)
 }
 
+const GENERATED_MAC_RANGE: RangeInclusive<u32> = 1..=0x00FF_FFFF;
+const GENERATED_MAC_COUNT: u32 = *GENERATED_MAC_RANGE.end();
+
+fn format_generated_mac(seq: u32) -> String {
+    let [_, b1, b2, b3] = seq.to_be_bytes();
+    format!("BB:BB:BB:{b1:02X}:{b2:02X}:{b3:02X}")
+}
+
+fn is_named_device(device_key: &str) -> bool {
+    !device_key.is_empty()
+        && device_key != "Unknown"
+        && !device_key.starts_with(UNNAMED_WEBSOCKET_DEVICE_PREFIX)
+        && !device_key.starts_with(UNNAMED_HCI_SOCKET_DEVICE_PREFIX)
+}
+
+/// In-memory Bluetooth MAC allocator for collision-free device assignment.
+#[derive(Debug, Clone)]
+pub struct BluetoothMacAllocator {
+    by_device: HashMap<String, String>,
+    next_seq: u32,
+}
+
+impl Default for BluetoothMacAllocator {
+    fn default() -> Self {
+        Self { by_device: HashMap::new(), next_seq: *GENERATED_MAC_RANGE.start() }
+    }
+}
+
+impl BluetoothMacAllocator {
+    fn next_available_mac(&mut self, active: &HashSet<String>) -> Option<String> {
+        let start_offset = self.next_seq - *GENERATED_MAC_RANGE.start();
+        for offset in 0..GENERATED_MAC_COUNT {
+            let seq = ((start_offset + offset) % GENERATED_MAC_COUNT) + 1;
+            let mac = format_generated_mac(seq);
+            if !active.contains(&mac) && !self.by_device.values().any(|reserved| reserved == &mac) {
+                self.next_seq = (seq % GENERATED_MAC_COUNT) + 1;
+                return Some(mac);
+            }
+        }
+        None
+    }
+
+    fn allocate_ephemeral(&mut self, device_key: &str, active: &HashSet<String>) -> Option<String> {
+        self.next_available_mac(active).or_else(|| {
+            warn!(
+                code = err::Code::InMemoryMacGenerateFailed as u32,
+                "Failed to generate in-memory MAC for device '{device_key}'"
+            );
+            None
+        })
+    }
+
+    /// Allocates a non-colliding Bluetooth MAC address in memory.
+    ///
+    /// Returns `None` when `provided` is invalid, when an unnamed device omits an
+    /// address (allowing legacy fallback), or if the generated pool is exhausted.
+    pub fn allocate(
+        &mut self,
+        device_key: &str,
+        provided: &str,
+        active_macs: &HashSet<String>,
+    ) -> Option<String> {
+        let active: HashSet<String> =
+            active_macs.iter().map(|a| normalize_mac_address(a)).collect();
+        let named = is_named_device(device_key);
+
+        if !provided.is_empty() {
+            if !is_valid_mac_address(provided) {
+                warn!(
+                    code = err::Code::InMemoryMacInvalid as u32,
+                    "Refusing invalid Bluetooth MAC '{provided}' for device '{device_key}'"
+                );
+                return None;
+            }
+            let norm = normalize_mac_address(provided);
+            if !active.contains(&norm) {
+                if named {
+                    self.by_device.insert(device_key.to_string(), norm.clone());
+                }
+                return Some(norm);
+            }
+            warn!(
+                code = err::Code::AvdMacCollision as u32,
+                "Requested Bluetooth MAC {norm} for device '{device_key}' is already active; \
+                 allocating ephemeral MAC"
+            );
+            return self.allocate_ephemeral(device_key, &active);
+        }
+
+        if !named {
+            return None;
+        }
+
+        let existing = self.by_device.get(device_key).filter(|m| is_valid_mac_address(m));
+        if let Some(reused) = existing.filter(|m| !active.contains(m.as_str())).cloned() {
+            info!("Reusing persistent in-memory MAC {reused} for device {device_key}");
+            return Some(reused);
+        }
+        let has_existing = existing.is_some();
+        let new_mac = self.allocate_ephemeral(device_key, &active)?;
+        if !has_existing {
+            self.by_device.insert(device_key.to_string(), new_mac.clone());
+        }
+        info!(
+            "Assigned {} in-memory MAC {new_mac} to device {device_key}",
+            if has_existing { "ephemeral" } else { "persistent" }
+        );
+        Some(new_mac)
+    }
+}
+
 fn generate_next_mac(used_addresses: &HashSet<String>) -> Result<String, Box<dyn Error>> {
-    for i in 1..=0xFFFFFF {
-        let b1 = (i >> 16) & 0xFF;
-        let b2 = (i >> 8) & 0xFF;
-        let b3 = i & 0xFF;
-        let mac = format!("BB:BB:BB:{b1:02X}:{b2:02X}:{b3:02X}");
+    for i in GENERATED_MAC_RANGE {
+        let mac = format_generated_mac(i);
         debug_assert!(is_valid_mac_address(&mac), "Generated MAC must be valid: {mac}");
         if !used_addresses.contains(&mac) {
             return Ok(mac);
@@ -612,5 +728,114 @@ mod tests {
             resolve_bluetooth_mac_for_device(avd_dir.to_str().unwrap(), "test-dev", "not-a-mac")
                 .await;
         assert_eq!(mac, "");
+    }
+
+    // Scenario: Concurrent duplicate named devices get distinct MACs and reboot reclaims primary
+    #[test]
+    fn test_allocator_concurrent_duplicate_gets_ephemeral_and_reboot_reclaims() {
+        // Given a fresh allocator
+        let mut alloc = BluetoothMacAllocator::default();
+        // When two concurrent devices share the same name
+        let primary = alloc.allocate("Pixel_9", "", &HashSet::new()).unwrap();
+        let active = HashSet::from([primary.clone()]);
+        let ephemeral = alloc.allocate("Pixel_9", "", &active).unwrap();
+        // Then both receive valid distinct MACs
+        assert_eq!(primary, "BB:BB:BB:00:00:01");
+        assert_eq!(ephemeral, "BB:BB:BB:00:00:02");
+        // When the primary disconnects and reconnects while the duplicate stays active
+        let after_reboot = alloc.allocate("Pixel_9", "", &HashSet::from([ephemeral])).unwrap();
+        // Then the rebooted device reclaims its primary MAC
+        assert_eq!(after_reboot, primary);
+    }
+
+    // Scenario: Explicit MAC normalizes when idle and allocates an ephemeral MAC when active
+    #[test]
+    fn test_allocator_explicit_mac_normalizes_and_deduplicates_active_collision() {
+        // Given a fresh allocator
+        let mut alloc = BluetoothMacAllocator::default();
+        // When a device requests a lowercase hyphenated MAC that is not active
+        let assigned = alloc.allocate("Pixel_9", "aa-bb-cc-dd-ee-ff", &HashSet::new()).unwrap();
+        assert_eq!(assigned, "AA:BB:CC:DD:EE:FF");
+        // When a concurrent duplicate requests the same MAC while it is active
+        let active = HashSet::from(["aa:bb:cc:dd:ee:ff".to_string()]);
+        let dup = alloc.allocate("Pixel_9", "AA:BB:CC:DD:EE:FF", &active).unwrap();
+        // Then the duplicate gets an ephemeral non-colliding MAC and primary remains reclaimable
+        assert_eq!(dup, "BB:BB:BB:00:00:01");
+        assert_eq!(alloc.allocate("Pixel_9", "", &HashSet::from([dup])).unwrap(), assigned);
+    }
+
+    // Scenario: Generated MACs skip both live active MACs and offline device reservations
+    #[test]
+    fn test_allocator_skips_reserved_and_active_macs_on_generation() {
+        // Given Device A reserved BB:BB:BB:00:00:01 and an active chip holds BB:BB:BB:00:00:02
+        let mut alloc = BluetoothMacAllocator::default();
+        assert_eq!(
+            alloc.allocate("dev-a", "BB:BB:BB:00:00:01", &HashSet::new()).unwrap(),
+            "BB:BB:BB:00:00:01"
+        );
+        let active = HashSet::from(["bb:bb:bb:00:00:02".to_string()]);
+        // When Device B requests a generated MAC while Device A is offline
+        let assigned = alloc.allocate("dev-b", "", &active).unwrap();
+        // Then both the reserved and active MACs are skipped
+        assert_eq!(assigned, "BB:BB:BB:00:00:03");
+    }
+
+    // Scenario: Unnamed, websocket-device-*, and hci-server socket-* clients without a MAC return None
+    #[test]
+    fn test_allocator_unnamed_and_websocket_devices_without_mac_return_none() {
+        // Given a fresh allocator
+        let mut alloc = BluetoothMacAllocator::default();
+        // When unnamed or synthesized ephemeral clients omit an explicit MAC
+        let results: Vec<_> =
+            ["", "Unknown", "websocket-device-127.0.0.1:45678", "socket-127.0.0.1:45678"]
+                .into_iter()
+                .map(|name| alloc.allocate(name, "", &HashSet::new()))
+                .collect();
+        // Then each call returns None so the caller falls back to legacy addressing
+        assert_eq!(results, vec![None, None, None, None]);
+    }
+
+    // Scenario: Explicit MAC on a synthesized websocket-device-* client creates no reservation
+    #[test]
+    fn test_allocator_websocket_explicit_mac_skips_by_device_reservation() {
+        // Given a fresh allocator
+        let mut alloc = BluetoothMacAllocator::default();
+        // When an unnamed websocket client supplies an explicit MAC
+        let assigned = alloc
+            .allocate("websocket-device-127.0.0.1:45678", "bb-bb-bb-00-00-01", &HashSet::new())
+            .unwrap();
+        // Then the MAC is normalized without reserving BB:BB:BB:00:00:01 in by_device
+        assert_eq!(assigned, "BB:BB:BB:00:00:01");
+        assert_eq!(
+            alloc.allocate("Pixel_9", "", &HashSet::new()).as_deref(),
+            Some("BB:BB:BB:00:00:01")
+        );
+    }
+
+    // Scenario: Invalid explicit MAC returns None and records InMemoryMacInvalid error stat
+    #[test]
+    fn test_allocator_invalid_explicit_mac_returns_none_and_records_stat() {
+        // Given a fresh allocator and isolated error stats
+        let mut alloc = BluetoothMacAllocator::default();
+        let (table, _guard) = isolated_error_stats();
+        // When an invalid explicit MAC is supplied for a named device
+        let result = alloc.allocate("Pixel_9", "not-a-mac", &HashSet::new());
+        // Then allocation returns None and increments InMemoryMacInvalid
+        assert_eq!(result, None);
+        assert_eq!(table.snapshot(), vec![(err::Code::InMemoryMacInvalid as u32, 1)]);
+    }
+
+    // Scenario: Sequence cursor wraps from 0xFF_FFFF back to 0x00_0001
+    #[test]
+    fn test_allocator_wraps_sequence_past_max() {
+        // Given an allocator whose sequence cursor sits at the maximum generated MAC
+        let mut alloc =
+            BluetoothMacAllocator { next_seq: *GENERATED_MAC_RANGE.end(), ..Default::default() };
+        // When two devices allocate generated MACs back-to-back
+        let at_max = alloc.allocate("dev-max", "", &HashSet::new());
+        let wrapped = alloc.allocate("dev-wrap", "", &HashSet::new());
+        // Then allocation assigns the maximum MAC and wraps cleanly back to 00:00:01
+        assert_eq!(at_max.as_deref(), Some("BB:BB:BB:FF:FF:FF"));
+        assert_eq!(wrapped.as_deref(), Some("BB:BB:BB:00:00:01"));
     }
 }

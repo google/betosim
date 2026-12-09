@@ -606,3 +606,94 @@ async fn test_add_chip_propagates_emulator_adb_serial_to_capture() {
     assert_eq!(created[1].1.device_name, "Pixel_6");
     assert_eq!(created[1].1.adb_serial, "emulator-5556");
 }
+
+fn bt_addr(dev: &netsim_model::Device) -> &str {
+    let Some(netsim_model::ChipVariant::Bluetooth(bt)) = &dev.chips[0].variant else {
+        panic!("expected Bluetooth chip variant");
+    };
+    &bt.address
+}
+
+// Scenario: NotifyChipAddress updates Bluetooth MAC without echoing an Update to the chip actor
+#[tokio::test]
+async fn test_notify_chip_address_updates_bluetooth_mac_without_chip_update() {
+    // Given a running DeviceActor with a Bluetooth device chip initially having an empty address
+    let world = World::new().await;
+    let id = world.given_emulator_device("guid-bt-1", "Pixel_9", "emulator-5554", "").await;
+    let cid = netsim_model::ChipId(world.client.get(id).await.unwrap().unwrap().chips[0].id);
+    // When BluetoothActor sends a NotifyChipAddress back-update
+    world.client.notify_chip_address(id, cid, "BB:BB:BB:00:00:01".into()).await.unwrap();
+    // Then DeviceActor stores the assigned MAC without bouncing an Update back to the chip actor
+    assert_eq!(bt_addr(&world.client.get(id).await.unwrap().unwrap()), "BB:BB:BB:00:00:01");
+    world.then_chips_received_updates(&[]);
+}
+
+// Scenario: NotifyChipAddress returns DeviceNotFound for an unknown device ID
+#[tokio::test]
+async fn test_notify_chip_address_unknown_device_returns_device_not_found() {
+    // Given a running DeviceActor with no device matching DeviceId(999)
+    let world = World::new().await;
+    // When NotifyChipAddress targets an unknown device ID
+    let (d, c, a) =
+        (device_api::DeviceId(999), netsim_model::ChipId(1), "BB:BB:BB:00:00:02".into());
+    let err = world.client.notify_chip_address(d, c, a).await.unwrap_err();
+    // Then DeviceActor returns DeviceNotFound
+    let dev_err = device_actor::DeviceError::downcast_from(&err);
+    assert!(matches!(dev_err, Some(device_actor::DeviceError::DeviceNotFound(_))));
+}
+
+// Scenario: GetRadioStats refreshes a Bluetooth device chip's address from chip_client.read
+#[tokio::test]
+async fn test_get_radio_stats_refreshes_bluetooth_device_address() {
+    // Given a Bluetooth device chip whose chip actor assigned a MAC before NotifyChipAddress runs
+    let world = World::new().await;
+    let id = world.given_emulator_device("guid-bt-2", "Pixel_9", "emulator-5556", "").await;
+    let cid = netsim_model::ChipId(world.client.get(id).await.unwrap().unwrap().chips[0].id);
+    {
+        let mut chips = world.mock_chips.lock().unwrap();
+        let Some(netsim_model::ChipVariant::Bluetooth(bt)) =
+            chips.get_mut(&cid).and_then(|c| c.variant.as_mut())
+        else {
+            panic!("expected Bluetooth chip in mock_chips");
+        };
+        bt.address = "BB:BB:BB:00:00:07".into();
+    }
+    // When GetRadioStats runs (as performed by ListDevices)
+    world.client.get_radio_stats().await.unwrap();
+    // Then DeviceActor reflects the assigned MAC from BluetoothActor
+    assert_eq!(bt_addr(&world.client.get(id).await.unwrap().unwrap()), "BB:BB:BB:00:00:07");
+}
+
+// Scenario: NotifyChipAddress ignores an empty address and preserves the chip's MAC
+#[tokio::test]
+async fn test_notify_chip_address_ignores_empty_address() {
+    // Given a Bluetooth device chip with an assigned MAC
+    let world = World::new().await;
+    let dev_id = world.given_emulator_device("guid-bt-3", "Pixel_9", "emulator-5558", "").await;
+    let dev_cid =
+        netsim_model::ChipId(world.client.get(dev_id).await.unwrap().unwrap().chips[0].id);
+    world.client.notify_chip_address(dev_id, dev_cid, "BB:BB:BB:00:00:09".into()).await.unwrap();
+    // When NotifyChipAddress sends an empty address
+    world.client.notify_chip_address(dev_id, dev_cid, String::new()).await.unwrap();
+    // Then the device chip retains its assigned MAC
+    assert_eq!(bt_addr(&world.client.get(dev_id).await.unwrap().unwrap()), "BB:BB:BB:00:00:09");
+}
+
+// Scenario: NotifyChipAddress ignores a BLE beacon chip
+#[tokio::test]
+async fn test_notify_chip_address_ignores_ble_beacon_chip() {
+    // Given a BLE beacon chip with its initial MAC
+    let world = World::new().await;
+    let beacon_id = world.when_create_device("beacon-1").await;
+    let beacon_cid =
+        netsim_model::ChipId(world.client.get(beacon_id).await.unwrap().unwrap().chips[0].id);
+    let beacon_addr = bt_addr(&world.client.get(beacon_id).await.unwrap().unwrap()).to_string();
+    // When NotifyChipAddress sends a MAC update targeting the beacon chip
+    world
+        .client
+        .notify_chip_address(beacon_id, beacon_cid, "BB:BB:BB:00:00:0A".into())
+        .await
+        .unwrap();
+    // Then the beacon chip's address is unchanged
+    assert_eq!(bt_addr(&world.client.get(beacon_id).await.unwrap().unwrap()), beacon_addr);
+}

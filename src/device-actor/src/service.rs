@@ -18,6 +18,7 @@ use std::{
         Arc,
         atomic::{AtomicU32, AtomicU64, Ordering},
     },
+    time::SystemTime,
 };
 
 use actor_framework::{ActorService, Context, DynContext};
@@ -459,11 +460,22 @@ impl DeviceActor {
         for device_entry in self.devices.values_mut() {
             for chip in &mut device_entry.device.chips {
                 let chip_id = ChipId(chip.id);
-                if chip.kind == ChipKind::CELLULAR
-                    && let Some(fresh_chip) = fetched.chip_state_map.get(&chip_id)
-                {
-                    chip.enabled = fresh_chip.enabled;
-                    chip.variant.clone_from(&fresh_chip.variant);
+                if let Some(fresh_chip) = fetched.chip_state_map.get(&chip_id) {
+                    if chip.kind == ChipKind::CELLULAR {
+                        chip.enabled = fresh_chip.enabled;
+                        chip.variant.clone_from(&fresh_chip.variant);
+                    } else if chip.kind == ChipKind::BLUETOOTH
+                        && let (
+                            Some(netsim_model::ChipVariant::Bluetooth(bt)),
+                            Some(netsim_model::ChipVariant::Bluetooth(fresh_bt)),
+                        ) = (&mut chip.variant, &fresh_chip.variant)
+                        && matches!(bt.mode, netsim_model::BluetoothMode::Device(_))
+                        && !fresh_bt.address.is_empty()
+                        && bt.address != fresh_bt.address
+                    {
+                        bt.address.clone_from(&fresh_bt.address);
+                        self.last_modified = SystemTime::now();
+                    }
                 }
 
                 if let Some(client_stats) =
@@ -641,7 +653,7 @@ impl DeviceActor {
         {
             self.guid_to_id.remove(guid);
         }
-        self.last_modified = std::time::SystemTime::now();
+        self.last_modified = SystemTime::now();
         self.stats.update_device_count(self.devices.len(), false);
         self.update_idle_state(ctx);
         self.schedule_stats_save();
@@ -702,7 +714,7 @@ impl DeviceActor {
             info!("DeviceActor: Device {} is empty, auto-deleting", device_id);
             self.handle_delete(device_id, ctx).await?;
         } else {
-            self.last_modified = std::time::SystemTime::now();
+            self.last_modified = SystemTime::now();
             // Save stats if we didn't delete the device (partial update)
             self.schedule_stats_save();
             info!("DeviceActor: Device {} is NOT empty after chip removal", device_id);
@@ -932,7 +944,12 @@ impl DeviceActor {
         chip.device_id = DeviceId(entity.device.id);
         chip.pose = entity.device.pose;
 
-        let chip_create_params = ChipCreate { packet_stream, packet_sink, chip: chip.clone() };
+        let chip_create_params = ChipCreate {
+            packet_stream,
+            packet_sink,
+            chip: chip.clone(),
+            device_name: (!entity.device.name.is_empty()).then(|| entity.device.name.clone()),
+        };
 
         chip_client.create(chip_id, chip_create_params).await?;
         if let Some(stats) = stream_stats {
@@ -995,7 +1012,7 @@ impl DeviceActor {
             self.next_device_id += 1;
         }
         self.devices.insert(id, entity);
-        self.last_modified = std::time::SystemTime::now();
+        self.last_modified = SystemTime::now();
         self.stats.update_device_count(self.devices.len(), true);
 
         if let Some(device_info) = &params.device_config.device_info {
@@ -1074,7 +1091,7 @@ impl DeviceActor {
                     return Err(err);
                 }
             };
-            self.last_modified = std::time::SystemTime::now();
+            self.last_modified = SystemTime::now();
 
             // Trigger immediate save
             self.schedule_stats_save();
@@ -1288,7 +1305,7 @@ impl DeviceActor {
         };
 
         self.schedule_stats_save();
-        self.last_modified = std::time::SystemTime::now();
+        self.last_modified = SystemTime::now();
 
         if chip_reset_errors.is_empty() {
             Ok(())
@@ -1539,7 +1556,7 @@ impl ActorService for DeviceActor {
             }
         }
 
-        self.last_modified = std::time::SystemTime::now();
+        self.last_modified = SystemTime::now();
 
         Ok(entity.device.clone())
     }
@@ -1589,6 +1606,36 @@ impl ActorService for DeviceActor {
                 }
 
                 self.perform_chip_removal(device_id, chip_id, ctx).await?;
+                Ok(DeviceActionResult::Success)
+            }
+            DeviceAction::NotifyChipAddress(device_id, chip_id, address) => {
+                if let Some(id) = id
+                    && id != device_id
+                {
+                    return Err(DeviceError::NotFound(format!(
+                        "Device ID mismatch: {id} vs {device_id}"
+                    )));
+                }
+                let Some(entity) = self.devices.get_mut(&device_id) else {
+                    return Err(DeviceError::DeviceNotFound(device_id.to_string()));
+                };
+                if !address.is_empty()
+                    && let Some(chip) = entity.device.chips.iter_mut().find(|c| c.id == chip_id.0)
+                    && let Some(netsim_model::ChipVariant::Bluetooth(bt)) = &mut chip.variant
+                    && matches!(bt.mode, netsim_model::BluetoothMode::Device(_))
+                {
+                    if bt.address != address {
+                        bt.address = address;
+                        self.last_modified = SystemTime::now();
+                    }
+                } else {
+                    debug!(
+                        %device_id,
+                        %chip_id,
+                        %address,
+                        "Ignoring NotifyChipAddress for empty address or missing/non-device Bluetooth chip"
+                    );
+                }
                 Ok(DeviceActionResult::Success)
             }
 
@@ -1645,7 +1692,7 @@ impl ActorService for DeviceActor {
                 .await;
                 match chip_id_res {
                     Ok(chip_id) => {
-                        self.last_modified = std::time::SystemTime::now();
+                        self.last_modified = SystemTime::now();
                         self.schedule_stats_save();
                         Ok(DeviceActionResult::ChipId(chip_id))
                     }

@@ -922,5 +922,5 @@ fn create_params(
     chip.device_id = DEVICE_ID;
     chip.variant = Some(ChipVariant::Cell(Cell { quirks, network_configs, ..Default::default() }));
 
-    ChipCreate { packet_stream: stream, packet_sink: sink, chip }
+    ChipCreate { packet_stream: stream, packet_sink: sink, chip, device_name: None }
 }

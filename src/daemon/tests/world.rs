@@ -422,7 +422,7 @@ fn assert_tcp_forwarder_init_error(
     );
 }
 
-type IsolatedPacketStream = (
+pub type IsolatedPacketStream = (
     grpcio::ClientDuplexSender<PacketRequest>,
     grpcio::ClientDuplexReceiver<netsim_proto::packet_streamer::PacketResponse>,
 );
@@ -1976,11 +1976,12 @@ impl World {
         self.keepalive_streams.pop().expect("Expected an active keepalive stream to close");
     }
 
-    pub async fn when_connect_emulator_packet_stream(
+    async fn connect_emulator_stream(
         &mut self,
+        kind: ChipKind,
         device_name: &str,
         adb_serial: &str,
-    ) {
+    ) -> IsolatedPacketStream {
         let ch = ChannelBuilder::new(Arc::clone(&self.env))
             .use_local_subchannel_pool(true)
             .connect(&format!("localhost:{}", self.grpc_port));
@@ -1989,7 +1990,7 @@ impl World {
             client.stream_packets().expect("Failed to open emulator PacketStreamer stream");
 
         let mut chip = StartupChip::new();
-        chip.kind = EnumOrUnknown::new(ChipKind::WIFI);
+        chip.kind = EnumOrUnknown::new(kind);
 
         let mut device_info = DeviceInfo::new();
         device_info.name = device_name.to_string();
@@ -2007,7 +2008,16 @@ impl World {
             .await
             .expect("Failed to send emulator InitialInfo");
 
-        self.packet_streams.push((sender, receiver));
+        (sender, receiver)
+    }
+
+    pub async fn when_connect_emulator_packet_stream(
+        &mut self,
+        device_name: &str,
+        adb_serial: &str,
+    ) {
+        let s = self.connect_emulator_stream(ChipKind::WIFI, device_name, adb_serial).await;
+        self.packet_streams.push(s);
     }
 
     pub async fn then_rest_devices_have_adb_serials(
@@ -2113,6 +2123,33 @@ impl World {
         let mut actual: Vec<String> = matched.into_iter().map(|c| c.adb_serial).collect();
         actual.sort();
         assert_eq!(actual, expected);
+    }
+
+    pub async fn when_connect_bt_emu(&mut self, name: &str) -> IsolatedPacketStream {
+        self.connect_emulator_stream(ChipKind::BLUETOOTH, name, "").await
+    }
+
+    pub async fn then_grpc_bt_addresses_for(&mut self, name: &str, count: usize) -> Vec<String> {
+        timeout(DEVICE_POLL_TIMEOUT, async {
+            loop {
+                let mut bt: Vec<_> = self
+                    .when_list_devices()
+                    .await
+                    .into_iter()
+                    .filter(|d| d.name == name)
+                    .flat_map(|d| d.chips)
+                    .filter(|c| c.has_bt() && !c.bt().address.is_empty())
+                    .map(|c| c.bt().address.clone())
+                    .collect();
+                if bt.len() == count {
+                    bt.sort();
+                    return bt;
+                }
+                tokio::time::sleep(DEVICE_POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .expect("bt emu timeout")
     }
 
     /// Then SlirpActor reports `expected` as its configured DNS servers.

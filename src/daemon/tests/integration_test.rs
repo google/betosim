@@ -1081,3 +1081,30 @@ fn test_default_startup_without_tcp_port_preserves_platform_tcp_policy() {
         World::then_child_ini_records_platform_tcp_policy,
     );
 }
+
+// Scenario: Concurrent duplicate emulators get distinct MACs and reclaim on reboot
+#[tokio::test]
+async fn test_concurrent_duplicate_bt_emulators_get_distinct_macs_and_reclaim_on_reboot() {
+    // Given a default-mode daemon and one live emulator
+    let mut w = World::new_with_cli_args(&["--no-shutdown"]).await;
+    w.when_spawn_daemon().await;
+    let e1 = w.when_connect_bt_emu("Pixel_9_dup_mac").await;
+    let mac1 = w.then_grpc_bt_addresses_for("Pixel_9_dup_mac", 1).await.pop().unwrap();
+    // When a second emulator with the same name connects concurrently
+    let _e2 = w.when_connect_bt_emu("Pixel_9_dup_mac").await;
+    let pair = w.then_grpc_bt_addresses_for("Pixel_9_dup_mac", 2).await;
+    // Then both emulators stay connected with valid, distinct Bluetooth MACs
+    let [first, second] = pair.as_slice() else {
+        panic!("expected 2 emulators, got {pair:?}");
+    };
+    assert_ne!(first, second);
+    assert!(pair.iter().any(|m| m == &mac1), "missing {mac1} in {pair:?}");
+    assert!(pair.iter().all(|m| daemon::is_valid_mac_address(m)), "invalid MAC in {pair:?}");
+    let mac2 = pair.iter().find(|m| m.as_str() != mac1).unwrap().clone();
+    // When the first emulator disconnects and a replacement connects
+    drop(e1);
+    assert_eq!(w.then_grpc_bt_addresses_for("Pixel_9_dup_mac", 1).await, vec![mac2]);
+    let _e3 = w.when_connect_bt_emu("Pixel_9_dup_mac").await;
+    // Then the reconnecting emulator reclaims the released primary MAC
+    assert_eq!(w.then_grpc_bt_addresses_for("Pixel_9_dup_mac", 2).await, pair);
+}

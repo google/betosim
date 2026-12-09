@@ -24,6 +24,7 @@ use capture_actor::CaptureClient;
 use common::{
     system::netsimd_temp_dir,
     util::{
+        bluetooth_mac::is_valid_mac_address,
         net::{bind_tcp_loopback, bind_tcp_loopback_with_ephemeral_fallback},
         os_utils::{
             get_discovery_directory, get_hci_port, get_instance, get_instance_name,
@@ -135,11 +136,17 @@ async fn build_chip_variant(
 ) -> Option<netsim_model::ChipVariant> {
     match chip.kind {
         ChipKind::BLUETOOTH => {
+            // Legacy clients pass the MAC as chip.id when chip.address is unset.
+            let address = if chip.address.is_empty() && is_valid_mac_address(&chip.id) {
+                chip.id.clone()
+            } else {
+                chip.address.clone()
+            };
             let bt_properties =
                 chip.bt_properties.take().map(netsim_model::Controller::from).unwrap_or_default();
             let preset = bt_properties.config.preset.clone();
             Some(netsim_model::ChipVariant::Bluetooth(Box::new(netsim_model::Bluetooth {
-                address: chip.address.clone(),
+                address,
                 bt_properties,
                 preset,
                 mode: BluetoothMode::Device(DeviceParams {}),
@@ -199,21 +206,6 @@ async fn handle_new_connection(
     if chip.loopback {
         run_loopback(stream, sink, &device_name).await;
         return;
-    }
-
-    if chip.kind == ChipKind::BLUETOOTH {
-        let avd_path =
-            chip_info.device_info.as_ref().map(|d| d.avd_path.as_str()).unwrap_or_default();
-        chip.address = crate::avd_config::resolve_bluetooth_mac_for_device(
-            avd_path,
-            &device_name,
-            &chip.address,
-        )
-        .await;
-    }
-
-    if chip.address.is_empty() && chip.id.len() == 17 {
-        chip.address = chip.id.clone();
     }
 
     let Some(chip_variant) = build_chip_variant(
@@ -1519,6 +1511,25 @@ mod tests {
 
         let mut unspecified = packet_stream::Chip::new(ChipKind::UNSPECIFIED, "bad");
         assert!(build_chip_variant(&mut unspecified, "Pixel 9", None, None).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_build_chip_variant_bluetooth_legacy_chip_id_requires_valid_mac() {
+        for (chip_id, explicit_address, expected_address) in [
+            ("02:00:00:00:00:01", "", "02:00:00:00:00:01"),
+            ("not-a-mac-address", "", ""),
+            ("02:00:00:00:00:01", "AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:01"),
+        ] {
+            let mut chip = packet_stream::Chip::new(ChipKind::BLUETOOTH, "bt");
+            chip.id = chip_id.to_string();
+            chip.address = explicit_address.to_string();
+            let Some(netsim_model::ChipVariant::Bluetooth(bt)) =
+                build_chip_variant(&mut chip, "Pixel 9", None, None).await
+            else {
+                panic!("expected Bluetooth variant");
+            };
+            assert_eq!(bt.address, expected_address, "chip_id={chip_id:?}");
+        }
     }
 
     #[tokio::test]

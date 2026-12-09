@@ -31,6 +31,7 @@ crate-type = ["staticlib", "lib"]
 actor-framework = { path = "../actor-framework" }
 async-trait = "0.1.68"
 bytes = "1.4.0"
+common = { package = "netsim-common", path = "../common" }
 device-actor = { path = "../device-actor" }
 futures = "0.3.31"
 hex = "0.4.3"

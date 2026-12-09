@@ -49,19 +49,32 @@ async fn test_percent_encoded_query_parameters() {
             Some("00%3A1a%3A11%3Ae2%3Ae0%3A01"),
         )
         .await;
-    // Explicit MACs are normalized to uppercase by Bluetooth MAC resolution.
-    world.then_backend_receives_add_chip_request(client_a, "Pixel 9", "00:1A:11:E2:E0:01");
+    world.then_backend_receives_add_chip_request(client_a, "Pixel 9", "00:1a:11:e2:e0:01");
 
     // '+' decoded as space in form-urlencoded query strings
     let client_b = world.given_a_websocket_client_connected(Some("Pixel+9"), None).await;
-    // Same device name reconnecting without an address reuses the name-keyed MAC.
-    world.then_backend_receives_add_chip_request(client_b, "Pixel 9", "00:1A:11:E2:E0:01");
+    world.then_backend_receives_add_chip_request(client_b, "Pixel 9", "");
 
     // Plain unencoded values (such as Bumble's) remain unchanged
     let client_c = world
         .given_a_websocket_client_connected(Some("bumble&loopback=0"), Some("00:11:22:33:44:55"))
         .await;
     world.then_backend_receives_add_chip_request(client_c, "bumble", "00:11:22:33:44:55");
+}
+
+// Scenario: 17-character non-MAC chip_id is not copied into Bluetooth address
+#[tokio::test]
+async fn test_non_mac_17_char_chip_id_not_used_as_bt_address() {
+    // Given a running WebSocket server
+    let mut world = TestWorld::new().await;
+    // When a Bluetooth client connects with a 17-character non-MAC chip_id
+    let client = world
+        .given_a_websocket_client_connected_at_path(
+            "/v1/websocket/bt?name=Pixel_9&chip_id=not-a-mac-address",
+        )
+        .await;
+    // Then the backend receives an empty address so BluetoothActor allocates a valid MAC
+    world.then_backend_receives_add_chip_request(client, "Pixel_9", "");
 }
 
 #[tokio::test]

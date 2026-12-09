@@ -155,7 +155,7 @@ impl ActorService for UwbActor {
             return Err(ChipError::ChipExists(chip_id.0).into());
         }
 
-        let ChipCreate { mut chip, packet_stream, packet_sink } = params;
+        let ChipCreate { mut chip, packet_stream, packet_sink, .. } = params;
         chip.id = chip_id.0;
 
         let Some(ChipVariant::Uwb(ref mut uwb)) = chip.variant else {
