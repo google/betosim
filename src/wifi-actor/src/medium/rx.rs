@@ -75,7 +75,7 @@ impl Medium {
             let activity = self.classify_tx_activity(&frame.ieee80211);
             let now_ms = self.clock.now_millis();
             if let Some(client) = self.clients.get_mut(&client_id) {
-                client.record_tx(activity, freq, now_ms);
+                client.record_tx(frame.ieee80211.get_addr2(), activity, freq, now_ms);
             }
         }
 

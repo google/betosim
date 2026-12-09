@@ -1655,3 +1655,155 @@ async fn test_non_tods_hosted_bssid_frame_nacks_for_off_channel_peer() {
     // Then: Chip 0 receives a TxInfoFrame NACK because non-ToDS frames require peer frequency reachability.
     world.then_chip_receives_tx_nack(0).await;
 }
+
+const CONCURRENT_P2P_GO_MAC: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x91];
+const CONCURRENT_P2P_GC_MAC: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x92];
+
+/// Scenario: Hosted-AP `wlan0` traffic on channel 6 does not overwrite an active P2P Group Owner
+/// virtual interface on channel 11.
+#[tokio::test]
+async fn test_concurrent_hosted_ap_traffic_preserves_active_p2p_go_channel() {
+    // Given: A hosted AP and chip 0 running an active P2P GO virtual interface on channel 11.
+    let mut world = World::new().await;
+    world.given_an_ap().await;
+    world.given_two_chips_with_drained_rx().await;
+    world.given_mock_clock_millis(1_000);
+    let wlan0_mac = world.chips[0].mac;
+
+    world
+        .when_chip_sends_p2p_go_beacon_from(0, CONCURRENT_P2P_GO_MAC, WIFI_CHANNEL_11_FREQ_MHZ)
+        .await;
+    world.then_chip_receives_tx_ack(0).await;
+
+    // When: Chip 0 transmits hosted-AP wlan0 QoS Data on channel 6.
+    world.given_mock_clock_millis(1_050);
+    world.when_chip_sends_hosted_ap_qos_data_pm0(0, WIFI_CHANNEL_6_FREQ_MHZ).await;
+    world.then_chip_receives_tx_ack(0).await;
+
+    // Then: Chip 0 remains reachable on both channel 11 (P2P GO) and channel 6 (wlan0), while channel 1 NACKs.
+    world
+        .then_chip_reachability_at(1, CONCURRENT_P2P_GO_MAC, 1_100, WIFI_CHANNEL_11_FREQ_MHZ, true)
+        .await;
+    world.then_chip_reachability_at(1, wlan0_mac, 1_100, WIFI_CHANNEL_6_FREQ_MHZ, true).await;
+    world
+        .then_chip_reachability_at(1, CONCURRENT_P2P_GO_MAC, 1_100, WIFI_CHANNEL_1_FREQ_MHZ, false)
+        .await;
+}
+
+/// Scenario: Hosted-AP `wlan0` traffic on channel 6 does not overwrite a silent P2P Group Client
+/// virtual interface on channel 11.
+#[tokio::test]
+async fn test_concurrent_hosted_ap_traffic_preserves_active_p2p_gc_channel() {
+    // Given: A hosted AP, a peer P2P GO on chip 1 channel 11, and chip 0 with an active P2P GC
+    // virtual interface on channel 11.
+    let mut world = World::new().await;
+    world.given_an_ap().await;
+    world.given_two_chips_with_drained_rx().await;
+    world.given_mock_clock_millis(1_000);
+    let peer_go_mac = world.chips[1].mac;
+
+    world.when_chip_sends_p2p_go_beacon_from(1, peer_go_mac, WIFI_CHANNEL_11_FREQ_MHZ).await;
+    world.then_chip_receives_tx_ack(1).await;
+    world
+        .when_chip_sends_p2p_data_from(
+            0,
+            CONCURRENT_P2P_GC_MAC,
+            peer_go_mac,
+            peer_go_mac,
+            b"GcGroupData",
+            WIFI_CHANNEL_11_FREQ_MHZ,
+        )
+        .await;
+    world.then_chip_receives_tx_ack(0).await;
+
+    // When: Chip 0 sends hosted-AP wlan0 QoS Data on channel 6 without transmitting again on the GC interface.
+    world.given_mock_clock_millis(1_050);
+    world.when_chip_sends_hosted_ap_qos_data_pm0(0, WIFI_CHANNEL_6_FREQ_MHZ).await;
+    world.then_chip_receives_tx_ack(0).await;
+
+    // Then: Peer traffic to the P2P GC on channel 11 still ACKs while off-channel frames on channel 1 NACK.
+    world
+        .then_chip_reachability_at(1, CONCURRENT_P2P_GC_MAC, 1_100, WIFI_CHANNEL_11_FREQ_MHZ, true)
+        .await;
+    world
+        .then_chip_reachability_at(1, CONCURRENT_P2P_GC_MAC, 1_100, WIFI_CHANNEL_1_FREQ_MHZ, false)
+        .await;
+}
+
+/// Scenario: An 80 ms `wlan0` hardware scan on channel 1 does not shadow a concurrent active P2P
+/// group interface on channel 11.
+#[tokio::test]
+async fn test_wlan0_scan_probe_preserves_concurrent_p2p_group_channel() {
+    // Given: A peer P2P GO on chip 1 channel 11 and chip 0 active on wlan0 channel 6 and P2P GC channel 11.
+    let mut world = World::new().await;
+    world.given_an_ap().await;
+    world.given_two_chips_with_drained_rx().await;
+    world.given_mock_clock_millis(1_000);
+    let wlan0_mac = world.chips[0].mac;
+    let peer_go_mac = world.chips[1].mac;
+
+    world.when_chip_sends_p2p_go_beacon_from(1, peer_go_mac, WIFI_CHANNEL_11_FREQ_MHZ).await;
+    world.then_chip_receives_tx_ack(1).await;
+    world.when_chip_sends_hosted_ap_qos_data_pm0(0, WIFI_CHANNEL_6_FREQ_MHZ).await;
+    world.then_chip_receives_tx_ack(0).await;
+    world
+        .when_chip_sends_p2p_data_from(
+            0,
+            CONCURRENT_P2P_GC_MAC,
+            peer_go_mac,
+            peer_go_mac,
+            b"GcGroupData",
+            WIFI_CHANNEL_11_FREQ_MHZ,
+        )
+        .await;
+    world.then_chip_receives_tx_ack(0).await;
+
+    // When: At 1,010 ms wlan0 sends a regular non-P2P scan Probe Request on channel 1.
+    world.given_mock_clock_millis(1_010);
+    world.when_chip_sends_scan_probe_request(0, b"ScanNet", WIFI_CHANNEL_1_FREQ_MHZ).await;
+    world.then_chip_receives_tx_ack(0).await;
+
+    // Then: During the 80 ms scan dwell channel 11 stays reachable alongside channel 1, and after
+    // expiry channel 1 NACKs while both channel 6 and channel 11 remain reachable.
+    world
+        .then_chip_reachability_at(1, CONCURRENT_P2P_GC_MAC, 1_050, WIFI_CHANNEL_11_FREQ_MHZ, true)
+        .await;
+    world.then_chip_reachability_at(1, wlan0_mac, 1_050, WIFI_CHANNEL_1_FREQ_MHZ, true).await;
+    world.then_chip_reachability_at(1, wlan0_mac, 1_090, WIFI_CHANNEL_1_FREQ_MHZ, false).await;
+    world.then_chip_reachability_at(1, wlan0_mac, 1_090, WIFI_CHANNEL_6_FREQ_MHZ, true).await;
+    world
+        .then_chip_reachability_at(1, CONCURRENT_P2P_GC_MAC, 1_090, WIFI_CHANNEL_11_FREQ_MHZ, true)
+        .await;
+}
+
+/// Scenario: `HWSIM_CMD_DEL_MAC_ADDR` retires a closed P2P virtual interface channel while keeping
+/// `wlan0`'s home channel reachable.
+#[tokio::test]
+async fn test_del_mac_addr_retires_p2p_vif_channel_while_keeping_wlan0() {
+    // Given: Chip 0 active on wlan0 channel 6 and an added P2P GO virtual interface on channel 11.
+    let mut world = World::new().await;
+    world.given_an_ap().await;
+    world.given_two_chips_with_drained_rx().await;
+    world.given_mock_clock_millis(1_000);
+    let wlan0_mac = world.chips[0].mac;
+
+    world.when_chip_sends_hwsim_add_mac_addr(0, CONCURRENT_P2P_GO_MAC).await;
+    world.when_chip_sends_hosted_ap_qos_data_pm0(0, WIFI_CHANNEL_6_FREQ_MHZ).await;
+    world.then_chip_receives_tx_ack(0).await;
+    world
+        .when_chip_sends_p2p_go_beacon_from(0, CONCURRENT_P2P_GO_MAC, WIFI_CHANNEL_11_FREQ_MHZ)
+        .await;
+    world.then_chip_receives_tx_ack(0).await;
+
+    // When: Chip 0 sends HWSIM_CMD_DEL_MAC_ADDR for the closed P2P GO interface followed by a
+    // same-chip barrier frame on wlan0 so the control command is processed before chip 1 probes.
+    world.when_chip_sends_hwsim_del_mac_addr(0, CONCURRENT_P2P_GO_MAC).await;
+    world.when_chip_sends_hosted_ap_qos_data_pm0(0, WIFI_CHANNEL_6_FREQ_MHZ).await;
+    world.then_chip_receives_tx_ack(0).await;
+
+    // Then: Channel 11 immediately NACKs while wlan0 on channel 6 remains reachable.
+    world
+        .then_chip_reachability_at(1, CONCURRENT_P2P_GO_MAC, 1_050, WIFI_CHANNEL_11_FREQ_MHZ, false)
+        .await;
+    world.then_chip_reachability_at(1, wlan0_mac, 1_050, WIFI_CHANNEL_6_FREQ_MHZ, true).await;
+}

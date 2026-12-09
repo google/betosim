@@ -112,27 +112,41 @@ impl Medium {
         }
     }
 
-    pub fn add_mac_addr(&self, chip_id: ChipId, raw_attrs: &[u8]) -> WifiResult<()> {
-        self.handle_mac_addr_cmd(chip_id, HwsimCmd::AddMacAddr, raw_attrs)
+    pub fn add_mac_addr(&mut self, chip_id: ChipId, raw_attrs: &[u8]) -> WifiResult<()> {
+        let (client, mac) = self.resolve_mac_addr_cmd(chip_id, HwsimCmd::AddMacAddr, raw_attrs)?;
+        if let Some(evicted) = client.add_mac_addr(mac)
+            && let std::collections::hash_map::Entry::Occupied(entry) = self.stations.entry(evicted)
+            && entry.get().client_id == chip_id.0
+        {
+            entry.remove();
+            self.active_p2p_groups.remove(&evicted);
+        }
+        Ok(())
     }
 
-    pub fn del_mac_addr(&self, chip_id: ChipId, raw_attrs: &[u8]) -> WifiResult<()> {
-        self.handle_mac_addr_cmd(chip_id, HwsimCmd::DelMacAddr, raw_attrs)
+    pub fn del_mac_addr(&mut self, chip_id: ChipId, raw_attrs: &[u8]) -> WifiResult<()> {
+        let (client, mac) = self.resolve_mac_addr_cmd(chip_id, HwsimCmd::DelMacAddr, raw_attrs)?;
+        if client.del_mac_addr(mac)
+            && let std::collections::hash_map::Entry::Occupied(entry) = self.stations.entry(mac)
+            && entry.get().client_id == chip_id.0
+        {
+            entry.remove();
+            self.active_p2p_groups.remove(&mac);
+        }
+        Ok(())
     }
 
-    fn handle_mac_addr_cmd(
-        &self,
+    fn resolve_mac_addr_cmd(
+        &mut self,
         chip_id: ChipId,
         cmd: HwsimCmd,
         raw_attrs: &[u8],
-    ) -> WifiResult<()> {
-        super::utils::validate_mac_addr_attrs(cmd, raw_attrs, chip_id)?;
-        if !self.contains_client(chip_id.0) {
-            return Err(WifiError::Internal(Box::from(format!(
-                "client {chip_id} is missing for {cmd:?}"
-            ))));
-        }
-        Ok(())
+    ) -> WifiResult<(&mut Client, MacAddress)> {
+        let mac = super::utils::parse_mac_addr_attrs(cmd, raw_attrs, chip_id)?;
+        let client = self.clients.get_mut(&chip_id.0).ok_or_else(|| {
+            WifiError::Internal(Box::from(format!("client {chip_id} is missing for {cmd:?}")))
+        })?;
+        Ok((client, mac))
     }
 
     pub fn contains_client(&self, client_id: u32) -> bool {
@@ -637,17 +651,91 @@ mod tests {
         assert!(matches!(err, WifiError::Client(_)));
     }
 
-    #[test]
-    fn test_del_mac_addr_missing_client_returns_internal_error() {
+    fn mac_addr_attrs(transmitter: [u8; 6], receiver: [u8; 6]) -> Vec<u8> {
         use netsim_packets::HwsimAttrSet;
 
-        let medium = new_error_stats_medium();
         let mut builder = HwsimAttrSet::builder();
-        builder.transmitter(&STATION_MAC).receiver(&ACTIVE_GO_MAC);
-        let attrs = builder.build().unwrap().attributes;
+        builder.transmitter(&transmitter).receiver(&receiver);
+        builder.build().unwrap().attributes
+    }
+
+    #[test]
+    fn test_del_mac_addr_missing_client_returns_internal_error() {
+        let mut medium = new_error_stats_medium();
+        let attrs = mac_addr_attrs(STATION_MAC, ACTIVE_GO_MAC);
 
         let err = medium.del_mac_addr(ChipId(MISSING_UPSERT_CLIENT_ID), &attrs).unwrap_err();
 
         assert!(matches!(err, WifiError::Internal(_)));
+    }
+
+    #[test]
+    fn test_del_mac_addr_prunes_owned_station_and_active_p2p_group() {
+        let mut medium = new_error_stats_medium();
+        let active_beacon = p2p_go_beacon_hwsim_frame(ACTIVE_GO_MAC);
+        register_p2p_go(&mut medium, ACTIVE_GROUP_CLIENT_ID, &active_beacon);
+        let attrs = mac_addr_attrs(STATION_MAC, ACTIVE_GO_MAC);
+        medium.add_mac_addr(ChipId(ACTIVE_GROUP_CLIENT_ID), &attrs).unwrap();
+
+        medium.del_mac_addr(ChipId(ACTIVE_GROUP_CLIENT_ID), &attrs).unwrap();
+
+        assert!(!medium.contains_station(&MacAddress::new(ACTIVE_GO_MAC)));
+        register_p2p_go(&mut medium, ACTIVE_GROUP_CLIENT_ID, &active_beacon);
+        assert_eq!(p2p_create_group_count(&medium), Some(2));
+    }
+
+    #[test]
+    fn test_del_mac_addr_from_other_client_preserves_peer_station_and_p2p_group() {
+        let mut medium = new_error_stats_medium();
+        let active_beacon = p2p_go_beacon_hwsim_frame(ACTIVE_GO_MAC);
+        register_p2p_go(&mut medium, ACTIVE_GROUP_CLIENT_ID, &active_beacon);
+        medium.add(PEER_GROUP_CLIENT_ID);
+        let attrs = mac_addr_attrs(UNKNOWN_STATION_MAC, ACTIVE_GO_MAC);
+
+        medium.del_mac_addr(ChipId(PEER_GROUP_CLIENT_ID), &attrs).unwrap();
+
+        assert!(medium.contains_station(&MacAddress::new(ACTIVE_GO_MAC)));
+        medium.parse_action_frame(&active_beacon.ieee80211);
+        assert_eq!(p2p_create_group_count(&medium), Some(1));
+    }
+
+    #[test]
+    fn test_canceled_scan_add_mac_addr_eviction_prunes_stale_scan_station() {
+        const CANCELED_SCAN_COUNT: u8 = 17;
+        let mut medium = new_error_stats_medium();
+        medium.add(ACTIVE_GROUP_CLIENT_ID);
+        let station_mac = MacAddress::new(STATION_MAC);
+        medium
+            .add_mac_addr(ChipId(ACTIVE_GROUP_CLIENT_ID), &mac_addr_attrs(STATION_MAC, STATION_MAC))
+            .unwrap();
+        medium
+            .stations
+            .insert(station_mac, Station::new(ACTIVE_GROUP_CLIENT_ID, station_mac, station_mac));
+        medium.clients.get_mut(&ACTIVE_GROUP_CLIENT_ID).unwrap().record_tx(
+            station_mac,
+            super::super::types::TxActivity::HostedAp,
+            2437,
+            1_000,
+        );
+
+        let first_scan = [0x02, 0xAA, 0x00, 0x00, 0x00, 0x01];
+        for i in 1..=CANCELED_SCAN_COUNT {
+            let scan_bytes = [0x02, 0xAA, 0x00, 0x00, 0x00, i];
+            let scan_mac = MacAddress::new(scan_bytes);
+            let attrs = mac_addr_attrs(STATION_MAC, scan_bytes);
+            medium.add_mac_addr(ChipId(ACTIVE_GROUP_CLIENT_ID), &attrs).unwrap();
+            medium
+                .stations
+                .insert(scan_mac, Station::new(ACTIVE_GROUP_CLIENT_ID, scan_mac, station_mac));
+            medium.clients.get_mut(&ACTIVE_GROUP_CLIENT_ID).unwrap().record_tx(
+                scan_mac,
+                super::super::types::TxActivity::ScanProbe,
+                2412,
+                1_000 + u64::from(i),
+            );
+        }
+
+        assert!(medium.contains_station(&station_mac));
+        assert!(!medium.contains_station(&MacAddress::new(first_scan)));
     }
 }

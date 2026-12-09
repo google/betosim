@@ -37,6 +37,11 @@ impl Station {
 }
 
 const P2P_SOCIAL_CH11_FREQ: u32 = 2462;
+// Goldfish and Cuttlefish hwsim radios advertise 2 concurrent channel contexts (kChannels = 2).
+const MAX_CONCURRENT_CHANNELS: usize = 2;
+// Cap tracked hwsim MAC refcounts so canceled hardware scans (mac80211_hwsim_cancel_hw_scan
+// skips DEL_MAC_ADDR) cannot grow per-client state without bound.
+const MAX_TRACKED_MAC_REFS: usize = 16;
 // 30 ms active scan dwell; 58-68 ms final-channel return.
 const SCAN_DWELL_TTL_MS: u64 = 80;
 // Ceil of 300 TU (307.2 ms) for p2p_listen_in_find; covers answered GAS_INIT_REQ while below 337.7 ms timeout.
@@ -48,14 +53,15 @@ const P2P_PROBE_RESP_LISTEN_TTL_MS: u64 = 1_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TimedFreq {
+    mac: MacAddress,
     freq: u32,
     started_ms: u64,
     ttl_ms: u64,
 }
 
 impl TimedFreq {
-    fn new(freq: u32, started_ms: u64, ttl_ms: u64) -> Self {
-        Self { freq, started_ms, ttl_ms }
+    fn new(mac: MacAddress, freq: u32, started_ms: u64, ttl_ms: u64) -> Self {
+        Self { mac, freq, started_ms, ttl_ms }
     }
 
     fn is_active(&self, now_ms: u64) -> bool {
@@ -65,10 +71,9 @@ impl TimedFreq {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RadioFreq {
-    Unseen,
-    Idle,
-    Tuned(u32),
+struct HomeChannel {
+    mac: MacAddress,
+    freq: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +100,14 @@ pub(super) enum TxActivity {
     Other,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TrackedMac {
+    mac: MacAddress,
+    count: u32,
+    non_scan_tx: bool,
+    scan_tx: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Client {
     pub enabled: bool,
@@ -102,9 +115,11 @@ pub struct Client {
     pub rx_count: u32,
     pub p2p_tx_count: u64,
     pub p2p_rx_count: u64,
-    radio_freq: RadioFreq,
+    has_seen_tx: bool,
+    home_channels: [Option<HomeChannel>; MAX_CONCURRENT_CHANNELS],
+    tracked_macs: Vec<TrackedMac>,
     p2p_listen: Option<P2pListen>,
-    p2p_action: Option<TimedFreq>,
+    p2p_action: [Option<TimedFreq>; MAX_CONCURRENT_CHANNELS],
     scan: Option<TimedFreq>,
 }
 
@@ -122,52 +137,191 @@ impl Client {
             rx_count: 0,
             p2p_tx_count: 0,
             p2p_rx_count: 0,
-            radio_freq: RadioFreq::Unseen,
+            has_seen_tx: false,
+            home_channels: [None; MAX_CONCURRENT_CHANNELS],
+            tracked_macs: Vec::new(),
             p2p_listen: None,
-            p2p_action: None,
+            p2p_action: [None; MAX_CONCURRENT_CHANNELS],
             scan: None,
         }
     }
 
-    fn mark_tx_seen(&mut self) {
-        if self.radio_freq == RadioFreq::Unseen {
-            self.radio_freq = RadioFreq::Idle;
+    fn timed_windows(&self) -> impl Iterator<Item = TimedFreq> + '_ {
+        self.scan
+            .into_iter()
+            .chain(self.p2p_action.into_iter().flatten())
+            .chain(self.p2p_listen.map(P2pListen::timed))
+    }
+
+    fn is_protected_mac(&self, entry: &TrackedMac) -> bool {
+        entry.count > 1
+            || entry.non_scan_tx
+            || self.home_channels.iter().flatten().any(|h| h.mac == entry.mac)
+            || self.timed_windows().any(|w| w.mac == entry.mac)
+    }
+
+    fn clear_scan_for(&mut self, mac: MacAddress) {
+        if self.scan.is_some_and(|w| w.mac == mac) {
+            self.scan = None;
         }
     }
 
-    pub(super) fn record_tx(&mut self, activity: TxActivity, freq: u32, now_ms: u64) {
+    fn clear_p2p_action_for(&mut self, mac: MacAddress) {
+        for slot in &mut self.p2p_action {
+            if slot.is_some_and(|w| w.mac == mac) {
+                *slot = None;
+            }
+        }
+    }
+
+    fn clear_timed_windows_for(&mut self, mac: MacAddress) {
+        self.clear_scan_for(mac);
+        self.clear_p2p_action_for(mac);
+        if self.p2p_listen.is_some_and(|l| l.timed().mac == mac) {
+            self.p2p_listen = None;
+        }
+    }
+
+    fn upsert_mru_slot<T, const N: usize>(
+        slots: &mut [Option<T>; N],
+        replace_pos: Option<usize>,
+        value: T,
+    ) {
+        if let Some(prefix) = replace_pos.and_then(|pos| slots.get_mut(..=pos)) {
+            prefix.rotate_right(1);
+        } else {
+            slots.rotate_right(1);
+        }
+        if let Some(first) = slots.first_mut() {
+            *first = Some(value);
+        }
+    }
+
+    fn upsert_p2p_action(&mut self, mac: MacAddress, freq: u32, now_ms: u64) {
+        let replace_pos = self
+            .p2p_action
+            .iter()
+            .position(|slot| slot.is_some_and(|w| w.mac == mac))
+            .or_else(|| {
+                self.p2p_action.iter().position(|slot| !slot.is_some_and(|w| w.is_active(now_ms)))
+            });
+        Self::upsert_mru_slot(
+            &mut self.p2p_action,
+            replace_pos,
+            TimedFreq::new(mac, freq, now_ms, P2P_ACTION_TTL_MS),
+        );
+    }
+
+    fn upsert_home_channel(&mut self, mac: MacAddress, freq: u32) {
+        let replace_pos =
+            self.home_channels.iter().position(|slot| slot.is_some_and(|h| h.mac == mac));
+        Self::upsert_mru_slot(&mut self.home_channels, replace_pos, HomeChannel { mac, freq });
+    }
+
+    fn retire_mac(&mut self, mac: MacAddress) {
+        if let Some(suffix) = self
+            .home_channels
+            .iter()
+            .position(|slot| slot.is_some_and(|h| h.mac == mac))
+            .and_then(|pos| self.home_channels.get_mut(pos..))
+        {
+            suffix.rotate_left(1);
+            if let Some(last) = suffix.last_mut() {
+                *last = None;
+            }
+        }
+        self.clear_timed_windows_for(mac);
+    }
+
+    pub(super) fn add_mac_addr(&mut self, mac: MacAddress) -> Option<MacAddress> {
+        if let Some(pos) = self.tracked_macs.iter().position(|t| t.mac == mac) {
+            let mut entry = self.tracked_macs.remove(pos);
+            entry.count = entry.count.saturating_add(1);
+            self.tracked_macs.push(entry);
+            return None;
+        }
+        let evicted = (self.tracked_macs.len() >= MAX_TRACKED_MAC_REFS).then(|| {
+            let idx = self
+                .tracked_macs
+                .iter()
+                .position(|t| !self.is_protected_mac(t) && t.scan_tx)
+                .or_else(|| self.tracked_macs.iter().rposition(|t| !self.is_protected_mac(t)))
+                .unwrap_or(0);
+            let mac = self.tracked_macs.remove(idx).mac;
+            self.retire_mac(mac);
+            mac
+        });
+        self.tracked_macs.push(TrackedMac { mac, count: 1, non_scan_tx: false, scan_tx: false });
+        evicted
+    }
+
+    pub(super) fn del_mac_addr(&mut self, mac: MacAddress) -> bool {
+        if let Some(pos) = self.tracked_macs.iter().position(|t| t.mac == mac) {
+            if let Some(entry) = self.tracked_macs.get_mut(pos)
+                && entry.count > 1
+            {
+                entry.count -= 1;
+                return false;
+            }
+            self.tracked_macs.remove(pos);
+        }
+        self.retire_mac(mac);
+        true
+    }
+
+    pub(super) fn record_tx(
+        &mut self,
+        src_mac: MacAddress,
+        activity: TxActivity,
+        freq: u32,
+        now_ms: u64,
+    ) {
+        self.has_seen_tx = true;
+        if let Some(pos) = self.tracked_macs.iter().position(|t| t.mac == src_mac) {
+            let mut entry = self.tracked_macs.remove(pos);
+            if matches!(activity, TxActivity::ScanProbe) {
+                if entry.count == 1 {
+                    entry.scan_tx = true;
+                }
+            } else {
+                entry.non_scan_tx = true;
+            }
+            self.tracked_macs.push(entry);
+        }
         match activity {
             TxActivity::HostedAp => {
-                self.scan = None;
-                self.radio_freq = RadioFreq::Tuned(freq);
+                self.clear_scan_for(src_mac);
+                self.upsert_home_channel(src_mac, freq);
             }
             TxActivity::P2pSearchProbe { listen_freq } if freq == P2P_SOCIAL_CH11_FREQ => {
-                self.mark_tx_seen();
-                self.p2p_action = None;
+                self.clear_p2p_action_for(src_mac);
+                self.clear_scan_for(src_mac);
                 self.p2p_listen = Some(P2pListen::Find(TimedFreq::new(
+                    src_mac,
                     listen_freq.unwrap_or(freq),
                     now_ms,
                     P2P_FIND_LISTEN_TTL_MS,
                 )));
-                self.scan = None;
             }
             TxActivity::P2pSearchProbe { .. } | TxActivity::ScanProbe => {
-                self.mark_tx_seen();
-                self.p2p_listen = None;
-                self.p2p_action = None;
-                self.scan = Some(TimedFreq::new(freq, now_ms, SCAN_DWELL_TTL_MS));
+                if self.p2p_listen.is_some_and(|l| l.timed().mac == src_mac) {
+                    self.p2p_listen = None;
+                }
+                self.clear_p2p_action_for(src_mac);
+                self.scan = Some(TimedFreq::new(src_mac, freq, now_ms, SCAN_DWELL_TTL_MS));
             }
             TxActivity::P2pListenProbeResp => {
-                self.mark_tx_seen();
-                self.scan = None;
-                self.p2p_action = None;
+                self.clear_scan_for(src_mac);
+                self.clear_p2p_action_for(src_mac);
                 // Preserve shorter p2p_find dwell so ProbeResp does not inflate it to 1000 ms.
                 let preserve_find = matches!(
                     self.p2p_listen,
-                    Some(P2pListen::Find(listen)) if listen.freq == freq && listen.is_active(now_ms)
+                    Some(P2pListen::Find(listen))
+                        if listen.mac == src_mac && listen.freq == freq && listen.is_active(now_ms)
                 );
                 if !preserve_find {
                     self.p2p_listen = Some(P2pListen::ProbeResp(TimedFreq::new(
+                        src_mac,
                         freq,
                         now_ms,
                         P2P_PROBE_RESP_LISTEN_TTL_MS,
@@ -175,43 +329,44 @@ impl Client {
                 }
             }
             TxActivity::P2pAction => {
-                self.mark_tx_seen();
-                self.scan = None;
-                self.p2p_action = Some(TimedFreq::new(freq, now_ms, P2P_ACTION_TTL_MS));
+                self.clear_scan_for(src_mac);
+                self.upsert_p2p_action(src_mac, freq, now_ms);
             }
             TxActivity::Other => {
-                self.p2p_listen = None;
-                self.p2p_action = None;
-                self.scan = None;
-                self.radio_freq = RadioFreq::Tuned(freq);
+                self.clear_timed_windows_for(src_mac);
+                self.upsert_home_channel(src_mac, freq);
             }
         }
     }
 
-    pub(super) fn on_tx_nack(&mut self) {
-        self.p2p_action = None;
+    pub(super) fn on_tx_nack(&mut self, src_mac: MacAddress) {
+        self.clear_p2p_action_for(src_mac);
     }
 
-    pub(super) fn has_p2p_action(&self) -> bool {
-        self.p2p_action.is_some()
+    pub(super) fn has_p2p_action(&self, src_mac: MacAddress) -> bool {
+        self.p2p_action.iter().flatten().any(|w| w.mac == src_mac)
     }
 
     pub(super) fn is_reachable_on_freq(&self, tx_freq: Option<u32>, now_ms: u64) -> bool {
         let Some(tx_freq) = tx_freq else {
             return true;
         };
-        if let Some(window) = [self.scan, self.p2p_action, self.p2p_listen.map(P2pListen::timed)]
-            .into_iter()
-            .flatten()
-            .find(|w| w.is_active(now_ms))
+        if !self.has_seen_tx {
+            return true;
+        }
+        let effective_window_for =
+            |mac: MacAddress| self.timed_windows().find(|w| w.mac == mac && w.is_active(now_ms));
+        if self
+            .timed_windows()
+            .filter(|w| w.is_active(now_ms))
+            .any(|w| effective_window_for(w.mac).is_some_and(|top| top.freq == tx_freq))
         {
-            return tx_freq == window.freq;
+            return true;
         }
-        match self.radio_freq {
-            RadioFreq::Unseen => true,
-            RadioFreq::Idle => false,
-            RadioFreq::Tuned(freq) => tx_freq == freq,
-        }
+        self.home_channels
+            .iter()
+            .flatten()
+            .any(|h| h.freq == tx_freq && effective_window_for(h.mac).is_none())
     }
 }
 
@@ -220,10 +375,13 @@ mod tests {
     use super::*;
 
     const T0: u64 = 10_000;
+    const RADIO_MAC: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x10]);
+    const P2P_VIF_MAC: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x20]);
+    const THIRD_VIF_MAC: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x30]);
 
     fn client_on_radio(freq: u32) -> Client {
         let mut client = Client::new();
-        client.record_tx(TxActivity::Other, freq, T0);
+        client.record_tx(RADIO_MAC, TxActivity::Other, freq, T0);
         client
     }
 
@@ -273,7 +431,7 @@ mod tests {
         ];
         for (label, radio_freq, activity, tx_freq, active_freq, ttl_ms) in cases {
             let mut client = client_on_radio(radio_freq);
-            client.record_tx(activity, tx_freq, T0);
+            client.record_tx(RADIO_MAC, activity, tx_freq, T0);
             assert_ttl_window(&client, active_freq, radio_freq, T0 + ttl_ms, label);
         }
     }
@@ -281,8 +439,13 @@ mod tests {
     #[test]
     fn test_record_tx_scan_probe_clears_listen_and_expires_to_radio_freq() {
         let mut client = client_on_radio(2437);
-        client.record_tx(TxActivity::P2pSearchProbe { listen_freq: Some(2412) }, 2462, T0);
-        client.record_tx(TxActivity::ScanProbe, 2462, T0 + 10);
+        client.record_tx(
+            RADIO_MAC,
+            TxActivity::P2pSearchProbe { listen_freq: Some(2412) },
+            2462,
+            T0,
+        );
+        client.record_tx(RADIO_MAC, TxActivity::ScanProbe, 2462, T0 + 10);
 
         let end = T0 + 10 + SCAN_DWELL_TTL_MS;
         assert!(!client.is_reachable_on_freq(Some(2412), end));
@@ -301,8 +464,8 @@ mod tests {
         ];
         for (label, freq, at_ms, end_ms) in cases {
             let mut client = client_on_radio(2412);
-            client.record_tx(find_ch6, 2462, T0);
-            client.record_tx(probe_resp, freq, at_ms);
+            client.record_tx(RADIO_MAC, find_ch6, 2462, T0);
+            client.record_tx(RADIO_MAC, probe_resp, freq, at_ms);
             assert_ttl_window(&client, freq, 2412, end_ms, label);
         }
     }
@@ -310,8 +473,8 @@ mod tests {
     #[test]
     fn test_record_tx_standalone_p2p_listen_probe_resp_refreshes_ttl() {
         let mut client = client_on_radio(2412);
-        client.record_tx(TxActivity::P2pListenProbeResp, 2437, T0);
-        client.record_tx(TxActivity::P2pListenProbeResp, 2437, T0 + 400);
+        client.record_tx(RADIO_MAC, TxActivity::P2pListenProbeResp, 2437, T0);
+        client.record_tx(RADIO_MAC, TxActivity::P2pListenProbeResp, 2437, T0 + 400);
 
         assert_ttl_window(
             &client,
@@ -325,8 +488,8 @@ mod tests {
     #[test]
     fn test_record_tx_p2p_action_overrides_listen_and_expires_to_listen() {
         let mut client = client_on_radio(2412);
-        client.record_tx(TxActivity::P2pListenProbeResp, 2437, T0);
-        client.record_tx(TxActivity::P2pAction, 2462, T0 + 10);
+        client.record_tx(RADIO_MAC, TxActivity::P2pListenProbeResp, 2437, T0);
+        client.record_tx(RADIO_MAC, TxActivity::P2pAction, 2462, T0 + 10);
 
         assert_ttl_window(
             &client,
@@ -358,8 +521,8 @@ mod tests {
         ];
         for (label, prior, next, at_ms, reachable, unreachable) in cases {
             let mut client = client_on_radio(2412);
-            client.record_tx(prior.0, prior.1, T0);
-            client.record_tx(next.0, next.1, T0 + 10);
+            client.record_tx(RADIO_MAC, prior.0, prior.1, T0);
+            client.record_tx(RADIO_MAC, next.0, next.1, T0 + 10);
             assert_only_freq(&client, reachable, &[unreachable], at_ms, label);
         }
     }
@@ -386,7 +549,7 @@ mod tests {
         ];
         for (label, activity, tx_freq, active_freq, ttl_ms) in cases {
             let mut client = Client::new();
-            client.record_tx(activity, tx_freq, T0);
+            client.record_tx(RADIO_MAC, activity, tx_freq, T0);
             assert!(client.is_reachable_on_freq(Some(active_freq), T0 + ttl_ms - 1), "{label}");
             for freq in [2412, 2437, 2462] {
                 assert!(
@@ -400,9 +563,9 @@ mod tests {
     #[test]
     fn test_record_tx_hosted_ap_updates_radio_freq_without_clearing_p2p_windows() {
         let mut client = Client::new();
-        client.record_tx(TxActivity::P2pListenProbeResp, 2412, T0);
-        client.record_tx(TxActivity::P2pAction, 2462, T0 + 10);
-        client.record_tx(TxActivity::HostedAp, 2437, T0 + 20);
+        client.record_tx(RADIO_MAC, TxActivity::P2pListenProbeResp, 2412, T0);
+        client.record_tx(RADIO_MAC, TxActivity::P2pAction, 2462, T0 + 10);
+        client.record_tx(RADIO_MAC, TxActivity::HostedAp, 2437, T0 + 20);
 
         assert_only_freq(&client, 2462, &[2437], T0 + 20, "hosted_ap_keeps_action");
         assert_ttl_window(&client, 2462, 2412, T0 + 10 + P2P_ACTION_TTL_MS, "action_to_listen");
@@ -418,8 +581,8 @@ mod tests {
     #[test]
     fn test_record_tx_hosted_ap_clears_scan_window() {
         let mut client = Client::new();
-        client.record_tx(TxActivity::ScanProbe, 2412, T0);
-        client.record_tx(TxActivity::HostedAp, 2437, T0 + 10);
+        client.record_tx(RADIO_MAC, TxActivity::ScanProbe, 2412, T0);
+        client.record_tx(RADIO_MAC, TxActivity::HostedAp, 2437, T0 + 10);
 
         assert_only_freq(&client, 2437, &[2412], T0 + 10, "hosted_ap_clears_scan");
     }
@@ -427,9 +590,14 @@ mod tests {
     #[test]
     fn test_on_tx_nack_clears_p2p_action_and_restores_active_listen() {
         let mut client = Client::new();
-        client.record_tx(TxActivity::P2pSearchProbe { listen_freq: Some(2437) }, 2462, T0);
-        client.record_tx(TxActivity::P2pAction, 2462, T0 + 10);
-        client.on_tx_nack();
+        client.record_tx(
+            RADIO_MAC,
+            TxActivity::P2pSearchProbe { listen_freq: Some(2437) },
+            2462,
+            T0,
+        );
+        client.record_tx(RADIO_MAC, TxActivity::P2pAction, 2462, T0 + 10);
+        client.on_tx_nack(RADIO_MAC);
 
         assert_only_freq(&client, 2437, &[2462], T0 + 10, "on_tx_nack_restores_listen");
     }
@@ -437,9 +605,314 @@ mod tests {
     #[test]
     fn test_timed_freq_backward_clock_jump_falls_back_to_radio_freq() {
         let mut client = client_on_radio(2412);
-        client.record_tx(TxActivity::ScanProbe, 2462, T0);
+        client.record_tx(RADIO_MAC, TxActivity::ScanProbe, 2462, T0);
 
         assert_only_freq(&client, 2412, &[2462], T0 - 1, "backward_clock_jump_1ms");
         assert_only_freq(&client, 2412, &[2462], T0 - 500, "backward_clock_jump_500ms");
+    }
+
+    #[test]
+    fn test_concurrent_home_channels_preserve_two_vifs() {
+        let mut client = Client::new();
+        client.record_tx(P2P_VIF_MAC, TxActivity::Other, 2462, T0);
+        client.record_tx(RADIO_MAC, TxActivity::HostedAp, 2437, T0 + 10);
+
+        assert!(client.is_reachable_on_freq(Some(2437), T0 + 10));
+        assert!(client.is_reachable_on_freq(Some(2462), T0 + 10));
+        assert!(!client.is_reachable_on_freq(Some(2412), T0 + 10));
+    }
+
+    #[test]
+    fn test_third_persistent_vif_evicts_lru_home_channel() {
+        let mut client = Client::new();
+        client.record_tx(P2P_VIF_MAC, TxActivity::Other, 2462, T0);
+        client.record_tx(RADIO_MAC, TxActivity::HostedAp, 2437, T0 + 10);
+        client.record_tx(P2P_VIF_MAC, TxActivity::Other, 2462, T0 + 20);
+
+        client.record_tx(THIRD_VIF_MAC, TxActivity::Other, 2412, T0 + 30);
+
+        assert!(client.is_reachable_on_freq(Some(2462), T0 + 30));
+        assert!(client.is_reachable_on_freq(Some(2412), T0 + 30));
+        assert!(!client.is_reachable_on_freq(Some(2437), T0 + 30));
+    }
+
+    #[test]
+    fn test_scan_probe_does_not_shadow_other_vif_home_channel() {
+        let mut client = Client::new();
+        client.record_tx(RADIO_MAC, TxActivity::HostedAp, 2437, T0);
+        client.record_tx(P2P_VIF_MAC, TxActivity::Other, 2462, T0 + 5);
+        client.record_tx(RADIO_MAC, TxActivity::ScanProbe, 2412, T0 + 10);
+
+        let end = T0 + 10 + SCAN_DWELL_TTL_MS;
+        assert!(client.is_reachable_on_freq(Some(2412), end - 1));
+        assert!(client.is_reachable_on_freq(Some(2462), end - 1));
+        assert!(!client.is_reachable_on_freq(Some(2437), end - 1));
+        assert!(!client.is_reachable_on_freq(Some(2417), end - 1));
+
+        assert!(!client.is_reachable_on_freq(Some(2412), end));
+        assert!(client.is_reachable_on_freq(Some(2437), end));
+        assert!(client.is_reachable_on_freq(Some(2462), end));
+    }
+
+    #[test]
+    fn test_canceled_randomized_scans_evict_old_scans_without_dropping_home_channels() {
+        const CANCELED_SCANS: u8 = 20;
+        let mut client = Client::new();
+        assert_eq!(client.add_mac_addr(P2P_VIF_MAC), None);
+        client.record_tx(RADIO_MAC, TxActivity::HostedAp, 2437, T0);
+        client.record_tx(P2P_VIF_MAC, TxActivity::Other, 2462, T0 + 5);
+
+        let mut evicted = Vec::new();
+        for i in 1..=CANCELED_SCANS {
+            let scan_mac = MacAddress::new([0x02, 0xCC, 0x00, 0x00, 0x00, i]);
+            if let Some(mac) = client.add_mac_addr(scan_mac) {
+                evicted.push(mac);
+            }
+            client.record_tx(scan_mac, TxActivity::ScanProbe, 2412, T0 + 10 + u64::from(i));
+        }
+
+        assert_eq!(evicted.len(), 5);
+        assert!(!evicted.contains(&P2P_VIF_MAC));
+        assert!(!evicted.contains(&RADIO_MAC));
+        let after_scans = T0 + 10 + u64::from(CANCELED_SCANS) + SCAN_DWELL_TTL_MS;
+        assert!(client.is_reachable_on_freq(Some(2437), after_scans));
+        assert!(client.is_reachable_on_freq(Some(2462), after_scans));
+        assert!(!client.is_reachable_on_freq(Some(2412), after_scans));
+    }
+
+    #[test]
+    fn test_add_and_del_mac_addr_refcount_retires_only_on_last_delete() {
+        let mut client = Client::new();
+        assert_eq!(client.add_mac_addr(P2P_VIF_MAC), None);
+        assert_eq!(client.add_mac_addr(P2P_VIF_MAC), None);
+        client.record_tx(RADIO_MAC, TxActivity::HostedAp, 2437, T0);
+        client.record_tx(P2P_VIF_MAC, TxActivity::Other, 2462, T0 + 5);
+
+        assert!(!client.del_mac_addr(P2P_VIF_MAC));
+        assert!(client.is_reachable_on_freq(Some(2462), T0 + 10));
+        assert!(client.del_mac_addr(P2P_VIF_MAC));
+        assert!(!client.is_reachable_on_freq(Some(2462), T0 + 10));
+        assert!(client.is_reachable_on_freq(Some(2437), T0 + 10));
+    }
+
+    #[test]
+    fn test_del_mac_addr_retiring_last_home_channel_becomes_idle_not_unseen() {
+        let mut client = Client::new();
+        client.record_tx(RADIO_MAC, TxActivity::HostedAp, 2437, T0);
+
+        assert!(client.del_mac_addr(RADIO_MAC));
+        assert!(!client.is_reachable_on_freq(Some(2437), T0 + 10));
+        assert!(!client.is_reachable_on_freq(Some(2462), T0 + 10));
+    }
+
+    #[test]
+    fn test_del_mac_addr_clears_active_timed_window_owned_by_retired_mac() {
+        for (name, activity, freq) in [
+            ("scan", TxActivity::ScanProbe, 2412),
+            ("p2p_action", TxActivity::P2pAction, 2462),
+            ("p2p_listen", TxActivity::P2pListenProbeResp, 2462),
+        ] {
+            let mut client = Client::new();
+            client.record_tx(RADIO_MAC, TxActivity::HostedAp, 2437, T0);
+            client.record_tx(P2P_VIF_MAC, activity, freq, T0 + 10);
+
+            assert!(client.del_mac_addr(THIRD_VIF_MAC), "{name}: non-owner delete");
+            assert!(
+                client.is_reachable_on_freq(Some(freq), T0 + 20),
+                "{name}: non-owner delete keeps active window reachable"
+            );
+            assert!(
+                client.is_reachable_on_freq(Some(2437), T0 + 20),
+                "{name}: non-owner delete keeps wlan0 home reachable"
+            );
+
+            assert!(client.del_mac_addr(P2P_VIF_MAC), "{name}: owner delete");
+            assert_only_freq(&client, 2437, &[freq], T0 + 20, &format!("{name}_owner_cleared"));
+        }
+    }
+
+    #[test]
+    fn test_canceled_scans_preserve_active_p2p_dev_mac_and_refresh_recency() {
+        const CANCELED_SCANS: u8 = 20;
+        let mut client = Client::new();
+        assert_eq!(client.add_mac_addr(P2P_VIF_MAC), None);
+        client.record_tx(
+            P2P_VIF_MAC,
+            TxActivity::P2pSearchProbe { listen_freq: Some(2412) },
+            2462,
+            T0,
+        );
+
+        let mut evicted = Vec::new();
+        for i in 1..=CANCELED_SCANS {
+            let scan_mac = MacAddress::new([0x02, 0xDD, 0x00, 0x00, 0x00, i]);
+            if let Some(mac) = client.add_mac_addr(scan_mac) {
+                evicted.push(mac);
+            }
+            if i == 10 {
+                client.record_tx(P2P_VIF_MAC, TxActivity::P2pAction, 2462, T0 + 20);
+            }
+        }
+
+        assert_eq!(evicted.len(), 5);
+        assert!(!evicted.contains(&P2P_VIF_MAC));
+    }
+
+    #[test]
+    fn test_other_mac_tx_preserves_concurrent_scan_window() {
+        let mut client = Client::new();
+        client.record_tx(RADIO_MAC, TxActivity::HostedAp, 2437, T0);
+        client.record_tx(RADIO_MAC, TxActivity::ScanProbe, 2412, T0 + 10);
+
+        // Concurrent P2P GO beacon on P2P_VIF_MAC must not clear wlan0's active scan dwell.
+        client.record_tx(P2P_VIF_MAC, TxActivity::Other, 2462, T0 + 20);
+
+        let scan_end = T0 + 10 + SCAN_DWELL_TTL_MS;
+        assert!(client.is_reachable_on_freq(Some(2412), scan_end - 1));
+        assert!(client.is_reachable_on_freq(Some(2462), scan_end - 1));
+        assert!(!client.is_reachable_on_freq(Some(2437), scan_end - 1));
+        assert!(client.is_reachable_on_freq(Some(2437), scan_end));
+        assert!(client.is_reachable_on_freq(Some(2462), scan_end));
+    }
+
+    #[test]
+    fn test_wlan0_scan_preserves_p2p_dev_eviction_protection_after_window_expires() {
+        const CANCELED_SCANS: u8 = 20;
+        let mut client = Client::new();
+        assert_eq!(client.add_mac_addr(P2P_VIF_MAC), None);
+        client.record_tx(
+            P2P_VIF_MAC,
+            TxActivity::P2pSearchProbe { listen_freq: Some(2412) },
+            2462,
+            T0,
+        );
+        // Simulate wlan0 scanning and p2p-dev's listen window expiring before canceled scans.
+        client.record_tx(RADIO_MAC, TxActivity::ScanProbe, 2437, T0 + 10);
+
+        let mut evicted = Vec::new();
+        for i in 1..=CANCELED_SCANS {
+            let scan_mac = MacAddress::new([0x02, 0xEE, 0x00, 0x00, 0x00, i]);
+            if let Some(mac) = client.add_mac_addr(scan_mac) {
+                evicted.push(mac);
+            }
+            client.record_tx(scan_mac, TxActivity::ScanProbe, 2412, T0 + 5_000 + u64::from(i));
+        }
+
+        assert_eq!(evicted.len(), 5);
+        assert!(!evicted.contains(&P2P_VIF_MAC));
+    }
+
+    #[test]
+    fn test_concurrent_p2p_action_on_wlan0_preserves_p2p_dev_listen_window() {
+        let mut client = Client::new();
+        client.record_tx(
+            P2P_VIF_MAC,
+            TxActivity::P2pSearchProbe { listen_freq: Some(2412) },
+            2462,
+            T0,
+        );
+        client.record_tx(RADIO_MAC, TxActivity::P2pAction, 2437, T0 + 10);
+
+        assert!(client.is_reachable_on_freq(Some(2412), T0 + 20));
+        assert!(client.is_reachable_on_freq(Some(2437), T0 + 20));
+        assert!(!client.is_reachable_on_freq(Some(2462), T0 + 20));
+    }
+
+    #[test]
+    fn test_idle_p2p_dev_mac_survives_canceled_scans_and_keeps_refcount() {
+        const CANCELED_SCANS: u8 = 20;
+        let mut client = Client::new();
+        assert_eq!(client.add_mac_addr(P2P_VIF_MAC), None);
+
+        let mut evicted = Vec::new();
+        for i in 1..=CANCELED_SCANS {
+            let scan_mac = MacAddress::new([0x02, 0xFF, 0x00, 0x00, 0x00, i]);
+            if let Some(mac) = client.add_mac_addr(scan_mac) {
+                evicted.push(mac);
+            }
+            client.record_tx(scan_mac, TxActivity::ScanProbe, 2412, T0 + u64::from(i));
+        }
+
+        assert_eq!(evicted.len(), 5);
+        assert!(!evicted.contains(&P2P_VIF_MAC));
+        assert_eq!(client.add_mac_addr(P2P_VIF_MAC), None);
+        assert!(!client.del_mac_addr(P2P_VIF_MAC));
+    }
+
+    #[test]
+    fn test_concurrent_p2p_action_on_wlan0_preserves_p2p_dev_action_and_nack_is_mac_scoped() {
+        let mut client = Client::new();
+        client.record_tx(P2P_VIF_MAC, TxActivity::P2pAction, 2462, T0);
+        client.record_tx(RADIO_MAC, TxActivity::P2pAction, 2437, T0 + 10);
+
+        assert!(client.is_reachable_on_freq(Some(2462), T0 + 20));
+        assert!(client.is_reachable_on_freq(Some(2437), T0 + 20));
+
+        client.on_tx_nack(RADIO_MAC);
+        assert!(client.is_reachable_on_freq(Some(2462), T0 + 20));
+        assert!(!client.is_reachable_on_freq(Some(2437), T0 + 20));
+    }
+
+    #[test]
+    fn test_unassociated_wlan0_non_randomized_scan_survives_canceled_randomized_scans() {
+        const CANCELED_SCANS: u8 = 20;
+        let mut client = Client::new();
+        assert_eq!(client.add_mac_addr(RADIO_MAC), None);
+        assert_eq!(client.add_mac_addr(RADIO_MAC), None);
+        client.record_tx(RADIO_MAC, TxActivity::ScanProbe, 2412, T0);
+        assert!(!client.del_mac_addr(RADIO_MAC));
+
+        let mut evicted = Vec::new();
+        for i in 1..=CANCELED_SCANS {
+            let scan_mac = MacAddress::new([0x02, 0xFA, 0x00, 0x00, 0x00, i]);
+            if let Some(mac) = client.add_mac_addr(scan_mac) {
+                evicted.push(mac);
+            }
+            client.record_tx(scan_mac, TxActivity::ScanProbe, 2437, T0 + u64::from(i));
+        }
+
+        assert_eq!(evicted.len(), 5);
+        assert!(!evicted.contains(&RADIO_MAC));
+        assert_eq!(client.add_mac_addr(RADIO_MAC), None);
+        assert!(!client.del_mac_addr(RADIO_MAC));
+    }
+
+    #[test]
+    fn test_early_canceled_scans_without_probe_tx_preserve_idle_p2p_dev_mac() {
+        const CANCELED_SCANS: u8 = 20;
+        let mut client = Client::new();
+        assert_eq!(client.add_mac_addr(P2P_VIF_MAC), None);
+
+        let mut evicted = Vec::new();
+        for i in 1..=CANCELED_SCANS {
+            let scan_mac = MacAddress::new([0x02, 0xFB, 0x00, 0x00, 0x00, i]);
+            if let Some(mac) = client.add_mac_addr(scan_mac) {
+                evicted.push(mac);
+            }
+        }
+
+        assert_eq!(evicted.len(), 5);
+        assert!(!evicted.contains(&P2P_VIF_MAC));
+        assert_eq!(client.add_mac_addr(P2P_VIF_MAC), None);
+        assert!(!client.del_mac_addr(P2P_VIF_MAC));
+    }
+
+    #[test]
+    fn test_forced_eviction_of_protected_mac_retires_its_channel_state() {
+        let mut client = Client::new();
+        let first_mac = MacAddress::new([0x02, 0xFC, 0x00, 0x00, 0x00, 0x01]);
+        assert_eq!(client.add_mac_addr(first_mac), None);
+        client.record_tx(first_mac, TxActivity::P2pAction, 2412, T0);
+
+        for i in 2..=MAX_TRACKED_MAC_REFS as u8 {
+            let mac = MacAddress::new([0x02, 0xFC, 0x00, 0x00, 0x00, i]);
+            assert_eq!(client.add_mac_addr(mac), None);
+            client.record_tx(mac, TxActivity::Other, 2437, T0 + u64::from(i));
+        }
+
+        let extra_mac = MacAddress::new([0x02, 0xFC, 0x00, 0x00, 0x00, 0xFF]);
+        assert_eq!(client.add_mac_addr(extra_mac), Some(first_mac));
+        assert!(!client.is_reachable_on_freq(Some(2412), T0 + 50));
+        assert!(client.is_reachable_on_freq(Some(2437), T0 + 50));
     }
 }

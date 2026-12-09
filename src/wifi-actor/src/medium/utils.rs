@@ -221,11 +221,11 @@ pub(crate) fn build_tx_info(hwsim_msg: &HwsimMsg, acked: bool) -> WifiResult<Hws
 
 // mac80211_hwsim_config_mac_nl always populates ADDR_TRANSMITTER (radio)
 // and ADDR_RECEIVER (vif/scan).
-pub(super) fn validate_mac_addr_attrs(
+pub(super) fn parse_mac_addr_attrs(
     cmd: HwsimCmd,
     raw_attrs: &[u8],
     chip_id: ChipId,
-) -> WifiResult<()> {
+) -> WifiResult<MacAddress> {
     let attrs = HwsimAttrSet::parse(raw_attrs).map_err(|e| {
         WifiError::Client(Box::from(format!(
             "Invalid HwsimAttrSet in {cmd:?} for client {chip_id}: {e}"
@@ -240,6 +240,5 @@ pub(super) fn validate_mac_addr_attrs(
         WifiError::Client(Box::from(format!(
             "Missing receiver attribute in {cmd:?} for client {chip_id}"
         )))
-    })?;
-    Ok(())
+    })
 }

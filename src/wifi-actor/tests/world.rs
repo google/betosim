@@ -1562,6 +1562,34 @@ impl World {
         self.when_chip_sends_ieee80211(chip_idx, &beacon, BROADCAST_MAC, freq).await;
     }
 
+    pub async fn when_chip_sends_p2p_go_beacon_from(
+        &mut self,
+        chip_idx: usize,
+        go_mac: [u8; 6],
+        freq: u32,
+    ) {
+        let body = build_p2p_mgmt_with_fixed_params_body(P2P_GROUP_CAP_GO);
+        let beacon =
+            build_p2p_mgmt_frame(management_subtype::BEACON, BROADCAST_MAC, go_mac, go_mac, &body);
+        self.when_chip_sends_ieee80211(chip_idx, &beacon, BROADCAST_MAC, freq).await;
+    }
+
+    pub async fn when_chip_sends_p2p_data_from(
+        &mut self,
+        sender_idx: usize,
+        src_mac: [u8; 6],
+        dst_mac: [u8; 6],
+        bssid: [u8; 6],
+        payload: &[u8],
+        freq: u32,
+    ) {
+        let hwsim_mac = self.chips[sender_idx].mac;
+        let bytes = crate::hwsim_helper::build_ibss_data_hwsim(
+            src_mac, dst_mac, bssid, hwsim_mac, freq, payload,
+        );
+        self.when_chip_sends_hwsim_bytes(sender_idx, bytes.to_vec()).await;
+    }
+
     pub async fn when_chip_sends_p2p_listen_probe_ch11(&mut self, chip_idx: usize, listen_ch: u8) {
         let mac = self.chips[chip_idx].mac;
         let [c0, c1, c2] = P2P_LISTEN_COUNTRY;
@@ -1708,10 +1736,8 @@ impl World {
         freq: u32,
     ) {
         let src_mac = self.chips[sender_idx].mac;
-        let bytes = crate::hwsim_helper::build_ibss_data_hwsim(
-            src_mac, dst_mac, bssid, src_mac, freq, payload,
-        );
-        self.when_chip_sends_hwsim_bytes(sender_idx, bytes.to_vec()).await;
+        self.when_chip_sends_p2p_data_from(sender_idx, src_mac, dst_mac, bssid, payload, freq)
+            .await;
     }
 
     pub async fn then_other_errors_increased_by(&mut self, expected_increase: i32) {

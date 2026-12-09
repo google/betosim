@@ -119,13 +119,14 @@ impl Medium {
         acked: bool,
         out_queue: &mut Vec<(u32, Bytes)>,
     ) -> WifiResult<()> {
+        let tx_mac = frame.ieee80211.get_addr2();
         if !acked
             && frame.attrs.freq.is_some()
-            && self.clients.get(&client_id).is_some_and(super::types::Client::has_p2p_action)
+            && self.clients.get(&client_id).is_some_and(|c| c.has_p2p_action(tx_mac))
             && matches!(self.classify_tx_activity(&frame.ieee80211), TxActivity::P2pAction)
             && let Some(client) = self.clients.get_mut(&client_id)
         {
-            client.on_tx_nack();
+            client.on_tx_nack(tx_mac);
         }
         let tx_info = build_tx_info(&frame.hwsim_msg, acked)?;
         self.push_packet(client_id, &tx_info, out_queue)?;
@@ -811,8 +812,9 @@ mod tests {
             medium.key_store.add_bssid(bssid);
         }
         let client = medium.clients.get_mut(&1).unwrap();
-        client.record_tx(TxActivity::Other, FREQ_2412, TX_TEST_CLOCK_BASE_MS);
-        client.record_tx(TxActivity::P2pAction, FREQ_2462, TX_TEST_CLOCK_BASE_MS);
+        let src = MacAddress::new(SRC_MAC);
+        client.record_tx(src, TxActivity::Other, FREQ_2412, TX_TEST_CLOCK_BASE_MS);
+        client.record_tx(src, TxActivity::P2pAction, FREQ_2462, TX_TEST_CLOCK_BASE_MS);
         medium
     }
 
