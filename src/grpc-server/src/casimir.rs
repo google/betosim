@@ -24,7 +24,7 @@ use netsim_proto::{
 };
 use nfc_actor::{
     NfcClient,
-    casimir::{RfReader, RfWriter, packets::rf},
+    casimir::{self, RfReader, RfWriter, packets::rf},
 };
 use pdl_runtime::Packet;
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -138,15 +138,13 @@ async fn run_reader(mut reader: RfReader, state: Arc<Mutex<ServiceState>>) {
     state.pending_any = None;
 }
 
-fn is_expected_rf_write_close<'a>(
-    mut chain: impl Iterator<Item = &'a (dyn std::error::Error + 'static)>,
-) -> bool {
+fn is_expected_rf_write_close(error: &casimir::Error) -> bool {
     use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected};
-    chain.any(|c| {
-        c.downcast_ref::<std::io::Error>().is_some_and(|e| {
-            matches!(e.kind(), BrokenPipe | ConnectionReset | ConnectionAborted | NotConnected)
-        })
-    })
+    matches!(
+        error,
+        casimir::Error::Io(e)
+            if matches!(e.kind(), BrokenPipe | ConnectionReset | ConnectionAborted | NotConnected)
+    )
 }
 
 // Central writer task to send RF packets.
@@ -156,7 +154,7 @@ async fn run_writer(mut writer: RfWriter, mut rx: mpsc::UnboundedReceiver<rf::Rf
             error!(code = Code::CasimirRfEncode as u32, %e, "Failed to encode RF packet");
         }) && let Err(error) = writer.write(&bytes).await
         {
-            if is_expected_rf_write_close(error.chain()) {
+            if is_expected_rf_write_close(&error) {
                 info!(%error, "RF Writer connection closed");
             } else {
                 error!(code = Code::CasimirRfWrite as u32, %error, "RF Writer error");

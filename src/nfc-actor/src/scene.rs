@@ -97,7 +97,7 @@ impl Future for NetsimScene {
             match cmd {
                 SceneCommand::AddDevice { builder, resp } => {
                     let res = this.scene.add_device(builder);
-                    let _ = resp.send(res);
+                    let _ = resp.send(res.map_err(Into::into));
                 }
                 SceneCommand::RemoveDevice { id, resp } => {
                     if this.scene.devices.get(id as usize).is_some_and(Option::is_some) {
