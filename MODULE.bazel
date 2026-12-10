@@ -15,7 +15,7 @@
 
 module(
     name = "netsim",
-    version = "0.0.1",
+    version = "1.0.36",
 )
 
 bazel_dep(name = "bazel_skylib", version = "1.9.0")
