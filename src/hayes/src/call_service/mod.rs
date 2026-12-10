@@ -359,8 +359,13 @@ impl CallService {
         self.hangup_matching(id, |_| true)
     }
 
-    pub fn handle_ring_timeout(&mut self, id: ModemId, ring_token: RingToken) -> CallResult {
+    pub fn handle_ring_timeout(
+        &mut self,
+        id: ModemId,
+        ring_token: RingToken,
+    ) -> Option<Vec<CommandAction>> {
         let mut actions = Vec::new();
+        let prev_len = self.calls.len();
         self.calls.retain(|call| {
             if call.state.is_inbound() && call.ring_token == Some(ring_token) {
                 if let Some(peer_id) = call.peer_id {
@@ -375,7 +380,7 @@ impl CallService {
                 true
             }
         });
-        Ok(Some(CallResponse::WithActions(actions)))
+        (self.calls.len() < prev_len).then_some(actions)
     }
 
     pub fn ring(

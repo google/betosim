@@ -125,6 +125,7 @@ fn test_call_ring_timeout() {
     world.when_time_advances_ms(30100);
 
     world.then_response_is("A", "NO ANSWER");
+    world.then_response_is("C", "NO CARRIER");
 
     // Verify C is idle (AT+CLCC returns just OK)
     world.assert_idle("C");
@@ -233,9 +234,43 @@ fn test_external_incoming_call() {
 
     // Wait for timeout
     world.when_time_advances_ms(30100);
+    world.then_response_is("A", "NO CARRIER");
 
     // Call should be gone
     world.assert_idle("A");
+}
+
+#[test]
+fn test_external_incoming_call_ring_timeout_goldfish_37() {
+    let mut world = World::new();
+    world.given_goldfish_37_modem("A");
+    let (id_a, _) = world.get_modem("A");
+    world
+        .manager
+        .get_modem_mut(id_a)
+        .unwrap()
+        .set_voice_registration(RegistrationStatus::RegisteredHome);
+
+    when_incoming_call_received(&mut world, "A", TEST_PHONE_NUMBER);
+    world.then_response_is("A", "RING");
+
+    world.when_time_advances_ms(30100);
+    world.then_response_is("A", "RING");
+    world.assert_idle("A");
+}
+
+#[test]
+fn test_external_incoming_call_answered_stale_timeout_no_urc() {
+    let mut world = World::new();
+    world.given_modem_with_number("A", TEST_PHONE_NUMBER_LONG_A);
+
+    when_incoming_call_received(&mut world, "A", TEST_PHONE_NUMBER);
+    world.then_response_is("A", "RING");
+
+    world.send_and_expect_ok("A", "ATA");
+    world.when_time_advances_ms(30100);
+    world.then_no_response("A");
+    world.assert_clcc("A", &[&format!("+CLCC: 1,1,0,0,0,{TEST_PHONE_NUMBER},{TOA_NATIONAL}")]);
 }
 
 // Scenario: External incoming call with formatted phone number
@@ -272,6 +307,7 @@ fn test_incoming_call_formatted_phone_number() {
 
     // Wait for timeout
     world.when_time_advances_ms(30100);
+    world.then_response_is("A", "NO CARRIER");
 
     // Call should be gone
     world.assert_idle("A");
@@ -1048,6 +1084,7 @@ fn test_goldfish_37_udub_and_timeout_preserves_ring() {
 
     world.dial("B", "A");
     world.when_time_advances_ms(30100);
+    world.then_response_is("A", "RING");
     world.then_response_is("B", "RING");
     world.assert_idle("A");
     world.assert_idle("B");
@@ -1223,9 +1260,11 @@ fn test_call_forwarding_no_reply_and_stale_timer_guard() {
     world.then_response_contains("B", "RING");
 
     world.when_time_advances_ms(5000);
+    world.then_no_response("B");
     world.then_no_response("C");
 
     world.when_time_advances_ms(5100);
+    world.then_response_is("B", "NO CARRIER");
     world.then_response_contains("C", "RING");
     let num_a = TEST_PHONE_NUMBER_LONG_A.strip_prefix('+').unwrap_or(TEST_PHONE_NUMBER_LONG_A);
     world.then_response_contains("C", &format!("+CLIP: \"{num_a}\""));
@@ -1237,6 +1276,7 @@ fn test_call_forwarding_no_reply_and_stale_timer_guard() {
     world.assert_clcc("C", &[&format!("+CLCC: 1,1,0,0,0,{num_a},{TOA_INTERNATIONAL}")]);
 
     world.when_time_advances_ms(20000);
+    world.then_no_response("C");
     world.assert_clcc("A", &[&format!("+CLCC: 1,0,0,0,0,{CALL_PEER_B},{TOA_NATIONAL}")]);
     world.assert_clcc("C", &[&format!("+CLCC: 1,1,0,0,0,{num_a},{TOA_INTERNATIONAL}")]);
 

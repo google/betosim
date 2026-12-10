@@ -712,10 +712,11 @@ impl ModemImpl {
                 effects.push(ModemEffect::Response(b"TEST_EVENT_FIRED\r\n".to_vec()));
             }
             ModemEvent::CallRingTimeout { ring_token } => {
-                let res = self.call_service.handle_ring_timeout(self.id, ring_token);
-                let result: ExecutionResult = res.into();
-                if let ExecutionResult::Success(handled) = result {
-                    for action in handled.actions {
+                if let Some(actions) = self.call_service.handle_ring_timeout(self.id, ring_token) {
+                    let urc =
+                        HangupReason::Normal.as_urc_str(self.quirks.goldfish_ril_37_or_earlier);
+                    effects.push(ModemEffect::Response(urc.as_bytes().to_vec()));
+                    for action in actions {
                         effects.push(ModemEffect::Action(action));
                     }
                 }

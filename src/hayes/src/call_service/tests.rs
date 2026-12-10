@@ -685,3 +685,35 @@ fn test_call_service_reset() {
     assert!(!service.emergency_mode);
     assert_eq!(service.next_ring_token, token_before);
 }
+
+#[test]
+fn test_handle_ring_timeout_returns_some_only_when_inbound_removed() {
+    let mut service = CallService::default();
+
+    // External incoming call (peer_id: None)
+    let ext_token = service.ring(None, NumberPresentation::Allowed, None).unwrap();
+    assert_eq!(service.handle_ring_timeout(1, ext_token), Some(Vec::new()));
+    assert!(!service.has_calls());
+    // Stale timer after removal returns None.
+    assert_eq!(service.handle_ring_timeout(1, ext_token), None);
+
+    // Answered call is no longer inbound; stale timer must return None and keep it active.
+    let answered_token = service.ring(None, NumberPresentation::Allowed, None).unwrap();
+    service.handle_answer(1).unwrap();
+    assert_eq!(service.handle_ring_timeout(1, answered_token), None);
+    assert_eq!(service.calls.len(), 1);
+    assert_eq!(service.calls[0].state, CallState::Active);
+
+    // Peer incoming call waiting while active emits HangupCall(NoAnswer) for peer.
+    let peer_token = service.ring(None, NumberPresentation::Allowed, Some(2)).unwrap();
+    assert_eq!(
+        service.handle_ring_timeout(1, peer_token),
+        Some(vec![CommandAction::HangupCall {
+            initiator: 1,
+            target_peer: 2,
+            reason: HangupReason::NoAnswer,
+        }])
+    );
+    assert_eq!(service.calls.len(), 1);
+    assert_eq!(service.calls[0].state, CallState::Active);
+}
