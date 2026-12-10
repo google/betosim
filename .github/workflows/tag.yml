@@ -1,0 +1,77 @@
+name: Tag Release
+
+on:
+  push:
+    branches: [ main ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    name: Tag lockstep version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Create version tags
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BEFORE: ${{ github.event.before }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ver_rs() { (git show "$1:src/daemon/src/version.rs" 2>/dev/null || true) | sed -nE 's/^const VERSION: &str = "([0-9]+\.[0-9]+\.[0-9]+)";$/\1/p'; }
+          ver_mod() { (git show "$1:MODULE.bazel" 2>/dev/null || true) | awk '/^module\(/,/\)/' | sed -nE 's/^[[:space:]]*version = "([0-9]+\.[0-9]+\.[0-9]+)",?/\1/p'; }
+          gt() { [ -z "$2" ] || { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1)" = "$1" ]; }; }
+          ge() { [ -z "$2" ] || [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1)" = "$1" ]; }
+
+          if [[ "$BEFORE" =~ ^0+$ ]]; then
+            COMMITS="$COMMIT_SHA"
+          else
+            COMMITS=$(git rev-list --first-parent --reverse "${BEFORE}..${COMMIT_SHA}")
+          fi
+
+          FAILED=0
+          for c in $COMMITS; do
+            if [ -z "$(git diff-tree -m --first-parent --no-commit-id --name-only -r "$c" -- src/daemon/src/version.rs MODULE.bazel)" ]; then
+              continue
+            fi
+            RUST_VER=$(ver_rs "$c")
+            MOD_VER=$(ver_mod "$c")
+            if [ -z "$RUST_VER" ] || [ "$RUST_VER" != "$MOD_VER" ]; then
+              echo "Error: version mismatch at ${c}: version.rs='${RUST_VER}' MODULE.bazel='${MOD_VER}'" >&2
+              FAILED=1
+              continue
+            fi
+            PREV_RUST=$(ver_rs "${c}^")
+            PREV_MOD=$(ver_mod "${c}^")
+            # Tag only the exact forward-bump commit; tags are immutable (fail if
+            # the version already exists on a different commit).
+            if ge "$RUST_VER" "$PREV_RUST" && ge "$RUST_VER" "$PREV_MOD" && { gt "$RUST_VER" "$PREV_RUST" || gt "$RUST_VER" "$PREV_MOD"; }; then
+              TAG="v${RUST_VER}"
+              EXISTING=$(git ls-remote --tags "https://github.com/${REPO}.git" "refs/tags/${TAG}" "refs/tags/${TAG}^{}")
+              if [ -n "$EXISTING" ]; then
+                EXISTING_COMMIT=$(printf '%s\n' "$EXISTING" | awk 'END { print $1 }')
+                if [ "$EXISTING_COMMIT" = "$c" ]; then
+                  continue
+                fi
+                echo "Error: immutable tag ${TAG} already exists on ${EXISTING_COMMIT}; bump to the next patch version instead" >&2
+                FAILED=1
+                continue
+              fi
+              TAG_SHA=$(gh api "repos/${REPO}/git/tags" -f tag="$TAG" -f message="Release $TAG" -f object="$c" -f type=commit --jq .sha)
+              gh api "repos/${REPO}/git/refs" -f ref="refs/tags/${TAG}" -f sha="$TAG_SHA"
+            fi
+          done
+          if [ "$FAILED" -ne 0 ]; then exit 1; fi
