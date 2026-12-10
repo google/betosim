@@ -158,7 +158,7 @@ _CRATES = {
     "serde-xml-rs": ("0.7.1", "c6560602b989198ebb381e3192c86970116b3b2e13b8b8a39d6d0850e40b6b81"),
     "serde_core": ("1.0.228", "41d385c7d4ca58e59fc732af25c3983b67ac852c1a25000afe1175de458b67ad"),
     "serde_derive": ("1.0.228", "d540f220d3187173da220f885ab66608367b6574e925011a9353e4badda91d79"),
-    "serde_json": ("1.0.154", "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"),
+    "serde_json": ("1.0.157", "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"),
     "serde_yaml": ("0.9.34+deprecated", "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"),
     "sharded-slab": ("0.1.7", "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"),
     "signal-hook-registry": ("1.4.8", "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"),
