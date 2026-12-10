@@ -32,7 +32,7 @@ pub use py_gen::generate_python;
 pub use rust_gen::generate_rust;
 use serde_json::Value;
 pub use spec::expand;
-pub(crate) use spec::{SchemaKind, Spec};
+use spec::{SchemaKind, Spec};
 
 /// OpenAPI version required by [`validate`].
 const OPENAPI_VERSION: &str = "3.1.0";
@@ -393,7 +393,7 @@ fn has_cycle<'a>(name: &'a str, schemas: &'a Value, path: &mut Vec<&'a str>) -> 
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Scalar<'a> {
+enum Scalar<'a> {
     String,
     Int,
     Float,
@@ -402,12 +402,12 @@ pub(crate) enum Scalar<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum TypeRef<'a> {
+enum TypeRef<'a> {
     Scalar(Scalar<'a>),
     Array(Scalar<'a>),
 }
 
-pub(crate) fn parse_type(prop: &Value) -> Option<(TypeRef<'_>, bool)> {
+fn parse_type(prop: &Value) -> Option<(TypeRef<'_>, bool)> {
     if let Some(r) = prop["$ref"].as_str() {
         return Some((TypeRef::Scalar(Scalar::Named(r.strip_prefix(SCHEMA_REF_PREFIX)?)), false));
     }
@@ -433,7 +433,7 @@ pub(crate) fn parse_type(prop: &Value) -> Option<(TypeRef<'_>, bool)> {
     Some((TypeRef::Scalar(scalar), nullable))
 }
 
-pub(crate) fn to_pascal_case(s: &str) -> String {
+fn to_pascal_case(s: &str) -> String {
     s.split(['_', '-'])
         .filter_map(|p| {
             let mut c = p.chars();

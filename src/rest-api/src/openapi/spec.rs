@@ -22,35 +22,35 @@ use serde_json::{Value, json};
 use super::{ALLOWED_METHODS, JSON, SCHEMA_REF_PREFIX, Scalar, TypeRef, arr, obj, parse_type};
 
 /// Parsed view of an OpenAPI document used by the stub generators.
-pub(crate) struct Spec<'a> {
-    pub(crate) schemas: Vec<SchemaDef<'a>>,
-    pub(crate) routes: Vec<(&'a str, &'a str, &'a str)>,
+pub struct Spec<'a> {
+    pub schemas: Vec<SchemaDef<'a>>,
+    pub routes: Vec<(&'a str, &'a str, &'a str)>,
 }
 
 #[derive(Clone)]
-pub(crate) struct SchemaDef<'a> {
-    pub(crate) name: &'a str,
-    pub(crate) description: Option<&'a str>,
-    pub(crate) rust_type: Option<&'a str>,
-    pub(crate) kind: SchemaKind<'a>,
+pub struct SchemaDef<'a> {
+    pub name: &'a str,
+    pub description: Option<&'a str>,
+    pub rust_type: Option<&'a str>,
+    pub kind: SchemaKind<'a>,
 }
 
 #[derive(Clone)]
-pub(crate) enum SchemaKind<'a> {
+pub enum SchemaKind<'a> {
     Enum(Vec<&'a str>),
     Struct(Vec<FieldDef<'a>>),
 }
 
 #[derive(Clone)]
-pub(crate) struct FieldDef<'a> {
-    pub(crate) name: &'a str,
-    pub(crate) description: Option<&'a str>,
-    pub(crate) ty: TypeRef<'a>,
-    pub(crate) required: bool,
+pub struct FieldDef<'a> {
+    pub name: &'a str,
+    pub description: Option<&'a str>,
+    pub ty: TypeRef<'a>,
+    pub required: bool,
 }
 
 impl<'a> TypeRef<'a> {
-    pub(crate) fn render(self, prims: [&'a str; 4], list: &str) -> String {
+    pub fn render(self, prims: [&'a str; 4], list: &str) -> String {
         let s = |x: Scalar<'a>| match x {
             Scalar::String => prims[0],
             Scalar::Int => prims[1],
@@ -67,7 +67,7 @@ impl<'a> TypeRef<'a> {
 }
 
 impl<'a> Spec<'a> {
-    pub(crate) fn from_doc(doc: &'a Value) -> Self {
+    pub fn from_doc(doc: &'a Value) -> Self {
         let by_name: BTreeMap<&'a str, SchemaDef<'a>> =
             obj(&doc["components"]["schemas"]).map(|(n, s)| (n, parse_schema(n, s))).collect();
         let (mut visited, mut schemas) = (BTreeSet::new(), Vec::with_capacity(by_name.len()));
