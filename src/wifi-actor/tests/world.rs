@@ -735,7 +735,11 @@ impl World {
 
     pub async fn given_a_chip(&mut self, id_val: u32) -> u32 {
         let src_mac = [0x00, 0x00, 0x00, 0x00, 0x00, id_val as u8];
-        let chip = self.create_chip_channels(id_val, 1, src_mac).await;
+        self.given_a_chip_with_mac(ChipId(id_val), src_mac).await.0
+    }
+
+    pub async fn given_a_chip_with_mac(&mut self, chip_id: ChipId, src_mac: [u8; 6]) -> ChipId {
+        let chip = self.create_chip_channels(chip_id.0, 1, src_mac).await;
 
         // Register chip by sending dummy packet
 
@@ -747,7 +751,7 @@ impl World {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
         self.chips.push(chip);
-        id_val
+        chip_id
     }
 
     #[cfg(target_os = "linux")]
@@ -1071,6 +1075,78 @@ impl World {
         }
     }
 
+    async fn recv_next_downlink_frame(
+        &mut self,
+        receiver_idx: usize,
+        expected_payload: &str,
+    ) -> (MacAddress, Option<u32>) {
+        let chip = &mut self.chips[receiver_idx];
+        let timeout = tokio::time::sleep(std::time::Duration::from_secs(3));
+        tokio::pin!(timeout);
+        let expected_bytes = expected_payload.as_bytes();
+
+        loop {
+            tokio::select! {
+                Some(bytes) = chip.stream_rx.recv() => {
+                    if let Ok(hwsim_msg) = HwsimMsg::decode_full(&bytes)
+                        && hwsim_msg.hwsim_hdr.hwsim_cmd == HwsimCmd::Frame
+                        && let Ok(frame) = HwsimFrame::parse(&hwsim_msg)
+                        && frame.ieee80211.is_data()
+                        && let Ok(eth) = crate::hwsim_helper::unwrap_hwsim_to_ethernet(&bytes)
+                        && eth.windows(expected_bytes.len()).any(|w| w == expected_bytes)
+                    {
+                        return (frame.ieee80211.get_destination(), frame.attrs.freq);
+                    }
+                }
+                () = &mut timeout => {
+                    panic!(
+                        "Timeout waiting for downlink payload {:?} on chip {}",
+                        expected_payload, chip.id
+                    );
+                }
+            }
+        }
+    }
+
+    pub async fn then_chip_receives_downlink_on_freq(
+        &mut self,
+        receiver_idx: usize,
+        expected_payload: &str,
+        expected_addr1: [u8; 6],
+        expected_freq: u32,
+    ) {
+        let chip_id = self.chips[receiver_idx].id;
+        let (addr1, freq) = self.recv_next_downlink_frame(receiver_idx, expected_payload).await;
+        assert_eq!(
+            addr1,
+            MacAddress::new(expected_addr1),
+            "Downlink 802.11 Addr1 mismatch on chip {chip_id}"
+        );
+        assert_eq!(freq, Some(expected_freq), "Downlink frequency mismatch on chip {chip_id}");
+    }
+
+    pub async fn then_chip_receives_downlink_dsts(
+        &mut self,
+        receiver_idx: usize,
+        expected_payload: &str,
+        expected_dsts: &[[u8; 6]],
+    ) {
+        let chip_id = self.chips[receiver_idx].id;
+        let expected_set: std::collections::HashSet<[u8; 6]> =
+            expected_dsts.iter().copied().collect();
+        let mut seen = std::collections::HashSet::new();
+
+        while seen.len() < expected_set.len() {
+            let (addr1, _) = self.recv_next_downlink_frame(receiver_idx, expected_payload).await;
+            let dst = addr1.bytes;
+            assert!(
+                expected_set.contains(&dst),
+                "Unexpected downlink 802.11 Addr1 {dst:?} on chip {chip_id} (expected one of {expected_set:?})"
+            );
+            assert!(seen.insert(dst), "Duplicate downlink 802.11 Addr1 {dst:?} on chip {chip_id}");
+        }
+    }
+
     /// Simulates a Chip transmitting a Data Frame (ToDS=1) destined for the
     /// Internet Gateway (Slirp).
     pub async fn when_chip_transmits_data_to_slirp(&mut self, sender_idx: usize) {
@@ -1124,18 +1200,50 @@ impl World {
     }
 
     pub async fn when_chip_transmits_infra_mdns(&mut self, sender_idx: usize, payload: &str) {
+        self.when_chip_transmits_infra_mdns_on_freq(
+            sender_idx,
+            MDNS_MULTICAST_MAC,
+            ether_type::IPV4,
+            payload,
+            WIFI_CHANNEL_1_FREQ_MHZ,
+        )
+        .await;
+    }
+
+    pub async fn when_chip_transmits_infra_mdns_on_freq(
+        &mut self,
+        sender_idx: usize,
+        dst_mac: [u8; 6],
+        ether_type_val: u16,
+        payload: &str,
+        freq: u32,
+    ) {
         let sender_mac = self.chips[sender_idx].mac;
-        let eth = Self::create_ethernet_frame(&sender_mac, &MDNS_MULTICAST_MAC, payload.as_bytes());
+        let eth = Self::create_ethernet_frame_with_type(
+            &sender_mac,
+            &dst_mac,
+            ether_type_val,
+            payload.as_bytes(),
+        );
 
         // Infra Context: The packet goes to the AP (dest_hwsim_addr = AP_BSSID).
-        let msg = wrap_ethernet_in_hwsim(&eth, &AP_BSSID, &AP_BSSID, &sender_mac, 2412).unwrap();
+        let msg = wrap_ethernet_in_hwsim(&eth, &AP_BSSID, &AP_BSSID, &sender_mac, freq).unwrap();
         self.chips[sender_idx].sink_tx.send(Bytes::from(msg)).await.unwrap();
     }
 
     pub fn create_ethernet_frame(src: &[u8; 6], dst: &[u8; 6], payload: &[u8]) -> Vec<u8> {
+        Self::create_ethernet_frame_with_type(src, dst, ether_type::IPV4, payload)
+    }
+
+    fn create_ethernet_frame_with_type(
+        src: &[u8; 6],
+        dst: &[u8; 6],
+        ether_type_val: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
         let dst_mac = MacAddr::new(*dst);
         let src_mac = MacAddr::new(*src);
-        let frame = EthernetFrame::new(dst_mac, src_mac, ether_type::IPV4);
+        let frame = EthernetFrame::new(dst_mac, src_mac, ether_type_val);
 
         let mut bytes = frame.as_bytes().to_vec();
         bytes.extend_from_slice(payload);
@@ -1630,11 +1738,21 @@ impl World {
         freq: u32,
     ) {
         let mac = self.chips[chip_idx].mac;
+        self.when_chip_sends_scan_probe_from_mac(chip_idx, mac, ssid, freq).await;
+    }
+
+    pub async fn when_chip_sends_scan_probe_from_mac(
+        &mut self,
+        chip_idx: usize,
+        src_mac: [u8; 6],
+        ssid: &[u8],
+        freq: u32,
+    ) {
         let ssid_body = [&[tags::SSID, u8::try_from(ssid.len()).unwrap()][..], ssid].concat();
         let scan_probe = build_p2p_mgmt_frame(
             management_subtype::PROBE_REQUEST,
             BROADCAST_MAC,
-            mac,
+            src_mac,
             BROADCAST_MAC,
             &ssid_body,
         );
@@ -3082,7 +3200,8 @@ fn assert_host_mdns_80211_frame(
     assert_eq!(udp_payload, expected_payload);
 }
 
-pub(crate) const MDNS_MULTICAST_MAC: [u8; 6] = [0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB];
+pub const MDNS_MULTICAST_MAC: [u8; 6] = [0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB];
+pub const MDNS_IPV6_MULTICAST_MAC: [u8; 6] = [0x33, 0x33, 0x00, 0x00, 0x00, 0xFB];
 const MDNS_SRC_MAC: [u8; 6] = [0x02, 0x15, 0xB2, 0x00, 0x00, 0x01];
 const MDNS_IPV4_ADDR: [u8; 4] = [224, 0, 0, 251];
 const SLIRP_GATEWAY_IPV4: [u8; 4] = [10, 0, 2, 2];

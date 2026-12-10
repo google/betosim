@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use bytes::Bytes;
 use netsim_packets::{FrameDirection, HwsimFrame, HwsimMsg, Ieee80211};
@@ -29,7 +29,7 @@ use crate::{
     error::WifiError,
     medium::{
         core::Medium,
-        types::{Station, TxActivity, WifiResult},
+        types::{MulticastTargetPreference, MulticastTargetRank, Station, TxActivity, WifiResult},
         utils::{self, build_tx_info},
     },
     stats::WifiApi,
@@ -80,24 +80,63 @@ impl Medium {
         Ok(())
     }
 
+    fn multicast_target_preference(
+        ieee80211: &Ieee80211,
+        via_infra_ap: bool,
+    ) -> MulticastTargetPreference {
+        if via_infra_ap {
+            MulticastTargetPreference::HostedAp
+        } else if ieee80211.is_from_ds() {
+            MulticastTargetPreference::NonHostedInfra
+        } else {
+            MulticastTargetPreference::Any
+        }
+    }
+
+    fn multicast_target_sort_key(
+        &self,
+        station: &Station,
+        preference: MulticastTargetPreference,
+    ) -> (MulticastTargetRank, [u8; 6]) {
+        let client_rank =
+            self.clients.get(&station.client_id).map_or(MulticastTargetRank::Unranked, |client| {
+                client.multicast_target_rank(station.addr, station.freq, preference)
+            });
+        (client_rank, station.addr.bytes)
+    }
+
     /// Resolves targets for a given destination address.
     ///
     /// - If unicast and known: returns the specific station.
-    /// - If multicast: returns all subscribed stations.
+    /// - If multicast: returns one preferred station per `(client, radio, freq)`,
+    ///   favoring interfaces matching `preference` ahead of other home channels and scan MACs.
     /// - If unknown: returns empty list.
-    fn resolve_targets(&self, dest_addr: &netsim_packets::MacAddress) -> Vec<Station> {
+    fn resolve_targets(
+        &self,
+        dest_addr: &netsim_packets::MacAddress,
+        preference: MulticastTargetPreference,
+    ) -> Vec<Station> {
         let mut targets = Vec::new();
         if self.contains_station(dest_addr) {
             if let Ok(station) = self.get_station(dest_addr) {
                 targets.push(station.clone());
             }
         } else if dest_addr.is_multicast() {
-            let mut visited = HashSet::new();
+            let mut best_by_radio_freq = BTreeMap::new();
             for station in self.stations.values() {
-                if visited.insert((station.client_id, station.hwsim_addr, station.freq)) {
-                    targets.push(station.clone());
-                }
+                let key = (station.client_id, station.hwsim_addr.bytes, station.freq);
+                let sort_key = self.multicast_target_sort_key(station, preference);
+                best_by_radio_freq
+                    .entry(key)
+                    .and_modify(|(best_sort_key, best_station)| {
+                        if sort_key < *best_sort_key {
+                            *best_sort_key = sort_key;
+                            *best_station = station;
+                        }
+                    })
+                    .or_insert((sort_key, station));
             }
+            targets.extend(best_by_radio_freq.into_values().map(|(_, station)| station.clone()));
         } else {
             // Fallback: Android DHCP frames systematically preserve hwsimaddr inside
             // payloads. Slirp returns these dynamically forcing Destination MAC
@@ -123,7 +162,7 @@ impl Medium {
         if !acked
             && frame.attrs.freq.is_some()
             && self.clients.get(&client_id).is_some_and(|c| c.has_p2p_action(tx_mac))
-            && matches!(self.classify_tx_activity(&frame.ieee80211), TxActivity::P2pAction)
+            && matches!(self.classify_tx_activity(&frame.ieee80211), Some(TxActivity::P2pAction))
             && let Some(client) = self.clients.get_mut(&client_id)
         {
             client.on_tx_nack(tx_mac);
@@ -216,7 +255,11 @@ impl Medium {
         out_queue: &mut Vec<(u32, Bytes)>,
     ) -> WifiResult<()> {
         let dest_addr = ieee80211.get_destination();
-        let mut targets = self.resolve_targets(&dest_addr);
+        let via_infra_ap = self.is_hosted_ap_frame(&ieee80211);
+        let mut targets = self.resolve_targets(
+            &dest_addr,
+            Self::multicast_target_preference(&ieee80211, via_infra_ap),
+        );
 
         if targets.is_empty() && !dest_addr.is_multicast() {
             // Unknown Unicast Flooding: Deliver to all enabled stations
@@ -227,8 +270,7 @@ impl Medium {
 
         // Consider a frame as infra if it is coming from an AP (FromDS=1)
         // OR if it aligns with a hosted AP in key_store.
-        let is_infra = ieee80211.is_from_ds()
-            || ieee80211.get_bssid().is_some_and(|b| self.key_store.has_bssid(&b));
+        let is_infra = ieee80211.is_from_ds() || via_infra_ap;
 
         let is_m2u_conversion = is_infra
             && (is_m2u_candidate(&dest_addr) || (!dest_addr.is_multicast() && targets.len() > 1));
@@ -306,7 +348,10 @@ impl Medium {
         let dest_addr = ieee80211.get_destination();
         let via_infra_ap = self.is_hosted_ap_frame(ieee80211);
 
-        let mut targets = self.resolve_targets(&dest_addr);
+        let mut targets = self.resolve_targets(
+            &dest_addr,
+            Self::multicast_target_preference(ieee80211, via_infra_ap),
+        );
         let mut flooded = false;
         if targets.is_empty() && !dest_addr.is_multicast() {
             // Flood unknown non-infra unicast (e.g. unlearned virtual P2P interface MAC) to peer radios.
@@ -494,38 +539,44 @@ impl Medium {
         }
     }
 
-    pub(super) fn classify_tx_activity(&self, ieee80211: &Ieee80211) -> TxActivity {
+    pub(super) fn classify_tx_activity(&self, ieee80211: &Ieee80211) -> Option<TxActivity> {
         use netsim_packets::{category, management_subtype};
 
         if self.key_store.has_bssid(&ieee80211.get_addr1()) {
-            return TxActivity::HostedAp;
+            return if ieee80211.is_to_ap() {
+                Some(TxActivity::HostedAp)
+            } else if ieee80211.is_mgmt() && ieee80211.stype() == management_subtype::PROBE_REQUEST
+            {
+                Some(TxActivity::ScanProbe)
+            } else {
+                None
+            };
         }
         if !ieee80211.is_mgmt() {
-            return TxActivity::Other;
+            return Some(TxActivity::Other);
         }
         match ieee80211.stype() {
             management_subtype::PROBE_REQUEST => {
                 match (ieee80211.get_destination().is_multicast(), self.has_p2p_ie(ieee80211)) {
-                    (true, true) => {
-                        TxActivity::P2pSearchProbe { listen_freq: self.p2p_listen_freq(ieee80211) }
-                    }
-                    (true, false) => TxActivity::ScanProbe,
-                    (false, true) => TxActivity::P2pAction,
-                    (false, false) => TxActivity::Other,
+                    (true, true) => Some(TxActivity::P2pSearchProbe {
+                        listen_freq: self.p2p_listen_freq(ieee80211),
+                    }),
+                    (false, true) => Some(TxActivity::P2pAction),
+                    (_, false) => Some(TxActivity::ScanProbe),
                 }
             }
             management_subtype::PROBE_RESPONSE
                 if self.has_p2p_ie(ieee80211) && !self.is_p2p_go(ieee80211) =>
             {
-                TxActivity::P2pListenProbeResp
+                Some(TxActivity::P2pListenProbeResp)
             }
             management_subtype::ACTION
                 if !ieee80211.needs_decryption()
                     && ieee80211.get_payload().first() == Some(&category::PUBLIC) =>
             {
-                TxActivity::P2pAction
+                Some(TxActivity::P2pAction)
             }
-            _ => TxActivity::Other,
+            _ => Some(TxActivity::Other),
         }
     }
 
@@ -687,21 +738,21 @@ mod tests {
 
     use ap_actor::SharedKeyStore;
     use netsim_packets::{
-        DataSubType, FrameControl, FrameType, HwsimFrame, Ieee80211, Ieee80211ToAp, MacAddr,
-        MacAddress, MacHeader3Addr, SequenceControl, category, management_subtype, nan, p2p,
-        public_action, tags,
+        DataSubType, FrameControl, FrameType, HwsimFrame, HwsimMsg, Ieee80211, Ieee80211ToAp,
+        MacAddr, MacAddress, MacHeader3Addr, SequenceControl, category, management_subtype, nan,
+        p2p, public_action, tags,
     };
     use zerocopy::IntoBytes;
 
     use super::{
-        MGMT_FIXED_PARAMS_LEN, P2P_ATTR_CAPABILITY, P2P_ATTR_LISTEN_CHANNEL,
-        P2P_GROUP_CAP_GROUP_OWNER,
+        MAC_MDNS_IPV4, MAC_MDNS_IPV6, MGMT_FIXED_PARAMS_LEN, P2P_ATTR_CAPABILITY,
+        P2P_ATTR_LISTEN_CHANNEL, P2P_GROUP_CAP_GROUP_OWNER,
     };
     use crate::{
         DebugArgs,
         medium::{
             core::Medium,
-            types::{Station, TxActivity},
+            types::{MulticastTargetPreference, Station, TxActivity},
             utils::create_hwsim_msg_from_frame,
         },
         stats::{Clock, SystemClock, WifiStats},
@@ -715,6 +766,7 @@ mod tests {
     const CH_11: u8 = 11;
     const FC_SUBTYPE_SHIFT: u16 = 4;
     const FC_TO_DS_BIT: u16 = 0x0100;
+    const FC_FROM_DS_BIT: u16 = 0x0200;
     const FC_PROTECTED_BIT: u16 = 0x4000;
     const TX_TEST_CLOCK_BASE_MS: u64 = 1_000;
     const SRC_MAC: [u8; 6] = [0x02, 0x15, 0xb2, 0x00, 0x01, 0x00];
@@ -863,14 +915,16 @@ mod tests {
         medium.stations.insert(sta_client1_wlan0, Station::new(1, sta_client1_wlan0, shared_hwsim));
         medium.stations.insert(sta_client1_p2p, Station::new(1, sta_client1_p2p, shared_hwsim));
 
-        let single_client_targets = medium.resolve_targets(&broadcast);
+        let single_client_targets =
+            medium.resolve_targets(&broadcast, MulticastTargetPreference::Any);
         assert_eq!(single_client_targets.len(), 1);
         assert_eq!(single_client_targets[0].client_id, 1);
 
         medium.add(2);
         medium.stations.insert(sta_client2_wlan0, Station::new(2, sta_client2_wlan0, shared_hwsim));
 
-        let multi_client_targets = medium.resolve_targets(&broadcast);
+        let multi_client_targets =
+            medium.resolve_targets(&broadcast, MulticastTargetPreference::Any);
         let target_clients: HashSet<u32> =
             multi_client_targets.iter().map(|s| s.client_id).collect();
         assert_eq!(multi_client_targets.len(), 2);
@@ -1099,7 +1153,7 @@ mod tests {
             (
                 "unicast_probe_req_non_p2p",
                 mgmt_frame_to(management_subtype::PROBE_REQUEST, 0, PEER_MAC, &ssid_ie),
-                TxActivity::Other,
+                TxActivity::ScanProbe,
             ),
             (
                 "probe_resp_non_go_p2p",
@@ -1154,7 +1208,7 @@ mod tests {
         ];
 
         for (label, frame, expected) in cases {
-            assert_eq!(medium.classify_tx_activity(&frame), expected, "{label}");
+            assert_eq!(medium.classify_tx_activity(&frame), Some(expected), "{label}");
         }
     }
 
@@ -1186,17 +1240,50 @@ mod tests {
         .unwrap();
 
         let cases = [
-            ("tods_data_to_hosted_ap", tods_data, TxActivity::HostedAp),
+            ("tods_data_to_hosted_ap", tods_data, Some(TxActivity::HostedAp)),
             (
-                "nontods_mgmt_addr1_hosted_bssid",
+                "nontods_assoc_req_addr1_hosted_bssid",
+                mgmt_frame_with_addrs(
+                    management_subtype::ASSOCIATION_REQUEST,
+                    0,
+                    HOSTED_BSSID,
+                    HOSTED_BSSID,
+                    &[],
+                ),
+                None,
+            ),
+            (
+                "nontods_deauth_addr1_hosted_bssid",
+                mgmt_frame_with_addrs(
+                    management_subtype::DEAUTHENTICATION,
+                    0,
+                    HOSTED_BSSID,
+                    HOSTED_BSSID,
+                    &[],
+                ),
+                None,
+            ),
+            (
+                "nontods_public_action_addr1_hosted_bssid",
                 mgmt_frame_with_addrs(
                     management_subtype::ACTION,
                     0,
                     HOSTED_BSSID,
                     HOSTED_BSSID,
-                    &[category::PUBLIC, public_action::VENDOR_SPECIFIC],
+                    &[category::PUBLIC, public_action::FTM_REQUEST],
                 ),
-                TxActivity::HostedAp,
+                None,
+            ),
+            (
+                "directed_probe_req_addr1_hosted_bssid",
+                mgmt_frame_with_addrs(
+                    management_subtype::PROBE_REQUEST,
+                    0,
+                    HOSTED_BSSID,
+                    HOSTED_BSSID,
+                    &[],
+                ),
+                Some(TxActivity::ScanProbe),
             ),
             (
                 "tods_public_action_to_hosted_ap",
@@ -1207,7 +1294,7 @@ mod tests {
                     PEER_MAC,
                     &[category::PUBLIC, public_action::VENDOR_SPECIFIC],
                 ),
-                TxActivity::HostedAp,
+                Some(TxActivity::HostedAp),
             ),
             (
                 "broadcast_probe_req_with_hosted_bssid_addr3",
@@ -1218,7 +1305,7 @@ mod tests {
                     HOSTED_BSSID,
                     &listen_p2p_ie,
                 ),
-                TxActivity::P2pSearchProbe { listen_freq: Some(FREQ_2437) },
+                Some(TxActivity::P2pSearchProbe { listen_freq: Some(FREQ_2437) }),
             ),
             (
                 "intrabss_public_action_with_hosted_bssid_addr3",
@@ -1229,7 +1316,7 @@ mod tests {
                     HOSTED_BSSID,
                     &[category::PUBLIC, public_action::VENDOR_SPECIFIC],
                 ),
-                TxActivity::P2pAction,
+                Some(TxActivity::P2pAction),
             ),
         ];
 
@@ -1266,5 +1353,155 @@ mod tests {
 
         assert!(medium.clients[&1].is_reachable_on_freq(Some(FREQ_2462), TX_TEST_CLOCK_BASE_MS));
         assert!(!medium.clients[&1].is_reachable_on_freq(Some(FREQ_2412), TX_TEST_CLOCK_BASE_MS));
+    }
+
+    fn setup_medium_with_same_freq_vifs(
+        first_mac: MacAddress,
+        first_activity: TxActivity,
+        second_mac: MacAddress,
+        second_activity: TxActivity,
+    ) -> Medium {
+        let mut medium = test_medium();
+        medium.key_store.add_bssid(MacAddress::new(HOSTED_BSSID));
+        medium.add(1);
+
+        let hwsim_addr = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x01, 0x00]);
+        let mut sta_first = Station::new(1, first_mac, hwsim_addr);
+        sta_first.update_freq(FREQ_2437);
+        let mut sta_second = Station::new(1, second_mac, hwsim_addr);
+        sta_second.update_freq(FREQ_2437);
+        medium.stations.insert(first_mac, sta_first);
+        medium.stations.insert(second_mac, sta_second);
+
+        let client = medium.clients.get_mut(&1).unwrap();
+        client.record_tx(first_mac, first_activity, FREQ_2437, TX_TEST_CLOCK_BASE_MS);
+        client.record_tx(second_mac, second_activity, FREQ_2437, TX_TEST_CLOCK_BASE_MS + 10);
+        medium
+    }
+
+    #[test]
+    fn test_route_infra_packet_mdns_prefers_hosted_ap_over_newer_same_freq_vif() {
+        let p2p_mac = MacAddress::new([0x02, 0x10, 0x00, 0x00, 0x01, 0x01]);
+        let wlan0_mac = MacAddress::new([0x02, 0x15, 0xb2, 0x00, 0x01, 0x10]);
+        let mut medium = setup_medium_with_same_freq_vifs(
+            wlan0_mac,
+            TxActivity::HostedAp,
+            p2p_mac,
+            TxActivity::Other,
+        );
+
+        let fc = ((FrameType::Data as u16) << 2) | FC_FROM_DS_BIT;
+        let header = MacHeader3Addr::new(
+            FrameControl::new(fc),
+            0,
+            MacAddr::new(MAC_MDNS_IPV4),
+            MacAddr::new(HOSTED_BSSID),
+            MacAddr::new(PEER_MAC),
+            SequenceControl::new(0),
+        );
+        let ieee80211 = Ieee80211::decode(header.as_bytes()).unwrap();
+        let mut out_queue = Vec::new();
+        medium.route_infra_packet(ieee80211, &mut out_queue).unwrap();
+
+        assert_eq!(out_queue.len(), 1);
+        assert_eq!(out_queue[0].0, 1);
+        let msg = HwsimMsg::decode_full(&out_queue[0].1).unwrap();
+        let emitted = HwsimFrame::parse(&msg).unwrap();
+        assert_eq!(emitted.ieee80211.get_destination(), wlan0_mac);
+    }
+
+    fn transmit_from_peer_and_expect_client1_dst(
+        medium: &mut Medium,
+        ieee80211: &Ieee80211,
+        rx_hwsim_addr: [u8; 6],
+    ) -> MacAddress {
+        let peer_mac = MacAddress::new(PEER_MAC);
+        let peer_hwsim = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x02, 0x00]);
+        medium.add(2);
+        let mut peer_sta = Station::new(2, peer_mac, peer_hwsim);
+        peer_sta.update_freq(FREQ_2437);
+        medium.stations.insert(peer_mac, peer_sta);
+
+        let hwsim_msg = create_hwsim_msg_from_frame(
+            ieee80211,
+            &MacAddress::new(rx_hwsim_addr),
+            FREQ_2437,
+            Some(&peer_hwsim),
+        )
+        .unwrap();
+        let frame = HwsimFrame::parse(&hwsim_msg).unwrap();
+
+        let mut out_queue = Vec::new();
+        medium.transmit(&frame, ieee80211, &mut out_queue).unwrap();
+
+        let client1_frames: Vec<_> = out_queue.iter().filter(|(cid, _)| *cid == 1).collect();
+        assert_eq!(client1_frames.len(), 1);
+        let msg = HwsimMsg::decode_full(&client1_frames[0].1).unwrap();
+        HwsimFrame::parse(&msg).unwrap().ieee80211.get_destination()
+    }
+
+    #[test]
+    fn test_transmit_hosted_ap_mdns_prefers_hosted_ap_over_newer_same_freq_vif() {
+        let p2p_mac = MacAddress::new([0x02, 0x10, 0x00, 0x00, 0x01, 0x01]);
+        let wlan0_mac = MacAddress::new([0x02, 0x15, 0xb2, 0x00, 0x01, 0x10]);
+        let mut medium = setup_medium_with_same_freq_vifs(
+            wlan0_mac,
+            TxActivity::HostedAp,
+            p2p_mac,
+            TxActivity::Other,
+        );
+
+        let tods_mdns: Ieee80211 = Ieee80211ToAp {
+            version: 0,
+            ftype: FrameType::Data,
+            stype: u8::from(DataSubType::Data),
+            destination: MacAddress::new(MAC_MDNS_IPV6),
+            source: MacAddress::new(PEER_MAC),
+            bssid: MacAddress::new(HOSTED_BSSID),
+            duration_id: 0,
+            seq_ctrl: 0,
+            qos_ctrl: None,
+            protected: 0,
+            order: 0,
+            more_frags: 0,
+            retry: 0,
+            pm: 0,
+            more_data: 0,
+            payload: vec![],
+        }
+        .try_into()
+        .unwrap();
+
+        let dst = transmit_from_peer_and_expect_client1_dst(&mut medium, &tods_mdns, HOSTED_BSSID);
+        assert_eq!(dst, wlan0_mac);
+    }
+
+    #[test]
+    fn test_transmit_non_hosted_from_ds_mdns_prefers_non_hosted_vif_over_newer_wlan0() {
+        const NON_HOSTED_BSSID: [u8; 6] = [0x02, 0x99, 0x88, 0x77, 0x66, 0x55];
+
+        let wlan0_mac = MacAddress::new([0x02, 0x10, 0x00, 0x00, 0x01, 0x01]);
+        let p2p_mac = MacAddress::new([0x02, 0x15, 0xb2, 0x00, 0x01, 0x10]);
+        let mut medium = setup_medium_with_same_freq_vifs(
+            p2p_mac,
+            TxActivity::Other,
+            wlan0_mac,
+            TxActivity::HostedAp,
+        );
+
+        let fc = ((FrameType::Data as u16) << 2) | FC_FROM_DS_BIT;
+        let header = MacHeader3Addr::new(
+            FrameControl::new(fc),
+            0,
+            MacAddr::new(MAC_MDNS_IPV4),
+            MacAddr::new(NON_HOSTED_BSSID),
+            MacAddr::new(PEER_MAC),
+            SequenceControl::new(0),
+        );
+        let fromds_mdns = Ieee80211::decode(header.as_bytes()).unwrap();
+
+        let dst =
+            transmit_from_peer_and_expect_client1_dst(&mut medium, &fromds_mdns, NON_HOSTED_BSSID);
+        assert_eq!(dst, p2p_mac);
     }
 }

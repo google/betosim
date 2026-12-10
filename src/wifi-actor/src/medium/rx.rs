@@ -72,9 +72,10 @@ impl Medium {
                 .map(|sta| sta.update_freq(freq))
                 .map_err(|e| self.wifi_stats.log_and_incr_err_count(&e))
                 .ok();
-            let activity = self.classify_tx_activity(&frame.ieee80211);
-            let now_ms = self.clock.now_millis();
-            if let Some(client) = self.clients.get_mut(&client_id) {
+            if let Some(activity) = self.classify_tx_activity(&frame.ieee80211)
+                && let Some(client) = self.clients.get_mut(&client_id)
+            {
+                let now_ms = self.clock.now_millis();
                 client.record_tx(frame.ieee80211.get_addr2(), activity, freq, now_ms);
             }
         }

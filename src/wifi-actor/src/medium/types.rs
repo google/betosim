@@ -74,6 +74,27 @@ impl TimedFreq {
 struct HomeChannel {
     mac: MacAddress,
     freq: u32,
+    hosted_ap: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MulticastTargetPreference {
+    /// Prefer interfaces with active hosted-AP traffic (e.g. `wlan0`).
+    HostedAp,
+    /// Prefer non-hosted interfaces for non-hosted FromDS BSSIDs (peer P2P GO or external SoftAP).
+    NonHostedInfra,
+    /// Rank interfaces solely by channel match and MRU order.
+    Any,
+}
+
+// Declaration order defines priority (lower wins); payload is MRU slot index (0 = newest).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MulticastTargetRank {
+    PreferredHomeChannel(usize),
+    PreferredOtherFreq(usize),
+    SameFreqHomeChannel(usize),
+    OtherFreqHomeChannel(usize),
+    Unranked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,10 +233,41 @@ impl Client {
         );
     }
 
-    fn upsert_home_channel(&mut self, mac: MacAddress, freq: u32) {
+    fn upsert_home_channel(&mut self, mac: MacAddress, freq: u32, hosted_ap: bool) {
         let replace_pos =
             self.home_channels.iter().position(|slot| slot.is_some_and(|h| h.mac == mac));
-        Self::upsert_mru_slot(&mut self.home_channels, replace_pos, HomeChannel { mac, freq });
+        Self::upsert_mru_slot(
+            &mut self.home_channels,
+            replace_pos,
+            HomeChannel { mac, freq, hosted_ap },
+        );
+    }
+
+    pub fn multicast_target_rank(
+        &self,
+        mac: MacAddress,
+        freq: u32,
+        preference: MulticastTargetPreference,
+    ) -> MulticastTargetRank {
+        let Some((pos, home)) = self
+            .home_channels
+            .iter()
+            .enumerate()
+            .find_map(|(pos, slot)| slot.filter(|h| h.mac == mac).map(|h| (pos, h)))
+        else {
+            return MulticastTargetRank::Unranked;
+        };
+        let is_preferred = match preference {
+            MulticastTargetPreference::HostedAp => home.hosted_ap,
+            MulticastTargetPreference::NonHostedInfra => !home.hosted_ap,
+            MulticastTargetPreference::Any => false,
+        };
+        match (is_preferred, home.freq == freq) {
+            (true, true) => MulticastTargetRank::PreferredHomeChannel(pos),
+            (true, false) => MulticastTargetRank::PreferredOtherFreq(pos),
+            (false, true) => MulticastTargetRank::SameFreqHomeChannel(pos),
+            (false, false) => MulticastTargetRank::OtherFreqHomeChannel(pos),
+        }
     }
 
     fn retire_mac(&mut self, mac: MacAddress) {
@@ -291,7 +343,7 @@ impl Client {
         match activity {
             TxActivity::HostedAp => {
                 self.clear_scan_for(src_mac);
-                self.upsert_home_channel(src_mac, freq);
+                self.upsert_home_channel(src_mac, freq, true);
             }
             TxActivity::P2pSearchProbe { listen_freq } if freq == P2P_SOCIAL_CH11_FREQ => {
                 self.clear_p2p_action_for(src_mac);
@@ -334,7 +386,7 @@ impl Client {
             }
             TxActivity::Other => {
                 self.clear_timed_windows_for(src_mac);
-                self.upsert_home_channel(src_mac, freq);
+                self.upsert_home_channel(src_mac, freq, false);
             }
         }
     }
@@ -914,5 +966,112 @@ mod tests {
         assert_eq!(client.add_mac_addr(extra_mac), Some(first_mac));
         assert!(!client.is_reachable_on_freq(Some(2412), T0 + 50));
         assert!(client.is_reachable_on_freq(Some(2437), T0 + 50));
+    }
+
+    fn assert_preferred_rank_chain(
+        client: &Client,
+        preference: MulticastTargetPreference,
+        preferred_mac: MacAddress,
+        secondary_mac: MacAddress,
+        scan_mac: MacAddress,
+        home_freq: u32,
+        other_freq: u32,
+    ) {
+        let preferred_home = client.multicast_target_rank(preferred_mac, home_freq, preference);
+        let preferred_other = client.multicast_target_rank(preferred_mac, other_freq, preference);
+        let secondary_home = client.multicast_target_rank(secondary_mac, home_freq, preference);
+        let secondary_other = client.multicast_target_rank(secondary_mac, other_freq, preference);
+        let scan = client.multicast_target_rank(scan_mac, home_freq, preference);
+
+        assert!(preferred_home < preferred_other);
+        assert!(preferred_other < secondary_home);
+        assert!(secondary_home < secondary_other);
+        assert!(secondary_other < scan);
+    }
+
+    #[test]
+    fn test_multicast_target_rank_prefers_hosted_ap_over_other_and_scan() {
+        const FREQ_2437: u32 = 2437;
+        const FREQ_2412: u32 = 2412;
+        const SCAN_MAC: MacAddress = MacAddress::new([0x02, 0xAA, 0x00, 0x00, 0x00, 0x01]);
+
+        let mut client = Client::new();
+        client.record_tx(RADIO_MAC, TxActivity::HostedAp, FREQ_2437, T0);
+        client.record_tx(P2P_VIF_MAC, TxActivity::Other, FREQ_2437, T0 + 10);
+        client.record_tx(SCAN_MAC, TxActivity::ScanProbe, FREQ_2437, T0 + 20);
+
+        assert_preferred_rank_chain(
+            &client,
+            MulticastTargetPreference::HostedAp,
+            RADIO_MAC,
+            P2P_VIF_MAC,
+            SCAN_MAC,
+            FREQ_2437,
+            FREQ_2412,
+        );
+    }
+
+    #[test]
+    fn test_multicast_target_rank_uses_mru_when_preference_is_any() {
+        const FREQ_2437: u32 = 2437;
+        const FREQ_2412: u32 = 2412;
+
+        let mut client = Client::new();
+        client.record_tx(RADIO_MAC, TxActivity::HostedAp, FREQ_2437, T0);
+        client.record_tx(P2P_VIF_MAC, TxActivity::Other, FREQ_2437, T0 + 10);
+
+        let p2p_same_freq =
+            client.multicast_target_rank(P2P_VIF_MAC, FREQ_2437, MulticastTargetPreference::Any);
+        let wlan0_same_freq =
+            client.multicast_target_rank(RADIO_MAC, FREQ_2437, MulticastTargetPreference::Any);
+        let p2p_other_freq =
+            client.multicast_target_rank(P2P_VIF_MAC, FREQ_2412, MulticastTargetPreference::Any);
+        assert!(p2p_same_freq < wlan0_same_freq);
+        assert!(wlan0_same_freq < p2p_other_freq);
+    }
+
+    #[test]
+    fn test_multicast_target_rank_prefers_non_hosted_vif_for_non_hosted_infra() {
+        const FREQ_2437: u32 = 2437;
+        const FREQ_2412: u32 = 2412;
+        const SCAN_MAC: MacAddress = MacAddress::new([0x02, 0xAA, 0x00, 0x00, 0x00, 0x01]);
+
+        let mut client = Client::new();
+        client.record_tx(P2P_VIF_MAC, TxActivity::Other, FREQ_2437, T0);
+        client.record_tx(RADIO_MAC, TxActivity::HostedAp, FREQ_2437, T0 + 10);
+        client.record_tx(SCAN_MAC, TxActivity::ScanProbe, FREQ_2437, T0 + 20);
+
+        assert_preferred_rank_chain(
+            &client,
+            MulticastTargetPreference::NonHostedInfra,
+            P2P_VIF_MAC,
+            RADIO_MAC,
+            SCAN_MAC,
+            FREQ_2437,
+            FREQ_2412,
+        );
+    }
+
+    #[test]
+    fn test_multicast_target_rank_prefers_newer_rotated_mac_on_same_freq() {
+        const FREQ_2437: u32 = 2437;
+        const ROTATED_STA_1: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x11]);
+        const ROTATED_STA_2: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x12]);
+
+        let mut client = Client::new();
+        client.record_tx(ROTATED_STA_1, TxActivity::HostedAp, FREQ_2437, T0);
+        client.record_tx(ROTATED_STA_2, TxActivity::HostedAp, FREQ_2437, T0 + 10);
+
+        let rank_1 = client.multicast_target_rank(
+            ROTATED_STA_1,
+            FREQ_2437,
+            MulticastTargetPreference::HostedAp,
+        );
+        let rank_2 = client.multicast_target_rank(
+            ROTATED_STA_2,
+            FREQ_2437,
+            MulticastTargetPreference::HostedAp,
+        );
+        assert!(rank_2 < rank_1);
     }
 }

@@ -18,8 +18,9 @@ use netsim_packets::FrameDirection;
 use tracing::info;
 
 use crate::world::{
-    AP_BSSID, BROADCAST_MAC, P2P_GROUP_CAP_GO, P2P_GROUP_CAP_NONE, WIFI_CHANNEL_1_FREQ_MHZ,
-    WIFI_CHANNEL_6_FREQ_MHZ, WIFI_CHANNEL_11_FREQ_MHZ, World, recv_next_tx_info_ack,
+    AP_BSSID, BROADCAST_MAC, MDNS_IPV6_MULTICAST_MAC, MDNS_MULTICAST_MAC, P2P_GROUP_CAP_GO,
+    P2P_GROUP_CAP_NONE, WIFI_CHANNEL_1_FREQ_MHZ, WIFI_CHANNEL_6_FREQ_MHZ, WIFI_CHANNEL_11_FREQ_MHZ,
+    World, recv_next_tx_info_ack,
 };
 
 // ============================================================================
@@ -1806,4 +1807,129 @@ async fn test_del_mac_addr_retires_p2p_vif_channel_while_keeping_wlan0() {
         .then_chip_reachability_at(1, CONCURRENT_P2P_GO_MAC, 1_050, WIFI_CHANNEL_11_FREQ_MHZ, false)
         .await;
     world.then_chip_reachability_at(1, wlan0_mac, 1_050, WIFI_CHANNEL_6_FREQ_MHZ, true).await;
+}
+
+async fn given_ap_with_peer_and_wlan0_on_ch6(peer_mac: [u8; 6], wlan0_mac: [u8; 6]) -> World {
+    let mut world = World::new().await;
+    world.given_an_ap().await;
+    world.given_a_chip_with_mac(ChipId(1), peer_mac).await;
+    world.then_chip_receives_tx_ack(0).await;
+    world.given_a_chip_with_mac(ChipId(2), wlan0_mac).await;
+    world.then_chip_receives_tx_ack(1).await;
+    world.when_chip_rx_is_drained(0).await;
+    world.when_chip_rx_is_drained(1).await;
+    world.when_chip_sends_hosted_ap_qos_data_pm0(0, WIFI_CHANNEL_6_FREQ_MHZ).await;
+    world.then_chip_receives_tx_ack(0).await;
+    world
+}
+
+// Scenario: Stale randomized scan MACs without DEL_MAC_ADDR do not displace active wlan0 for peer
+// IPv4 and IPv6 mDNS delivery on the same channel.
+#[tokio::test]
+async fn test_stale_scan_mac_does_not_displace_active_wlan0_for_peer_mdns() {
+    const STALE_SCAN_MAC_COUNT: u8 = 12;
+    const PEER_MAC: [u8; 6] = [0x02, 0x36, 0xF3, 0x00, 0x00, 0x01];
+    const WLAN0_MAC: [u8; 6] = [0x02, 0x36, 0xF3, 0x00, 0x00, 0x02];
+    const IPV4_MDNS_PAYLOAD: &str = "PeerMdnsIpv4";
+    const IPV6_MDNS_PAYLOAD: &str = "PeerMdnsIpv6";
+
+    // Given a hosted AP, peer chip 0, chip 1 with wlan0_mac strictly above 12 stale scan MACs
+    // without DEL_MAC_ADDR, and active ToAp traffic from chip 1's wlan0 on channel 6.
+    let mut world = given_ap_with_peer_and_wlan0_on_ch6(PEER_MAC, WLAN0_MAC).await;
+
+    for idx in 0..STALE_SCAN_MAC_COUNT {
+        // Every scan MAC sorts strictly below WLAN0_MAC so byte tie-breaking alone fails.
+        let scan_mac = [0x02, 0x10, 0x00, 0x00, 0x00, idx];
+        world
+            .when_chip_sends_scan_probe_from_mac(1, scan_mac, b"ScanSsid", WIFI_CHANNEL_6_FREQ_MHZ)
+            .await;
+        world.then_chip_receives_tx_ack(1).await;
+    }
+    world.when_chip_sends_hosted_ap_qos_data_pm0(1, WIFI_CHANNEL_6_FREQ_MHZ).await;
+    world.then_chip_receives_tx_ack(1).await;
+    world.when_chip_rx_is_drained(1).await;
+
+    // When peer chip 0 transmits IPv4 and IPv6 infra mDNS frames on channel 6.
+    world
+        .when_chip_transmits_infra_mdns_on_freq(
+            0,
+            MDNS_MULTICAST_MAC,
+            netsim_packets::ether_type::IPV4,
+            IPV4_MDNS_PAYLOAD,
+            WIFI_CHANNEL_6_FREQ_MHZ,
+        )
+        .await;
+    world
+        .when_chip_transmits_infra_mdns_on_freq(
+            0,
+            MDNS_IPV6_MULTICAST_MAC,
+            netsim_packets::ether_type::IPV6,
+            IPV6_MDNS_PAYLOAD,
+            WIFI_CHANNEL_6_FREQ_MHZ,
+        )
+        .await;
+
+    // Then chip 1 receives both M2U mDNS frames addressed to its active wlan0 MAC on channel 6.
+    world
+        .then_chip_receives_downlink_on_freq(
+            1,
+            IPV4_MDNS_PAYLOAD,
+            WLAN0_MAC,
+            WIFI_CHANNEL_6_FREQ_MHZ,
+        )
+        .await;
+    world
+        .then_chip_receives_downlink_on_freq(
+            1,
+            IPV6_MDNS_PAYLOAD,
+            WLAN0_MAC,
+            WIFI_CHANNEL_6_FREQ_MHZ,
+        )
+        .await;
+}
+
+// Scenario: Active MAC selection on channel 6 ignores a same-channel scan MAC while preserving a
+// concurrent P2P GO virtual interface mDNS target on channel 11.
+#[tokio::test]
+async fn test_active_mac_selection_preserves_concurrent_other_channel_vif() {
+    const PEER_MAC: [u8; 6] = [0x02, 0x36, 0xF3, 0x00, 0x00, 0x01];
+    const WLAN0_MAC: [u8; 6] = [0x02, 0x36, 0xF3, 0x00, 0x00, 0x02];
+    const ACTIVE_SCAN_MAC: [u8; 6] = [0x02, 0x10, 0x00, 0x00, 0x00, 0x77];
+    const CONCURRENT_MDNS_PAYLOAD: &str = "ConcurrentVifMdns";
+
+    // Given a hosted AP, peer chip 0, and chip 1 active on wlan0 channel 6, a concurrent P2P GO
+    // VIF on channel 11, and a randomized scan probe on channel 6 without DEL_MAC_ADDR.
+    let mut world = given_ap_with_peer_and_wlan0_on_ch6(PEER_MAC, WLAN0_MAC).await;
+
+    world.when_chip_sends_hosted_ap_qos_data_pm0(1, WIFI_CHANNEL_6_FREQ_MHZ).await;
+    world.then_chip_receives_tx_ack(1).await;
+    world
+        .when_chip_sends_p2p_go_beacon_from(1, CONCURRENT_P2P_GO_MAC, WIFI_CHANNEL_11_FREQ_MHZ)
+        .await;
+    world.then_chip_receives_tx_ack(1).await;
+    world
+        .when_chip_sends_scan_probe_from_mac(1, ACTIVE_SCAN_MAC, b"TestAP", WIFI_CHANNEL_6_FREQ_MHZ)
+        .await;
+    world.then_chip_receives_tx_ack(1).await;
+    world.when_chip_rx_is_drained(1).await;
+
+    // When peer chip 0 transmits an infra IPv4 mDNS frame on channel 6.
+    world
+        .when_chip_transmits_infra_mdns_on_freq(
+            0,
+            MDNS_MULTICAST_MAC,
+            netsim_packets::ether_type::IPV4,
+            CONCURRENT_MDNS_PAYLOAD,
+            WIFI_CHANNEL_6_FREQ_MHZ,
+        )
+        .await;
+
+    // Then chip 1 receives mDNS targets addressed to both wlan0 and the concurrent channel 11 VIF.
+    world
+        .then_chip_receives_downlink_dsts(
+            1,
+            CONCURRENT_MDNS_PAYLOAD,
+            &[WLAN0_MAC, CONCURRENT_P2P_GO_MAC],
+        )
+        .await;
 }
