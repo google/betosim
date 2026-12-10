@@ -35,8 +35,8 @@ http-proxy = { path = "../http-proxy", optional = true }
 libslirp-rs = { path = "../libslirp-rs", optional = true }
 netsim-model = { path = "../model" }
 netsim-packets = { path = "../packets" }
-slirp = { path = "../slirp", optional = true }
-slirp-host = { path = "../slirp/host", optional = true }
+slirp = { path = "../slirp" }
+slirp-host = { path = "../slirp/host" }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
@@ -44,10 +44,10 @@ tracing = "0.1"
 
 [dev-dependencies]
 actor-framework = { path = "../actor-framework", features = ["testing"] }
-slirp-actor = { path = ".", features = ["testing"] }
+slirp-actor = { path = ".", default-features = false, features = ["testing"] }
 zerocopy = "0.8"
 
 [features]
 default = ["cuttlefish", "http-proxy"]
-cuttlefish = ["slirp", "slirp-host"]
+cuttlefish = []
 testing = ["actor-framework/testing", "netsim-model/testing"]
