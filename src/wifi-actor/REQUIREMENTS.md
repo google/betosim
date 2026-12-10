@@ -383,13 +383,13 @@ WiFi-Actor sits at the center of the Wi-Fi simulation subsystem inside `netsim`:
       `TOD`/`TOA` in 1 ps units encoding `TOA - TOD = 2 * ToF + SIFS`), and
       delivers them to the initiator as `HwsimMsg` frames
       (`Medium::transmit_from_infra`).
-- **RQ-RNG-02 (`mac80211_hwsim` PMSR Command Ranging)**: When a guest sends a
-  `HwsimCmd::StartPmsr` command (`HWSIM_CMD_START_PMSR`), `WifiActor` shall
-  intercept it on the fast path before medium resolution, compute the distance
-  and RTT to a peer chip in `active_chips`, and return a Netlink-formatted
-  `HwsimCmd::ReportPmsr` message populated with nested `NL80211_ATTR_PEER_MEASUREMENTS`
-  attributes (`NL80211_PMSR_FTM_RESP_ATTR_RTT_AVG` in picoseconds and
-  `NL80211_PMSR_FTM_RESP_ATTR_DIST_AVG` in millimeters).
+- **RQ-RNG-02 (`mac80211_hwsim` PMSR Command Ranging)**: When a guest sends
+  `HwsimCmd::StartPmsr`, `WifiActor` shall intercept it on the fast path, resolve
+  each peer via `Medium::stations` (with `hwsim_addr` fallback) and `active_chips`,
+  compute 3D distance/RTT, and return `HwsimCmd::ReportPmsr` (`HWSIM_ATTR_PMSR_RESULT`,
+  NUL-terminated `LCI`/`CIVICLOC` when requested and present, `NO_RESPONSE` on invalid
+  or disabled peers, or empty `PEERS` on rejected requests). `HwsimCmd::AbortPmsr`
+  shall be ignored as a silent no-op without recording client errors.
 
 ### 4.7 Observability & Telemetry
 
@@ -461,9 +461,9 @@ Unit and integration tests are located in `src/wifi-actor/src/` and
     turnaround, `Trigger = 0` burst termination, disabled-initiator/responder
     and off-channel peer NACK handling, non-management frame filtering, and
     non-finite position clamping.
-  - `pmsr_test.rs`: `HWSIM_CMD_START_PMSR` interception and
-    `HWSIM_CMD_REPORT_PMSR` Netlink response verification
-    (`test_pmsr_interception`).
+  - `pmsr_test.rs`: `HWSIM_CMD_START_PMSR` -> `HWSIM_CMD_REPORT_PMSR` 3D
+    distance/RTT (`test_pmsr_interception`) and `HWSIM_CMD_ABORT_PMSR` silent
+    no-op (`test_abort_pmsr_is_silent_noop`).
   - `stats_test.rs`: Client/TX error counters, hostapd/network TX counters,
     upload/download throughput window calculation with `MockClock`, and P2P
     action frame telemetry in routing.
@@ -477,8 +477,9 @@ Unit and integration tests are located in `src/wifi-actor/src/` and
   - `src/ftm.rs`: Truncated Action/FTM request rejection, `f64` Euclidean
     distance and ToF calculation, zero/non-finite distance clamping, and
     `FtmInvalidDistance` error telemetry.
-  - `src/pmsr.rs`: `handle_start_pmsr` response generation and missing-peer
-    handling (`test_handle_start_pmsr`).
+  - `src/pmsr.rs`: Kernel-layout `handle_start_pmsr` parsing/encoding, 3D
+    distance/RTT, `hwsim_addr` fallback, NUL-terminated LCI/Civic, failure
+    reporting, and malformed/unsupported request handling.
   - `src/tap_gateway.rs` (Linux): Single vs. range-pool config parsing,
     zero-padded interface name formatting, pool allocation/release, and pool
     exhaustion error handling.
@@ -509,7 +510,7 @@ Unit and integration tests are located in `src/wifi-actor/src/` and
 | **RQ-MDNS-01** | Host Multicast Socket Subscription | `N/A` (Live UDP multicast socket loop in `run_mdns_forwarder`) | `bdd/network_services/forward_host_mdns.feature` | **Partial** (Covered by E2E BDD scenario) |
 | **RQ-MDNS-02** | Host mDNS Frame Synthesis & 802.11 Injection | `src/mdns_forwarder.rs::test_create_mdns_frame`, `test_mdns_forwarder_isolates_container_source_ip_to_slirp_gateway`, `src/lifecycle.rs::test_on_typed_stream_mdns_without_ap_drops_cleanly`, `test_on_typed_stream_mdns_malformed_packet_records_error_stat`, `packet_routing_test.rs::test_host_mdns_forwarded_to_open_ap_station`, `test_host_mdns_forwarded_to_wpa2_station_encrypted_with_ptk` | `bdd/network_services/forward_host_mdns.feature`, `bdd/wifi/NsdManager/wifi_service_discovery.feature` | **Full** |
 | **RQ-RNG-01** | IEEE 802.11mc FTM Action Frame Ranging | `src/ftm.rs` unit tests, `ftm_test.rs` (`test_handle_ftm_request`, `test_station_ranging_to_ap_responder_enabled`, `test_station_ranging_to_ap_responder_disabled`, `test_station_ranging_to_ap_trigger_zero`, `test_station_ranging_to_disabled_ap`, `test_station_truncated_ftm_request_to_ap_does_not_fall_through`, `test_station_ranging_to_ap_initiator_chip_disabled`, `test_station_protected_action_frame_to_ap_emits_no_ftm_responses`, `test_station_broadcast_ftm_request_emits_no_responses`, `test_station_from_ds_ftm_request_emits_no_responses_or_flooding`, `test_station_spoofed_source_mac_ftm_request_to_ap_emits_no_responses`, `test_wifi_actor_ftm_request_interception`, `test_ftm_request_peer_chip_disabled_nacks_and_drops_responses`, `test_ftm_request_initiator_chip_disabled_nacks_and_drops_responses`, `test_ftm_request_off_channel_peer_nacks_and_drops_responses`, `test_ftm_request_trigger_zero_acks_without_responses`, `test_ftm_request_rtt_scales_with_distance`, `test_handle_ftm_request_ignores_non_mgmt_frame_with_action_subtype`) | `bdd/wifi/WifiRttManager/wifi_ranging.feature` | **Full** |
-| **RQ-RNG-02** | `mac80211_hwsim` PMSR Command Ranging | `pmsr_test.rs::test_pmsr_interception`, `src/pmsr.rs::test_handle_start_pmsr` | `bdd/wifi/WifiRttManager/wifi_ranging.feature` | **Full** |
+| **RQ-RNG-02** | `mac80211_hwsim` PMSR Command Ranging | `pmsr_test.rs::test_pmsr_interception`, `pmsr_test.rs::test_abort_pmsr_is_silent_noop`, `src/pmsr.rs` unit tests | `bdd/wifi/WifiRttManager/wifi_ranging.feature` | **Partial** (LCI/Civicloc station wiring & built-in AP lookup follow behind b/574219862) |
 | **RQ-OBS-01** | Per-Chip Radio Statistics (`GetStatistics`) | `stats_test.rs::test_p2p_telemetry_in_routing`, `src/medium/core.rs::test_p2p_telemetry_counters` | `bdd/core/netsim_observables.feature`, `bdd/core/observables.feature` | **Full** |
 | **RQ-OBS-02** | Global IPC, Error & Frame Counters | `stats_test.rs::test_client_error_stat`, `test_tx_error_stat`, `test_hostapd_and_network_tx_stats` | `bdd/core/netsim_observables.feature` | **Full** |
 | **RQ-OBS-03** | Upload & Download Throughput Windowing | `stats_test.rs::test_throughput_stats` | `bdd/core/netsim_observables.feature` | **Full** |
@@ -528,11 +529,9 @@ Unit and integration tests are located in `src/wifi-actor/src/` and
   integration test in `lifecycle_test.rs` exercising `WifiClient::reset`
   (verifying restoration of `initial_chips` metadata after a `ChipUpdate`) or
   `read_count_for_testing` (`handle_list`) end-to-end.
-- **RQ-RNG-02 (Multi-Peer PMSR Target Selection)**: `handle_start_pmsr` in
-  `src/pmsr.rs` currently selects the first peer chip in `active_chips` with
-  `id != initiator_id` rather than parsing the target peer MAC address from the
-  incoming `HWSIM_CMD_START_PMSR` Netlink attributes (tracked by `TODO` in
-  `src/pmsr.rs`).
+- **RQ-RNG-02 (Station LCI/Civicloc & Built-in AP PMSR Wiring)**: Live station
+  `lci`/`civicloc` and built-in AP lookup in `src/pmsr.rs` follow behind
+  b/574219862 (b/574221062 / b/543111850).
 - **Distance-Based RSSI Attenuation & Roaming (`REQ-WIFI-02`, `REQ-WIFI-05`, `REQ-WIFI-06`)**:
   Outbound `HwsimMsg` frames currently default to a static `-50` dBm signal
   attribute (`create_hwsim_msg_from_frame` in `src/medium/utils.rs`) rather

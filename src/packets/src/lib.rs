@@ -260,11 +260,12 @@ pub use ip::{
 };
 pub use llc::frame::{LlcSnapHeader, control_field, sap};
 pub use netlink::{
-    HwsimAttrSet, HwsimAttrSetBuilder, HwsimFrame, HwsimMsgHdr, Nl80211AttrSetBuilder, NlMsgHdr,
-    TxRate, TxRateFlag, attr_id_to_string,
-    mac80211_hwsim::{HwsimCmd, HwsimMsg},
+    HwsimAttrSet, HwsimAttrSetBuilder, HwsimFrame, HwsimMsgHdr, NLA_F_NESTED, NLA_TYPE_MASK,
+    Nl80211AttrSetBuilder, NlMsgHdr, TxRate, TxRateFlag, attr_id_to_string,
+    mac80211_hwsim::{HwsimAttrEnum, HwsimCmd, HwsimMsg},
     nl80211::attr_id,
     nl80211_attr::NlAttrHdr,
+    nla_align,
     stream::NetlinkStream,
 };
 // Transport headers and builders

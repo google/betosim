@@ -62,6 +62,11 @@ pub enum HwsimAttrEnum {
     PermAddr = 22,
     IftypeSupport = 23,
     CipherSupport = 24,
+    MloSupport = 25,
+    PmsrSupport = 26,
+    PmsrRequest = 27,
+    PmsrResult = 28,
+    MultiRadio = 29,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -250,5 +255,26 @@ mod tests {
 
         let decoded = HwsimMsg::decode_full(&bytes).unwrap();
         assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn test_pmsr_cmd_and_attr_discriminants() {
+        use num_traits::{FromPrimitive, ToPrimitive};
+
+        for (cmd, val) in
+            [(HwsimCmd::StartPmsr, 9), (HwsimCmd::AbortPmsr, 10), (HwsimCmd::ReportPmsr, 11)]
+        {
+            assert_eq!((cmd.to_u8(), HwsimCmd::from_u8(val)), (Some(val), Some(cmd)));
+        }
+        for (attr, val) in [
+            (HwsimAttrEnum::AddrTransmitter, 2),
+            (HwsimAttrEnum::MloSupport, 25),
+            (HwsimAttrEnum::PmsrSupport, 26),
+            (HwsimAttrEnum::PmsrRequest, 27),
+            (HwsimAttrEnum::PmsrResult, 28),
+            (HwsimAttrEnum::MultiRadio, 29),
+        ] {
+            assert_eq!((attr.to_u16(), HwsimAttrEnum::from_u16(val)), (Some(val), Some(attr)));
+        }
     }
 }

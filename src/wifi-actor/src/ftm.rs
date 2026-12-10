@@ -21,8 +21,8 @@ use netsim_packets::{
 use tracing::{debug, warn};
 use zerocopy::FromBytes;
 
-const SPEED_OF_LIGHT: f64 = 299_792_458.0; // m/s
-const PICOSECONDS_PER_SECOND: u64 = 1_000_000_000_000;
+pub(crate) const SPEED_OF_LIGHT: f64 = 299_792_458.0; // m/s
+pub(crate) const PICOSECONDS_PER_SECOND: f64 = 1_000_000_000_000.0;
 const FTM_TRIGGER_TERMINATE: u8 = 0;
 /// Responder-assigned dialog token for the first FTM frame
 /// (IEEE 802.11-2016 §9.6.8.33; §9.6.8.32 FTM Requests carry no dialog token).
@@ -112,7 +112,7 @@ pub(crate) fn parse_ftm_request(packet: &Ieee80211) -> Option<u8> {
         .map(|(req, _)| req.trigger)
 }
 
-fn calculate_distance(p1: &Position, p2: &Position) -> f64 {
+pub(crate) fn calculate_distance(p1: &Position, p2: &Position) -> f64 {
     let dx = f64::from(p1.x) - f64::from(p2.x);
     let dy = f64::from(p1.y) - f64::from(p2.y);
     let dz = f64::from(p1.z) - f64::from(p2.z);
@@ -128,7 +128,7 @@ fn distance_to_tof_picoseconds(distance: f64) -> u64 {
         return 0;
     }
 
-    (distance / SPEED_OF_LIGHT * PICOSECONDS_PER_SECOND as f64) as u64
+    (distance / SPEED_OF_LIGHT * PICOSECONDS_PER_SECOND) as u64
 }
 
 #[cfg(test)]

@@ -34,6 +34,8 @@ pub use error::WifiError;
 pub use ftm::handle_ftm_request;
 pub use gateway::GatewayTrait;
 pub use medium::{Medium, types::Station, utils::create_hwsim_msg_from_frame};
+#[cfg(feature = "testing")]
+pub use pmsr::testing as pmsr_testing;
 pub use slirp_gateway::SlirpGateway;
 pub use stats::{Clock, MockClock, SystemClock, WifiStats};
 #[cfg(target_os = "linux")]

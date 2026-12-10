@@ -303,15 +303,19 @@ impl WifiActor {
             match hwsim_hdr.hwsim_cmd {
                 HwsimCmd::StartPmsr => {
                     if let Ok(hwsim_msg) = HwsimMsg::decode_full(&packet) {
-                        if let Some(resp) =
-                            crate::pmsr::handle_start_pmsr(&hwsim_msg, chip_id, &self.active_chips)
-                        {
+                        if let Some(resp) = crate::pmsr::handle_start_pmsr(
+                            &hwsim_msg,
+                            ChipId(chip_id),
+                            &self.active_chips,
+                            &self.medium.stations,
+                        ) {
                             self.out_queue.push((chip_id, resp));
                         }
                         self.flush_out_queue();
                         return;
                     }
                 }
+                HwsimCmd::AbortPmsr => return,
                 HwsimCmd::AddMacAddr => {
                     if let Err(e) = self.medium.add_mac_addr(ChipId(chip_id), attrs) {
                         self.medium.wifi_stats.log_and_incr_err_count(&e);

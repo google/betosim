@@ -38,8 +38,10 @@ use crate::{
 /// Netlink attribute type flags.
 /// The highest bit of the attribute type indicates if it's nested.
 pub const NLA_F_NESTED: u16 = 1 << 15;
+/// Bit 14 indicates network byte order payload.
+pub const NLA_F_NET_BYTEORDER: u16 = 1 << 14;
 /// Mask to extract the attribute type without flags.
-pub const NLA_TYPE_MASK: u16 = !(NLA_F_NESTED);
+pub const NLA_TYPE_MASK: u16 = !(NLA_F_NESTED | NLA_F_NET_BYTEORDER);
 
 /// The alignment requirement for Netlink attributes.
 pub const NLA_ALIGNTO: usize = 4;
@@ -168,7 +170,7 @@ pub fn attr_id_to_string(attr_id_val: u16) -> String {
 /// Aligns a length to the Netlink attribute alignment boundary.
 #[inline]
 pub fn nla_align(len: usize) -> usize {
-    (len + NLA_ALIGNTO - 1) & !(NLA_ALIGNTO - 1)
+    len.saturating_add(NLA_ALIGNTO - 1) & !(NLA_ALIGNTO - 1)
 }
 
 /// An iterator over Netlink attributes in a byte buffer.
@@ -411,6 +413,12 @@ mod tests {
         let nested_type = attr_id::KEY | NLA_F_NESTED; // 0x0013 | 0x8000 = 0x8013
         assert_eq!(get_attr_id_from_type(nested_type), attr_id::KEY);
         assert!(is_attr_nested(nested_type));
+
+        let net_bo_type = attr_id::KEY | NLA_F_NET_BYTEORDER; // 0x0013 | 0x4000 = 0x4013
+        assert_eq!(NLA_TYPE_MASK, 0x3FFF);
+        assert_eq!(get_attr_id_from_type(net_bo_type), attr_id::KEY);
+        assert!(!is_attr_nested(net_bo_type));
+        assert_eq!(get_attr_id_from_type(nested_type | NLA_F_NET_BYTEORDER), attr_id::KEY);
     }
 
     #[test]
@@ -432,6 +440,7 @@ mod tests {
             NLA_HDR_SIZE,
             "Header size should be self-aligned or align correctly"
         );
+        assert_eq!(nla_align(usize::MAX), usize::MAX & !(NLA_ALIGNTO - 1));
     }
 
     #[test]
