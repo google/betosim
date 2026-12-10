@@ -282,7 +282,7 @@ def _lrc_impl(module_ctx):
         git_repository(
             name = "rootcanal",
             build_file = "@netsim//cargo/build:rootcanal.BUILD.bazel",
-            commit = "f4b38b5595974bfc44bcb41f923f5640e699ae56",
+            commit = "2f897bb71599672c15392e1ec2e88dbbb5e671ea",
             patch_args = ["-p1"],
             patch_cmds = ["rm -f BUILD packets/BUILD rust/BUILD"],
             patch_cmds_win = ["Remove-Item -Force -ErrorAction SilentlyContinue BUILD, packets/BUILD, rust/BUILD"],
