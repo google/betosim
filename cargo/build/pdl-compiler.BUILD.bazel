@@ -29,7 +29,7 @@ rust_library(
     ],
     crate_name = "pdl_compiler",
     crate_root = "src/lib.rs",
-    edition = "2021",
+    edition = "2024",
     proc_macro_deps = [
         "@pest_derive",
     ],
@@ -56,7 +56,7 @@ rust_binary(
     ],
     crate_name = "pdlc",
     crate_root = "src/main.rs",
-    edition = "2021",
+    edition = "2024",
     proc_macro_deps = [
         "@pest_derive",
     ],

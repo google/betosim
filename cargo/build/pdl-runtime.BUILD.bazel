@@ -23,7 +23,7 @@ rust_library(
     srcs = glob(["**/*.rs"]),
     crate_name = "pdl_runtime",
     crate_root = "src/lib.rs",
-    edition = "2021",
+    edition = "2024",
     deps = [
         "@bytes",
         "@thiserror",
