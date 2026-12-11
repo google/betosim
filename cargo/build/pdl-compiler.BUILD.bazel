@@ -15,7 +15,6 @@
 """pdl_compiler bazel build rule"""
 
 load("@rules_cc//cc:defs.bzl", "cc_library")
-load("@rules_python//python:defs.bzl", "py_binary")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library")
 
 package(default_visibility = ["//visibility:public"])
@@ -73,20 +72,6 @@ rust_binary(
         "@serde_json",
         "@syn",
     ],
-)
-
-# generate_cxx_backend.py is a Python program, not a shell script. Declaring it
-# as sh_binary only works where the kernel honours its `#!/usr/bin/env python3`
-# shebang. Bazel runs genrule commands through the bundled busybox shell on
-# Windows, whose PATH has no python3, so rootcanal's *_cxx_gen genrules failed
-# with `env: can't execute 'python3'` (exit 127). py_binary supplies the
-# interpreter and a working Windows launcher. This matches the definition in
-# hardware/generic/goldfish/third_party/rust/crates/netsim_build.
-py_binary(
-    name = "pdl_cxx_generator",
-    srcs = ["scripts/generate_cxx_backend.py"] + glob(["scripts/pdl/*.py"]),
-    imports = ["scripts"],
-    main = "scripts/generate_cxx_backend.py",
 )
 
 cc_library(

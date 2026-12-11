@@ -26,11 +26,7 @@ bazel_dep(name = "rules_rust", version = "0.69.0")
 bazel_dep(name = "rules_license", version = "1.0.0")
 bazel_dep(name = "rules_shell", version = "0.6.1")
 
-# Needed by @pdl-compiler's BUILD, which uses py_binary for the C++ PDL
-# generator. Repos created by the lrc extension resolve labels through this
-# module's repo mapping, so rules_python has to be a direct dependency here.
-# This matches the version already resolved transitively, so declaring it here
-# does not change resolution.
+# Needed by //:BUILD's py_test targets.
 bazel_dep(name = "rules_python", version = "1.7.0")
 bazel_dep(name = "rules_pkg", version = "1.1.0")
 bazel_dep(name = "rules_foreign_cc", version = "0.13.0")

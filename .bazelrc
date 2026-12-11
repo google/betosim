@@ -82,10 +82,7 @@ build:linux --@rules_rust//rust/settings:experimental_use_cc_common_link
 build:macos --force_pic
 build:macos --@rules_rust//rust/settings:experimental_use_cc_common_link
 
-# Python launcher settings for @pdl-compiler//:pdl_cxx_generator, which
-# rootcanal's *_cxx_gen genrules run as a tool. Mirrors build/bazel/tool.bazelrc;
-# these are the settings under which the emulator builds the same py_binary on
-# Windows.
+# Python launcher settings (mirrors build/bazel/tool.bazelrc).
 build --@rules_python//python/config_settings:bootstrap_impl=script
 build:windows --@rules_python//python/config_settings:build_python_zip=false
 
