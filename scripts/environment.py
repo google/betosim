@@ -18,7 +18,7 @@ import os
 from pathlib import Path
 import platform
 import subprocess
-from utils import is_in_tree, rust_version
+from utils import is_in_tree
 
 
 class BaseEnvironment(UserDict):
@@ -40,22 +40,6 @@ class BaseEnvironment(UserDict):
     )
     if depot_tools.is_dir():
       paths.append(str(depot_tools))
-
-    # Append prebuilt rust toolchain except for darwin_aarch64
-    # TODO(360874898): aarch64-apple-darwin prebuilt rust toolchain supported from 1.77.1
-    if not (platform.system() == "Darwin" and platform.machine() == "arm64"):
-      version = rust_version(aosp)
-      if version:
-        rust_bin = (
-            aosp
-            / "prebuilts"
-            / "rust"
-            / f"{platform.system().lower()}-x86"
-            / version
-            / "bin"
-        )
-        if rust_bin.is_dir():
-          paths.append(str(rust_bin))
 
     current_path = os.environ.get("PATH", "")
     if current_path:
@@ -170,7 +154,7 @@ def get_default_environment(aosp: Path):
 
   The environment configures the following when available:
 
-  - In-tree depot_tools (Ninja) and prebuilt Rust are added to PATH if present.
+  - In-tree depot_tools (Ninja) is added to PATH if present.
   - On Windows, Visual Studio tools are loaded for in-tree checkouts.
   """
   if platform.system() == "Windows":

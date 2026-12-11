@@ -164,7 +164,7 @@ NETSIM_TEST_CLIPPY_ALLOWS = {
 
 # Unfortunately, we can't use the rules_rust version because netsim is in external/.
 def _netsim_rustfmt_test_impl(ctx):
-    toolchain = ctx.toolchains["@rules_rust//rust:toolchain_type"]
+    toolchain = ctx.toolchains["@rules_rust//rust/rustfmt:toolchain_type"]
     rustfmt, config = toolchain.rustfmt, ctx.file.config
 
     seen = {}
@@ -203,7 +203,7 @@ netsim_rustfmt_test = rule(
         "config": attr.label(allow_single_file = True, default = Label("//src:rustfmt_stable.toml")),
     },
     test = True,
-    toolchains = ["@rules_rust//rust:toolchain_type"],
+    toolchains = ["@rules_rust//rust/rustfmt:toolchain_type"],
 )
 
 def _define_common_targets(name, enable_clippy, enable_rustfmt, targets = [], target_compatible_with = []):

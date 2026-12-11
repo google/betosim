@@ -16,7 +16,6 @@
 #
 import ast
 import glob
-import json
 import logging
 import os
 from pathlib import Path
@@ -68,16 +67,6 @@ def is_in_tree(aosp: Optional[Path] = None) -> bool:
   """Returns True when running inside an Android monorepo checkout."""
   root = AOSP_ROOT if aosp is None else aosp
   return (root / "build" / "bazel" / "registry").is_dir()
-
-
-def rust_version(aosp: Optional[Path] = None) -> Optional[str]:
-  """Returns the in-tree prebuilt Rust version, or None when unavailable."""
-  root = AOSP_ROOT if aosp is None else aosp
-  versions_file = root / "build" / "bazel" / "toolchains" / "tool_versions.json"
-  if not versions_file.is_file():
-    return None
-  with open(versions_file, encoding="utf-8") as f:
-    return json.load(f).get("rust")
 
 
 def resolve_out_dir(out_dir: Optional[str]) -> str:

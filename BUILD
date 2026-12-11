@@ -206,6 +206,16 @@ py_test(
     main = "scripts/credential_helper_test.py",
 )
 
+py_test(
+    name = "format_code_test",
+    srcs = ["scripts/format_code_test.py"],
+    data = [
+        "scripts/format_code.sh",
+        "scripts/rustfmt_resolve.sh",
+    ],
+    main = "scripts/format_code_test.py",
+)
+
 # Manual so android-crates-io drift never blocks CI; a weekday monitor runs
 # scripts/crates_sync_test.py and alerts on _CRATES drift (b/593587695).
 py_test(

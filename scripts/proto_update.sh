@@ -37,7 +37,8 @@ echo "Starting Rust protobuf file update process..."
 
 # --- Configuration ---
 # Absolute path to tools/netsim using this scripts directory
-REPO_NETSIM=$(dirname "$0")/..
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_NETSIM="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROTO_SRC_DIR="$REPO_NETSIM/proto/proto-cf/src"
 if [[ "$(uname)" != "Linux" ]]; then
     echo "Error: This script only supports Linux."
@@ -91,11 +92,10 @@ echo "Removing #![allow(box_pointers)] attribute..."
 find "$PROTO_SRC_DIR" -name '*.rs' \
   -exec sed -i '/^#!\[allow(box_pointers)\]$/d' {} +
 
-# Find the most recent rustfmt available in prebuilts for the detected OS
-RUSTFMT="../../prebuilts/rust-toolchain/linux-x86/stable/rustfmt"
-if [ ! -f "$RUSTFMT" ]; then
-    RUSTFMT="rustfmt"
-fi
+# Resolve Bazel's pinned rustfmt toolchain wrapper, falling back to rustfmt on PATH.
+# shellcheck source=scripts/rustfmt_resolve.sh
+source "$SCRIPT_DIR/rustfmt_resolve.sh"
+resolve_rustfmt "$REPO_NETSIM/../.." "linux"
 find "$PROTO_SRC_DIR" -name '*.rs' -exec "$RUSTFMT" {} \;
 
 # --- Step 3. Add license headers ---

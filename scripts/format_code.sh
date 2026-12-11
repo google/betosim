@@ -51,19 +51,8 @@ if [[ $# -gt 0 ]]; then
 fi
 
 # --- Configuration ---
-RUSTFMT=""
-for rustfmt_path in \
-  "$REPO/prebuilts/rust-toolchain/$OS-x86/stable/rustfmt" \
-  "$REPO/prebuilts/rust/$OS-x86/stable/rustfmt"; do
-  if [[ -f "$rustfmt_path" ]]; then
-    RUSTFMT="$rustfmt_path"
-    break
-  fi
-done
-
-if [[ -z "$RUSTFMT" ]]; then
-  RUSTFMT="rustfmt"
-fi
+# shellcheck source=scripts/rustfmt_resolve.sh
+source "$SCRIPT_DIR/rustfmt_resolve.sh"
 BPFMT="$REPO/prebuilts/build-tools/$OS-x86/bin/bpfmt"
 TAPLO_CONFIG="$REPO/tools/netsim/src/taplo.toml"
 
@@ -91,7 +80,7 @@ Clang_EXTS="-name *.cc -o -name *.h -o -name *.proto"
 Clang_REGEX="\.(cc|h|proto)$"
 
 # Rust
-Rust_CMD="$RUSTFMT --files-with-diff"
+Rust_CMD=(rustfmt --files-with-diff)
 Rust_DIRS="src proto"
 Rust_EXTS="-name *.rs"
 Rust_REGEX="\.rs$"
@@ -170,8 +159,14 @@ format_files() {
     return
   fi
 
-  local executable
-  executable=$(echo "${cmd_ref}" | awk '{print $1}')
+  local -a cmd_parts=()
+  if [[ "$(declare -p "${lang}_CMD" 2>/dev/null)" == "declare -a"* ]]; then
+    cmd_parts=("${cmd_ref[@]}")
+  else
+    read -r -a cmd_parts <<< "${cmd_ref}"
+  fi
+
+  local executable="${cmd_parts[0]}"
 
   if ! command -v "$executable" &> /dev/null; then
     echo "Error: '$executable' not found, skipping $lang file formatting."
@@ -180,9 +175,9 @@ format_files() {
 
   echo "Formatting ${#files_ref[@]} $lang files..."
   if [[ "${3:-}" == "SYNC" ]]; then
-    printf "%s\0" "${files_ref[@]}" | xargs -0 -P 4 -n 100 ${cmd_ref}
+    printf "%s\0" "${files_ref[@]}" | xargs -0 -P 4 -n 100 "${cmd_parts[@]}"
   else
-    printf "%s\0" "${files_ref[@]}" | xargs -0 -P 4 -n 100 ${cmd_ref} &
+    printf "%s\0" "${files_ref[@]}" | xargs -0 -P 4 -n 100 "${cmd_parts[@]}" &
     pids+=($!)
   fi
 }
@@ -340,6 +335,11 @@ else
 fi
 
 # --- Execution ---
+
+if [[ ${#FILES_Rust[@]} -gt 0 ]]; then
+  resolve_rustfmt "$REPO" "$OS"
+  Rust_CMD=("$RUSTFMT" --files-with-diff)
+fi
 
 for lang in "${LANGS[@]}"; do
   if [[ "$lang" == "License" ]]; then

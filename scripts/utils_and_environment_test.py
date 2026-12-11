@@ -49,14 +49,6 @@ def _create_in_tree_marker(aosp_root: Path) -> None:
   )
 
 
-def _write_tool_versions(aosp_root: Path, payload: Dict[str, str]) -> None:
-  versions_path = (
-      aosp_root / "build" / "bazel" / "toolchains" / "tool_versions.json"
-  )
-  versions_path.parent.mkdir(parents=True, exist_ok=True)
-  versions_path.write_text(json.dumps(payload), encoding="utf-8")
-
-
 def _create_executable_stub(directory: Path, name: str) -> Path:
   directory.mkdir(parents=True, exist_ok=True)
   if platform.system() == "Windows":
@@ -126,19 +118,6 @@ class UtilsStandaloneTest(unittest.TestCase):
   def test_is_in_tree_true_when_registry_directory_exists(self):
     _create_in_tree_marker(self.tmp_root)
     self.assertTrue(utils.is_in_tree(self.tmp_root))
-
-  def test_rust_version_returns_none_when_file_missing(self):
-    with mock.patch.object(utils, "AOSP_ROOT", self.tmp_root):
-      self.assertIsNone(utils.rust_version())
-
-  def test_rust_version_returns_none_when_rust_key_missing(self):
-    _write_tool_versions(self.tmp_root, {"clang": "19.0"})
-    self.assertIsNone(utils.rust_version(self.tmp_root))
-
-  def test_rust_version_reads_version_from_explicit_aosp_root(self):
-    explicit_root = self.tmp_root / "explicit"
-    _write_tool_versions(explicit_root, {"rust": "1.82.0"})
-    self.assertEqual(utils.rust_version(explicit_root), "1.82.0")
 
   def test_default_target_and_target_mapping_standalone(self):
     cases = [
@@ -526,7 +505,7 @@ class EnvironmentStandaloneTest(unittest.TestCase):
     env = self._posix_env({})
     self.assertEqual(env["PATH"], str(depot_tools))
 
-  def test_posix_environment_in_tree_prepends_existing_depot_tools_and_rust(
+  def test_posix_environment_in_tree_prepends_depot_tools_and_ignores_prebuilt_rust(
       self,
   ):
     _create_in_tree_marker(self.tmp_root)
@@ -540,7 +519,11 @@ class EnvironmentStandaloneTest(unittest.TestCase):
         / "depot_tools"
     )
     depot_tools.mkdir(parents=True, exist_ok=True)
-    _write_tool_versions(self.tmp_root, {"rust": "1.82.0"})
+    versions_path = (
+        self.tmp_root / "build" / "bazel" / "toolchains" / "tool_versions.json"
+    )
+    versions_path.parent.mkdir(parents=True, exist_ok=True)
+    versions_path.write_text(json.dumps({"rust": "1.82.0"}), encoding="utf-8")
     rust_bin = (
         self.tmp_root / "prebuilts" / "rust" / "linux-x86" / "1.82.0" / "bin"
     )
@@ -548,14 +531,8 @@ class EnvironmentStandaloneTest(unittest.TestCase):
     env = self._posix_env({"PATH": "/usr/bin"})
     self.assertEqual(
         env["PATH"],
-        os.pathsep.join([str(depot_tools), str(rust_bin), "/usr/bin"]),
+        os.pathsep.join([str(depot_tools), "/usr/bin"]),
     )
-
-  def test_posix_environment_skips_missing_rust_bin_dir(self):
-    _create_in_tree_marker(self.tmp_root)
-    _write_tool_versions(self.tmp_root, {"rust": "1.82.0"})
-    env = self._posix_env({"PATH": "/usr/bin"})
-    self.assertEqual(env["PATH"], "/usr/bin")
 
   def test_windows_environment_standalone_skips_visual_studio_lookup(self):
     env = self._windows_env(
