@@ -157,7 +157,10 @@ impl ActorService for ApActor {
         id: Self::Id,
         _: &mut DynContext<Self>,
     ) -> Result<(), Self::Error> {
-        if let Some(state) = self.aps.remove(&id) {
+        if let Some(mut state) = self.aps.remove(&id) {
+            for mac in std::mem::take(&mut state.associations) {
+                send_deauth(self.sink.as_ref(), &self.manager, &mut state, mac);
+            }
             self.shared_keys.remove_bssid(&state.config.bssid);
             info!("Deleted AP with ID: {}", id);
         } else {

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
+
 use ap_actor::{
     ApConfig, SaeStateMachine,
     ffi::{DigestType, Hmac, Pbkdf2HmacSha1},
@@ -114,6 +116,42 @@ const SAE_AUTH_SEQ_CONFIRM: u16 = 2;
 const AUTH_STATUS_SUCCESS: u16 = 0;
 const SAE_AUTH_PAYLOAD_OFFSET: usize =
     std::mem::size_of::<MacHeader3Addr>() + std::mem::size_of::<AuthenticationFixedFields>();
+
+#[derive(Debug)]
+struct DeauthFrame {
+    da: MacAddr,
+    sa: MacAddr,
+    bssid: MacAddr,
+    reason: u16,
+}
+
+fn decode_deauth(raw_msg: &[u8]) -> Option<DeauthFrame> {
+    let frame = Ieee80211::decode(raw_msg).ok()?;
+    if !frame.is_mgmt() || frame.stype() != management_subtype::DEAUTHENTICATION {
+        return None;
+    }
+    let (hdr, rest) = MacHeader3Addr::read_from_prefix(raw_msg).expect("deauth MAC header");
+    let reason = u16::from_le_bytes(rest.try_into().expect("2-byte deauth reason code"));
+    Some(DeauthFrame { da: hdr.addr1, sa: hdr.addr2, bssid: hdr.addr3, reason })
+}
+
+fn then_deauths_match(
+    deauths: &[DeauthFrame],
+    expected_bssid: MacAddr,
+    expected_stas: &[&str],
+    expected_reason: u16,
+) {
+    let expected: HashSet<MacAddr> = expected_stas.iter().map(|mac| parse_mac(mac)).collect();
+    assert_eq!(deauths.len(), expected.len(), "unexpected deauth frames: {deauths:?}");
+    let mut actual = HashSet::with_capacity(deauths.len());
+    for frame in deauths {
+        assert_eq!(frame.sa, expected_bssid);
+        assert_eq!(frame.bssid, expected_bssid);
+        assert_eq!(frame.reason, expected_reason);
+        actual.insert(frame.da);
+    }
+    assert_eq!(actual, expected);
+}
 
 fn parse_mac(mac: &str) -> MacAddr {
     mac.try_into().expect("valid MAC")
@@ -308,6 +346,18 @@ impl ApWorld {
         ));
 
         self.await_probe_barrier(sta_a, false).await;
+    }
+
+    async fn when_ap_is_deleted_capturing_deauths(&mut self) -> Vec<DeauthFrame> {
+        self.when_ap_is_deleted().await;
+        let rx = self.rx_from_ap.as_mut().expect("AP not registered");
+        let mut deauths = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let Some(deauth) = decode_deauth(&msg) {
+                deauths.push(deauth);
+            }
+        }
+        deauths
     }
 
     async fn when_station_deauths_immediately(&mut self, mac: &str) {
@@ -576,6 +626,64 @@ async fn test_current_ap_disconnect_and_force_disconnect_clear_station_state() {
     // Then both stations are unassociated and have no PTK session
     world.then_unassociated_station_is_cleared(TEST_STA_95);
     world.then_unassociated_station_is_cleared(TEST_STA_96);
+}
+
+// Scenario: Deleting an AP sends Deauthentication frames only to its associated stations.
+#[tokio::test]
+async fn test_delete_ap_sends_deauth_to_associated_stations_only() {
+    // Given two stations associated to a WPA2 AP and a third station on another AP
+    let mut world = ApWorld::new().await;
+    let other_ap = world.given_extra_open_ap("OtherAP", OLD_BSSID).await;
+    world.given_a_registered_ap_with_wpa("WpaAP", "CorrectPassword").await;
+    let deleted_bssid = world.ap_bssid;
+    world.given_station_associated_to_bssid(TEST_STA_94, OLD_BSSID).await;
+    world.given_station_is_associated(TEST_STA_95).await;
+    world.given_station_is_associated(TEST_STA_96).await;
+
+    // When the WPA2 AP is deleted
+    let deauths = world.when_ap_is_deleted_capturing_deauths().await;
+
+    // Then only the deleted AP's stations are deauthenticated and cleared
+    then_deauths_match(
+        &deauths,
+        deleted_bssid,
+        &[TEST_STA_95, TEST_STA_96],
+        DEAUTH_REASON_STA_LEAVING,
+    );
+    assert!(!world.shared_keys.has_bssid(&deleted_bssid));
+    world.then_unassociated_station_is_cleared(TEST_STA_95);
+    world.then_unassociated_station_is_cleared(TEST_STA_96);
+    world.then_ap_associations_are(other_ap, &[TEST_STA_94]).await;
+    world.then_station_state_is(TEST_STA_94, OLD_BSSID);
+}
+
+// Scenario: Deleting and recreating a WPA2 AP with the same SSID deauthenticates the station and
+// rotates its PTK on reconnect.
+#[tokio::test]
+async fn test_recreated_same_ssid_wpa_ap_deauths_and_reauthorizes_station() {
+    // Given an authorized WPA2 station and a frame encrypted under its initial PTK
+    let mut world = ApWorld::new().await;
+    world.given_a_registered_ap_with_wpa("WpaAP", "CorrectPassword").await;
+    let bssid = world.ap_bssid;
+    world.given_authorized_wpa_station(TEST_STA_99, "WpaAP", "CorrectPassword").await;
+    let stale_frame = world.given_frame_encrypted_with_current_ptk(TEST_STA_99);
+
+    // When the AP is deleted, recreated with the same SSID and passphrase, and the station completes
+    // a new 4-way handshake
+    let deauths = world.when_ap_is_deleted_capturing_deauths().await;
+    world.given_a_registered_ap_with_wpa("WpaAP", "CorrectPassword").await;
+    world.given_station_is_associated(TEST_STA_99).await;
+    let blocked_before_handshake =
+        world.shared_keys.is_uplink_port_blocked(&parse_mac(TEST_STA_99), &bssid);
+    world.when_station_completes_wpa_handshake(TEST_STA_99, "WpaAP", "CorrectPassword").await;
+
+    // Then deletion emitted Deauthentication, re-association started blocked, the prior PTK frame
+    // fails decryption, and the fresh session is authorized
+    then_deauths_match(&deauths, bssid, &[TEST_STA_99], DEAUTH_REASON_STA_LEAVING);
+    assert!(blocked_before_handshake);
+    world.then_encrypted_frame_fails_decryption(&stale_frame);
+    world.then_station_port_state_is(TEST_STA_99, bssid, false);
+    world.then_station_has_ptk_session(TEST_STA_99, true);
 }
 
 // Scenario: Open System Auth seq 1 to a target AP preserves the prior AP's
