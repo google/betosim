@@ -216,6 +216,7 @@ pub struct World {
 pub const WIFI_CHANNEL_1_FREQ_MHZ: u32 = 2412;
 pub const WIFI_CHANNEL_6_FREQ_MHZ: u32 = 2437;
 pub const WIFI_CHANNEL_11_FREQ_MHZ: u32 = 2462;
+pub const WIFI_CHANNEL_36_FREQ_MHZ: u32 = 5180;
 pub const BROADCAST_MAC: [u8; 6] = [0xFF; 6];
 pub const P2P_GROUP_CAP_NONE: u8 = 0x00;
 pub const P2P_GROUP_CAP_GO: u8 = 0x01;
@@ -616,7 +617,7 @@ impl World {
         ap_actor::ApConfig {
             ssid: "TestAP".to_string(),
             bssid: MacAddr::from(bssid),
-            channel: 6,
+            channel: 1,
             hw_mode: netsim_model::WifiMode::G,
             wpa_passphrase: None,
             beacon_interval: 100,
@@ -643,6 +644,22 @@ impl World {
     pub(crate) async fn given_an_open_ap(&mut self, id: TestApId, bssid: [u8; 6]) {
         let ap_config = Self::base_ap_config(bssid);
         let _ = self.create_test_ap(id, ap_config).await;
+    }
+
+    pub async fn given_an_open_ap_on_channel(
+        &mut self,
+        id: TestApId,
+        ssid: &str,
+        bssid: [u8; 6],
+        ch: u8,
+    ) {
+        let cfg =
+            ap_actor::ApConfig { ssid: ssid.into(), channel: ch, ..Self::base_ap_config(bssid) };
+        let _ = self.create_test_ap(id, cfg).await;
+    }
+
+    pub async fn when_ap_channel_is_updated(&self, ap_id: TestApId, channel: u8) {
+        self.ap_client.update_ap_config(ap_id.0, None, Some(channel), None, None).await.unwrap();
     }
 
     pub(crate) async fn given_a_deny_acl_ap(
@@ -1997,6 +2014,77 @@ impl World {
             recv_next_tx_info_ack(chip).await,
             "Expected TxInfoFrame ACK on NullFunc from chip {id_val}"
         );
+    }
+
+    fn decode_rx_hwsim_frame(bytes: &[u8]) -> Option<HwsimFrame> {
+        let msg = HwsimMsg::decode_full(bytes).ok()?;
+        (msg.hwsim_hdr.hwsim_cmd == HwsimCmd::Frame).then(|| HwsimFrame::parse(&msg).ok()).flatten()
+    }
+
+    pub async fn when_raw_chip_probes(&mut self, chip_id: ChipId, hwsim_addr: [u8; 6], freq: u32) {
+        let chip = self.raw_chips.get_mut(&chip_id.0).expect("Chip not found");
+        let bcast = MacAddress::new(BROADCAST_MAC);
+        let ieee = build_p2p_mgmt_frame(
+            management_subtype::PROBE_REQUEST,
+            BROADCAST_MAC,
+            chip.mac,
+            BROADCAST_MAC,
+            &[tags::SSID, 0],
+        );
+        let hwsim = MacAddress::new(hwsim_addr);
+        let msg =
+            wifi_actor::create_hwsim_msg_from_frame(&ieee, &bcast, freq, Some(&hwsim)).unwrap();
+        chip.sink_tx.send(Bytes::from(msg.encode_to_vec().unwrap())).await.unwrap();
+        assert!(recv_next_tx_info_ack(chip).await, "Expected ACK on ProbeReq from {chip_id}");
+    }
+
+    pub async fn then_raw_chip_gets_mgmt_with_freq(
+        &mut self,
+        chip_id: ChipId,
+        subtype: u8,
+        bssid: [u8; 6],
+        freq: u32,
+        forbidden: Option<[u8; 6]>,
+        skip_freq: Option<u32>,
+    ) {
+        let chip = self.raw_chips.get_mut(&chip_id.0).expect("Chip not found");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(800);
+        while let Ok(Some(bytes)) = tokio::time::timeout_at(deadline, chip.stream_rx.recv()).await {
+            let Some(f) = Self::decode_rx_hwsim_frame(&bytes)
+                .filter(|f| f.ieee80211.is_mgmt() && f.ieee80211.stype() == subtype)
+            else {
+                continue;
+            };
+            if let Some(bad) = forbidden {
+                assert_ne!(f.ieee80211.get_bssid(), Some(MacAddress::new(bad)));
+            }
+            if f.ieee80211.get_bssid() == Some(MacAddress::new(bssid)) {
+                if skip_freq.is_some() && f.attrs.freq == skip_freq {
+                    continue;
+                }
+                assert_eq!(f.attrs.freq, Some(freq));
+                return;
+            }
+        }
+        panic!("Timeout waiting for mgmt {subtype} on {chip_id}");
+    }
+
+    pub async fn then_raw_chip_gets_no_mgmt(
+        &mut self,
+        chip_id: ChipId,
+        subtype: u8,
+        forbidden: [u8; 6],
+        ms: u64,
+    ) {
+        let chip = self.raw_chips.get_mut(&chip_id.0).expect("Chip not found");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(ms);
+        while let Ok(Some(bytes)) = tokio::time::timeout_at(deadline, chip.stream_rx.recv()).await {
+            if let Some(f) = Self::decode_rx_hwsim_frame(&bytes)
+                .filter(|f| f.ieee80211.is_mgmt() && f.ieee80211.stype() == subtype)
+            {
+                assert_ne!(f.ieee80211.get_bssid(), Some(MacAddress::new(forbidden)));
+            }
+        }
     }
 
     pub async fn when_raw_chip_sends_to_ds_ethernet(

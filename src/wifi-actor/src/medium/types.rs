@@ -328,6 +328,9 @@ impl Client {
         freq: u32,
         now_ms: u64,
     ) {
+        if freq == 0 {
+            return;
+        }
         self.has_seen_tx = true;
         if let Some(pos) = self.tracked_macs.iter().position(|t| t.mac == src_mac) {
             let mut entry = self.tracked_macs.remove(pos);
@@ -399,8 +402,14 @@ impl Client {
         self.p2p_action.iter().flatten().any(|w| w.mac == src_mac)
     }
 
+    pub fn can_receive_infra_on_freq(&self, ap_freq: u32, now_ms: u64) -> bool {
+        !self.has_seen_tx
+            || self.scan.is_some_and(|w| w.freq == ap_freq && w.is_active(now_ms))
+            || self.home_channels.iter().flatten().any(|h| h.freq == ap_freq)
+    }
+
     pub(super) fn is_reachable_on_freq(&self, tx_freq: Option<u32>, now_ms: u64) -> bool {
-        let Some(tx_freq) = tx_freq else {
+        let Some(tx_freq) = tx_freq.filter(|&freq| freq != 0) else {
             return true;
         };
         if !self.has_seen_tx {
@@ -457,6 +466,7 @@ mod tests {
         let cases = [
             (None, Some(2412), true),
             (Some(2462), None, true),
+            (Some(2462), Some(0), true),
             (Some(2462), Some(2462), true),
             (Some(2462), Some(2412), false),
         ];
@@ -1073,5 +1083,54 @@ mod tests {
             MulticastTargetPreference::HostedAp,
         );
         assert!(rank_2 < rank_1);
+    }
+
+    #[test]
+    fn test_can_receive_infra_on_freq_preserves_home_channel_during_p2p_windows() {
+        let mut client = Client::new();
+        client.record_tx(RADIO_MAC, TxActivity::HostedAp, 2412, T0);
+        client.record_tx(RADIO_MAC, TxActivity::P2pListenProbeResp, 2462, T0 + 10);
+        client.record_tx(RADIO_MAC, TxActivity::P2pAction, 2437, T0 + 20);
+
+        assert!(client.can_receive_infra_on_freq(2412, T0 + 20));
+        assert!(!client.can_receive_infra_on_freq(2462, T0 + 20));
+        assert!(!client.can_receive_infra_on_freq(2437, T0 + 20));
+        assert!(!client.can_receive_infra_on_freq(5180, T0 + 20));
+    }
+
+    #[test]
+    fn test_can_receive_infra_on_freq_allows_active_scan_and_home_channel() {
+        let mut client = client_on_radio(2412);
+        client.record_tx(RADIO_MAC, TxActivity::ScanProbe, 5180, T0);
+        let end = T0 + SCAN_DWELL_TTL_MS;
+
+        assert!(client.can_receive_infra_on_freq(5180, end - 1));
+        assert!(client.can_receive_infra_on_freq(2412, end - 1));
+        assert!(!client.can_receive_infra_on_freq(2437, end - 1));
+        assert!(client.can_receive_infra_on_freq(2412, end));
+        assert!(!client.can_receive_infra_on_freq(5180, end));
+    }
+
+    #[test]
+    fn test_can_receive_infra_on_freq_allows_unseen_and_blocks_idle() {
+        let mut client = Client::new();
+        assert!(client.can_receive_infra_on_freq(5180, T0));
+
+        client.record_tx(RADIO_MAC, TxActivity::ScanProbe, 2412, T0);
+        assert!(!client.can_receive_infra_on_freq(2412, T0 + SCAN_DWELL_TTL_MS));
+        assert!(!client.can_receive_infra_on_freq(5180, T0 + SCAN_DWELL_TTL_MS));
+    }
+
+    #[test]
+    fn test_record_tx_ignores_zero_freq() {
+        let mut unseen = Client::new();
+        unseen.record_tx(RADIO_MAC, TxActivity::ScanProbe, 0, T0);
+        assert!(unseen.can_receive_infra_on_freq(5180, T0));
+        assert!(unseen.is_reachable_on_freq(Some(2437), T0));
+
+        let mut tuned = client_on_radio(2412);
+        tuned.record_tx(RADIO_MAC, TxActivity::Other, 0, T0 + 10);
+        assert!(tuned.can_receive_infra_on_freq(2412, T0 + 10));
+        assert!(!tuned.can_receive_infra_on_freq(5180, T0 + 10));
     }
 }

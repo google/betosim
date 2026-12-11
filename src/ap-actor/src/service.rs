@@ -28,6 +28,29 @@ const TU_INTERVAL_US: u128 = 1024;
 // Reason Code 3: deauthenticated because sending STA is leaving (or has left) IBSS or ESS.
 const DEAUTH_REASON_STA_LEAVING: u16 = 3;
 
+const BAND_24GHZ_BASE_MHZ: u32 = 2407;
+const BAND_24GHZ_CH14_MHZ: u32 = 2484;
+const BAND_5GHZ_BASE_MHZ: u32 = 5000;
+const CHANNEL_SPACING_MHZ: u32 = 5;
+const MIN_24GHZ_CHANNEL: u8 = 1;
+const MAX_24GHZ_LINEAR_CHANNEL: u8 = 13;
+const CHANNEL_14: u8 = 14;
+const MIN_5GHZ_CHANNEL: u8 = 32;
+const MAX_5GHZ_CHANNEL: u8 = 177;
+
+const fn channel_to_freq(channel: u8) -> Option<u32> {
+    match channel {
+        MIN_24GHZ_CHANNEL..=MAX_24GHZ_LINEAR_CHANNEL => {
+            Some(BAND_24GHZ_BASE_MHZ + CHANNEL_SPACING_MHZ * (channel as u32))
+        }
+        CHANNEL_14 => Some(BAND_24GHZ_CH14_MHZ),
+        MIN_5GHZ_CHANNEL..=MAX_5GHZ_CHANNEL => {
+            Some(BAND_5GHZ_BASE_MHZ + CHANNEL_SPACING_MHZ * (channel as u32))
+        }
+        _ => None,
+    }
+}
+
 impl ActorService for ApActor {
     type Id = ApId;
     type Create = crate::ap_actor::ApConfig;
@@ -97,6 +120,7 @@ impl ActorService for ApActor {
             }
             if let Some(channel) = ap_u.channel {
                 ap_state.config.channel = channel;
+                self.shared_keys.set_bssid_freq(ap_state.config.bssid, channel_to_freq(channel));
             }
             for mac_str in ap_u.force_disconnect {
                 // Find MAC for this string
@@ -210,7 +234,12 @@ impl ActorService for ApActor {
 impl ApActor {
     fn register_bssid(&self, config: &ApConfig) {
         let (is_secure, enterprise) = bssid_mode_flags(config);
-        self.shared_keys.register_bssid(config.bssid, is_secure, enterprise);
+        self.shared_keys.register_bssid(
+            config.bssid,
+            is_secure,
+            enterprise,
+            channel_to_freq(config.channel),
+        );
     }
 
     fn handle_reset(&mut self) {
@@ -218,7 +247,12 @@ impl ApActor {
         let base_config =
             self.default_ap_config.clone().unwrap_or_else(|| ApState::default().config);
         let (is_secure, enterprise) = bssid_mode_flags(&base_config);
-        self.shared_keys.reset_with_mode(base_config.bssid, is_secure, enterprise);
+        self.shared_keys.reset_with_mode(
+            base_config.bssid,
+            is_secure,
+            enterprise,
+            channel_to_freq(base_config.channel),
+        );
         if let Some(default_ap) = self.aps.get_mut(&DEFAULT_AP_ID) {
             default_ap.reset(base_config);
         } else {
@@ -246,6 +280,32 @@ fn send_deauth(
                 %error,
                 "Failed to send Deauth frame"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::channel_to_freq;
+
+    #[test]
+    fn test_channel_to_freq_converts_24ghz_5ghz_and_rejects_invalid() {
+        let valid = [
+            (1, 2412),
+            (6, 2437),
+            (11, 2462),
+            (13, 2472),
+            (14, 2484),
+            (32, 5160),
+            (36, 5180),
+            (149, 5745),
+            (177, 5885),
+        ];
+        for (ch, mhz) in valid {
+            assert_eq!(channel_to_freq(ch), Some(mhz), "channel {ch}");
+        }
+        for ch in [0, 15, 31, 178, 255] {
+            assert_eq!(channel_to_freq(ch), None, "channel {ch}");
         }
     }
 }

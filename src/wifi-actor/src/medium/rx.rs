@@ -67,7 +67,7 @@ impl Medium {
             )))
         })?;
 
-        if let Some(freq) = frame.attrs.freq {
+        if let Some(freq) = frame.attrs.freq.filter(|&freq| freq != 0) {
             self.get_station_mut(&frame.ieee80211.get_source())
                 .map(|sta| sta.update_freq(freq))
                 .map_err(|e| self.wifi_stats.log_and_incr_err_count(&e))

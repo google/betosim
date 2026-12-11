@@ -296,3 +296,35 @@ async fn test_reset_restores_default_ap_and_clears_dynamic_aps() {
     assert_eq!(reset_recreated.config.ssid, "RecreatedDefault");
     assert_eq!(reset_recreated.config.channel, 6);
 }
+
+/// Scenario: AP create, channel update, delete, and reset keep `SharedKeyStore` BSSID frequencies in sync.
+#[tokio::test]
+async fn test_ap_lifecycle_updates_shared_key_store_bssid_freq() {
+    // Given: A running AP Actor with a default AP on channel 11 and a dynamic AP on channel 36.
+    let world = ApWorld::new().await;
+    let default_cfg = ap_actor::ApConfig { channel: 11, ..ap_actor::ApConfig::default() };
+    world.client.create_ap(Some(0), default_cfg).await.expect("create default AP");
+    let default_bssid = ap_actor::expected_default_ap_bssid();
+
+    let dyn_cfg = ap_actor::ApConfig { channel: 36, ..ap_actor::ApConfig::default() };
+    let dyn_id = world.client.create_ap(None, dyn_cfg).await.expect("create dyn AP");
+    let dyn_bssid = world.client.get_ap(dyn_id).await.unwrap().expect("dyn AP").config.bssid;
+
+    assert_eq!(world.shared_keys.get_bssid_freq(&default_bssid), Some(2462));
+    assert_eq!(world.shared_keys.get_bssid_freq(&dyn_bssid), Some(5180));
+
+    // When: The dynamic AP changes channel, is deleted, and the default AP is mutated and reset.
+    world.client.update_ap_config(dyn_id, None, Some(44), None, None).await.unwrap();
+    assert_eq!(world.shared_keys.get_bssid_freq(&dyn_bssid), Some(5220));
+
+    world.client.destroy_ap(dyn_id).await.unwrap();
+    assert_eq!(world.shared_keys.get_bssid_freq(&dyn_bssid), None);
+
+    world.client.update_ap_config(0, None, Some(1), None, None).await.unwrap();
+    assert_eq!(world.shared_keys.get_bssid_freq(&default_bssid), Some(2412));
+
+    world.client.reset().await.unwrap();
+
+    // Then: The default AP BSSID frequency is restored to channel 11 (2462 MHz).
+    assert_eq!(world.shared_keys.get_bssid_freq(&default_bssid), Some(2462));
+}

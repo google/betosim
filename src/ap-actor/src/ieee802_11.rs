@@ -1282,8 +1282,8 @@ mod tests {
         let mut ap = ApState::default();
         ap.config.bssid = b2;
         let keys = SharedKeyStore::new();
-        keys.register_bssid(b1, true, false);
-        keys.register_bssid(b2, true, false);
+        keys.register_bssid(b1, true, false, None);
+        keys.register_bssid(b2, true, false, None);
         keys.associate_station(sta1, b1);
         keys.authorize_station(sta1, b1, vec![0x42; CCMP_TK_LEN]);
         keys.associate_station(sta2, b2);
@@ -1317,7 +1317,7 @@ mod tests {
         ap.config.enterprise_enabled = true;
         ap.config.bssid = bssid;
         ap.associations.insert(sta);
-        keys.register_bssid(bssid, false, true);
+        keys.register_bssid(bssid, false, true, None);
         keys.associate_station(sta, bssid);
         let mut eth = EthernetFrame::new(bssid, sta, ether_type::EAPOL).as_bytes().to_vec();
         let eapol = EapolHeader::new(EAPOL_VERSION, EAPOL_TYPE_START, 0);

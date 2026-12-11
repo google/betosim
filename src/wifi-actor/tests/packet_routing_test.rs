@@ -19,8 +19,8 @@ use tracing::info;
 
 use crate::world::{
     AP_BSSID, BROADCAST_MAC, MDNS_IPV6_MULTICAST_MAC, MDNS_MULTICAST_MAC, P2P_GROUP_CAP_GO,
-    P2P_GROUP_CAP_NONE, WIFI_CHANNEL_1_FREQ_MHZ, WIFI_CHANNEL_6_FREQ_MHZ, WIFI_CHANNEL_11_FREQ_MHZ,
-    World, recv_next_tx_info_ack,
+    P2P_GROUP_CAP_NONE, TestApId, WIFI_CHANNEL_1_FREQ_MHZ, WIFI_CHANNEL_6_FREQ_MHZ,
+    WIFI_CHANNEL_11_FREQ_MHZ, WIFI_CHANNEL_36_FREQ_MHZ, World, recv_next_tx_info_ack,
 };
 
 // ============================================================================
@@ -1605,23 +1605,23 @@ async fn test_p2p_action_survives_hosted_ap_traffic_within_ttl() {
 /// and ACKs while the peer is in P2P Listen.
 #[tokio::test]
 async fn test_hosted_ap_tods_reflection_acks_during_peer_p2p_listen() {
-    // Given: A medium with a hosted AP and chip 1 in an off-channel P2P Listen window on channel 1.
+    // Given: A medium with a hosted AP on channel 1 and chip 1 in an off-channel P2P Listen window on channel 6.
     let mut world = World::new().await;
     world.given_an_ap().await;
     world.given_two_chips_with_drained_rx().await;
     world.given_mock_clock_millis(1_000);
     let peer_mac = world.chips[1].mac;
 
-    world.when_chip_sends_p2p_listen_probe_ch11(1, P2P_LISTEN_CH_1).await;
+    world.when_chip_sends_p2p_listen_probe_ch11(1, P2P_LISTEN_CH_6).await;
     world.then_chip_receives_tx_ack(1).await;
 
-    // When: At 1,100 ms chip 0 sends a ToDS=1 infrastructure frame to AP_BSSID addressed to chip 1 on channel 6.
+    // When: At 1,100 ms chip 0 sends a ToDS=1 infrastructure frame to AP_BSSID addressed to chip 1 on channel 1.
     world.given_mock_clock_millis(1_100);
     world
-        .when_chip_sends_to_ap_ethernet(0, peer_mac, b"ViaHostedAp", WIFI_CHANNEL_6_FREQ_MHZ)
+        .when_chip_sends_to_ap_ethernet(0, peer_mac, b"ViaHostedAp", WIFI_CHANNEL_1_FREQ_MHZ)
         .await;
 
-    // Then: Chip 0 receives a TxInfoFrame ACK because hosted-AP ToDS traffic bypasses peer channel matching.
+    // Then: Chip 0 receives a TxInfoFrame ACK because the hosted AP ACKs ToDS traffic regardless of peer channel.
     world.then_chip_receives_tx_ack(0).await;
 }
 
@@ -1811,7 +1811,7 @@ async fn test_del_mac_addr_retires_p2p_vif_channel_while_keeping_wlan0() {
 
 async fn given_ap_with_peer_and_wlan0_on_ch6(peer_mac: [u8; 6], wlan0_mac: [u8; 6]) -> World {
     let mut world = World::new().await;
-    world.given_an_ap().await;
+    world.given_an_open_ap_on_channel(TestApId::new(1001), "TestAP", AP_BSSID, CH_6).await;
     world.given_a_chip_with_mac(ChipId(1), peer_mac).await;
     world.then_chip_receives_tx_ack(0).await;
     world.given_a_chip_with_mac(ChipId(2), wlan0_mac).await;
@@ -1932,4 +1932,87 @@ async fn test_active_mac_selection_preserves_concurrent_other_channel_vif() {
             &[WLAN0_MAC, CONCURRENT_P2P_GO_MAC],
         )
         .await;
+}
+
+const AP_24_BSSID: [u8; 6] = [0x02, 0x15, 0xb2, 0x00, 0x24, 0x06];
+const AP_5_BSSID: [u8; 6] = [0x02, 0x15, 0xb2, 0x00, 0x50, 0x36];
+const STA_24_MAC: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x24, 0x01];
+const STA_5_MAC: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x50, 0x02];
+const UNSEEN_MAC: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x00, 0x03];
+const CH_6: u8 = 6;
+const CH_36: u8 = 36;
+const QUIET_MS: u64 = 250;
+
+/// Scenario: Active Probe Requests on 2.4 GHz and 5 GHz receive only matching-channel AP Probe
+/// Responses stamped with each AP's configured channel frequency.
+#[tokio::test]
+async fn test_ap_probe_response_stamps_ap_freq_and_isolates_bands() {
+    // Given: AndroidWifi on ch 6 (2437 MHz), VirtWifi on ch 36 (5180 MHz), and two stations.
+    let mut world = World::new().await;
+    let (a24, a5) = (AP_24_BSSID, AP_5_BSSID);
+    let (c1, c2) = (ChipId(1), ChipId(2));
+    let (f6, f36) = (WIFI_CHANNEL_6_FREQ_MHZ, WIFI_CHANNEL_36_FREQ_MHZ);
+    let pr = netsim_packets::management_subtype::PROBE_RESPONSE;
+    world.given_an_open_ap_on_channel(TestApId::new(101), "AndroidWifi", a24, CH_6).await;
+    world.given_an_open_ap_on_channel(TestApId::new(102), "VirtWifi", a5, CH_36).await;
+    world.given_raw_chip(1, STA_24_MAC).await;
+    world.given_raw_chip(2, STA_5_MAC).await;
+    // When: Chip 1 probes 2437 MHz and Chip 2 probes 5180 MHz.
+    world.when_raw_chip_probes(c1, STA_24_MAC, f6).await;
+    world.when_raw_chip_probes(c2, STA_5_MAC, f36).await;
+    // Then: Each station receives only its matching-band Probe Response stamped with AP freq.
+    world.then_raw_chip_gets_mgmt_with_freq(c1, pr, a24, f6, Some(a5), None).await;
+    world.then_raw_chip_gets_mgmt_with_freq(c2, pr, a5, f36, Some(a24), None).await;
+    world.then_raw_chip_gets_no_mgmt(c1, pr, a5, QUIET_MS).await;
+    world.then_raw_chip_gets_no_mgmt(c2, pr, a24, QUIET_MS).await;
+}
+
+/// Scenario: Updating an AP's channel re-stamps outbound beacons with the new frequency and
+/// stops Probe Response delivery to stations tuned to the old channel.
+#[tokio::test]
+async fn test_ap_channel_update_restamps_beacons_and_isolates_stations() {
+    // Given: An AP initially on ch 6, with Chip 1 tuned to 2437 MHz and Chip 2 to 5180 MHz.
+    let mut world = World::new().await;
+    let ap_id = TestApId::new(103);
+    let (c1, c2) = (ChipId(1), ChipId(2));
+    let (f6, f36) = (WIFI_CHANNEL_6_FREQ_MHZ, WIFI_CHANNEL_36_FREQ_MHZ);
+    let bcn = netsim_packets::management_subtype::BEACON;
+    let pr = netsim_packets::management_subtype::PROBE_RESPONSE;
+    world.given_an_open_ap_on_channel(ap_id, "DynamicAP", AP_24_BSSID, CH_6).await;
+    world.given_raw_chip_registered_with_nullfunc(1, STA_24_MAC, STA_24_MAC, AP_24_BSSID, f6).await;
+    world.given_raw_chip_registered_with_nullfunc(2, STA_5_MAC, STA_5_MAC, AP_24_BSSID, f36).await;
+    // When: The AP moves dynamically from ch 6 to ch 36 (5180 MHz).
+    world.when_ap_channel_is_updated(ap_id, CH_36).await;
+    // Then: Chip 2 receives 5180 MHz beacons (draining any in-flight 2437 MHz beacon); Chip 1
+    // probing 2437 MHz gets no ProbeResp and sees passive beacons re-stamped to 5180 MHz.
+    world.then_raw_chip_gets_mgmt_with_freq(c2, bcn, AP_24_BSSID, f36, None, Some(f6)).await;
+    world.then_raw_chip_gets_mgmt_with_freq(c2, bcn, AP_24_BSSID, f36, None, None).await;
+    world.when_raw_chip_rx_drained(1);
+    world.when_raw_chip_probes(c1, STA_24_MAC, f6).await;
+    world.then_raw_chip_gets_no_mgmt(c1, pr, AP_24_BSSID, QUIET_MS).await;
+    world.then_raw_chip_gets_mgmt_with_freq(c1, bcn, AP_24_BSSID, f36, None, None).await;
+}
+
+/// Scenario: Unseen (`freq == 0`) and 2.4 GHz-tuned stations both receive passive 5 GHz beacons
+/// stamped with the AP's configured channel frequency (required for NO-IR / passive-scan channels).
+#[tokio::test]
+async fn test_unseen_station_receives_passive_beacons_stamped_with_ap_freq() {
+    // Given: APs on ch 6 (2437 MHz) and ch 36 (5180 MHz), plus an unseen station.
+    let mut world = World::new().await;
+    let c3 = ChipId(3);
+    let (f6, f36) = (WIFI_CHANNEL_6_FREQ_MHZ, WIFI_CHANNEL_36_FREQ_MHZ);
+    let bcn = netsim_packets::management_subtype::BEACON;
+    world.given_an_open_ap_on_channel(TestApId::new(104), "AndroidWifi", AP_24_BSSID, CH_6).await;
+    world.given_an_open_ap_on_channel(TestApId::new(105), "VirtWifi", AP_5_BSSID, CH_36).await;
+    world.given_raw_chip(3, UNSEEN_MAC).await;
+    // When: The station registers with `HWSIM_ATTR_FREQ = 0`.
+    world.when_raw_chip_probes(c3, UNSEEN_MAC, 0).await;
+    world.when_raw_chip_rx_drained(3);
+    // Then: Passive beacons from both APs arrive stamped with 2437 MHz and 5180 MHz (not 0),
+    // and 5180 MHz passive beacons continue arriving even after a 2437 MHz TX.
+    world.then_raw_chip_gets_mgmt_with_freq(c3, bcn, AP_24_BSSID, f6, None, None).await;
+    world.then_raw_chip_gets_mgmt_with_freq(c3, bcn, AP_5_BSSID, f36, None, None).await;
+    world.when_raw_chip_probes(c3, UNSEEN_MAC, f6).await;
+    world.when_raw_chip_rx_drained(3);
+    world.then_raw_chip_gets_mgmt_with_freq(c3, bcn, AP_5_BSSID, f36, None, None).await;
 }

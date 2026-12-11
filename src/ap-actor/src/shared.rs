@@ -137,6 +137,7 @@ struct PendingHwsimAlias {
 struct KeyStoreState {
     secure_bssids: HashSet<MacAddress>,
     controlled_port_bssids: HashSet<MacAddress>,
+    bssid_freqs: HashMap<MacAddress, u32>,
     stations: HashMap<MacAddress, StationState>,
     hwsim_aliases: HashMap<MacAddress, MacAddress>,
     pending_hwsim_aliases: HashMap<MacAddress, PendingHwsimAlias>,
@@ -158,6 +159,14 @@ impl KeyStoreState {
     fn apply_bssid_mode(&mut self, bssid: MacAddress, is_secure: bool, enterprise: bool) {
         set_bssid_flag(&mut self.secure_bssids, bssid, is_secure);
         set_bssid_flag(&mut self.controlled_port_bssids, bssid, is_secure || enterprise);
+    }
+
+    fn apply_bssid_freq(&mut self, bssid: MacAddress, freq_mhz: Option<u32>) {
+        if let Some(freq) = freq_mhz.filter(|&freq| freq != 0) {
+            self.bssid_freqs.insert(bssid, freq);
+        } else {
+            self.bssid_freqs.remove(&bssid);
+        }
     }
 
     fn is_managed(&self, addr: &MacAddress) -> bool {
@@ -190,11 +199,24 @@ impl SharedKeyStore {
 
     #[cfg(any(test, feature = "testing"))]
     pub fn add_bssid(&self, bssid: MacAddress) {
-        self.register_bssid(bssid, false, false);
+        self.register_bssid(bssid, false, false, None);
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn add_bssid_with_freq(&self, bssid: MacAddress, freq_mhz: u32) {
+        self.register_bssid(bssid, false, false, Some(freq_mhz));
     }
 
     pub fn has_bssid(&self, bssid: &MacAddress) -> bool {
         self.bssids.read().contains(bssid)
+    }
+
+    pub fn get_bssid_freq(&self, bssid: &MacAddress) -> Option<u32> {
+        self.state.read().bssid_freqs.get(bssid).copied()
+    }
+
+    pub(crate) fn set_bssid_freq(&self, bssid: MacAddress, freq_mhz: Option<u32>) {
+        self.state.write().apply_bssid_freq(bssid, freq_mhz);
     }
 
     /// Records a candidate BSSID before association, promoting a pre-installed test session.
@@ -302,11 +324,18 @@ impl SharedKeyStore {
         self.state.write().port_authorized_tx = Some(sender);
     }
 
-    pub(crate) fn register_bssid(&self, bssid: MacAddress, is_secure: bool, enterprise: bool) {
+    pub(crate) fn register_bssid(
+        &self,
+        bssid: MacAddress,
+        is_secure: bool,
+        enterprise: bool,
+        freq_mhz: Option<u32>,
+    ) {
         let mut bssids = self.bssids.write();
         let mut state = self.state.write();
         bssids.insert(bssid);
         state.apply_bssid_mode(bssid, is_secure, enterprise);
+        state.apply_bssid_freq(bssid, freq_mhz);
     }
 
     #[cfg(test)]
@@ -526,6 +555,7 @@ impl SharedKeyStore {
         bssids.remove(bssid);
         state.secure_bssids.remove(bssid);
         state.controlled_port_bssids.remove(bssid);
+        state.bssid_freqs.remove(bssid);
         state.gtks.remove(bssid);
         state.stations.retain(|_, station| station.bssid != Some(*bssid));
         state.hwsim_aliases.retain(|_, sta| state.stations.contains_key(sta));
@@ -537,6 +567,7 @@ impl SharedKeyStore {
         default_bssid: MacAddress,
         is_secure: bool,
         enterprise: bool,
+        freq_mhz: Option<u32>,
     ) {
         let mut bssids = self.bssids.write();
         let mut state = self.state.write();
@@ -546,6 +577,7 @@ impl SharedKeyStore {
         let next_epoch = state.next_epoch;
         *state = KeyStoreState { port_authorized_tx, next_epoch, ..Default::default() };
         state.apply_bssid_mode(default_bssid, is_secure, enterprise);
+        state.apply_bssid_freq(default_bssid, freq_mhz);
     }
 
     pub fn try_encrypt(&self, ieee80211: &Ieee80211) -> Option<Vec<u8>> {
@@ -660,7 +692,7 @@ mod tests {
         let mut rx = with_auth_rx(&store);
 
         store.add_bssid(default_bssid);
-        store.register_bssid(other_bssid, true, true);
+        store.register_bssid(other_bssid, true, true, None);
         store.set_station_bssid(sta, other_bssid);
         store.add_session(sta, vec![0x42; 16]);
         let prior_epoch = assert_auth_event(&mut rx, sta, other_bssid);
@@ -668,7 +700,7 @@ mod tests {
         store.set_gtk(other_bssid, [0x24; 16]);
 
         store.gtk_tx_pn.store(42, Ordering::SeqCst);
-        store.reset_with_mode(default_bssid, true, false);
+        store.reset_with_mode(default_bssid, true, false, None);
 
         assert!(store.has_bssid(&default_bssid));
         assert!(!store.has_bssid(&other_bssid));
@@ -945,7 +977,7 @@ mod tests {
 
     fn associated_store() -> SharedKeyStore {
         let store = SharedKeyStore::new();
-        store.register_bssid(TEST_BSSID_1, true, false);
+        store.register_bssid(TEST_BSSID_1, true, false, None);
         store.add_bssid(TEST_BSSID_2);
         store.associate_station(TEST_STA_MAC, TEST_BSSID_1);
         store
@@ -1078,8 +1110,8 @@ mod tests {
     fn test_remove_bssid_clears_stations_gtk_and_aliases() {
         // Given
         let s = SharedKeyStore::new();
-        s.register_bssid(TEST_BSSID_1, false, true);
-        s.register_bssid(TEST_BSSID_2, true, true);
+        s.register_bssid(TEST_BSSID_1, false, true, None);
+        s.register_bssid(TEST_BSSID_2, true, true, None);
         s.associate_station(TEST_STA_MAC, TEST_BSSID_2);
         s.authorize_eap_station(TEST_STA_MAC, TEST_BSSID_2, 1);
         s.associate_station(TEST_STA_MAC_2, TEST_BSSID_1);
@@ -1166,7 +1198,7 @@ mod tests {
     #[test]
     fn test_reset_clears_hwsim_alias() {
         let store = aliased_store();
-        store.reset_with_mode(TEST_BSSID_1, false, false);
+        store.reset_with_mode(TEST_BSSID_1, false, false, None);
         assert!(store.resolve_hwsim_alias(&TEST_HWSIM_MAC).is_none());
     }
 
@@ -1271,7 +1303,7 @@ mod tests {
     #[test]
     fn test_stage_hwsim_alias_cleared_by_reset() {
         let store = staged_store();
-        store.reset_with_mode(TEST_BSSID_1, false, false);
+        store.reset_with_mode(TEST_BSSID_1, false, false, None);
         assert_eq!(assoc_alias(&store, TEST_STA_MAC, TEST_BSSID_1), None);
     }
 
@@ -1421,8 +1453,8 @@ mod tests {
     fn bssid_store() -> SharedKeyStore {
         let store = SharedKeyStore::new();
         store.add_bssid(TEST_BSSID_1);
-        store.register_bssid(TEST_BSSID_2, true, false);
-        store.register_bssid(TEST_BSSID_3, false, true);
+        store.register_bssid(TEST_BSSID_2, true, false, None);
+        store.register_bssid(TEST_BSSID_3, false, true, None);
         store
     }
 
@@ -1454,7 +1486,7 @@ mod tests {
     fn test_register_bssid_downgrade_to_open_clears_flags() {
         let store = bssid_store();
         for bssid in [TEST_BSSID_2, TEST_BSSID_3] {
-            store.register_bssid(bssid, false, false);
+            store.register_bssid(bssid, false, false, None);
             assert!(!store.is_secure_bssid(&bssid));
             assert!(!store.requires_controlled_port(&bssid));
         }
@@ -1500,7 +1532,7 @@ mod tests {
         for (is_secure, enterprise) in [(true, false), (false, true)] {
             let store = bssid_store();
             store.set_station_bssid(TEST_STA_MAC, TEST_BSSID_1);
-            store.register_bssid(TEST_BSSID_1, is_secure, enterprise);
+            store.register_bssid(TEST_BSSID_1, is_secure, enterprise, None);
             assert!(matches!(gate(&store, TEST_BSSID_1, b"x"), DownlinkPortAction::Drop));
             assert_eq!(store.buffered_frame_count(&TEST_STA_MAC), 0);
         }
@@ -1592,7 +1624,7 @@ mod tests {
         let store = associated_store();
         store.authorize_station(TEST_STA_MAC, TEST_BSSID_1, vec![0x11; CCMP_TK_LEN]);
         let prior_epoch = store.state.read().stations[&TEST_STA_MAC].epoch;
-        store.register_bssid(TEST_BSSID_3, false, true);
+        store.register_bssid(TEST_BSSID_3, false, true, None);
         store.associate_station(TEST_STA_MAC, TEST_BSSID_3);
         gate_and_expect_buffered(&store, TEST_BSSID_3, 1, b"ent");
         store.authorize_eap_station(TEST_STA_MAC, TEST_BSSID_3, 10);
@@ -1728,5 +1760,43 @@ mod tests {
         store.associate_station(TEST_STA_MAC_2, TEST_BSSID_1);
         store.set_hwsim_alias_if_same_bssid(TEST_HWSIM_MAC, TEST_STA_MAC_2, TEST_BSSID_1);
         assert_eq!(store.resolve_hwsim_alias(&TEST_HWSIM_MAC), Some(TEST_STA_MAC_2));
+    }
+
+    const FREQ_CH6: u32 = 2437;
+    const FREQ_CH36: u32 = 5180;
+    const FREQ_CH44: u32 = 5220;
+
+    #[test]
+    fn test_set_bssid_freq_updates_and_clears_entry() {
+        let store = SharedKeyStore::new();
+        store.add_bssid_with_freq(TEST_BSSID_1, FREQ_CH6);
+        assert_eq!(store.get_bssid_freq(&TEST_BSSID_1), Some(FREQ_CH6));
+        store.set_bssid_freq(TEST_BSSID_1, Some(FREQ_CH44));
+        assert_eq!(store.get_bssid_freq(&TEST_BSSID_1), Some(FREQ_CH44));
+        store.set_bssid_freq(TEST_BSSID_1, Some(0));
+        assert_eq!(store.get_bssid_freq(&TEST_BSSID_1), None);
+        store.set_bssid_freq(TEST_BSSID_1, Some(FREQ_CH6));
+        store.set_bssid_freq(TEST_BSSID_1, None);
+        assert_eq!(store.get_bssid_freq(&TEST_BSSID_1), None);
+    }
+
+    #[test]
+    fn test_remove_bssid_clears_only_removed_bssid_freq() {
+        let store = SharedKeyStore::new();
+        store.add_bssid_with_freq(TEST_BSSID_1, FREQ_CH6);
+        store.add_bssid_with_freq(TEST_BSSID_2, FREQ_CH36);
+        store.remove_bssid(&TEST_BSSID_2);
+        assert_eq!(store.get_bssid_freq(&TEST_BSSID_2), None);
+        assert_eq!(store.get_bssid_freq(&TEST_BSSID_1), Some(FREQ_CH6));
+    }
+
+    #[test]
+    fn test_reset_with_mode_replaces_bssid_freqs() {
+        let store = SharedKeyStore::new();
+        store.add_bssid_with_freq(TEST_BSSID_1, FREQ_CH6);
+        store.add_bssid_with_freq(TEST_BSSID_2, FREQ_CH36);
+        store.reset_with_mode(TEST_BSSID_1, false, false, Some(FREQ_CH44));
+        assert_eq!(store.get_bssid_freq(&TEST_BSSID_1), Some(FREQ_CH44));
+        assert_eq!(store.get_bssid_freq(&TEST_BSSID_2), None);
     }
 }

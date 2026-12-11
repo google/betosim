@@ -32,6 +32,7 @@ pub(crate) fn create_hwsim_msg_with_attrs(
     frame: &HwsimFrame,
     ieee80211: &Ieee80211,
     dest_hwsim_addr: &MacAddress,
+    freq_override: Option<u32>,
 ) -> WifiResult<HwsimMsg> {
     let attrs = &frame.attrs;
     let frame_bytes = ieee80211.as_bytes();
@@ -40,7 +41,7 @@ pub(crate) fn create_hwsim_msg_with_attrs(
         &dest_hwsim_addr.bytes,
         frame_bytes,
         None, // Legacy did not include transmitter for RX frames
-        attrs.freq,
+        freq_override.or(attrs.freq),
         Some(attrs.rx_rate_idx.unwrap_or(RX_RATE)),
         Some(attrs.signal.unwrap_or(SIGNAL)),
         attrs.flags,
