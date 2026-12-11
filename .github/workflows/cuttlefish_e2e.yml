@@ -1,0 +1,145 @@
+name: Cuttlefish CVD E2E
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  cuttlefish_boot:
+    name: Boot Cuttlefish CVD with Netsim
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CF_DIR: /tmp/cf
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Bazel
+        uses: bazel-contrib/setup-bazel@104e3eea9447cdaa4b00d0fb46191a3985d26ab3 # 0.19.1
+        with:
+          bazelisk-cache: true
+          # Share build_and_test.yml's main disk cache without overwriting its full //... cache.
+          disk-cache: true
+          cache-save: false
+          repository-cache: |
+            - .bazelversion
+            - .bazelrc
+            - MODULE.bazel
+            - "**/*.bzl"
+            - cargo/build/**
+            - registry/**
+
+      - name: Build Cuttlefish netsim binaries
+        run: |
+          bazel build --config=standalone //:netsim_cuttlefish //:netsimd_cuttlefish
+          netsim_bin="$(realpath "$(bazel cquery --config=standalone --output=files //:netsim_cuttlefish)")"
+          netsimd_bin="$(realpath "$(bazel cquery --config=standalone --output=files //:netsimd_cuttlefish)")"
+          echo "NETSIM_BIN=$netsim_bin" >> "$GITHUB_ENV"
+          echo "NETSIMD_BIN=$netsimd_bin" >> "$GITHUB_ENV"
+          "$netsimd_bin" --version
+
+      - name: Install Cuttlefish host packages
+        run: |
+          sudo install -d -m 0755 /etc/apt/keyrings
+          sudo curl -fsSL https://us-apt.pkg.dev/doc/repo-signing-key.gpg \
+            -o /etc/apt/keyrings/artifact-registry.asc
+          sudo chmod a+r /etc/apt/keyrings/artifact-registry.asc
+          # Use the unstable channel because stable 1.57.15 requires libxml2 (replaced by libxml2-16 on Ubuntu 26.04).
+          echo "deb [signed-by=/etc/apt/keyrings/artifact-registry.asc] https://us-apt.pkg.dev/projects/android-cuttlefish-artifacts android-cuttlefish-unstable main" \
+            | sudo tee /etc/apt/sources.list.d/artifact-registry.list
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            cuttlefish-base adb
+          sudo usermod -aG kvm,cvdnetwork,render "$USER"
+          ls -la /dev/kvm /dev/vhost-vsock /dev/vhost-net /dev/net/tun
+
+      - name: Fetch AOSP image and inject netsim binaries
+        run: |
+          mkdir -p "$CF_DIR"
+          HOME="$CF_DIR" cvd fetch \
+            --default_build=aosp-android-latest-release/aosp_cf_x86_64_only_phone-userdebug \
+            --target_directory="$CF_DIR"
+          # Overwrite the fetched host-package binaries (unlinking any substitution symlink)
+          # so run_cvd executes our build from $CF_DIR/bin.
+          install -m 0755 "$NETSIM_BIN" "$CF_DIR/bin/netsim"
+          install -m 0755 "$NETSIMD_BIN" "$CF_DIR/bin/netsimd"
+
+      - name: Boot CVD and verify Netsim
+        run: |
+          # cvd create checks host group membership before cvd_internal_start invokes cvd_refresh_groups.
+          (
+            cd "$CF_DIR"
+            HOME="$CF_DIR" /usr/lib/cuttlefish-common/bin/cvd_refresh_groups /usr/bin/cvd cvd create \
+              --report_anonymous_usage_stats=y \
+              --undefok=report_anonymous_usage_stats \
+              --enable_sandbox=false \
+              --gpu_mode=guest_swiftshader \
+              --start_webrtc=false \
+              --netsim_nfc=true \
+              --netsim_modem=true
+          )
+
+          # Query the instance serial with the same HOME used by cvd create so adb shares its key.
+          adb_serial="$(
+            HOME="$CF_DIR" cvd status --print \
+              | jq -er 'if type == "array" then .[0] else (.instances[0] // .) end | .adb_serial'
+          )"
+          echo "CVD adb_serial: $adb_serial"
+          HOME="$CF_DIR" adb connect "$adb_serial"
+          HOME="$CF_DIR" timeout 60 adb -s "$adb_serial" wait-for-device
+          HOME="$CF_DIR" adb -s "$adb_serial" shell getprop sys.boot_completed | tr -d '\r' | grep -qx 1
+
+          netsimd_pid="$(pgrep -xo netsimd)"
+          netsimd_exe="$(readlink -f "/proc/$netsimd_pid/exe")"
+          echo "Running netsimd PID: $netsimd_pid ($netsimd_exe)"
+          test "$netsimd_exe" = "$CF_DIR/bin/netsimd"
+          cmp "/proc/$netsimd_pid/exe" "$NETSIMD_BIN"
+
+          expected_version="$("$NETSIMD_BIN" --version)"
+          actual_version="$("$NETSIM_BIN" version)"
+          echo "$actual_version"
+          test "$actual_version" = "$expected_version"
+
+          devices_json="$("$NETSIM_BIN" devices --json)"
+          echo "$devices_json"
+          jq -e '[.devices[] | select(.builtin | not) | .chips[].kind] as $k | all("BLUETOOTH", "UWB", "NFC", "CELLULAR"; IN($k[]))' <<< "$devices_json"
+
+      - name: Collect failure logs
+        if: failure()
+        run: |
+          mkdir -p "$RUNNER_TEMP/cf-logs"
+          cp -L "$CF_DIR/fetch.log" "$RUNNER_TEMP/cf-logs/" 2>/dev/null || true
+          cp -rL /var/tmp/cvd/"$(id -u)"/*/home/cuttlefish/assembly/*.log "$RUNNER_TEMP/cf-logs/" 2>/dev/null || true
+          cp -rL /var/tmp/cvd/"$(id -u)"/*/home/cuttlefish/instances/*/logs "$RUNNER_TEMP/cf-logs/instance-logs" 2>/dev/null || true
+          cp -rL /tmp/android*/netsimd "$RUNNER_TEMP/cf-logs/netsimd" 2>/dev/null || true
+          cp -rL "${XDG_RUNTIME_DIR:-/tmp}"/netsim*.ini "$RUNNER_TEMP/cf-logs/" 2>/dev/null || true
+          ls -laR "$RUNNER_TEMP/cf-logs" || true
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cuttlefish-e2e-logs
+          path: ${{ runner.temp }}/cf-logs
+          if-no-files-found: ignore
+
+      - name: Stop CVD
+        if: always()
+        run: |
+          HOME="$CF_DIR" cvd reset -y || true
