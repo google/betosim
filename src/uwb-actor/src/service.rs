@@ -20,7 +20,9 @@ use std::{
 use actor_framework::{ActorService, DynContext};
 use bytes::Bytes;
 use futures::{FutureExt, SinkExt};
-use netsim_model::{Chip, ChipCreate, ChipError, ChipId, ChipUpdate, ChipVariant, UwbMode};
+use netsim_model::{
+    Chip, ChipCreate, ChipError, ChipId, ChipUpdate, ChipVariant, PacketSink, UwbMode,
+};
 use pdl_runtime::Packet;
 use pica::{Handle, MacAddress, packets::uci};
 use tokio::{sync::mpsc, time::Instant as TokioInstant};
@@ -36,6 +38,29 @@ const BROADCAST_SHORT_MAC: u16 = u16::MAX;
 
 fn current_instant() -> Instant {
     TokioInstant::now().into_std()
+}
+
+async fn run_packet_sink(
+    chip_id: ChipId,
+    mut sink: PacketSink,
+    mut sink_rx: mpsc::UnboundedReceiver<Bytes>,
+    device_client: device_actor::DeviceClient,
+) -> ChipId {
+    while let Some(packet) = sink_rx.recv().await {
+        if let Err(error) = sink.send(packet).await {
+            if device_client.should_record_sink_error(&error) {
+                warn!(
+                    %error,
+                    code = crate::err::Code::PacketSinkSendFailed as u32,
+                    %chip_id,
+                    "Failed to send packet to UWB guest sink"
+                );
+            }
+            return chip_id;
+        }
+    }
+    let _ = sink.close().await;
+    chip_id
 }
 
 impl UwbActor {
@@ -85,6 +110,19 @@ impl UwbActor {
         self.reschedule_tick(ctx);
     }
 
+    fn inject_uci_packet(
+        &mut self,
+        handle: Handle,
+        packet: impl Packet,
+        ctx: &mut DynContext<Self>,
+    ) -> Result<(), UwbError> {
+        let bytes = packet.encode_to_vec().map_err(|error| {
+            UwbError::Internal(Box::from(format!("failed to encode UCI packet: {error}")))
+        })?;
+        self.inject_uci(handle, &bytes, ctx);
+        Ok(())
+    }
+
     fn on_ranging_tick(&mut self, ctx: &mut DynContext<Self>) {
         self.ranging_timer = None;
         self.pica.tick(current_instant());
@@ -108,7 +146,7 @@ impl UwbActor {
         for (handle, packet) in self.pica.drain_packets() {
             if let Some(state) = chip_states.get(&handle) {
                 state.rx_count.fetch_add(1, Ordering::Relaxed);
-                if let Ok(count) = count_p2p_ranging_measurements(&packet)
+                if let Some(count) = count_p2p_ranging_measurements(&packet)
                     && count > 0
                 {
                     // A single ranging cycle involves multiple packets transmitted and
@@ -176,33 +214,16 @@ impl ActorService for UwbActor {
             }
             UwbMode::Device => {
                 let stream = packet_stream.ok_or(UwbError::PacketStreamMissing)?;
-                let mut sink = Box::pin(packet_sink.ok_or(UwbError::PacketSinkMissing)?);
+                let sink = packet_sink.ok_or(UwbError::PacketSinkMissing)?;
                 let handle = self.pica.add_device();
-                let (sink_tx, mut sink_rx) = mpsc::unbounded_channel::<Bytes>();
-                let device_client = self.device_client.clone();
+                let (sink_tx, sink_rx) = mpsc::unbounded_channel::<Bytes>();
 
                 ctx.add_stream(chip_id, Box::pin(stream));
                 ctx.spawn(
                     chip_id,
-                    async move {
-                        while let Some(p) = sink_rx.recv().await {
-                            if let Err(error) = sink.send(p).await {
-                                if device_client.should_record_sink_error(&error) {
-                                    warn!(
-                                        %error,
-                                        code = crate::err::Code::PacketSinkSendFailed as u32,
-                                        %chip_id,
-                                        "Failed to send packet to UWB guest sink"
-                                    );
-                                }
-                                return chip_id;
-                            }
-                        }
-                        let _ = sink.close().await;
-                        chip_id
-                    }
-                    .with_current_subscriber()
-                    .boxed(),
+                    run_packet_sink(chip_id, sink, sink_rx, self.device_client.clone())
+                        .with_current_subscriber()
+                        .boxed(),
                 );
 
                 (handle, Some(sink_tx))
@@ -317,10 +338,11 @@ impl ActorService for UwbActor {
                     (state.chip.clone(), state.is_anchor())
                 };
                 if !is_anchor {
-                    let reset_cmd =
-                        uci::CoreDeviceResetCmd { reset_config: uci::ResetConfig::UwbsReset };
-                    let bytes = reset_cmd.encode_to_vec().expect("encoding succeeds");
-                    self.inject_uci(handle, &bytes, ctx);
+                    self.inject_uci_packet(
+                        handle,
+                        uci::CoreDeviceResetCmd { reset_config: uci::ResetConfig::UwbsReset },
+                        ctx,
+                    )?;
                 }
 
                 Ok(UwbActionResult::Chip(Box::new(chip)))
@@ -335,14 +357,10 @@ impl ActorService for UwbActor {
                         radio_stats.id = state.chip.id;
                         radio_stats.name.clone_from(&state.chip.name);
                         radio_stats.kind = netsim_model::RadioKind::Uwb;
-                        radio_stats.tx_count =
-                            state.tx_count.load(std::sync::atomic::Ordering::Relaxed);
-                        radio_stats.rx_count =
-                            state.rx_count.load(std::sync::atomic::Ordering::Relaxed);
-                        radio_stats.p2p_tx_count =
-                            state.p2p_tx_count.load(std::sync::atomic::Ordering::Relaxed);
-                        radio_stats.p2p_rx_count =
-                            state.p2p_rx_count.load(std::sync::atomic::Ordering::Relaxed);
+                        radio_stats.tx_count = state.tx_count.load(Ordering::Relaxed);
+                        radio_stats.rx_count = state.rx_count.load(Ordering::Relaxed);
+                        radio_stats.p2p_tx_count = state.p2p_tx_count.load(Ordering::Relaxed);
+                        radio_stats.p2p_rx_count = state.p2p_rx_count.load(Ordering::Relaxed);
                         radio_stats
                     })
                     .collect();
@@ -352,18 +370,14 @@ impl ActorService for UwbActor {
             UwbAction::StartRanging { id, session_id } => {
                 let &handle = self.chip_to_handle.get(&id).ok_or(ChipError::ChipNotFound(id))?;
                 self.check_not_anchor(handle)?;
-                let start_cmd = uci::SessionStartCmd { session_id };
-                let bytes = start_cmd.encode_to_vec().expect("encoding succeeds");
-                self.inject_uci(handle, &bytes, ctx);
+                self.inject_uci_packet(handle, uci::SessionStartCmd { session_id }, ctx)?;
                 Ok(UwbActionResult::Success)
             }
             #[cfg(any(test, feature = "testing"))]
             UwbAction::StopRanging { id, session_id } => {
                 let &handle = self.chip_to_handle.get(&id).ok_or(ChipError::ChipNotFound(id))?;
                 self.check_not_anchor(handle)?;
-                let stop_cmd = uci::SessionStopCmd { session_id };
-                let bytes = stop_cmd.encode_to_vec().expect("encoding succeeds");
-                self.inject_uci(handle, &bytes, ctx);
+                self.inject_uci_packet(handle, uci::SessionStopCmd { session_id }, ctx)?;
                 Ok(UwbActionResult::Success)
             }
             UwbAction::GetGlobalStats => {
@@ -385,143 +399,120 @@ impl ActorService for UwbActor {
     }
 }
 
-fn count_p2p_ranging_measurements(bytes: &[u8]) -> Result<u64, ()> {
-    if bytes.len() < 4 {
-        return Err(());
+fn count_p2p_ranging_measurements(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() < uci::HEADER_SIZE {
+        return None;
     }
     use pica::packets::uci::{
         ControlPacket, ControlPacketChild, SessionControlPacketChild, SessionInfoNtfChild,
     };
 
-    let Ok((packet, _)) = ControlPacket::decode(bytes) else {
-        return Err(());
+    let (packet, _) = ControlPacket::decode(bytes).ok()?;
+    let ControlPacketChild::SessionControlPacket(ntf) = packet.specialize().ok()? else {
+        return None;
     };
-    let Ok(ControlPacketChild::SessionControlPacket(ntf)) = packet.specialize() else {
-        return Err(());
-    };
-    let Ok(SessionControlPacketChild::SessionInfoNtf(info)) = ntf.specialize() else {
-        return Err(());
+    let SessionControlPacketChild::SessionInfoNtf(info) = ntf.specialize().ok()? else {
+        return None;
     };
 
-    match info.specialize() {
-        Ok(SessionInfoNtfChild::ShortMacTwoWaySessionInfoNtf(m)) => {
-            Ok(m.two_way_ranging_measurements.len() as u64)
+    let count = match info.specialize().ok()? {
+        SessionInfoNtfChild::ShortMacTwoWaySessionInfoNtf(m) => {
+            m.two_way_ranging_measurements.len()
         }
-        Ok(SessionInfoNtfChild::ExtendedMacTwoWaySessionInfoNtf(m)) => {
-            Ok(m.two_way_ranging_measurements.len() as u64)
+        SessionInfoNtfChild::ExtendedMacTwoWaySessionInfoNtf(m) => {
+            m.two_way_ranging_measurements.len()
         }
-        Ok(SessionInfoNtfChild::ShortMacOwrAoaSessionInfoNtf(m)) => {
-            Ok(m.owr_aoa_ranging_measurements.len() as u64)
+        SessionInfoNtfChild::ShortMacOwrAoaSessionInfoNtf(m) => {
+            m.owr_aoa_ranging_measurements.len()
         }
-        Ok(SessionInfoNtfChild::ExtendedMacOwrAoaSessionInfoNtf(m)) => {
-            Ok(m.owr_aoa_ranging_measurements.len() as u64)
+        SessionInfoNtfChild::ExtendedMacOwrAoaSessionInfoNtf(m) => {
+            m.owr_aoa_ranging_measurements.len()
         }
-        Ok(SessionInfoNtfChild::ShortMacDlTDoASessionInfoNtf(m)) => {
-            Ok(m.dl_tdoa_measurements.len() as u64)
-        }
-        Ok(SessionInfoNtfChild::ExtendedMacDlTDoASessionInfoNtf(m)) => {
-            Ok(m.dl_tdoa_measurements.len() as u64)
-        }
-        _ => Err(()),
-    }
+        SessionInfoNtfChild::ShortMacDlTDoASessionInfoNtf(m) => m.dl_tdoa_measurements.len(),
+        SessionInfoNtfChild::ExtendedMacDlTDoASessionInfoNtf(m) => m.dl_tdoa_measurements.len(),
+        SessionInfoNtfChild::None => return None,
+    };
+    u64::try_from(count).ok()
 }
 
-const UCI_MT_SHIFT: u8 = 5;
-const UCI_MT_MASK: u8 = 0x07;
-const UCI_GID_OR_DPF_MASK: u8 = 0x0F;
-const UCI_MT_DATA: u8 = 0;
-const UCI_MT_COMMAND: u8 = 1;
-const UCI_DPF_DATA_MESSAGE_SND: u8 = 1;
-const UCI_DPF_DATA_MESSAGE_RCV: u8 = 2;
-
-pub(crate) fn parse_and_count_uci_command(bytes: &[u8], stats: &crate::stats::UwbStats) {
+fn classify_uci_command(bytes: &[u8]) -> Option<crate::stats::UwbApi> {
     use pica::packets::uci::{
-        ControlPacket, ControlPacketChild, DataPacket, DataPacketChild, SessionConfigPacketChild,
-        SessionControlPacketChild, UpdateMulticastListAction,
+        CommonPacketHeader, ControlPacket, ControlPacketChild, DataPacket, DataPacketChild,
+        MessageType, SessionConfigPacketChild, SessionControlPacketChild,
+        UpdateMulticastListAction,
     };
 
     use crate::stats::UwbApi;
 
-    let Some(&b0) = bytes.first() else {
-        return;
-    };
-
-    let mt = (b0 >> UCI_MT_SHIFT) & UCI_MT_MASK;
-    let dpf_or_gid = b0 & UCI_GID_OR_DPF_MASK;
-
-    if mt == UCI_MT_COMMAND {
-        if let Ok((packet, _)) = ControlPacket::decode(bytes) {
-            match packet.specialize() {
-                Ok(ControlPacketChild::SessionConfigPacket(cfg_pkt)) => {
-                    match cfg_pkt.specialize() {
-                        Ok(SessionConfigPacketChild::SessionInitCmd(_)) => {
-                            stats.incr(UwbApi::Open);
+    let (header, _) = CommonPacketHeader::decode(bytes).ok()?;
+    match header.mt {
+        MessageType::Command => {
+            let (packet, _) = ControlPacket::decode(bytes).ok()?;
+            match packet.specialize().ok()? {
+                ControlPacketChild::SessionConfigPacket(cfg_pkt) => {
+                    match cfg_pkt.specialize().ok()? {
+                        SessionConfigPacketChild::SessionInitCmd(_) => Some(UwbApi::Open),
+                        SessionConfigPacketChild::SessionDeinitCmd(_) => Some(UwbApi::Close),
+                        SessionConfigPacketChild::SessionSetAppConfigCmd(_) => {
+                            Some(UwbApi::Reconfigure)
                         }
-                        Ok(SessionConfigPacketChild::SessionDeinitCmd(_)) => {
-                            stats.incr(UwbApi::Close);
+                        SessionConfigPacketChild::SessionGetAppConfigCmd(_) => {
+                            Some(UwbApi::SessionGetAppConfig)
                         }
-                        Ok(SessionConfigPacketChild::SessionSetAppConfigCmd(_)) => {
-                            stats.incr(UwbApi::Reconfigure);
-                        }
-                        Ok(SessionConfigPacketChild::SessionGetAppConfigCmd(_)) => {
-                            stats.incr(UwbApi::SessionGetAppConfig);
-                        }
-                        Ok(SessionConfigPacketChild::SessionUpdateControllerMulticastListCmd(
-                            cmd,
-                        )) => match cmd.action {
-                            UpdateMulticastListAction::AddControlee
-                            | UpdateMulticastListAction::AddControleeWithShortSubSessionKey
-                            | UpdateMulticastListAction::AddControleeWithExtendedSubSessionKey => {
-                                stats.incr(UwbApi::AddControlee);
+                        SessionConfigPacketChild::SessionUpdateControllerMulticastListCmd(cmd) => {
+                            match cmd.action {
+                                UpdateMulticastListAction::AddControlee
+                                | UpdateMulticastListAction::AddControleeWithShortSubSessionKey
+                                | UpdateMulticastListAction::AddControleeWithExtendedSubSessionKey => {
+                                    Some(UwbApi::AddControlee)
+                                }
+                                UpdateMulticastListAction::RemoveControlee => {
+                                    Some(UwbApi::RemoveControlee)
+                                }
                             }
-                            UpdateMulticastListAction::RemoveControlee => {
-                                stats.incr(UwbApi::RemoveControlee);
-                            }
-                        },
-                        _ => {}
+                        }
+                        _ => None,
                     }
                 }
-                Ok(ControlPacketChild::SessionControlPacket(ctrl_pkt)) => {
-                    match ctrl_pkt.specialize() {
-                        Ok(SessionControlPacketChild::SessionStartCmd(_)) => {
-                            stats.incr(UwbApi::Start);
-                        }
-                        Ok(SessionControlPacketChild::SessionStopCmd(_)) => {
-                            stats.incr(UwbApi::Stop);
-                        }
-                        _ => {}
+                ControlPacketChild::SessionControlPacket(ctrl_pkt) => {
+                    match ctrl_pkt.specialize().ok()? {
+                        SessionControlPacketChild::SessionStartCmd(_) => Some(UwbApi::Start),
+                        SessionControlPacketChild::SessionStopCmd(_) => Some(UwbApi::Stop),
+                        _ => None,
                     }
                 }
-                _ => {}
+                _ => None,
             }
         }
-    } else if mt == UCI_MT_DATA
-        && dpf_or_gid == UCI_DPF_DATA_MESSAGE_SND
-        && let Ok((packet, _)) = DataPacket::decode(bytes)
-        && let Ok(DataPacketChild::DataMessageSnd(_)) = packet.specialize()
-    {
-        stats.incr(UwbApi::SendData);
+        MessageType::Data => {
+            let (packet, _) = DataPacket::decode(bytes).ok()?;
+            let DataPacketChild::DataMessageSnd(_) = packet.specialize().ok()? else {
+                return None;
+            };
+            Some(UwbApi::SendData)
+        }
+        _ => None,
+    }
+}
+
+pub fn parse_and_count_uci_command(bytes: &[u8], stats: &crate::stats::UwbStats) {
+    if let Some(api) = classify_uci_command(bytes) {
+        stats.incr(api);
     }
 }
 
 fn parse_and_count_uci_data_receive(bytes: &[u8], stats: &crate::stats::UwbStats) {
-    use pica::packets::uci::{DataPacket, DataPacketChild};
+    use pica::packets::uci::{CommonPacketHeader, DataPacket, DataPacketChild, MessageType};
 
-    use crate::stats::UwbApi;
-
-    let Some(&b0) = bytes.first() else {
+    let Ok((CommonPacketHeader { mt: MessageType::Data, .. }, _)) =
+        CommonPacketHeader::decode(bytes)
+    else {
         return;
     };
-
-    let mt = (b0 >> UCI_MT_SHIFT) & UCI_MT_MASK;
-    let dpf = b0 & UCI_GID_OR_DPF_MASK;
-
-    if mt == UCI_MT_DATA
-        && dpf == UCI_DPF_DATA_MESSAGE_RCV
-        && let Ok((packet, _)) = DataPacket::decode(bytes)
+    if let Ok((packet, _)) = DataPacket::decode(bytes)
         && let Ok(DataPacketChild::DataMessageRcv(_)) = packet.specialize()
     {
-        stats.incr(UwbApi::OnDataReceived);
+        stats.incr(crate::stats::UwbApi::OnDataReceived);
     }
 }
 
@@ -546,10 +537,10 @@ mod tests {
 
     #[test]
     fn test_parsing_empty() {
-        assert_eq!(count_p2p_ranging_measurements(&[]), Err(()));
-        assert_eq!(count_p2p_ranging_measurements(&[1, 2]), Err(()));
-        assert_eq!(count_p2p_ranging_measurements(&[1, 2, 3]), Err(()));
-        assert_eq!(count_p2p_ranging_measurements(&[0; 10]), Err(()));
+        assert_eq!(count_p2p_ranging_measurements(&[]), None);
+        assert_eq!(count_p2p_ranging_measurements(&[1, 2]), None);
+        assert_eq!(count_p2p_ranging_measurements(&[1, 2, 3]), None);
+        assert_eq!(count_p2p_ranging_measurements(&[0; 10]), None);
     }
 
     #[test]
@@ -603,7 +594,7 @@ mod tests {
         let mut bytes = Vec::new();
         final_pkt.encode(&mut bytes).unwrap();
 
-        assert_eq!(count_p2p_ranging_measurements(&bytes), Ok(2));
+        assert_eq!(count_p2p_ranging_measurements(&bytes), Some(2));
     }
 
     #[test]
@@ -615,7 +606,7 @@ mod tests {
         let mut bytes = Vec::new();
         final_pkt.encode(&mut bytes).unwrap();
 
-        assert_eq!(count_p2p_ranging_measurements(&bytes), Err(()));
+        assert_eq!(count_p2p_ranging_measurements(&bytes), None);
     }
 
     fn mock_dl_tdoa_measurement() -> uci::DlTdoaRangingMeasurement {
@@ -651,7 +642,7 @@ mod tests {
         let mut bytes = Vec::new();
         final_pkt.encode(&mut bytes).unwrap();
 
-        assert_eq!(count_p2p_ranging_measurements(&bytes), Ok(2));
+        assert_eq!(count_p2p_ranging_measurements(&bytes), Some(2));
     }
 
     #[test]
@@ -683,7 +674,7 @@ mod tests {
         let mut bytes = Vec::new();
         final_pkt.encode(&mut bytes).unwrap();
 
-        assert_eq!(count_p2p_ranging_measurements(&bytes), Ok(3));
+        assert_eq!(count_p2p_ranging_measurements(&bytes), Some(3));
     }
 
     #[test]
@@ -744,7 +735,7 @@ mod tests {
             (owr_short.encode_to_vec().unwrap(), 1),
             (owr_ext.encode_to_vec().unwrap(), 2),
         ] {
-            assert_eq!(count_p2p_ranging_measurements(&bytes), Ok(expected));
+            assert_eq!(count_p2p_ranging_measurements(&bytes), Some(expected));
         }
     }
 
