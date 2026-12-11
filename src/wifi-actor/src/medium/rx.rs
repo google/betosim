@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use bytes::Bytes;
-use netsim_packets::{DataSubType, Ieee80211};
+use netsim_packets::{DataSubType, Ieee80211, MacAddress, management_subtype};
 use tracing::debug;
 
 use crate::{
@@ -25,6 +25,15 @@ use crate::{
         utils,
     },
 };
+
+const PAE_GROUP_ADDR: MacAddress = MacAddress::new([0x01, 0x80, 0xc2, 0x00, 0x00, 0x03]);
+
+fn is_eapol_or_log(frame: &Ieee80211) -> bool {
+    frame.is_eapol().unwrap_or_else(|error| {
+        debug!(%error, "Failed to get ether type for is_eapol()");
+        false
+    })
+}
 
 // Packets flowing from Guest (Source) to Medium
 impl Medium {
@@ -52,6 +61,7 @@ impl Medium {
             return Ok(TxPacketState {
                 infra_target: InfraTarget::None,
                 stations: false,
+                is_hosted_ap_nullfunc: false,
                 frame,
                 plaintext_ieee80211: None,
                 plaintext_bytes: None,
@@ -84,64 +94,99 @@ impl Medium {
         let (plaintext_bytes, plaintext_ieee80211) = self.try_decrypt_frame(&frame.ieee80211);
 
         // 4. Routing
-        let mut tx_state = TxPacketState {
-            infra_target: InfraTarget::None,
-            stations: false,
-            frame,
-            plaintext_ieee80211,
-            plaintext_bytes,
-        };
-
-        let (infra_target, stations, bssid, src_mac) = {
-            // If we have plaintext, use it for routing decisions. Otherwise use the
-            // original frame (likely Mgmt/Open).
-            let routing_frame = tx_state.get_ieee80211();
-
-            if routing_frame.is_mgmt() {
-                self.wifi_stats.incr_mgmt_frames_rx();
+        let wire_frame = &frame.ieee80211;
+        let routing_frame = plaintext_ieee80211.as_ref().unwrap_or(wire_frame);
+        if routing_frame.is_mgmt() {
+            self.wifi_stats.incr_mgmt_frames_rx();
+        }
+        let src_mac = routing_frame.get_source();
+        let hosted_policy = wire_frame.get_bssid().and_then(|bssid| {
+            self.key_store
+                .hosted_rx_policy(&src_mac, &bssid, frame.transmitter)
+                .map(|policy| (bssid, policy))
+        });
+        let bssid_is_hosted = hosted_policy.is_some();
+        let undecrypted_hosted_protected = bssid_is_hosted
+            && wire_frame.is_data()
+            && wire_frame.needs_decryption()
+            && plaintext_ieee80211.is_none();
+        let active_hosted_policy = hosted_policy.filter(|_| !undecrypted_hosted_protected);
+        let known_to_ap_eapol = (active_hosted_policy.is_some()
+            && routing_frame.is_data()
+            && routing_frame.is_payload_bearing_data()
+            && routing_frame.is_to_ap())
+        .then(|| is_eapol_or_log(routing_frame));
+        let drop_hosted_data = active_hosted_policy.is_some_and(|(bssid, policy)| {
+            if !routing_frame.is_data() {
+                return false;
             }
-
-            let (infra, stas) = self.determine_routes(client_id, routing_frame);
-            (infra, stas, routing_frame.get_bssid(), routing_frame.get_source())
+            let Some(is_eapol) = known_to_ap_eapol else {
+                return true;
+            };
+            if is_eapol {
+                let dest = routing_frame.get_destination();
+                dest != bssid && dest != PAE_GROUP_ADDR
+            } else {
+                policy.is_uplink_port_blocked
+                    || (!wire_frame.needs_decryption() && policy.is_secure)
+            }
+        });
+        let (infra_target, stations) = if undecrypted_hosted_protected || drop_hosted_data {
+            (InfraTarget::None, false)
+        } else {
+            self.determine_routes(client_id, routing_frame, bssid_is_hosted, known_to_ap_eapol)
         };
+        let is_hosted_ap_nullfunc = active_hosted_policy.is_some_and(|(_, policy)| {
+            routing_frame.is_data()
+                && routing_frame.is_to_ap()
+                && (routing_frame.stype() == u8::from(DataSubType::Nodata)
+                    || routing_frame.is_qos_nodata())
+                && routing_frame.as_bytes().len() == routing_frame.hdr_length()
+                && (!policy.is_uplink_port_blocked || policy.is_associated)
+        });
 
-        tx_state.infra_target = infra_target;
-        tx_state.stations = stations;
-
-        let routing_frame = tx_state.get_ieee80211();
-        let is_hosted_to_ds_nodata = routing_frame.is_data()
-            && routing_frame.is_to_ap()
-            && routing_frame.stype() == u8::from(DataSubType::Nodata)
-            && !self.debug.debug_no_network
-            && self.enabled(client_id).unwrap_or(false)
-            && bssid.is_some_and(|b| self.key_store.has_bssid(&b));
-        // Remember which AP this station is sending infrastructure data frames to, and stage
-        // randomized-MAC hardware aliases on unicast AssocReq/ReassocReq until ApActor accepts
-        // them.
-        if let Some(b) = bssid
-            && !b.is_multicast()
-            && (tx_state.infra_target != InfraTarget::None || is_hosted_to_ds_nodata)
-        {
-            if routing_frame.is_data() {
-                self.key_store.set_station_bssid(src_mac, b);
-                if let Some(hwsim_addr) = tx_state.frame.transmitter {
-                    self.key_store.set_hwsim_alias_if_same_bssid(hwsim_addr, src_mac, b);
+        if let Some((bssid, policy)) = active_hosted_policy {
+            let open_bssid = !policy.requires_controlled_port;
+            let to_slirp_or_open_nodata = infra_target == InfraTarget::Slirp
+                || (is_hosted_ap_nullfunc
+                    && open_bssid
+                    && !self.debug.debug_no_network
+                    && self.enabled(client_id).unwrap_or(false));
+            let updated_station_bssid = to_slirp_or_open_nodata && !policy.station_bssid_current;
+            if updated_station_bssid {
+                self.key_store.set_station_bssid(src_mac, bssid);
+            }
+            if let Some(hwsim_addr) = frame.transmitter {
+                if !policy.is_uplink_port_blocked
+                    && (plaintext_ieee80211.is_some() || !policy.is_secure)
+                    && (to_slirp_or_open_nodata
+                        || (infra_target == InfraTarget::Ap && routing_frame.is_data()))
+                {
+                    if updated_station_bssid || !policy.hwsim_alias_current {
+                        self.key_store.set_hwsim_alias_if_same_bssid(hwsim_addr, src_mac, bssid);
+                    }
+                } else if routing_frame.is_mgmt()
+                    && matches!(
+                        routing_frame.stype(),
+                        management_subtype::ASSOCIATION_REQUEST
+                            | management_subtype::REASSOCIATION_REQUEST
+                    )
+                    && infra_target == InfraTarget::Ap
+                    && routing_frame.get_addr1() == bssid
+                {
+                    self.key_store.stage_hwsim_alias(hwsim_addr, src_mac, bssid);
                 }
-            } else if let Some(hwsim_addr) = tx_state.frame.transmitter
-                && routing_frame.is_mgmt()
-                && matches!(
-                    routing_frame.stype(),
-                    netsim_packets::management_subtype::ASSOCIATION_REQUEST
-                        | netsim_packets::management_subtype::REASSOCIATION_REQUEST
-                )
-                && tx_state.infra_target == InfraTarget::Ap
-                && routing_frame.get_addr1() == b
-            {
-                self.key_store.stage_hwsim_alias(hwsim_addr, src_mac, b);
             }
         }
 
-        Ok(tx_state)
+        Ok(TxPacketState {
+            infra_target,
+            stations,
+            is_hosted_ap_nullfunc,
+            frame,
+            plaintext_ieee80211,
+            plaintext_bytes,
+        })
     }
 
     /// Attempts to decrypt the 802.11 frame using the shared key store.
@@ -159,7 +204,13 @@ impl Medium {
     /// Routes the packet to the appropriate destinations (AP, Slirp, Stations).
     ///
     /// Returns `(InfraTarget, stations)`.
-    fn determine_routes(&mut self, client_id: u32, ieee80211: &Ieee80211) -> (InfraTarget, bool) {
+    fn determine_routes(
+        &mut self,
+        client_id: u32,
+        ieee80211: &Ieee80211,
+        bssid_is_hosted: bool,
+        known_to_ap_eapol: Option<bool>,
+    ) -> (InfraTarget, bool) {
         let dest_addr = ieee80211.get_destination();
         let mut infra_target = InfraTarget::None;
         let mut stations = false;
@@ -183,8 +234,8 @@ impl Medium {
 
         // Check BSSID match for Infrastructure frames against ALL active APs
         if let Some(bssid) = ieee80211.get_bssid()
-            && !bssid.is_multicast()
-            && !self.key_store.has_bssid(&bssid)
+            && (ieee80211.is_data() || !bssid.is_multicast())
+            && !bssid_is_hosted
         {
             if !dest_addr.is_multicast()
                 && dest_addr.bytes != [0; 6]
@@ -196,17 +247,13 @@ impl Medium {
         }
 
         if ieee80211.is_data() {
-            // Data Frames
-            let is_eapol = ieee80211.is_eapol().unwrap_or_else(|e| {
-                debug!("Failed to get ether type for is_eapol(): {e}");
-                false
-            });
-
-            if is_eapol {
-                infra_target = InfraTarget::Ap;
-            } else if ieee80211.is_to_ap() {
+            if ieee80211.is_to_ap() {
                 // ToDS frames (Station -> AP)
-                if ieee80211.stype() != u8::from(DataSubType::Nodata) {
+                let is_eapol = known_to_ap_eapol.unwrap_or_else(|| is_eapol_or_log(ieee80211));
+                if is_eapol {
+                    return (InfraTarget::Ap, false);
+                }
+                if ieee80211.is_payload_bearing_data() {
                     // Check if should go to Slirp
                     if self.debug.debug_no_network
                         || (self.debug.debug_no_guest_to_host_mdns && dest_addr.is_mdns())
@@ -234,7 +281,7 @@ impl Medium {
             && !dest_addr.is_multicast()
             && dest_addr.bytes != [0; 6]
             && !self.debug.debug_no_wmedium
-            && !ieee80211.get_bssid().is_some_and(|b| self.key_store.has_bssid(&b))
+            && !bssid_is_hosted
         {
             stations = true;
         }
@@ -253,19 +300,56 @@ mod tests {
 
     use ap_actor::SharedKeyStore;
     use bytes::Bytes;
-    use netsim_packets::{
-        DataSubType, FrameControl, FrameType, Ieee80211, Ieee80211ToAp, MacAddress, MacHeader3Addr,
-        SequenceControl,
-    };
+    use netsim_packets::*;
     use zerocopy::IntoBytes;
 
+    use super::PAE_GROUP_ADDR;
     use crate::{
         DebugArgs,
-        medium::{core::Medium, utils::create_hwsim_msg_from_frame},
+        medium::{core::Medium, tx_packet_state::InfraTarget, utils::create_hwsim_msg_from_frame},
         stats::{Clock, SystemClock, WifiStats},
     };
 
     const FREQ_2412: u32 = 2412;
+    const REASSOC_REQ_FIXED_FIELDS_LEN: usize = 10;
+    const FC_TO_DS: u16 = 0x0100;
+    const FC_FROM_DS: u16 = 0x0200;
+    const FC_TO_DS_PROTECTED: u16 = 0x4100;
+    const LLC_SNAP_EAPOL_START: [u8; 12] =
+        [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E, 0x01, 0x01, 0x00, 0x00];
+    const QOS_CTRL_EMPTY: [u8; 2] = [0x00, 0x00];
+    const HOSTED_BSSID: MacAddress = MacAddress::new([0x00, 0x13, 0x10, 0x85, 0xfe, 0x01]);
+    const OTHER_BSSID: MacAddress = MacAddress::new([0x00, 0x13, 0x10, 0x85, 0xfe, 0x02]);
+    const BROADCAST_ADDR: MacAddress = MacAddress::new([0xFF; 6]);
+    const STA_R1: MacAddress = MacAddress::new([0x02, 0x15, 0xb2, 0x00, 0x01, 0x01]);
+    const STA_R2: MacAddress = MacAddress::new([0x02, 0x15, 0xb2, 0x00, 0x01, 0x02]);
+    const PEER_DST: MacAddress = MacAddress::new([0x02, 0x15, 0xb2, 0x00, 0x00, 0xfe]);
+    const HWSIM_ADDR: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    const ASSOC_REQ_BODY: [u8; 4] = [0x11, 0x04, 10, 0]; // caps 0x0411, listen_interval 10
+    const MIN_IPV4_PAYLOAD_LEN: usize = 46;
+
+    const fn fc(frame_type: FrameType, stype: u8, flags: u16) -> u16 {
+        ((frame_type as u16) << 2) | ((stype as u16) << 4) | flags
+    }
+
+    const fn fc_data(stype: DataSubType, flags: u16) -> u16 {
+        fc(FrameType::Data, stype as u8, flags)
+    }
+
+    fn hwsim_bytes(ieee: &Ieee80211, bssid: &MacAddress) -> Bytes {
+        let msg = create_hwsim_msg_from_frame(ieee, bssid, FREQ_2412, Some(&HWSIM_ADDR)).unwrap();
+        Bytes::from(msg.encode_to_vec().unwrap())
+    }
+
+    fn assert_tx_eapol(medium: &mut Medium, sta: MacAddress, dst: MacAddress, target: InfraTarget) {
+        let eth_hdr = EthernetFrame::new(dst, sta, ether_type::EAPOL);
+        let eapol = EapolHeader::new(EAPOL_VERSION, EAPOL_TYPE_KEY, 0);
+        let eth = [eth_hdr.as_bytes(), eapol.as_bytes()].concat();
+        let ieee = Ieee80211::from_ieee8023(&eth, HOSTED_BSSID, FrameDirection::ToAp, 1).unwrap();
+        let state = medium.resolve_tx_packet(1, &hwsim_bytes(&ieee, &HOSTED_BSSID)).unwrap();
+        assert_eq!(state.infra_target, target);
+        assert!(!state.stations);
+    }
 
     fn test_medium_with_debug(debug: DebugArgs) -> (Medium, Arc<SharedKeyStore>) {
         let key_store = Arc::new(SharedKeyStore::new());
@@ -315,8 +399,9 @@ mod tests {
         medium.add(1);
 
         let bytes = build_nodata_bytes(&sta_mac, &hosted_bssid, &hwsim_addr);
-        medium.resolve_tx_packet(1, &bytes).unwrap();
+        let state = medium.resolve_tx_packet(1, &bytes).unwrap();
 
+        assert!(state.is_hosted_ap_nullfunc);
         assert_eq!(key_store.get_station_bssid(&sta_mac), Some(hosted_bssid));
         assert_eq!(key_store.get_station_bssid(&hwsim_addr), Some(hosted_bssid));
     }
@@ -333,8 +418,9 @@ mod tests {
         medium.add(1);
 
         let bytes = build_nodata_bytes(&sta_mac, &unhosted_bssid, &hwsim_addr);
-        medium.resolve_tx_packet(1, &bytes).unwrap();
+        let state = medium.resolve_tx_packet(1, &bytes).unwrap();
 
+        assert!(!state.is_hosted_ap_nullfunc);
         assert_eq!(key_store.get_station_bssid(&sta_mac), None);
         assert_eq!(key_store.get_station_bssid(&hwsim_addr), None);
     }
@@ -565,5 +651,377 @@ mod tests {
 
         assert_eq!(key_store.resolve_hwsim_alias(&hwsim_addr), Some(sta_2));
         assert_eq!(key_store.get_station_bssid(&hwsim_addr), Some(bssid_2));
+    }
+
+    fn setup_active_alias_medium() -> (Medium, Arc<SharedKeyStore>) {
+        let (mut medium, key_store) = test_medium_with_debug(DebugArgs::default());
+        key_store.add_bssid(HOSTED_BSSID);
+        key_store.add_session_for_bssid(STA_R1, HOSTED_BSSID, vec![0x42; 16]);
+        key_store.set_hwsim_alias(HWSIM_ADDR, STA_R1, HOSTED_BSSID);
+        medium.add(1);
+        (medium, key_store)
+    }
+
+    fn raw_ieee(fc: u16, addr1: MacAddress, bssid: MacAddress, body: &[u8]) -> Ieee80211 {
+        raw_ieee_3addr(fc, [addr1, STA_R2, bssid], body)
+    }
+
+    fn raw_ieee_3addr(fc: u16, [a1, a2, a3]: [MacAddress; 3], body: &[u8]) -> Ieee80211 {
+        let hdr =
+            MacHeader3Addr::new(FrameControl::new(fc), 0, a1, a2, a3, SequenceControl::new(0));
+        Ieee80211::decode(&[hdr.as_bytes(), body].concat()).unwrap()
+    }
+
+    fn hosted_pkt(fc: u16, body: &[u8]) -> Bytes {
+        hwsim_bytes(&raw_ieee(fc, HOSTED_BSSID, HOSTED_BSSID, body), &HOSTED_BSSID)
+    }
+
+    fn assoc_req_bytes(addr1: MacAddress, bssid: MacAddress) -> Bytes {
+        let fc_assoc = fc(FrameType::Management, management_subtype::ASSOCIATION_REQUEST, 0);
+        hwsim_bytes(&raw_ieee(fc_assoc, addr1, bssid, &ASSOC_REQ_BODY), &bssid)
+    }
+
+    fn assert_non_data_preserves_alias(pkt: Bytes, expected: InfraTarget, bssid: MacAddress) {
+        let (mut medium, key_store) = setup_active_alias_medium();
+        key_store.add_session_for_bssid(STA_R2, bssid, vec![0x43; 16]);
+        assert_eq!(medium.resolve_tx_packet(1, &pkt).unwrap().infra_target, expected);
+        assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R1));
+        // Re-associating STA_R2 confirms no pending alias was staged and promoted.
+        key_store.add_session_for_bssid(STA_R2, bssid, vec![0x43; 16]);
+        assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R1));
+    }
+
+    fn assert_dropped_preserves_state(pkt: Bytes) {
+        let (mut medium, key_store) = setup_active_alias_medium();
+        let state = medium.resolve_tx_packet(1, &pkt).unwrap();
+        assert_eq!(
+            (state.infra_target, state.stations, state.is_hosted_ap_nullfunc),
+            (InfraTarget::None, false, false),
+        );
+        assert!(!key_store.has_station(&STA_R2));
+        assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R1));
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_control_frame_preserves_hwsim_alias() {
+        let pkt = hosted_pkt(fc(FrameType::Control, 0, 0), &[]);
+        assert_non_data_preserves_alias(pkt, InfraTarget::Ap, HOSTED_BSSID);
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_unhosted_assoc_req_preserves_hwsim_alias() {
+        let pkt = assoc_req_bytes(OTHER_BSSID, OTHER_BSSID);
+        assert_non_data_preserves_alias(pkt, InfraTarget::None, OTHER_BSSID);
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_broadcast_assoc_req_preserves_hwsim_alias() {
+        let pkt = assoc_req_bytes(BROADCAST_ADDR, HOSTED_BSSID);
+        assert_non_data_preserves_alias(pkt, InfraTarget::Ap, HOSTED_BSSID);
+    }
+
+    fn assert_hosted_mgmt_stages_alias(req: Bytes) {
+        let (mut medium, key_store) = setup_active_alias_medium();
+        assert_eq!(medium.resolve_tx_packet(1, &req).unwrap().infra_target, InfraTarget::Ap);
+        assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R1));
+        key_store.add_session_for_bssid(STA_R2, HOSTED_BSSID, vec![0x43; 16]);
+        assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R2));
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_hosted_reassoc_req_stages_alias_until_associated() {
+        let fc_reassoc = fc(FrameType::Management, management_subtype::REASSOCIATION_REQUEST, 0);
+        assert_hosted_mgmt_stages_alias(hosted_pkt(fc_reassoc, &[0; REASSOC_REQ_FIXED_FIELDS_LEN]));
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_hosted_assoc_req_stages_alias_until_associated() {
+        assert_hosted_mgmt_stages_alias(assoc_req_bytes(HOSTED_BSSID, HOSTED_BSSID));
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_undecrypted_protected_nodata_preserves_state() {
+        let fc = fc_data(DataSubType::Nodata, FC_TO_DS_PROTECTED);
+        assert_dropped_preserves_state(hosted_pkt(fc, &[]));
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_drops_hosted_non_payload_data_with_body() {
+        let fc = fc_data(DataSubType::Nodata, FC_TO_DS);
+        let ieee = raw_ieee(fc, HOSTED_BSSID, BROADCAST_ADDR, &[0xAA, 0xBB]);
+        assert_dropped_preserves_state(hwsim_bytes(&ieee, &HOSTED_BSSID));
+    }
+
+    #[test]
+    fn test_determine_routes_ignores_non_payload_data_for_slirp() {
+        let (mut medium, _key_store) = setup_active_alias_medium();
+        let ieee = raw_ieee(fc_data(DataSubType::CfAck, FC_TO_DS), HOSTED_BSSID, HOSTED_BSSID, &[]);
+        assert_eq!(medium.determine_routes(1, &ieee, true, None), (InfraTarget::None, false));
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_drops_empty_hosted_cf_ack_to_broadcast() {
+        let ieee =
+            raw_ieee(fc_data(DataSubType::CfAck, FC_TO_DS), HOSTED_BSSID, BROADCAST_ADDR, &[]);
+        assert_dropped_preserves_state(hwsim_bytes(&ieee, &HOSTED_BSSID));
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_hosted_eapol_updates_alias_for_managed_sta() {
+        let (mut medium, key_store) = setup_active_alias_medium();
+        key_store.add_session_for_bssid(STA_R2, HOSTED_BSSID, vec![0x43; 16]);
+        assert_tx_eapol(&mut medium, STA_R2, HOSTED_BSSID, InfraTarget::Ap);
+        assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R2));
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_hosted_eapol_ignores_unmanaged_sta() {
+        let (mut medium, key_store) = setup_active_alias_medium();
+        assert_tx_eapol(&mut medium, STA_R2, HOSTED_BSSID, InfraTarget::Ap);
+        assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R1));
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_drops_hosted_eapol_to_peer() {
+        let (mut medium, _key_store) = setup_active_alias_medium();
+        medium.add(2);
+        medium.resolve_tx_packet(2, &assoc_req_bytes(HOSTED_BSSID, HOSTED_BSSID)).unwrap();
+        assert_tx_eapol(&mut medium, STA_R1, STA_R2, InfraTarget::None);
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_drops_hosted_eapol_to_broadcast() {
+        let (mut medium, _key_store) = setup_active_alias_medium();
+        assert_tx_eapol(&mut medium, STA_R1, BROADCAST_ADDR, InfraTarget::None);
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_hosted_to_ds_qos_nodata_registers_bssid_and_acks() {
+        let (mut medium, key_store) = test_medium_with_debug(DebugArgs::default());
+        key_store.add_bssid(HOSTED_BSSID);
+        medium.add(1);
+        let pkt = hosted_pkt(fc_data(DataSubType::QosNodata, FC_TO_DS), &QOS_CTRL_EMPTY);
+        let state = medium.resolve_tx_packet(1, &pkt).unwrap();
+        assert_eq!(
+            (state.infra_target, state.stations, state.is_hosted_ap_nullfunc),
+            (InfraTarget::None, false, true),
+        );
+        assert_eq!(key_store.get_station_bssid(&STA_R2), Some(HOSTED_BSSID));
+        assert_eq!(key_store.get_station_bssid(&HWSIM_ADDR), Some(HOSTED_BSSID));
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_drops_hosted_qos_nodata_with_body() {
+        let fc = fc_data(DataSubType::QosNodata, FC_TO_DS);
+        assert_dropped_preserves_state(hosted_pkt(fc, &[0, 0, 0xAA, 0xBB]));
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_undecrypted_protected_qos_nodata_preserves_state() {
+        let fc = fc_data(DataSubType::QosNodata, FC_TO_DS_PROTECTED);
+        assert_dropped_preserves_state(hosted_pkt(fc, &QOS_CTRL_EMPTY));
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_routes_unhosted_protected_data_to_stations() {
+        let (mut medium, key_store) = setup_active_alias_medium();
+        let fc = fc_data(DataSubType::Data, FC_TO_DS_PROTECTED);
+        let ieee = raw_ieee(fc, OTHER_BSSID, OTHER_BSSID, &[0xAA; 16]);
+        let state = medium.resolve_tx_packet(1, &hwsim_bytes(&ieee, &OTHER_BSSID)).unwrap();
+        assert_eq!((state.infra_target, state.stations), (InfraTarget::None, true));
+        assert!(!key_store.has_station(&STA_R2));
+        assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R1));
+    }
+
+    fn assert_non_to_ds_eapol_dropped(flags: u16, addr2: MacAddress, addr3: MacAddress) {
+        let (mut medium, key_store) = setup_active_alias_medium();
+        key_store.add_session_for_bssid(STA_R2, HOSTED_BSSID, vec![0x43; 16]);
+        let fc = fc_data(DataSubType::Data, flags);
+        let ieee = raw_ieee_3addr(fc, [PAE_GROUP_ADDR, addr2, addr3], &LLC_SNAP_EAPOL_START);
+        let state = medium.resolve_tx_packet(1, &hwsim_bytes(&ieee, &PAE_GROUP_ADDR)).unwrap();
+        assert_eq!((state.infra_target, state.stations), (InfraTarget::None, false));
+        assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R1));
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_drops_from_ds_hosted_eapol_without_updating_alias() {
+        assert_non_to_ds_eapol_dropped(FC_FROM_DS, HOSTED_BSSID, STA_R2);
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_drops_ibss_hosted_eapol_without_updating_alias() {
+        assert_non_to_ds_eapol_dropped(0, STA_R2, HOSTED_BSSID);
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_multicast_bssid_to_ds_data_does_not_route_to_slirp() {
+        let (mut medium, _key_store) = setup_active_alias_medium();
+        let fc = fc_data(DataSubType::Data, FC_TO_DS);
+        let ieee = raw_ieee_3addr(fc, [BROADCAST_ADDR, STA_R1, OTHER_BSSID], &[0xAA, 0xAA, 0x03]);
+        let state = medium.resolve_tx_packet(1, &hwsim_bytes(&ieee, &BROADCAST_ADDR)).unwrap();
+        assert_eq!((state.infra_target, state.stations), (InfraTarget::None, true));
+    }
+
+    async fn setup_ap_alias_medium(wpa: Option<&str>, ent: bool) -> (Medium, Arc<SharedKeyStore>) {
+        let (mut medium, key_store) = test_medium_with_debug(DebugArgs::default());
+        let (runner, raw) = actor_framework::ResourceActor::new(32);
+        tokio::spawn(runner.run(ap_actor::ApActor::new(key_store.clone())));
+        let cfg = ap_actor::ApConfig {
+            bssid: HOSTED_BSSID,
+            wpa_passphrase: wpa.map(str::to_string),
+            enterprise_enabled: ent,
+            ..Default::default()
+        };
+        ap_actor::ApClient::new(raw).create_ap(Some(1), cfg).await.unwrap();
+        key_store.add_session_for_bssid(STA_R1, HOSTED_BSSID, vec![0x42; 16]);
+        key_store.set_hwsim_alias(HWSIM_ADDR, STA_R1, HOSTED_BSSID);
+        medium.add(1);
+        (medium, key_store)
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_drops_non_to_ds_hosted_nodata() {
+        let fc = fc_data(DataSubType::Nodata, FC_FROM_DS);
+        let ieee = raw_ieee_3addr(fc, [STA_R1, HOSTED_BSSID, STA_R2], &[]);
+        assert_dropped_preserves_state(hwsim_bytes(&ieee, &STA_R1));
+    }
+
+    #[test]
+    fn test_determine_routes_ignores_non_to_ds_eapol() {
+        let (mut medium, _key_store) = setup_active_alias_medium();
+        let fc = fc_data(DataSubType::Data, FC_FROM_DS);
+        let ieee = raw_ieee_3addr(fc, [HOSTED_BSSID, HOSTED_BSSID, STA_R2], &LLC_SNAP_EAPOL_START);
+        assert_eq!(medium.determine_routes(1, &ieee, true, None), (InfraTarget::None, false));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_tx_packet_secure_ap_plaintext_eapol_preserves_alias() {
+        let (mut medium, key_store) = setup_ap_alias_medium(Some("password123"), false).await;
+        key_store.add_session_for_bssid(STA_R2, HOSTED_BSSID, vec![0x43; 16]);
+        assert_tx_eapol(&mut medium, STA_R2, HOSTED_BSSID, InfraTarget::Ap);
+        assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R1));
+    }
+
+    fn to_ap_ipv4(sta: MacAddress) -> Ieee80211 {
+        let hdr = EthernetFrame::new(PEER_DST, sta, ether_type::IPV4);
+        let eth = [hdr.as_bytes(), &[0u8; MIN_IPV4_PAYLOAD_LEN]].concat();
+        Ieee80211::from_ieee8023(&eth, HOSTED_BSSID, FrameDirection::ToAp, 1).unwrap()
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_drops_from_ds_hosted_payload_data() {
+        const LLC_SNAP_IPV4: [u8; 8] = [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00];
+        let fc = fc_data(DataSubType::Data, FC_FROM_DS);
+        let ieee = raw_ieee_3addr(fc, [BROADCAST_ADDR, HOSTED_BSSID, STA_R1], &LLC_SNAP_IPV4);
+        assert_dropped_preserves_state(hwsim_bytes(&ieee, &HOSTED_BSSID));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_tx_packet_secure_ap_encrypted_data_updates_alias() {
+        const TK_R2: [u8; 16] = [0x43; 16];
+        let (mut medium, key_store) = setup_ap_alias_medium(Some("password123"), false).await;
+        key_store.add_session_for_bssid(STA_R2, HOSTED_BSSID, TK_R2.to_vec());
+        let enc = SharedKeyStore::encrypt_ccmp_for_testing(&to_ap_ipv4(STA_R2), &TK_R2);
+        let state = medium.resolve_tx_packet(1, &hwsim_bytes(&enc, &HOSTED_BSSID)).unwrap();
+        assert_eq!(state.infra_target, InfraTarget::Slirp);
+        assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R2));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_tx_packet_enterprise_open_blocked_eapol_preserves_alias() {
+        let (mut medium, key_store) = setup_ap_alias_medium(None, true).await;
+        key_store.associate_station_for_bssid(STA_R2, HOSTED_BSSID);
+        assert_tx_eapol(&mut medium, STA_R2, HOSTED_BSSID, InfraTarget::Ap);
+        assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R1));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_tx_packet_enterprise_open_authorized_data_updates_alias() {
+        let (mut medium, key_store) = setup_ap_alias_medium(None, true).await;
+        key_store.add_session_for_bssid(STA_R2, HOSTED_BSSID, vec![0x43; 16]);
+        let plain = to_ap_ipv4(STA_R2);
+        let state = medium.resolve_tx_packet(1, &hwsim_bytes(&plain, &HOSTED_BSSID)).unwrap();
+        assert_eq!(state.infra_target, InfraTarget::Slirp);
+        assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R2));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_tx_packet_enterprise_open_authorized_nodata_preserves_alias() {
+        let (mut medium, key_store) = setup_ap_alias_medium(None, true).await;
+        key_store.add_session_for_bssid(STA_R2, HOSTED_BSSID, vec![0x43; 16]);
+        let pkt = hosted_pkt(fc_data(DataSubType::Nodata, FC_TO_DS), &[]);
+        medium.resolve_tx_packet(1, &pkt).unwrap();
+        assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R1));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_tx_packet_secure_ap_unassociated_plaintext_nodata_nacked() {
+        let (mut medium, key_store) = setup_ap_alias_medium(Some("password123"), false).await;
+        let pkt = hosted_pkt(fc_data(DataSubType::Nodata, FC_TO_DS), &[]);
+        let state = medium.resolve_tx_packet(1, &pkt).unwrap();
+        assert!(!state.is_hosted_ap_nullfunc);
+        assert_eq!(state.infra_target, InfraTarget::None);
+        assert!(!key_store.has_station(&STA_R2));
+        assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R1));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_tx_packet_enterprise_open_unassociated_nodata_nacked() {
+        let (mut medium, key_store) = setup_ap_alias_medium(None, true).await;
+        let pkt = hosted_pkt(fc_data(DataSubType::Nodata, FC_TO_DS), &[]);
+        let state = medium.resolve_tx_packet(1, &pkt).unwrap();
+        assert!(!state.is_hosted_ap_nullfunc);
+        assert_eq!(state.infra_target, InfraTarget::None);
+        assert!(!key_store.has_station(&STA_R2));
+        assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R1));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_tx_packet_secure_ap_associated_qos_nodata_acks_without_hijack() {
+        let (mut medium, key_store) = setup_ap_alias_medium(Some("password123"), false).await;
+        key_store.associate_station_for_bssid(STA_R2, HOSTED_BSSID);
+        let pkt = hosted_pkt(fc_data(DataSubType::QosNodata, FC_TO_DS), &QOS_CTRL_EMPTY);
+        let state = medium.resolve_tx_packet(1, &pkt).unwrap();
+        assert!(state.is_hosted_ap_nullfunc);
+        assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R1));
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_open_ap_cross_bssid_nodata_nacked() {
+        let (mut medium, key_store) = setup_active_alias_medium();
+        key_store.add_bssid(OTHER_BSSID);
+        key_store.associate_station_for_bssid(STA_R2, OTHER_BSSID);
+        let pkt = hosted_pkt(fc_data(DataSubType::Nodata, FC_TO_DS), &[]);
+        let state = medium.resolve_tx_packet(1, &pkt).unwrap();
+        assert!(!state.is_hosted_ap_nullfunc);
+        assert_eq!(state.infra_target, InfraTarget::None);
+        assert_eq!(key_store.get_station_bssid(&STA_R2), Some(OTHER_BSSID));
+        assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R1));
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_open_ap_first_data_frame_registers_bssid_and_alias() {
+        let (mut medium, key_store) = test_medium_with_debug(DebugArgs::default());
+        key_store.add_bssid(HOSTED_BSSID);
+        medium.add(1);
+        let state =
+            medium.resolve_tx_packet(1, &hwsim_bytes(&to_ap_ipv4(STA_R2), &HOSTED_BSSID)).unwrap();
+        assert_eq!(state.infra_target, InfraTarget::Slirp);
+        assert_eq!(key_store.get_station_bssid(&STA_R2), Some(HOSTED_BSSID));
+        assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R2));
+    }
+
+    #[test]
+    fn test_resolve_tx_packet_open_ap_self_mac_data_clears_unmanaged_alias() {
+        let (mut medium, key_store) = test_medium_with_debug(DebugArgs::default());
+        key_store.add_bssid(HOSTED_BSSID);
+        key_store.set_station_bssid(STA_R1, HOSTED_BSSID);
+        key_store.set_hwsim_alias(HWSIM_ADDR, STA_R1, HOSTED_BSSID);
+        medium.add(1);
+        let tx_state = medium
+            .resolve_tx_packet(1, &hwsim_bytes(&to_ap_ipv4(HWSIM_ADDR), &HOSTED_BSSID))
+            .unwrap();
+        assert_eq!(tx_state.infra_target, InfraTarget::Slirp);
+        assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), None);
     }
 }

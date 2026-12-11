@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Duration;
+
 use bytes::Bytes;
 use netsim_model::ChipId;
 use netsim_packets::FrameDirection;
@@ -19,8 +21,9 @@ use tracing::info;
 
 use crate::world::{
     AP_BSSID, BROADCAST_MAC, MDNS_IPV6_MULTICAST_MAC, MDNS_MULTICAST_MAC, P2P_GROUP_CAP_GO,
-    P2P_GROUP_CAP_NONE, TestApId, WIFI_CHANNEL_1_FREQ_MHZ, WIFI_CHANNEL_6_FREQ_MHZ,
-    WIFI_CHANNEL_11_FREQ_MHZ, WIFI_CHANNEL_36_FREQ_MHZ, World, recv_next_tx_info_ack,
+    P2P_GROUP_CAP_NONE, TEST_PTK_KEY, TestApId, WIFI_CHANNEL_1_FREQ_MHZ, WIFI_CHANNEL_6_FREQ_MHZ,
+    WIFI_CHANNEL_11_FREQ_MHZ, WIFI_CHANNEL_36_FREQ_MHZ, WRONG_PTK_KEY, World,
+    recv_next_tx_info_ack,
 };
 
 // ============================================================================
@@ -1405,7 +1408,7 @@ async fn test_host_mdns_forwarded_to_wpa2_station_encrypted_with_ptk() {
     let mut world = World::new_with_host_mdns_forwarder().await;
     world.given_a_secure_ap().await;
     world
-        .given_raw_chip_registered_with_nullfunc(
+        .given_raw_chip_associated_to_ap(
             HOST_MDNS_CHIP_ID.0,
             HOST_MDNS_STA_MAC,
             HOST_MDNS_HWSIM_ADDR,
@@ -1625,8 +1628,8 @@ async fn test_hosted_ap_tods_reflection_acks_during_peer_p2p_listen() {
     world.then_chip_receives_tx_ack(0).await;
 }
 
-/// Scenario: A direct `ToDS=0` unicast frame carrying the hosted AP BSSID in `Addr3` still NACKs
-/// when the destination peer is off-channel.
+/// Scenario: A direct `ToDS=0` unicast management frame carrying the hosted AP BSSID in `Addr3`
+/// still NACKs when the destination peer is off-channel.
 #[tokio::test]
 async fn test_non_tods_hosted_bssid_frame_nacks_for_off_channel_peer() {
     // Given: A medium with a hosted AP, chip 0 on channel 6, and chip 1 in off-channel P2P Listen on channel 1.
@@ -1634,6 +1637,7 @@ async fn test_non_tods_hosted_bssid_frame_nacks_for_off_channel_peer() {
     world.given_an_ap().await;
     world.given_two_chips_with_drained_rx().await;
     world.given_mock_clock_millis(1_000);
+    let chip0_mac = world.chips[0].mac;
     let peer_mac = world.chips[1].mac;
 
     world.when_chip_sends_beacon(0, WIFI_CHANNEL_6_FREQ_MHZ).await;
@@ -1641,19 +1645,13 @@ async fn test_non_tods_hosted_bssid_frame_nacks_for_off_channel_peer() {
     world.when_chip_sends_p2p_listen_probe_ch11(1, P2P_LISTEN_CH_1).await;
     world.then_chip_receives_tx_ack(1).await;
 
-    // When: At 1,100 ms chip 0 sends a ToDS=0 unicast frame directly to peer_mac with AP_BSSID in Addr3 on channel 6.
+    // When: At 1,100 ms chip 0 sends a ToDS=0 Public Action frame to peer_mac with AP_BSSID in Addr3 on channel 6.
     world.given_mock_clock_millis(1_100);
-    world
-        .when_chip_sends_non_tods_data(
-            0,
-            peer_mac,
-            AP_BSSID,
-            b"DirectWithApBssid",
-            WIFI_CHANNEL_6_FREQ_MHZ,
-        )
-        .await;
+    world.when_chip_sends_intrabss_action(0, peer_mac, AP_BSSID, WIFI_CHANNEL_6_FREQ_MHZ).await;
 
-    // Then: Chip 0 receives a TxInfoFrame NACK because non-ToDS frames require peer frequency reachability.
+    // Then: Chip 1 receives the delivered Action frame, while chip 0 receives a TxInfoFrame NACK
+    // because non-ToDS frames require peer frequency reachability.
+    world.then_chip_receives_intrabss_action(1, chip0_mac, AP_BSSID).await;
     world.then_chip_receives_tx_nack(0).await;
 }
 
@@ -2015,4 +2013,77 @@ async fn test_unseen_station_receives_passive_beacons_stamped_with_ap_freq() {
     world.when_raw_chip_probes(c3, UNSEEN_MAC, f6).await;
     world.when_raw_chip_rx_drained(3);
     world.then_raw_chip_gets_mgmt_with_freq(c3, bcn, AP_5_BSSID, f36, None, None).await;
+}
+
+// ============================================================================
+// Feature: IEEE 802.1X Controlled Port Medium Routing
+// ============================================================================
+
+const DROP_WAIT: Duration = Duration::from_millis(100);
+
+// Scenario: Blocked station uplink plaintext data on an enterprise AP is dropped before the gateway
+#[tokio::test]
+async fn test_controlled_port_drops_uplink_data_while_blocked() {
+    // Given an enterprise AP station with its controlled port blocked
+    let mut world = World::given_mock_gateway_station(true, None).await;
+    // When the station transmits plaintext uplink data toward the gateway
+    world.when_chip_transmits_data_to_gateway(0, "BlockedUplinkPayload", None).await;
+    // Then the gateway receives no packet
+    world.then_gateway_receives_no_packet(DROP_WAIT).await;
+}
+
+// Scenario: Undecrypted protected uplink data with a wrong PTK is dropped even when authorized
+#[tokio::test]
+async fn test_authorized_wpa2_station_drops_undecrypted_protected_uplink_with_wrong_ptk() {
+    // Given an authorized WPA2 station with TEST_PTK_KEY installed
+    let mut world = World::given_mock_gateway_station(false, Some(TEST_PTK_KEY)).await;
+    // When the station transmits a CCMP-protected uplink data frame encrypted with the wrong PTK
+    world.when_chip_transmits_data_to_gateway(0, "BadPtkUplink", Some(WRONG_PTK_KEY)).await;
+    // Then the undecrypted frame is dropped and the gateway receives no packet
+    world.then_gateway_receives_no_packet(DROP_WAIT).await;
+}
+
+// Scenario: EAPOL handshake frames to the AP BSSID remain allowed while the port is blocked
+#[tokio::test]
+async fn test_controlled_port_allows_eapol_uplink_while_blocked() {
+    // Given a station associated to a secure AP whose controlled port is blocked
+    let mut world = World::given_associated_ap_chips(false, 1).await;
+    // When the station replies to EAPOL-Key M1 with M2 while its port is blocked
+    world.when_chip_replies_to_eapol_m1_while_blocked(0).await;
+    // Then the AP advances the handshake and delivers EAPOL-Key M3 while still blocked
+    world.then_chip_receives_eapol_m3_while_blocked(0).await;
+}
+
+// Scenario: PAE group-addressed EAPOL-Start frames reach ap-actor without leaking to peer STAs
+#[tokio::test]
+async fn test_controlled_port_allows_pae_group_eapol_uplink_while_blocked() {
+    // Given two stations associated to an enterprise AP with blocked controlled ports
+    let mut world = World::given_associated_ap_chips(true, 2).await;
+    // When the sender transmits an EAPOL-Start addressed to the IEEE 802.1X PAE group MAC
+    world.when_chip_sends_pae_group_eapol_start(0).await;
+    // Then the sender receives EAP-Request/Identity and the peer receives no leaked frames
+    world.then_chip_receives_eap_identity_request(0).await;
+    world.then_chip_receives_no_eapol_or_data_frames(1, DROP_WAIT).await;
+}
+
+// Scenario: Encrypted uplink data reaches the gateway once the station controlled port opens
+#[tokio::test]
+async fn test_controlled_port_delivers_encrypted_uplink_data_once_authorized() {
+    // Given an authorized WPA2 station with TEST_PTK_KEY installed and a mock gateway
+    let mut world = World::given_mock_gateway_station(false, Some(TEST_PTK_KEY)).await;
+    // When the station transmits a CCMP-encrypted uplink frame toward the gateway
+    world.when_chip_transmits_data_to_gateway(0, "AuthUplink", Some(TEST_PTK_KEY)).await;
+    // Then the gateway receives the decrypted uplink payload
+    world.then_gateway_receives_payload("AuthUplink").await;
+}
+
+// Scenario: Authorized station plaintext uplink data is still dropped on a secure AP
+#[tokio::test]
+async fn test_controlled_port_drops_plaintext_uplink_data_on_secure_ap_when_authorized() {
+    // Given an authorized WPA2 station associated to a secure AP with TEST_PTK_KEY installed
+    let mut world = World::given_mock_gateway_station(false, Some(TEST_PTK_KEY)).await;
+    // When the station transmits an unencrypted uplink data frame toward the gateway
+    world.when_chip_transmits_data_to_gateway(0, "PlaintextOnWpa2", None).await;
+    // Then the gateway receives no packet
+    world.then_gateway_receives_no_packet(DROP_WAIT).await;
 }

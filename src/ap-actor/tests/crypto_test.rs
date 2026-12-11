@@ -137,6 +137,7 @@ fn test_crypto_interop_boringssl_encrypt_rust_decrypt() {
     aad[14..20].copy_from_slice(&src.bytes);
 
     let store = SharedKeyStore::new();
+    store.add_bssid(bssid);
     store.set_station_bssid(src, bssid);
     store.add_session(src, key.to_vec());
 

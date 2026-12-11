@@ -39,7 +39,8 @@ pub use crate::{
     error::ApError,
     sae::SaeStateMachine,
     shared::{
-        DownlinkPortAction, MAX_BUFFERED_FRAMES_PER_STATION, PortAuthorizedEvent, SharedKeyStore,
+        DownlinkPortAction, HostedRxPolicy, MAX_BUFFERED_FRAMES_PER_STATION, PortAuthorizedEvent,
+        SharedKeyStore,
     },
 };
 

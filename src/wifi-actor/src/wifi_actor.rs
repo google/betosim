@@ -335,17 +335,9 @@ impl WifiActor {
         match self.medium.resolve_tx_packet(chip_id, &packet) {
             Ok(tx_state) => {
                 let ack_pos = self.out_queue.len();
-                let is_hosted_ap_nullfunc = tx_state.get_ieee80211().is_data()
-                    && tx_state.get_ieee80211().is_to_ap()
-                    && tx_state.get_ieee80211().stype()
-                        == u8::from(netsim_packets::DataSubType::Nodata)
-                    && tx_state
-                        .get_ieee80211()
-                        .get_bssid()
-                        .is_some_and(|b| self.medium.key_store.has_bssid(&b));
                 let mut acked = self.medium.enabled(chip_id).unwrap_or(false)
                     && (!matches!(tx_state.infra_target, InfraTarget::None)
-                        || is_hosted_ap_nullfunc);
+                        || tx_state.is_hosted_ap_nullfunc);
                 // 1. Infra (AP/Slirp) routing
                 match tx_state.infra_target {
                     InfraTarget::Ap => {

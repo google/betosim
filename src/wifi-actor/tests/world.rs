@@ -15,10 +15,14 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use actor_framework::ResourceActor;
-use ap_actor::{ApActor, ApClient};
+use ap_actor::{
+    ApActor, ApClient,
+    ffi::{DigestType, Hmac, Pbkdf2HmacSha1},
+};
 use bytes::Bytes;
 use common::util::netsim_logger::{ErrorStatsLayer, ErrorStatsTable};
 use device_actor::DeviceActor;
@@ -26,21 +30,23 @@ use device_api::{DeviceAction, DeviceId};
 use netsim_model::{ChipClient, ChipCreate, ChipId, ChipUpdate, PoseUpdate, Position};
 use netsim_packets::{
     ActionHeader, AssociationResponseFixedFields, BeaconFixedFields, DHCP_SERVER_PORT, DataSubType,
+    EAP_CODE_REQUEST, EAP_TYPE_IDENTITY, EAPOL_KEY_DESC_TYPE_RSN, EAPOL_TYPE_KEY,
+    EAPOL_TYPE_PACKET, EAPOL_TYPE_START, EAPOL_VERSION, EapHeader, EapolHeader, EapolKeyFrame,
     EthernetFrame, FineTimingMeasurement, FrameControl, FrameDirection, FrameType, HwsimAttrSet,
     HwsimCmd, HwsimFrame, HwsimMsg, IP_P_UDP, IeIterator, Ieee80211, Ieee80211ToAp, Ipv4Header,
-    MacAddr, MacAddress, MacHeader3Addr, NlMsgHdr, PacketBuilder, SIFS_DURATION_PICOSECONDS,
-    SequenceControl, UdpHeader, category, decode_timestamp_48bit, ether_type, management_subtype,
-    p2p, public_action, tags, write_ie,
+    LlcSnapHeader, MacAddr, MacAddress, MacHeader3Addr, NlMsgHdr, PacketBuilder,
+    SIFS_DURATION_PICOSECONDS, SequenceControl, UdpHeader, category, decode_timestamp_48bit,
+    ether_type, management_subtype, p2p, public_action, tags, write_ie,
 };
 use slirp_actor::SlirpActor;
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time::Instant};
 use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 use tracing::{error, info, warn};
 use tracing_subscriber::{Layer, layer::SubscriberExt};
-use wifi_actor::WifiActor;
+use wifi_actor::{WifiActor, create_hwsim_msg_from_frame};
 use zerocopy::{FromBytes, IntoBytes};
 
-use crate::hwsim_helper::wrap_ethernet_in_hwsim;
+use crate::hwsim_helper::*;
 
 pub const AP_BSSID: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x00];
 const HWSIM_TX_STAT_ACK: u32 = 1 << 2;
@@ -238,6 +244,17 @@ const FC_SUBTYPE_SHIFT: u16 = 4;
 const FC_FROM_DS_BIT: u16 = 1 << 9;
 const FC_PROTECTED_BIT: u16 = 1 << 14;
 const RTM_NEWLINK: u16 = 16;
+const QOS_CTRL_EMPTY: [u8; 2] = [0x00, 0x00];
+pub const TEST_PTK_KEY: [u8; 16] = [0x42; 16];
+pub const WRONG_PTK_KEY: [u8; 16] = [0x99; 16];
+const GATEWAY_DEST_MAC: [u8; 6] = [0x00, 0x00, 0x00, 0x00, 0x00, 0xFE];
+const PAE_GROUP_DEST_MAC: [u8; 6] = [0x01, 0x80, 0xC2, 0x00, 0x00, 0x03];
+const KEY_INFO_M2: u16 = 0x010A;
+const PBKDF2_ITERATIONS: u32 = 4096;
+const PMK_LEN: usize = 32;
+const PTK_BITS: usize = 384;
+const KCK_LEN: usize = 16;
+const WPA_SNONCE: [u8; 32] = [0x33; 32];
 
 fn build_p2p_mgmt_frame(
     subtype: u8,
@@ -679,8 +696,15 @@ impl World {
     }
 
     async fn given_an_ap_with_passphrase(&mut self, passphrase: Option<String>) -> u32 {
-        let ap_config =
-            ap_actor::ApConfig { wpa_passphrase: passphrase, ..Self::base_ap_config(AP_BSSID) };
+        self.given_an_ap_with_config(passphrase, false).await
+    }
+
+    async fn given_an_ap_with_config(&mut self, passphrase: Option<String>, ent: bool) -> u32 {
+        let ap_config = ap_actor::ApConfig {
+            wpa_passphrase: passphrase,
+            enterprise_enabled: ent,
+            ..Self::base_ap_config(AP_BSSID)
+        };
         self.create_test_ap(TEST_AP_ID, ap_config).await
     }
 
@@ -939,9 +963,46 @@ impl World {
         self.chips[sender_idx].sink_tx.send(Bytes::from(bytes)).await.unwrap();
     }
 
+    fn assoc_request_payload() -> Vec<u8> {
+        let mut payload = vec![0x11, 0x04, 10, 0]; // caps 0x0411, listen_interval 10
+        write_ie(&mut payload, tags::SSID, b"TestAP").unwrap();
+        payload
+    }
+
     pub async fn when_chip_transmits_mgmt_to_ap(&mut self, sender_idx: usize) {
-        self.transmit_mgmt_to_ap(sender_idx, management_subtype::ASSOCIATION_REQUEST, &[0x11; 32])
-            .await;
+        let stype = management_subtype::ASSOCIATION_REQUEST;
+        self.transmit_mgmt_to_ap(sender_idx, stype, &Self::assoc_request_payload()).await;
+    }
+
+    pub async fn given_chip_associated_to_ap(&mut self, chip_idx: usize) {
+        self.when_chip_transmits_mgmt_to_ap(chip_idx).await;
+        self.then_chip_receives_assoc_response(chip_idx).await;
+    }
+
+    async fn setup_associated_chips(&mut self, enterprise: bool, count: u32) {
+        let pw = (!enterprise).then(|| "secretpassword".into());
+        self.given_an_ap_with_config(pw, enterprise).await;
+        for id in 1..=count {
+            self.given_a_chip(id).await;
+            self.given_chip_associated_to_ap(id as usize - 1).await;
+        }
+    }
+
+    pub async fn given_associated_ap_chips(enterprise: bool, count: u32) -> Self {
+        let mut world = Self::new().await;
+        world.setup_associated_chips(enterprise, count).await;
+        world
+    }
+
+    pub async fn given_mock_gateway_station(enterprise: bool, ptk: Option<[u8; 16]>) -> Self {
+        let mut world = Self::new_with_mock_gateway().await;
+        world.setup_associated_chips(enterprise, 1).await;
+        if let Some(key) = ptk {
+            let mac = MacAddress::new(world.chips[0].mac);
+            world.shared_keys.add_session(mac, key.to_vec());
+        }
+        world.mock_gateway.as_ref().expect("mock gateway").clear();
+        world
     }
 
     pub async fn when_chip_transmits_probe_request(&mut self, sender_idx: usize) {
@@ -953,6 +1014,154 @@ impl World {
     pub fn when_chip_installs_ptk_session(&mut self, chip_idx: usize) {
         let mac = MacAddress::new(self.chips[chip_idx].mac);
         self.shared_keys.add_session(mac, vec![0x42; 16]);
+    }
+
+    async fn send_eapol(&mut self, idx: usize, dst: [u8; 6], kind: u8, body: &[u8]) {
+        let mac = self.chips[idx].mac;
+        let eapol = EapolHeader::new(EAPOL_VERSION, kind, body.len() as u16);
+        let eth_hdr = EthernetFrame::new(MacAddr::new(dst), MacAddr::new(mac), ether_type::EAPOL);
+        let eth = [eth_hdr.as_bytes(), eapol.as_bytes(), body].concat();
+        let msg = build_to_ds_data_hwsim(&eth, AP_BSSID, mac, WIFI_CHANNEL_1_FREQ_MHZ);
+        self.chips[idx].sink_tx.send(msg).await.unwrap();
+    }
+
+    fn decode_eapol_body(ieee: &Ieee80211) -> Option<(EapolHeader, Vec<u8>)> {
+        let payload = ieee.is_eapol().unwrap_or(false).then(|| ieee.get_payload())?;
+        let (_, eapol) = LlcSnapHeader::read_from_prefix(&payload).ok()?;
+        let (hdr, body) = EapolHeader::read_from_prefix(eapol).ok()?;
+        Some((hdr, body.to_vec()))
+    }
+
+    async fn recv_next_ieee80211(chip: &mut ChipChannels, dl: Instant, what: &str) -> Ieee80211 {
+        loop {
+            let bytes = tokio::time::timeout_at(dl, chip.stream_rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("Timeout waiting for {what} on chip {}", chip.id))
+                .expect("chip stream_rx closed");
+            if let Some(ieee) = unwrap_hwsim_to_ieee80211(&bytes) {
+                return ieee;
+            }
+        }
+    }
+
+    pub async fn when_chip_transmits_data_to_gateway(
+        &mut self,
+        idx: usize,
+        body: &str,
+        key: Option<[u8; 16]>,
+    ) {
+        let mac = self.chips[idx].mac;
+        let eth = Self::create_ethernet_frame(&mac, &GATEWAY_DEST_MAC, body.as_bytes());
+        let bssid = MacAddress::new(AP_BSSID);
+        let mut ieee = Ieee80211::from_ieee8023(&eth, bssid, FrameDirection::ToAp, 1).unwrap();
+        if let Some(key) = key {
+            ieee = ap_actor::SharedKeyStore::encrypt_ccmp_for_testing(&ieee, &key);
+        }
+        let hwsim = MacAddress::new(mac);
+        let msg = create_hwsim_msg_from_frame(&ieee, &bssid, WIFI_CHANNEL_1_FREQ_MHZ, Some(&hwsim))
+            .unwrap();
+        self.chips[idx].sink_tx.send(Bytes::from(msg.encode_to_vec().unwrap())).await.unwrap();
+    }
+
+    pub async fn when_chip_sends_pae_group_eapol_start(&mut self, idx: usize) {
+        self.send_eapol(idx, PAE_GROUP_DEST_MAC, EAPOL_TYPE_START, &[]).await;
+    }
+
+    fn dl_3s() -> Instant {
+        Instant::now() + Duration::from_secs(3)
+    }
+
+    pub async fn when_chip_replies_to_eapol_m1_while_blocked(&mut self, idx: usize) {
+        let (deadline, chip) = (Self::dl_3s(), &mut self.chips[idx]);
+        let m1 = loop {
+            let ieee = Self::recv_next_ieee80211(chip, deadline, "EAPOL-Key frame").await;
+            if let Some((_, body)) = Self::decode_eapol_body(&ieee) {
+                break EapolKeyFrame::read_from_prefix(&body).expect("EAPOL-Key body").0;
+            }
+        };
+        let sta_mac = self.chips[idx].mac;
+        let pmk = Pbkdf2HmacSha1(b"secretpassword", b"TestAP", PBKDF2_ITERATIONS, PMK_LEN);
+        let [a0, a1] = [AP_BSSID.min(sta_mac), AP_BSSID.max(sta_mac)];
+        let [n0, n1] = [m1.key_nonce.min(WPA_SNONCE), m1.key_nonce.max(WPA_SNONCE)];
+        let seed = [b"Pairwise key expansion\0".as_slice(), &a0, &a1, &n0, &n1].concat();
+        let hmac = |i| Hmac(DigestType::SHA1, &pmk, &[seed.as_slice(), &[i]].concat());
+        let ptk: Vec<u8> = (0u8..3).flat_map(hmac).take(PTK_BITS / 8).collect();
+        let mut kf = EapolKeyFrame {
+            descriptor_type: EAPOL_KEY_DESC_TYPE_RSN,
+            key_info: KEY_INFO_M2.to_be_bytes(),
+            replay_counter: m1.replay_counter,
+            key_nonce: WPA_SNONCE,
+            ..Default::default()
+        };
+        let eapol = EapolHeader::new(EAPOL_VERSION, EAPOL_TYPE_KEY, kf.as_bytes().len() as u16);
+        let unsigned = [eapol.as_bytes(), kf.as_bytes()].concat();
+        kf.mic.copy_from_slice(&Hmac(DigestType::SHA1, &ptk[..KCK_LEN], &unsigned)[..KCK_LEN]);
+        self.send_eapol(idx, AP_BSSID, EAPOL_TYPE_KEY, kf.as_bytes()).await;
+    }
+
+    pub async fn then_chip_receives_eap_identity_request(&mut self, idx: usize) {
+        let (deadline, chip) = (Self::dl_3s(), &mut self.chips[idx]);
+        loop {
+            let ieee = Self::recv_next_ieee80211(chip, deadline, "EAP-Request/Identity").await;
+            let Some((hdr, body)) = Self::decode_eapol_body(&ieee) else { continue };
+            assert_ne!(hdr.packet_type, EAPOL_TYPE_START, "EAPOL-Start reflected to sender");
+            assert_ne!(ieee.get_destination().bytes, PAE_GROUP_DEST_MAC, "PAE reflected");
+            if hdr.packet_type == EAPOL_TYPE_PACKET
+                && EapHeader::read_from_prefix(&body).is_ok_and(|(eap, rest)| {
+                    eap.code == EAP_CODE_REQUEST && rest.first() == Some(&EAP_TYPE_IDENTITY)
+                })
+            {
+                return;
+            }
+        }
+    }
+
+    pub async fn then_chip_receives_eapol_m3_while_blocked(&mut self, idx: usize) {
+        let (deadline, chip) = (Self::dl_3s(), &mut self.chips[idx]);
+        loop {
+            let ieee = Self::recv_next_ieee80211(chip, deadline, "EAPOL-Key M3").await;
+            let ok = !ieee.is_payload_bearing_data() || ieee.is_eapol().unwrap_or(false);
+            assert!(ok, "Chip {} leaked non-EAPOL data before M4: {ieee}", chip.id);
+            if let Some((_, body)) = Self::decode_eapol_body(&ieee) {
+                assert!(!ieee.needs_decryption(), "EAPOL-Key frame must be unencrypted");
+                let key = EapolKeyFrame::read_from_prefix(&body).expect("EAPOL-Key body").0;
+                if key.key_data_len != [0, 0] {
+                    break;
+                }
+            }
+        }
+        let sta = MacAddress::new(self.chips[idx].mac);
+        assert!(self.shared_keys.is_uplink_port_blocked(&sta, &MacAddress::new(AP_BSSID)));
+    }
+
+    pub async fn then_chip_receives_no_eapol_or_data_frames(&mut self, idx: usize, dur: Duration) {
+        let deadline = Instant::now() + dur;
+        let chip = &mut self.chips[idx];
+        while let Ok(Some(bytes)) = tokio::time::timeout_at(deadline, chip.stream_rx.recv()).await {
+            let ok = unwrap_hwsim_to_ieee80211(&bytes)
+                .is_none_or(|ieee| !ieee.is_payload_bearing_data());
+            assert!(ok, "Chip {idx} received unexpected frame");
+        }
+    }
+
+    pub async fn then_gateway_receives_no_packet(&self, duration: Duration) {
+        let gw = self.mock_gateway.as_ref().expect("MockGateway not configured");
+        gw.assert_no_packets_within(duration.as_millis() as u64).await;
+    }
+
+    pub async fn then_gateway_receives_payload(&self, expected: &str) {
+        let want = expected.as_bytes();
+        let deadline = Self::dl_3s();
+        let hdr_len = std::mem::size_of::<EthernetFrame>();
+        let gw = self.mock_gateway.as_ref().expect("MockGateway not configured");
+        while !gw.outgoing_packets.lock().unwrap().iter().any(|(_, raw)| {
+            let ieee = Ieee80211::decode(raw).expect("valid 802.11 frame");
+            assert!(!ieee.needs_decryption(), "Gateway must receive decrypted 802.11");
+            ieee.to_ieee8023().is_ok_and(|eth| eth.get(hdr_len..hdr_len + want.len()) == Some(want))
+        }) {
+            assert!(Instant::now() < deadline, "Timeout waiting for gateway payload {expected:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     pub async fn then_chip_receives_assoc_response(&mut self, receiver_idx: usize) {
@@ -1866,17 +2075,36 @@ impl World {
         self.when_chip_sends_hwsim_bytes(sender_idx, to_ds_msg).await;
     }
 
-    pub(super) async fn when_chip_sends_non_tods_data(
+    pub async fn when_chip_sends_intrabss_action(
         &mut self,
         sender_idx: usize,
         dst_mac: [u8; 6],
         bssid: [u8; 6],
-        payload: &[u8],
         freq: u32,
     ) {
         let src_mac = self.chips[sender_idx].mac;
-        self.when_chip_sends_p2p_data_from(sender_idx, src_mac, dst_mac, bssid, payload, freq)
-            .await;
+        let body = [category::PUBLIC, public_action::VENDOR_SPECIFIC];
+        let action =
+            build_p2p_mgmt_frame(management_subtype::ACTION, dst_mac, src_mac, bssid, &body);
+        self.when_chip_sends_ieee80211(sender_idx, &action, dst_mac, freq).await;
+    }
+
+    pub async fn then_chip_receives_intrabss_action(
+        &mut self,
+        receiver_idx: usize,
+        expected_src: [u8; 6],
+        expected_bssid: [u8; 6],
+    ) {
+        let deadline = Self::dl_3s();
+        let chip = &mut self.chips[receiver_idx];
+        loop {
+            let ieee = Self::recv_next_ieee80211(chip, deadline, "intra-BSS Action frame").await;
+            if ieee.is_mgmt() && ieee.stype() == management_subtype::ACTION {
+                assert_eq!(ieee.get_source(), MacAddress::new(expected_src));
+                assert_eq!(ieee.get_bssid(), Some(MacAddress::new(expected_bssid)));
+                return;
+            }
+        }
     }
 
     pub async fn then_other_errors_increased_by(&mut self, expected_increase: i32) {
@@ -1968,6 +2196,28 @@ impl World {
         self.given_raw_chip(id_val, sta_mac).await;
         self.when_raw_chip_sends_nullfunc(id_val, hwsim_addr, bssid, freq).await;
         self.when_raw_chip_rx_drained(id_val);
+    }
+
+    pub async fn given_raw_chip_associated_to_ap(
+        &mut self,
+        id_val: u32,
+        sta: [u8; 6],
+        hw: [u8; 6],
+        bssid: [u8; 6],
+        freq: u32,
+    ) {
+        self.given_raw_chip(id_val, sta).await;
+        let stype = management_subtype::ASSOCIATION_REQUEST;
+        let ieee = build_p2p_mgmt_frame(stype, bssid, sta, bssid, &Self::assoc_request_payload());
+        let [bssid, hw] = [bssid, hw].map(MacAddress::new);
+        let msg = create_hwsim_msg_from_frame(&ieee, &bssid, freq, Some(&hw)).unwrap();
+        let chip = self.raw_chips.get_mut(&id_val).expect("Chip not found");
+        chip.sink_tx.send(Bytes::from(msg.encode_to_vec().unwrap())).await.expect("send AssocReq");
+        let deadline = Self::dl_3s();
+        while {
+            let rx = Self::recv_next_ieee80211(chip, deadline, "AssocRsp").await;
+            !rx.is_mgmt() || rx.stype() != management_subtype::ASSOCIATION_RESPONSE
+        } {}
     }
 
     pub async fn given_raw_chip_registered_with_data(
@@ -2085,6 +2335,47 @@ impl World {
                 assert_ne!(f.ieee80211.get_bssid(), Some(MacAddress::new(forbidden)));
             }
         }
+    }
+
+    pub async fn when_raw_chip_sends_hosted_null_frame(
+        &mut self,
+        id: ChipId,
+        hwsim_addr: [u8; 6],
+        bssid: [u8; 6],
+        stype: DataSubType,
+        protected: bool,
+    ) -> bool {
+        let chip = self.raw_chips.get_mut(&id.0).expect("Chip not found");
+        let bssid_mac = MacAddress::new(bssid);
+        let null_frame = Ieee80211ToAp {
+            version: 0,
+            ftype: FrameType::Data,
+            stype: u8::from(stype),
+            destination: bssid_mac,
+            source: MacAddress::new(chip.mac),
+            bssid: bssid_mac,
+            duration_id: 0,
+            seq_ctrl: 0,
+            qos_ctrl: (stype == DataSubType::QosNodata).then_some(QOS_CTRL_EMPTY),
+            protected: u8::from(protected),
+            order: 0,
+            more_frags: 0,
+            retry: 0,
+            pm: 0,
+            more_data: 0,
+            payload: vec![],
+        };
+        let ieee: Ieee80211 = null_frame.try_into().unwrap();
+        let hwsim_mac = MacAddress::new(hwsim_addr);
+        let msg = create_hwsim_msg_from_frame(
+            &ieee,
+            &bssid_mac,
+            WIFI_CHANNEL_1_FREQ_MHZ,
+            Some(&hwsim_mac),
+        )
+        .unwrap();
+        chip.sink_tx.send(Bytes::from(msg.encode_to_vec().unwrap())).await.unwrap();
+        recv_next_tx_info_ack(chip).await
     }
 
     pub async fn when_raw_chip_sends_to_ds_ethernet(
@@ -2946,7 +3237,9 @@ impl World {
                         "Received malformed 802.11 frame (fc={:#06x}); expected valid wireless frame",
                         ieee.get_fc()
                     );
-                    if ieee.is_data() {
+                    if ieee.is_data()
+                        && (ieee.needs_decryption() || !ieee.is_eapol().unwrap_or(false))
+                    {
                         return ieee;
                     }
                 }

@@ -51,6 +51,17 @@ pub enum DownlinkPortAction {
     Drop,
 }
 
+/// Snapshot of per-packet RX gating and station state for a hosted BSSID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostedRxPolicy {
+    pub requires_controlled_port: bool,
+    pub is_secure: bool,
+    pub is_uplink_port_blocked: bool,
+    pub is_associated: bool,
+    pub station_bssid_current: bool,
+    pub hwsim_alias_current: bool,
+}
+
 #[derive(Debug)]
 struct SessionKeys {
     tk: Vec<u8>,
@@ -125,12 +136,29 @@ impl StationState {
             .as_deref()
             .filter(|_| self.bssid.is_none_or(|sta_bssid| bssid == Some(sta_bssid)))
     }
+
+    fn has_unpromoted_test_session(&self) -> bool {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            self.port_state.is_none() && self.session.is_some()
+        }
+        #[cfg(not(any(test, feature = "testing")))]
+        {
+            false
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 struct PendingHwsimAlias {
     bssid: MacAddress,
     hwsim_addr: MacAddress,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HwsimAliasUpdate {
+    Insert(MacAddress),
+    Remove,
 }
 
 #[derive(Debug, Default)]
@@ -149,6 +177,108 @@ struct KeyStoreState {
 impl KeyStoreState {
     fn requires_controlled_port(&self, bssid: &MacAddress) -> bool {
         self.controlled_port_bssids.contains(bssid)
+    }
+
+    fn is_secure_bssid(&self, bssid: &MacAddress) -> bool {
+        self.secure_bssids.contains(bssid)
+    }
+
+    fn is_uplink_port_blocked_with(
+        requires_cp: bool,
+        station: Option<&StationState>,
+        bssid: &MacAddress,
+    ) -> bool {
+        station.map_or(requires_cp, |entry| {
+            entry.is_associated_to_other_bssid(bssid) || entry.is_blocked(requires_cp)
+        })
+    }
+
+    fn is_station_bssid_noop_with(
+        requires_cp: bool,
+        station: Option<&StationState>,
+        bssid: &MacAddress,
+    ) -> bool {
+        requires_cp
+            || station.is_some_and(|entry| {
+                entry.port_state.is_some()
+                    || (entry.bssid == Some(*bssid) && !entry.has_unpromoted_test_session())
+            })
+    }
+
+    fn is_station_bssid_noop(&self, sta_addr: &MacAddress, bssid: &MacAddress) -> bool {
+        if self.requires_controlled_port(bssid) {
+            return true;
+        }
+        Self::is_station_bssid_noop_with(false, self.stations.get(sta_addr), bssid)
+    }
+
+    fn active_station_bssid(&self, addr: &MacAddress) -> Option<MacAddress> {
+        let aliased = self.hwsim_aliases.get(addr).and_then(|target| self.stations.get(target));
+        aliased.or_else(|| self.stations.get(addr)).and_then(|entry| entry.bssid)
+    }
+
+    fn plan_hwsim_alias_update_with(
+        &self,
+        hwsim_addr: &MacAddress,
+        sta_addr: &MacAddress,
+        bssid: &MacAddress,
+        station: Option<&StationState>,
+        require_same_bssid: bool,
+    ) -> Option<HwsimAliasUpdate> {
+        if require_same_bssid
+            && self.active_station_bssid(hwsim_addr).is_some_and(|active| active != *bssid)
+        {
+            return None;
+        }
+        if !station.is_some_and(|s| s.bssid == Some(*bssid)) {
+            return None;
+        }
+        let current = self.hwsim_aliases.get(hwsim_addr);
+        if sta_addr == hwsim_addr {
+            return current
+                .is_some_and(|cur| !self.is_managed(cur))
+                .then_some(HwsimAliasUpdate::Remove);
+        }
+        if current == Some(sta_addr) || self.is_managed(hwsim_addr) {
+            return None;
+        }
+        let sta_is_managed = station.is_some_and(|s| s.port_state.is_some());
+        (sta_is_managed || current.is_none_or(|cur| !self.is_managed(cur)))
+            .then_some(HwsimAliasUpdate::Insert(*sta_addr))
+    }
+
+    fn plan_hwsim_alias_update(
+        &self,
+        hwsim_addr: &MacAddress,
+        sta_addr: &MacAddress,
+        bssid: &MacAddress,
+        require_same_bssid: bool,
+    ) -> Option<HwsimAliasUpdate> {
+        self.plan_hwsim_alias_update_with(
+            hwsim_addr,
+            sta_addr,
+            bssid,
+            self.stations.get(sta_addr),
+            require_same_bssid,
+        )
+    }
+
+    fn apply_hwsim_alias_update(
+        &mut self,
+        hwsim_addr: MacAddress,
+        sta_addr: MacAddress,
+        bssid: MacAddress,
+        require_same_bssid: bool,
+    ) {
+        match self.plan_hwsim_alias_update(&hwsim_addr, &sta_addr, &bssid, require_same_bssid) {
+            Some(HwsimAliasUpdate::Insert(target)) => {
+                self.hwsim_aliases.insert(hwsim_addr, target);
+            }
+            Some(HwsimAliasUpdate::Remove) => {
+                self.hwsim_aliases.remove(&hwsim_addr);
+            }
+            None => {}
+        }
     }
 
     fn alloc_epoch(&mut self) -> u64 {
@@ -171,6 +301,22 @@ impl KeyStoreState {
 
     fn is_managed(&self, addr: &MacAddress) -> bool {
         self.stations.get(addr).is_some_and(|station| station.port_state.is_some())
+    }
+
+    fn promote_pending_hwsim_alias(&mut self, sta: MacAddress, bssid: MacAddress, defer: bool) {
+        if let Some(pending) = self.pending_hwsim_aliases.remove(&sta)
+            && pending.bssid == bssid
+            && !self.is_managed(&pending.hwsim_addr)
+        {
+            if defer
+                && (self.hwsim_aliases.contains_key(&pending.hwsim_addr)
+                    || self.stations.get(&pending.hwsim_addr).is_some_and(|s| s.bssid.is_some()))
+            {
+                self.pending_hwsim_aliases.insert(sta, pending);
+            } else {
+                self.hwsim_aliases.insert(pending.hwsim_addr, sta);
+            }
+        }
     }
 }
 
@@ -219,25 +365,37 @@ impl SharedKeyStore {
         self.state.write().apply_bssid_freq(bssid, freq_mhz);
     }
 
-    /// Records a candidate BSSID before association, promoting a pre-installed test session.
+    /// Acquires `bssids.read()` before callers lock `state` so AP removal cannot race.
+    fn lock_hosted_bssid(&self, bssid: &MacAddress) -> Option<impl Drop + '_> {
+        let bssids = self.bssids.read();
+        bssids.contains(bssid).then_some(bssids)
+    }
+
+    /// Records a candidate BSSID before association (open BSSIDs only) and promotes a test session.
     pub fn set_station_bssid(&self, sta_addr: MacAddress, bssid: MacAddress) {
-        let mut state = self.state.write();
-        let entry = state.stations.entry(sta_addr).or_default();
-        let unassociated = entry.port_state.is_none();
-        if unassociated {
-            entry.bssid = Some(bssid);
+        let Some(bssids) = self.lock_hosted_bssid(&bssid) else { return };
+        if self.state.read().is_station_bssid_noop(&sta_addr, &bssid) {
+            return;
         }
+        let mut state = self.state.write();
+        if state.is_station_bssid_noop(&sta_addr, &bssid) {
+            return;
+        }
+        let entry = state.stations.entry(sta_addr).or_default();
+        entry.bssid = Some(bssid);
         #[cfg(any(test, feature = "testing"))]
-        if unassociated && entry.session.is_some() {
+        if entry.session.is_some() {
             let epoch = state.alloc_epoch();
             let tx = state.port_authorized_tx.clone();
             let entry = state.stations.get_mut(&sta_addr).expect("inserted above");
             entry.port_state = Some(PortState::Authorized);
             entry.eap_flush = EapFlushState::Idle;
             entry.epoch = epoch;
-            drop(state);
+            drop((state, bssids));
             notify_port_authorized(tx, Some(PortAuthorizedEvent { sta_addr, bssid, epoch }));
+            return;
         }
+        drop((state, bssids));
     }
 
     /// Stages a pending `hwsim_addr -> sta_addr` alias until association completes.
@@ -247,6 +405,7 @@ impl SharedKeyStore {
         sta_addr: MacAddress,
         bssid: MacAddress,
     ) {
+        let Some(_bssids) = self.lock_hosted_bssid(&bssid) else { return };
         let mut state = self.state.write();
         if hwsim_addr == sta_addr {
             state.pending_hwsim_aliases.remove(&sta_addr);
@@ -257,8 +416,7 @@ impl SharedKeyStore {
 
     /// Records `hwsim_addr -> sta_addr` for `bssid` while protecting associated bindings.
     pub fn set_hwsim_alias(&self, hwsim_addr: MacAddress, sta_addr: MacAddress, bssid: MacAddress) {
-        let mut state = self.state.write();
-        Self::set_hwsim_alias_locked(&mut state, hwsim_addr, sta_addr, bssid);
+        self.update_hwsim_alias(hwsim_addr, sta_addr, bssid, false);
     }
 
     /// Records `hwsim_addr -> sta_addr` for `bssid` only when `hwsim_addr` is not already bound
@@ -269,40 +427,31 @@ impl SharedKeyStore {
         sta_addr: MacAddress,
         bssid: MacAddress,
     ) {
-        let mut state = self.state.write();
-        if Self::active_station_bssid(&state, &hwsim_addr).is_some_and(|active| active != bssid) {
-            return;
-        }
-        Self::set_hwsim_alias_locked(&mut state, hwsim_addr, sta_addr, bssid);
+        self.update_hwsim_alias(hwsim_addr, sta_addr, bssid, true);
     }
 
-    fn set_hwsim_alias_locked(
-        state: &mut KeyStoreState,
+    fn update_hwsim_alias(
+        &self,
         hwsim_addr: MacAddress,
         sta_addr: MacAddress,
         bssid: MacAddress,
+        require_same_bssid: bool,
     ) {
-        let sta_on_bssid =
-            state.stations.get(&sta_addr).is_some_and(|station| station.bssid == Some(bssid));
-        if !sta_on_bssid {
+        let Some(_bssids) = self.lock_hosted_bssid(&bssid) else { return };
+        if self
+            .state
+            .read()
+            .plan_hwsim_alias_update(&hwsim_addr, &sta_addr, &bssid, require_same_bssid)
+            .is_none()
+        {
             return;
         }
-        let current_is_managed =
-            state.hwsim_aliases.get(&hwsim_addr).is_some_and(|current| state.is_managed(current));
-        if sta_addr == hwsim_addr {
-            if !current_is_managed {
-                state.hwsim_aliases.remove(&hwsim_addr);
-            }
-            return;
-        }
-        if !state.is_managed(&hwsim_addr) && (state.is_managed(&sta_addr) || !current_is_managed) {
-            state.hwsim_aliases.insert(hwsim_addr, sta_addr);
-        }
-    }
-
-    fn active_station_bssid(state: &KeyStoreState, addr: &MacAddress) -> Option<MacAddress> {
-        let aliased = state.hwsim_aliases.get(addr).and_then(|target| state.stations.get(target));
-        aliased.or_else(|| state.stations.get(addr)).and_then(|entry| entry.bssid)
+        self.state.write().apply_hwsim_alias_update(
+            hwsim_addr,
+            sta_addr,
+            bssid,
+            require_same_bssid,
+        );
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -317,7 +466,7 @@ impl SharedKeyStore {
 
     /// Returns the BSSID for `addr`, giving an active `hwsim_aliases` target precedence.
     pub fn get_station_bssid(&self, addr: &MacAddress) -> Option<MacAddress> {
-        Self::active_station_bssid(&self.state.read(), addr)
+        self.state.read().active_station_bssid(addr)
     }
 
     pub fn set_port_authorized_sender(&self, sender: AuthTx) {
@@ -340,11 +489,43 @@ impl SharedKeyStore {
 
     #[cfg(test)]
     fn is_secure_bssid(&self, bssid: &MacAddress) -> bool {
-        self.state.read().secure_bssids.contains(bssid)
+        self.state.read().is_secure_bssid(bssid)
     }
 
     pub fn requires_controlled_port(&self, bssid: &MacAddress) -> bool {
         self.state.read().requires_controlled_port(bssid)
+    }
+
+    /// Returns an atomic BSSID-checked snapshot of RX gating and currency flags, or `None` if
+    /// `bssid` is not currently hosted.
+    pub fn hosted_rx_policy(
+        &self,
+        sta_addr: &MacAddress,
+        bssid: &MacAddress,
+        hwsim_addr: Option<MacAddress>,
+    ) -> Option<HostedRxPolicy> {
+        let _bssids = self.lock_hosted_bssid(bssid)?;
+        let state = self.state.read();
+        let requires_controlled_port = state.requires_controlled_port(bssid);
+        let is_secure = state.is_secure_bssid(bssid);
+        let station = state.stations.get(sta_addr);
+        let is_uplink_port_blocked =
+            KeyStoreState::is_uplink_port_blocked_with(requires_controlled_port, station, bssid);
+        let is_associated =
+            station.is_some_and(|entry| entry.port_state.is_some() && entry.bssid == Some(*bssid));
+        let station_bssid_current =
+            KeyStoreState::is_station_bssid_noop_with(requires_controlled_port, station, bssid);
+        let hwsim_alias_current = hwsim_addr.is_none_or(|hwsim| {
+            state.plan_hwsim_alias_update_with(&hwsim, sta_addr, bssid, station, true).is_none()
+        });
+        Some(HostedRxPolicy {
+            requires_controlled_port,
+            is_secure,
+            is_uplink_port_blocked,
+            is_associated,
+            station_bssid_current,
+            hwsim_alias_current,
+        })
     }
 
     pub(crate) fn associate_station(&self, sta_addr: MacAddress, bssid: MacAddress) {
@@ -355,12 +536,7 @@ impl SharedKeyStore {
         let station = StationState { bssid: Some(bssid), port_state, epoch, ..Default::default() };
         state.stations.insert(sta_addr, station);
         state.hwsim_aliases.retain(|hwsim, sta| hwsim != &sta_addr && sta != &sta_addr);
-        if let Some(pending) = state.pending_hwsim_aliases.remove(&sta_addr)
-            && pending.bssid == bssid
-            && !state.is_managed(&pending.hwsim_addr)
-        {
-            state.hwsim_aliases.insert(pending.hwsim_addr, sta_addr);
-        }
+        state.promote_pending_hwsim_alias(sta_addr, bssid, requires_cp);
     }
 
     pub(crate) fn authorize_station(&self, sta_addr: MacAddress, bssid: MacAddress, tk: Vec<u8>) {
@@ -402,6 +578,9 @@ impl SharedKeyStore {
         if let Some(tk) = tk {
             entry.session = Some(SessionKeys::new(tk));
         }
+        if state.pending_hwsim_aliases.get(&sta_addr).is_some_and(|p| p.bssid == bssid) {
+            state.promote_pending_hwsim_alias(sta_addr, bssid, false);
+        }
         let event = has_tk.then_some(PortAuthorizedEvent { sta_addr, bssid, epoch });
         let tx = has_tk.then(|| state.port_authorized_tx.clone()).flatten();
         drop(state);
@@ -412,9 +591,11 @@ impl SharedKeyStore {
     pub fn is_uplink_port_blocked(&self, sta_addr: &MacAddress, frame_bssid: &MacAddress) -> bool {
         let state = self.state.read();
         let requires_cp = state.requires_controlled_port(frame_bssid);
-        state.stations.get(sta_addr).map_or(requires_cp, |entry| {
-            entry.is_associated_to_other_bssid(frame_bssid) || entry.is_blocked(requires_cp)
-        })
+        KeyStoreState::is_uplink_port_blocked_with(
+            requires_cp,
+            state.stations.get(sta_addr),
+            frame_bssid,
+        )
     }
 
     /// Gates a downlink frame: buffers while blocked/pending, delivers, or drops.
@@ -526,6 +707,30 @@ impl SharedKeyStore {
         });
         drop(state);
         notify_port_authorized(tx, event);
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn associate_station_for_bssid(&self, sta_addr: MacAddress, bssid: MacAddress) {
+        self.associate_station(sta_addr, bssid);
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn add_session_for_bssid(&self, sta_addr: MacAddress, bssid: MacAddress, tk: Vec<u8>) {
+        self.associate_station(sta_addr, bssid);
+        self.authorize_station(sta_addr, bssid, tk);
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn encrypt_ccmp_for_testing(plain: &Ieee80211, tk: &[u8; CCMP_TK_LEN]) -> Ieee80211 {
+        const EXT_IV_BIT: u8 = 0x20;
+        let mut hdr = plain.as_bytes().to_vec();
+        hdr[1] |= FC_PROTECTED_BIT;
+        let aad = Ieee80211::decode(&hdr).expect("protected hdr").get_aad();
+        let nonce = plain.get_nonce(&[0, 0, 0, 0, 0, 1]);
+        let mut ct = Vec::new();
+        assert!(AesCcmEncrypt(tk, &nonce, &aad, &plain.get_payload(), &mut ct, CCMP_MIC_LEN));
+        let ccmp = CcmpHeader { pn0: 1, key_id: EXT_IV_BIT, ..zerocopy::FromZeros::new_zeroed() };
+        Ieee80211::decode(&[&hdr[..plain.hdr_length()], ccmp.as_bytes(), &ct].concat()).unwrap()
     }
 
     pub fn get_gtk(&self, bssid: &MacAddress) -> Option<[u8; 16]> {
@@ -693,7 +898,7 @@ mod tests {
 
         store.add_bssid(default_bssid);
         store.register_bssid(other_bssid, true, true, None);
-        store.set_station_bssid(sta, other_bssid);
+        store.associate_station(sta, other_bssid);
         store.add_session(sta, vec![0x42; 16]);
         let prior_epoch = assert_auth_event(&mut rx, sta, other_bssid);
         store.set_gtk(default_bssid, [0x11; 16]);
@@ -1088,13 +1293,6 @@ mod tests {
     fn test_set_station_bssid_does_not_clobber_associated_station() {
         // Given
         let s = associated_store();
-
-        // When
-        s.set_station_bssid(TEST_STA_MAC_2, TEST_BSSID_1);
-        s.set_station_bssid(TEST_STA_MAC_2, TEST_BSSID_2);
-
-        // Then
-        assert_eq!(s.get_station_bssid(&TEST_STA_MAC_2), Some(TEST_BSSID_2));
         gate_and_expect_buffered(&s, TEST_BSSID_1, 1, b"queued");
 
         // When
@@ -1104,6 +1302,25 @@ mod tests {
         assert_eq!(s.get_station_bssid(&TEST_STA_MAC), Some(TEST_BSSID_1));
         assert!(s.is_uplink_port_blocked(&TEST_STA_MAC, &TEST_BSSID_1));
         assert_eq!(s.buffered_frame_count(&TEST_STA_MAC), 1);
+    }
+
+    #[test]
+    fn test_set_station_bssid_overwrites_unassociated_candidate_across_open_bssids() {
+        let store = associated_store();
+        store.add_bssid(TEST_BSSID_3);
+        store.set_station_bssid(TEST_STA_MAC_2, TEST_BSSID_2);
+        assert_eq!(store.get_station_bssid(&TEST_STA_MAC_2), Some(TEST_BSSID_2));
+        store.set_station_bssid(TEST_STA_MAC_2, TEST_BSSID_3);
+        assert_eq!(store.get_station_bssid(&TEST_STA_MAC_2), Some(TEST_BSSID_3));
+    }
+
+    #[test]
+    fn test_set_station_bssid_ignores_controlled_port_bssid() {
+        let store = bssid_store();
+        store.set_station_bssid(TEST_STA_MAC, TEST_BSSID_2);
+        store.set_station_bssid(TEST_STA_MAC, TEST_BSSID_3);
+        assert!(!store.has_station(&TEST_STA_MAC));
+        assert_eq!(store.get_station_bssid(&TEST_STA_MAC), None);
     }
 
     #[test]
@@ -1180,6 +1397,7 @@ mod tests {
     #[test]
     fn test_set_hwsim_alias_self_clears_stale_alias_when_unprotected() {
         let store = SharedKeyStore::new();
+        store.add_bssid(TEST_BSSID_1);
         store.set_station_bssid(TEST_STA_MAC, TEST_BSSID_1);
         store.set_station_bssid(TEST_HWSIM_MAC, TEST_BSSID_1);
         assert_eq!(set_alias(&store, TEST_STA_MAC, TEST_BSSID_1), Some(TEST_STA_MAC));
@@ -1189,6 +1407,8 @@ mod tests {
     #[test]
     fn test_set_hwsim_alias_ignores_self_clear_when_hwsim_not_on_bssid() {
         let store = SharedKeyStore::new();
+        store.add_bssid(TEST_BSSID_1);
+        store.add_bssid(TEST_BSSID_2);
         store.set_station_bssid(TEST_STA_MAC, TEST_BSSID_1);
         store.set_station_bssid(TEST_HWSIM_MAC, TEST_BSSID_1);
         assert_eq!(set_alias(&store, TEST_STA_MAC, TEST_BSSID_1), Some(TEST_STA_MAC));
@@ -1226,8 +1446,9 @@ mod tests {
     #[test]
     fn test_set_hwsim_alias_ignores_self_clear_when_target_managed() {
         let store = aliased_store();
-        store.set_station_bssid(TEST_HWSIM_MAC, TEST_BSSID_1);
-        assert_eq!(set_alias(&store, TEST_HWSIM_MAC, TEST_BSSID_1), Some(TEST_STA_MAC));
+        store.set_station_bssid(TEST_HWSIM_MAC, TEST_BSSID_2);
+        assert_eq!(store.state.read().stations[&TEST_HWSIM_MAC].bssid, Some(TEST_BSSID_2));
+        assert_eq!(set_alias(&store, TEST_HWSIM_MAC, TEST_BSSID_2), Some(TEST_STA_MAC));
     }
 
     #[test]
@@ -1250,6 +1471,59 @@ mod tests {
         let store = aliased_store();
         store.stage_hwsim_alias(TEST_HWSIM_MAC, TEST_STA_MAC_2, TEST_BSSID_2);
         assert_eq!(assoc_alias(&store, TEST_STA_MAC_2, TEST_BSSID_2), Some(TEST_STA_MAC_2));
+    }
+
+    #[test]
+    fn test_stage_hwsim_alias_controlled_port_defers_overwrite_until_authorized() {
+        let store = aliased_store();
+        store.stage_hwsim_alias(TEST_HWSIM_MAC, TEST_STA_MAC_2, TEST_BSSID_1);
+        assert_eq!(assoc_alias(&store, TEST_STA_MAC_2, TEST_BSSID_1), Some(TEST_STA_MAC));
+        store.authorize_station(TEST_STA_MAC_2, TEST_BSSID_1, vec![0x42; CCMP_TK_LEN]);
+        assert_eq!(store.resolve_hwsim_alias(&TEST_HWSIM_MAC), Some(TEST_STA_MAC_2));
+    }
+
+    #[test]
+    fn test_stage_hwsim_alias_controlled_port_preserves_open_ap_alias_until_authorized() {
+        let store = bssid_store();
+        store.set_station_bssid(TEST_STA_MAC, TEST_BSSID_1);
+        store.set_hwsim_alias(TEST_HWSIM_MAC, TEST_STA_MAC, TEST_BSSID_1);
+        store.stage_hwsim_alias(TEST_HWSIM_MAC, TEST_STA_MAC_2, TEST_BSSID_2);
+        assert_eq!(assoc_alias(&store, TEST_STA_MAC_2, TEST_BSSID_2), Some(TEST_STA_MAC));
+        assert_eq!(store.get_station_bssid(&TEST_HWSIM_MAC), Some(TEST_BSSID_1));
+        store.authorize_station(TEST_STA_MAC_2, TEST_BSSID_2, vec![0x42; CCMP_TK_LEN]);
+        assert_eq!(store.resolve_hwsim_alias(&TEST_HWSIM_MAC), Some(TEST_STA_MAC_2));
+    }
+
+    #[test]
+    fn test_stage_hwsim_alias_controlled_port_preserves_unaliased_open_ap_until_authorized() {
+        let store = bssid_store();
+        store.set_station_bssid(TEST_HWSIM_MAC, TEST_BSSID_1);
+        store.stage_hwsim_alias(TEST_HWSIM_MAC, TEST_STA_MAC_2, TEST_BSSID_2);
+        assert_eq!(assoc_alias(&store, TEST_STA_MAC_2, TEST_BSSID_2), None);
+        assert_eq!(store.get_station_bssid(&TEST_HWSIM_MAC), Some(TEST_BSSID_1));
+        store.authorize_station(TEST_STA_MAC_2, TEST_BSSID_2, vec![0x42; CCMP_TK_LEN]);
+        assert_eq!(store.resolve_hwsim_alias(&TEST_HWSIM_MAC), Some(TEST_STA_MAC_2));
+        assert_eq!(store.get_station_bssid(&TEST_HWSIM_MAC), Some(TEST_BSSID_2));
+    }
+
+    #[test]
+    fn test_authorize_station_skips_pending_alias_for_other_bssid() {
+        let store = aliased_store();
+        store.associate_station(TEST_STA_MAC_2, TEST_BSSID_1);
+        store.stage_hwsim_alias(TEST_HWSIM_MAC, TEST_STA_MAC_2, TEST_BSSID_2);
+        store.authorize_station(TEST_STA_MAC_2, TEST_BSSID_1, vec![0x42; CCMP_TK_LEN]);
+        assert_eq!(store.resolve_hwsim_alias(&TEST_HWSIM_MAC), Some(TEST_STA_MAC));
+        assert_eq!(assoc_alias(&store, TEST_STA_MAC_2, TEST_BSSID_2), Some(TEST_STA_MAC_2));
+    }
+
+    #[test]
+    fn test_authorize_station_skips_pending_alias_when_hwsim_managed() {
+        let store = aliased_store();
+        store.stage_hwsim_alias(TEST_HWSIM_MAC, TEST_STA_MAC_2, TEST_BSSID_1);
+        store.associate_station(TEST_STA_MAC_2, TEST_BSSID_1);
+        store.associate_station(TEST_HWSIM_MAC, TEST_BSSID_2);
+        store.authorize_station(TEST_STA_MAC_2, TEST_BSSID_1, vec![0x42; CCMP_TK_LEN]);
+        assert_eq!(store.resolve_hwsim_alias(&TEST_HWSIM_MAC), None);
     }
 
     #[test]
@@ -1727,11 +2001,13 @@ mod tests {
 
     #[test]
     fn test_set_station_bssid_promotes_existing_session_to_authorized() {
-        let store = bssid_store();
+        let store = SharedKeyStore::new();
+        store.add_bssid(TEST_BSSID_2);
         let mut rx = with_auth_rx(&store);
         store.add_session(TEST_STA_MAC, vec![0x42; CCMP_TK_LEN]);
         assert!(rx.try_recv().is_err());
         store.set_station_bssid(TEST_STA_MAC, TEST_BSSID_2);
+        assert_eq!(store.get_station_bssid(&TEST_STA_MAC), Some(TEST_BSSID_2));
         assert_auth_event(&mut rx, TEST_STA_MAC, TEST_BSSID_2);
         assert!(!store.is_uplink_port_blocked(&TEST_STA_MAC, &TEST_BSSID_2));
         assert!(deliver(gate(&store, TEST_BSSID_2, b"ok")).is_empty());
@@ -1798,5 +2074,104 @@ mod tests {
         store.reset_with_mode(TEST_BSSID_1, false, false, Some(FREQ_CH44));
         assert_eq!(store.get_bssid_freq(&TEST_BSSID_1), Some(FREQ_CH44));
         assert_eq!(store.get_bssid_freq(&TEST_BSSID_2), None);
+    }
+
+    #[test]
+    fn test_removed_bssid_ignores_station_learning_and_alias_updates() {
+        let store = bssid_store();
+        store.remove_bssid(&TEST_BSSID_2);
+        store.set_station_bssid(TEST_STA_MAC, TEST_BSSID_2);
+        store.set_hwsim_alias_if_same_bssid(TEST_HWSIM_MAC, TEST_STA_MAC, TEST_BSSID_2);
+        assert!(!store.has_station(&TEST_STA_MAC));
+        assert_eq!(store.resolve_hwsim_alias(&TEST_HWSIM_MAC), None);
+    }
+
+    #[test]
+    fn test_removed_bssid_ignores_stage_hwsim_alias() {
+        let store = staged_store();
+        store.remove_bssid(&TEST_BSSID_2);
+        store.stage_hwsim_alias(TEST_HWSIM_MAC_2, TEST_STA_MAC_2, TEST_BSSID_2);
+        store.stage_hwsim_alias(TEST_STA_MAC, TEST_STA_MAC, TEST_BSSID_2);
+        store.add_bssid(TEST_BSSID_2);
+        store.associate_station(TEST_STA_MAC_2, TEST_BSSID_2);
+        assert_eq!(store.resolve_hwsim_alias(&TEST_HWSIM_MAC_2), None);
+        assert_eq!(assoc_alias(&store, TEST_STA_MAC, TEST_BSSID_1), Some(TEST_STA_MAC));
+    }
+
+    #[test]
+    fn test_hosted_rx_policy_returns_none_for_removed_bssid() {
+        let store = associated_store();
+        store.remove_bssid(&TEST_BSSID_1);
+        assert_eq!(
+            store.hosted_rx_policy(&TEST_STA_MAC, &TEST_BSSID_1, Some(TEST_HWSIM_MAC)),
+            None
+        );
+    }
+
+    #[test]
+    fn test_hosted_rx_policy_open_station_marks_alias_needed_until_set() {
+        let store = SharedKeyStore::new();
+        store.add_bssid(TEST_BSSID_2);
+        store.set_station_bssid(TEST_STA_MAC, TEST_BSSID_2);
+        let policy =
+            store.hosted_rx_policy(&TEST_STA_MAC, &TEST_BSSID_2, Some(TEST_HWSIM_MAC)).unwrap();
+        assert!(!policy.requires_controlled_port);
+        assert!(!policy.is_associated);
+        assert!(policy.station_bssid_current);
+        assert!(!policy.hwsim_alias_current);
+    }
+
+    #[test]
+    fn test_hosted_rx_policy_open_station_marks_matching_alias_current() {
+        let store = SharedKeyStore::new();
+        store.add_bssid(TEST_BSSID_2);
+        store.set_station_bssid(TEST_STA_MAC, TEST_BSSID_2);
+        store.set_hwsim_alias(TEST_HWSIM_MAC, TEST_STA_MAC, TEST_BSSID_2);
+        let policy =
+            store.hosted_rx_policy(&TEST_STA_MAC, &TEST_BSSID_2, Some(TEST_HWSIM_MAC)).unwrap();
+        assert!(policy.station_bssid_current);
+        assert!(policy.hwsim_alias_current);
+    }
+
+    #[test]
+    fn test_hosted_rx_policy_open_self_mac_needs_clear_when_unmanaged_alias_exists() {
+        let store = SharedKeyStore::new();
+        store.add_bssid(TEST_BSSID_2);
+        store.set_station_bssid(TEST_STA_MAC, TEST_BSSID_2);
+        store.set_station_bssid(TEST_HWSIM_MAC, TEST_BSSID_2);
+        store.set_hwsim_alias(TEST_HWSIM_MAC, TEST_STA_MAC, TEST_BSSID_2);
+        let policy =
+            store.hosted_rx_policy(&TEST_HWSIM_MAC, &TEST_BSSID_2, Some(TEST_HWSIM_MAC)).unwrap();
+        assert!(!policy.hwsim_alias_current);
+    }
+
+    #[test]
+    fn test_hosted_rx_policy_controlled_port_tracks_blocked_association() {
+        let store = associated_store();
+        let policy =
+            store.hosted_rx_policy(&TEST_STA_MAC, &TEST_BSSID_1, Some(TEST_HWSIM_MAC)).unwrap();
+        assert!(policy.requires_controlled_port);
+        assert!(policy.is_secure);
+        assert!(policy.is_associated);
+        assert!(policy.is_uplink_port_blocked);
+        assert!(policy.station_bssid_current);
+    }
+
+    #[test]
+    fn test_hosted_rx_policy_associated_station_is_not_associated_on_other_bssid() {
+        let store = associated_store();
+        let rx_policy =
+            store.hosted_rx_policy(&TEST_STA_MAC, &TEST_BSSID_2, Some(TEST_HWSIM_MAC)).unwrap();
+        assert!(!rx_policy.is_associated);
+        assert!(rx_policy.is_uplink_port_blocked);
+    }
+
+    #[test]
+    fn test_hosted_rx_policy_other_bssid_alias_marks_alias_current() {
+        let store = aliased_store();
+        store.associate_station(TEST_STA_MAC_2, TEST_BSSID_2);
+        let policy =
+            store.hosted_rx_policy(&TEST_STA_MAC_2, &TEST_BSSID_2, Some(TEST_HWSIM_MAC)).unwrap();
+        assert!(policy.hwsim_alias_current);
     }
 }

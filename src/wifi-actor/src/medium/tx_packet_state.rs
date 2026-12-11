@@ -27,6 +27,9 @@ pub struct TxPacketState {
     /// delivery to other stations (peers) in the simulated medium.
     /// This covers: unicast to another station, multicast, and broadcast.
     pub(crate) stations: bool,
+    /// Whether this frame is a valid empty ToDS Null or QoS Null frame for a hosted AP from a
+    /// station whose uplink port is unblocked or that is associated with that BSSID.
+    pub is_hosted_ap_nullfunc: bool,
     pub(crate) frame: HwsimFrame,
     pub(crate) plaintext_ieee80211: Option<Ieee80211>,
     pub(crate) plaintext_bytes: Option<Bytes>,

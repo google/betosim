@@ -215,8 +215,10 @@ WiFi-Actor sits at the center of the Wi-Fi simulation subsystem inside `netsim`:
   counter. `HWSIM_TX_STAT_ACK` shall be set only when one of the following
   conditions holds:
   - The frame is routed to an AP or Slirp gateway (`InfraTarget::Ap` or
-    `InfraTarget::Slirp`) or is a hosted-AP `ToDS` NoData frame from an enabled
-    client.
+    `InfraTarget::Slirp`), or is an unencrypted or successfully decrypted empty
+    hosted-AP `ToDS` Null or QoS Null frame (`DataSubType::Nodata` or
+    `DataSubType::QosNodata`) from an enabled client whose uplink port is
+    unblocked or that is associated with that BSSID.
   - The frame is multicast/broadcast from an enabled client.
   - The frame is `ToDS` infrastructure traffic whose BSSID is a hosted AP
     (`via_infra_ap && ieee80211.is_to_ap()`) from an enabled client, ACKed by
@@ -251,17 +253,21 @@ WiFi-Actor sits at the center of the Wi-Fi simulation subsystem inside `netsim`:
 
 ### 4.3 Wireless Medium, Station Management & Routing
 
-- **RQ-MED-01 (Station Learning & Dual MAC Mapping)**: Upon receiving a valid
-  frame from a chip, `Medium` shall upsert a `Station` entry keyed by the
-  802.11 source MAC (`Addr2`) recording `client_id`, `hwsim_addr`
-  (`HWSIM_ATTR_ADDR_TRANSMITTER`), and channel frequency, and shall map both the
-  802.11 source MAC and `hwsim_addr` to the target BSSID in `SharedKeyStore` so
-  downlink responses (such as DHCP replies addressed to `hwsim_addr`) resolve
-  the station's BSSID.
-- **RQ-MED-02 (WPA2/WPA3 Frame Decryption & Re-Encryption)**: On uplink (`rx`),
-  `Medium` shall attempt to decrypt protected 802.11 frames via
-  `SharedKeyStore::try_decrypt` prior to routing. On downlink/delivery (`tx`),
-  `Medium` shall encrypt payload-bearing infrastructure data frames via
+- **RQ-MED-01 (Station Learning & Dual MAC Mapping)**: On valid chip frames,
+  `Medium` shall upsert a `Station` entry keyed by `Addr2` (`client_id`,
+  `hwsim_addr`, frequency). For hosted BSSIDs (excluding undecrypted protected
+  frames), `Medium` shall learn open-AP BSSIDs on Slirp or empty ToDS
+  Null/QoS-Null (`set_station_bssid`, open APs only), update BSSID-scoped
+  `hwsim_addr` aliases on open ports over unencrypted BSSIDs or CCMP-decrypted
+  frames (excluding controlled-port Null/QoS-Null) while protecting associated
+  bindings, and stage AssocReq/ReassocReq aliases.
+- **RQ-MED-02 (WPA2/WPA3 Frame Decryption, Controlled Port & Re-Encryption)**:
+  On rx, `Medium` shall decrypt via `try_decrypt`; on hosted BSSIDs, drop
+  undecrypted Data, non-ToDS or non-payload Data (while ACKing valid empty ToDS
+  Null/QoS-Null frames when the uplink port is unblocked or the station is
+  associated with that BSSID), blocked non-EAPOL data, and unencrypted non-EAPOL
+  data on secure BSSIDs. On downlink/delivery (`tx`), `Medium` shall encrypt
+  payload-bearing infrastructure data frames via
   `SharedKeyStore::try_encrypt` (falling back to the original encrypted frame
   for GTK multicast traffic when keys are not directly re-encrypted), while
   management frames (e.g. Beacons, Probe Responses) remain unencrypted per
@@ -278,8 +284,10 @@ WiFi-Actor sits at the center of the Wi-Fi simulation subsystem inside `netsim`:
   when the AP frequency is known. P2P TX/RX counters increment for
   non-infrastructure payload data frames between distinct chips.
 - **RQ-MED-04 (AP Management & EAPOL Routing)**: Management/control frames
-  addressed to an active AP BSSID (or broadcast/multicast) and EAPOL data
-  frames (`is_eapol`) shall be routed to `ap-actor` (`InfraTarget::Ap`).
+  addressed to an active AP BSSID (or broadcast/multicast) and ToDS EAPOL data
+  frames (`is_eapol` and `is_to_ap`) on a hosted BSSID to it or PAE
+  (`01:80:C2:00:00:03`) route to `ap-actor` (`InfraTarget::Ap`); other hosted
+  EAPOL frames drop.
   Downlink frames emitted by `ap-actor` on `AP_SUBSCRIPTION_ID` shall be
   delivered via `transmit_from_infra` / `route_infra_packet` to enabled
   stations: periodic Beacons are delivered to all enabled stations stamped with
@@ -466,7 +474,7 @@ Unit and integration tests are located in `src/wifi-actor/src/` and
     Slirp uplink/downlink, mDNS peer and infrastructure discovery, management
     frame forwarding to AP, AP reflection, disabled client packet dropping,
     unknown unicast flooding, DHCP M2U race prevention, P2P transparent proxy,
-    open/secure network mDNS M2U conversion, and open/secure network DHCP.
+    open/secure mDNS M2U and DHCP, and 802.1X controlled-port/PAE routing.
   - `gateway_test.rs`: Pluggable `GatewayTrait` injection and `ToDS` data frame
     routing to a custom gateway (`test_gateway_routing`).
   - `slirp_dual_mapping_test.rs`: Dual MAC registration (`Addr2` and
@@ -491,6 +499,7 @@ Unit and integration tests are located in `src/wifi-actor/src/` and
   - `src/medium/core.rs`: P2P per-chip counter increments and reset
     (`test_p2p_telemetry_counters`), and NAN/P2P/DPP/FTM/GAS action frame
     telemetry parsing (`test_parse_action_frame`).
+  - `src/medium/rx.rs`: Hosted NullFunc learning, data/EAPOL gating, and hwsim aliases.
   - `src/mdns_forwarder.rs`: IPv4 header checksum calculation
     (`test_ipv4_header_checksum_calculation`) and Ethernet/IPv4/UDP mDNS frame
     synthesis (`test_create_mdns_frame`).
@@ -514,12 +523,12 @@ Unit and integration tests are located in `src/wifi-actor/src/` and
 | **RQ-LIFE-04** | Chip Reset | `src/medium/core.rs::test_p2p_telemetry_counters` (`Medium::reset`) | `bdd/wifi/WifiManager/wifi_state.feature` | **Partial** (`Medium::reset` tested; `WifiClient::reset` actor path untested) |
 | **RQ-LIFE-05** | Chip Deletion & Disconnect Notification | `lifecycle_test.rs::test_delete_chip`, `lifecycle_test.rs::test_sink_closure_notification`, `lifecycle_test.rs::test_broken_sink_map_err_disconnect_removes_chip_without_panic`, `mod.rs::test_full_lifecycle_and_messaging` | `bdd/wifi/WifiManager/wifi_state.feature` | **Full** |
 | **RQ-HWSIM-01** | `HwsimMsg` Validation & Parsing | `stats_test.rs::test_client_error_stat`, `packet_routing_test.rs::test_p2p_wifi_direct_flow` | `epics/wifi.md` | **Full** |
-| **RQ-HWSIM-02** | Conditional `TxInfoFrame` Ack | `packet_routing_test.rs::test_hwsim_tx_stat_ack_conditional`, `packet_routing_test.rs::test_p2p_action_survives_hosted_ap_traffic_within_ttl`, `packet_routing_test.rs::test_hosted_ap_tods_reflection_acks_during_peer_p2p_listen`, `packet_routing_test.rs::test_non_tods_hosted_bssid_frame_nacks_for_off_channel_peer`, `packet_routing_test.rs::test_non_p2p_hw_scan_clears_listen_and_expires_to_radio_freq`, `packet_routing_test.rs::test_non_go_p2p_probe_response_listen_expires_after_1000ms`, `packet_routing_test.rs::test_nacked_p2p_action_restores_unexpired_listen_then_expires`, `packet_routing_test.rs::test_p2p_go_probe_response_clears_listen`, `src/medium/tx.rs::test_classify_tx_activity_branches`, `src/medium/tx.rs::test_classify_tx_activity_hosted_ap_branches`, `src/medium/tx.rs::test_transmit_nacks_off_channel_unicast_while_preserving_sender_freq`, `src/medium/tx.rs::test_transmit_acks_p2p_social_channel_2462_listen`, `src/medium/tx.rs::test_transmit_acks_hosted_ap_tods_to_off_channel_peer_with_ap_freq`, `src/medium/tx.rs::test_transmit_acks_and_drops_hosted_ap_tods_to_disabled_peer`, `src/medium/tx.rs::test_transmit_hosted_ap_tods_self_unicast_and_empty_targets_ack`, `src/medium/tx.rs::test_transmit_acks_and_delivers_zero_freq_unicast`, `src/medium/types.rs::test_unassociated_client_is_unreachable_after_timed_window_expires`, `src/medium/types.rs::test_record_tx_hosted_ap_updates_radio_freq_without_clearing_p2p_windows`, `src/medium/types.rs::test_record_tx_hosted_ap_clears_scan_window`, `src/medium/tx.rs::test_ack_frame_hosted_ap_tods_nack_preserves_p2p_action`, `src/medium/tx.rs::test_ack_frame_nack_without_freq_preserves_p2p_action`, `packet_routing_test.rs::test_p2p_wifi_direct_flow`, `stats_test.rs::test_tx_error_stat` | `epics/wifi.md` | **Full** |
+| **RQ-HWSIM-02** | Conditional `TxInfoFrame` Ack | `packet_routing_test.rs::test_hwsim_tx_stat_ack_conditional`, `packet_routing_test.rs::test_p2p_action_survives_hosted_ap_traffic_within_ttl`, `packet_routing_test.rs::test_hosted_ap_tods_reflection_acks_during_peer_p2p_listen`, `packet_routing_test.rs::test_non_tods_hosted_bssid_frame_nacks_for_off_channel_peer`, `packet_routing_test.rs::test_non_p2p_hw_scan_clears_listen_and_expires_to_radio_freq`, `packet_routing_test.rs::test_non_go_p2p_probe_response_listen_expires_after_1000ms`, `packet_routing_test.rs::test_nacked_p2p_action_restores_unexpired_listen_then_expires`, `packet_routing_test.rs::test_p2p_go_probe_response_clears_listen`, `multiclient_nullfunc_test.rs::test_to_ds_qos_nullfunc_acks_and_learns_bssid_for_unicast_downlink`, `multiclient_nullfunc_test.rs::test_undecrypted_protected_to_ds_nullfunc_is_nacked`, `rx.rs::test_resolve_tx_packet_hosted_to_ds_qos_nodata_registers_bssid_and_acks`, `rx.rs::test_resolve_tx_packet_secure_ap_unassociated_plaintext_nodata_nacked`, `rx.rs::test_resolve_tx_packet_enterprise_open_unassociated_nodata_nacked`, `rx.rs::test_resolve_tx_packet_secure_ap_associated_qos_nodata_acks_without_hijack`, `rx.rs::test_resolve_tx_packet_open_ap_cross_bssid_nodata_nacked`, `src/medium/tx.rs::test_classify_tx_activity_branches`, `src/medium/tx.rs::test_classify_tx_activity_hosted_ap_branches`, `src/medium/tx.rs::test_transmit_nacks_off_channel_unicast_while_preserving_sender_freq`, `src/medium/tx.rs::test_transmit_acks_p2p_social_channel_2462_listen`, `src/medium/tx.rs::test_transmit_acks_hosted_ap_tods_to_off_channel_peer_with_ap_freq`, `src/medium/tx.rs::test_transmit_acks_and_drops_hosted_ap_tods_to_disabled_peer`, `src/medium/tx.rs::test_transmit_hosted_ap_tods_self_unicast_and_empty_targets_ack`, `src/medium/tx.rs::test_transmit_acks_and_delivers_zero_freq_unicast`, `src/medium/types.rs::test_unassociated_client_is_unreachable_after_timed_window_expires`, `src/medium/types.rs::test_record_tx_hosted_ap_updates_radio_freq_without_clearing_p2p_windows`, `src/medium/types.rs::test_record_tx_hosted_ap_clears_scan_window`, `src/medium/tx.rs::test_ack_frame_hosted_ap_tods_nack_preserves_p2p_action`, `src/medium/tx.rs::test_ack_frame_nack_without_freq_preserves_p2p_action`, `packet_routing_test.rs::test_p2p_wifi_direct_flow`, `stats_test.rs::test_tx_error_stat` | `epics/wifi.md` | **Full** |
 | **RQ-HWSIM-03** | Outbound `HwsimMsg` Encapsulation | `packet_routing_test.rs::test_p2p_wifi_direct_flow`, `packet_routing_test.rs::test_infra_flow_real`, `packet_routing_test.rs::test_ap_probe_response_stamps_ap_freq_and_isolates_bands`, `packet_routing_test.rs::test_ap_channel_update_restamps_beacons_and_isolates_stations`, `packet_routing_test.rs::test_unseen_station_receives_passive_beacons_stamped_with_ap_freq`, `src/medium/tx.rs::test_route_infra_packet_stamps_ap_channel_freq_over_nonzero_station_freq`, `src/medium/tx.rs::test_route_infra_packet_falls_back_to_station_freq_when_ap_freq_unset`, `src/medium/tx.rs::test_transmit_hosted_ap_tods_reflection_uses_ap_freq` (`ap-actor`: `lifecycle_test.rs::test_ap_lifecycle_updates_shared_key_store_bssid_freq`) | `epics/wifi.md` | **Full** |
-| **RQ-MED-01** | Station Learning & Dual MAC Mapping | `slirp_dual_mapping_test.rs::test_slirp_does_not_drop_with_dual_mapping` | `bdd/wifi/WifiManager/wifi_ap.feature` | **Full** |
-| **RQ-MED-02** | WPA2/WPA3 Decryption & Re-Encryption | `packet_routing_test.rs::test_secure_network_dhcp_broadcast`, `packet_routing_test.rs::test_dhcp_m2u_race_condition`, `packet_routing_test.rs::test_secure_ap_beacons_remain_plaintext`, `packet_routing_test.rs::test_secure_ap_probe_responses_remain_plaintext` | `bdd/wifi/WifiManager/wifi_auth.feature` (`REQ-WIFI-03`, `REQ-WIFI-04`) | **Full** |
+| **RQ-MED-01** | Station Learning & Dual MAC Mapping | `slirp_dual_mapping_test.rs::test_slirp_does_not_drop_with_dual_mapping`, `multiclient_nullfunc_test.rs::test_colliding_hwsim_stations_receive_distinct_encrypted_m2u_frames`, `rx.rs::test_resolve_tx_packet_control_frame_preserves_hwsim_alias`, `rx.rs::test_resolve_tx_packet_unhosted_assoc_req_preserves_hwsim_alias`, `rx.rs::test_resolve_tx_packet_broadcast_assoc_req_preserves_hwsim_alias`, `rx.rs::test_resolve_tx_packet_hosted_reassoc_req_stages_alias_until_associated`, `rx.rs::test_resolve_tx_packet_hosted_eapol_updates_alias_for_managed_sta`, `rx.rs::test_resolve_tx_packet_hosted_eapol_ignores_unmanaged_sta`, `rx.rs::test_resolve_tx_packet_hosted_assoc_req_stages_alias_until_associated`, `rx.rs::test_resolve_tx_packet_undecrypted_protected_nodata_preserves_state` | `bdd/wifi/WifiManager/wifi_ap.feature` | **Full** |
+| **RQ-MED-02** | WPA2/WPA3 Decryption, Controlled Port & Re-Encryption | `packet_routing_test.rs::test_secure_network_dhcp_broadcast`, `packet_routing_test.rs::test_dhcp_m2u_race_condition`, `packet_routing_test.rs::test_secure_ap_beacons_remain_plaintext`, `packet_routing_test.rs::test_secure_ap_probe_responses_remain_plaintext`, `packet_routing_test.rs::test_controlled_port_drops_uplink_data_while_blocked`, `packet_routing_test.rs::test_authorized_wpa2_station_drops_undecrypted_protected_uplink_with_wrong_ptk`, `packet_routing_test.rs::test_controlled_port_delivers_encrypted_uplink_data_once_authorized`, `packet_routing_test.rs::test_controlled_port_drops_plaintext_uplink_data_on_secure_ap_when_authorized`, `rx.rs::test_resolve_tx_packet_drops_hosted_non_payload_data_with_body`, `rx.rs::test_resolve_tx_packet_drops_empty_hosted_cf_ack_to_broadcast`, `rx.rs::test_determine_routes_ignores_non_payload_data_for_slirp` | `bdd/wifi/WifiManager/wifi_auth.feature` (`REQ-WIFI-03`, `REQ-WIFI-04`) | **Full** |
 | **RQ-MED-03** | P2P & Multicast Station Routing | `packet_routing_test.rs::test_p2p_wifi_direct_flow`, `packet_routing_test.rs::test_broadcast_flow_real`, `packet_routing_test.rs::test_p2p_transparent_proxy`, `packet_routing_test.rs::test_p2p_data_frame_with_ftm_bytes_not_intercepted`, `src/medium/tx.rs::test_transmit_delivers_peer_broadcast_with_sender_freq_for_passive_listen`, `src/medium/tx.rs::test_transmit_nacks_off_channel_unicast_while_preserving_sender_freq`, `src/medium/tx.rs::test_transmit_acks_p2p_social_channel_2462_listen`, `src/medium/tx.rs::test_transmit_acks_hosted_ap_tods_to_off_channel_peer_with_ap_freq`, `src/medium/tx.rs::test_transmit_deduplicates_hosted_ap_multicast_reflection` | `bdd/wifi/WifiP2pManager/wifi_p2p.feature`, `bdd/wifi/WifiAwareManager/wifi_aware.feature` (`REQ-WIFI-08`..`10`), `bdd/core/p2p.feature` | **Full** |
-| **RQ-MED-04** | AP Management & EAPOL Routing | `packet_routing_test.rs::test_station_to_ap_mgmt_stub`, `packet_routing_test.rs::test_infra_flow_real`, `packet_routing_test.rs::test_ap_probe_response_stamps_ap_freq_and_isolates_bands`, `packet_routing_test.rs::test_ap_channel_update_restamps_beacons_and_isolates_stations`, `packet_routing_test.rs::test_unseen_station_receives_passive_beacons_stamped_with_ap_freq`, `src/medium/types.rs::test_can_receive_infra_on_freq_preserves_home_channel_during_p2p_windows`, `src/medium/types.rs::test_can_receive_infra_on_freq_allows_active_scan_and_home_channel`, `src/medium/types.rs::test_can_receive_infra_on_freq_allows_unseen_and_blocks_idle`, `src/medium/types.rs::test_record_tx_ignores_zero_freq`, `src/medium/tx.rs::test_route_infra_packet_isolates_probe_responses_by_channel`, `src/medium/tx.rs::test_route_infra_packet_delivers_passive_beacons_to_all_enabled_stations`, `src/medium/tx.rs::test_route_infra_packet_delivers_hosted_ap_during_p2p_listen`, `src/medium/tx.rs::test_route_infra_packet_delivers_unicast_auth_resp_after_passive_scan`, `src/medium/tx.rs::test_route_infra_packet_deduplicates_multicast_across_stale_scan_freqs`, `stats_test.rs::test_hostapd_and_network_tx_stats` | `bdd/wifi/WifiManager/wifi_ap.feature`, `wifi_scanning.feature` (`REQ-WIFI-01`, `REQ-WIFI-02`) | **Full** |
+| **RQ-MED-04** | AP Management & EAPOL Routing | `packet_routing_test.rs::test_station_to_ap_mgmt_stub`, `packet_routing_test.rs::test_infra_flow_real`, `packet_routing_test.rs::test_controlled_port_allows_eapol_uplink_while_blocked`, `packet_routing_test.rs::test_controlled_port_allows_pae_group_eapol_uplink_while_blocked`, `rx.rs::test_resolve_tx_packet_drops_hosted_eapol_to_peer`, `rx.rs::test_resolve_tx_packet_drops_hosted_eapol_to_broadcast`, `packet_routing_test.rs::test_ap_probe_response_stamps_ap_freq_and_isolates_bands`, `packet_routing_test.rs::test_ap_channel_update_restamps_beacons_and_isolates_stations`, `packet_routing_test.rs::test_unseen_station_receives_passive_beacons_stamped_with_ap_freq`, `src/medium/types.rs::test_can_receive_infra_on_freq_preserves_home_channel_during_p2p_windows`, `src/medium/types.rs::test_can_receive_infra_on_freq_allows_active_scan_and_home_channel`, `src/medium/types.rs::test_can_receive_infra_on_freq_allows_unseen_and_blocks_idle`, `src/medium/types.rs::test_record_tx_ignores_zero_freq`, `src/medium/tx.rs::test_route_infra_packet_isolates_probe_responses_by_channel`, `src/medium/tx.rs::test_route_infra_packet_delivers_passive_beacons_to_all_enabled_stations`, `src/medium/tx.rs::test_route_infra_packet_delivers_hosted_ap_during_p2p_listen`, `src/medium/tx.rs::test_route_infra_packet_delivers_unicast_auth_resp_after_passive_scan`, `src/medium/tx.rs::test_route_infra_packet_deduplicates_multicast_across_stale_scan_freqs`, `stats_test.rs::test_hostapd_and_network_tx_stats` | `bdd/wifi/WifiManager/wifi_ap.feature`, `wifi_scanning.feature` (`REQ-WIFI-01`, `REQ-WIFI-02`) | **Full** |
 | **RQ-MED-05** | AP Reflection & Infrastructure M2U | `packet_routing_test.rs::test_ap_reflection_flow_stub`, `test_open_network_mdns_m2u`, `test_open_network_non_mdns_remains_broadcast`, `test_mdns_discovery_infrastructure_flow` | `bdd/wifi/NsdManager/wifi_service_discovery.feature` (`REQ-WIFI-07`), `bdd/network_services/nsd.feature` | **Full** |
 | **RQ-MED-06** | Unknown Unicast Flooding & DHCP Fallback | `packet_routing_test.rs::test_unknown_unicast_flooding`, `test_open_network_dhcp`, `test_secure_network_dhcp_broadcast` | `bdd/wifi/WifiManager/wifi_ap.feature` | **Full** |
 | **RQ-MED-07** | Disabled Chip Filtering | `packet_routing_test.rs::test_disabled_client_drop_stub`, `mod.rs::test_full_lifecycle_and_messaging` | `bdd/wifi/WifiManager/wifi_state.feature` | **Full** |

@@ -15,6 +15,9 @@
 //! Integration tests for multi-client shared radio MAC delivery and ToDS
 //! NullFunc BSSID learning (b/581470055).
 
+use netsim_model::ChipId;
+use netsim_packets::DataSubType;
+
 use crate::world::{AP_BSSID, MDNS_MULTICAST_MAC, World};
 
 const DEFAULT_OPEN_AP_BSSID: [u8; 6] = [0x02, 0x15, 0xb2, 0x00, 0x00, 0x01];
@@ -392,7 +395,7 @@ async fn test_colliding_hwsim_stations_receive_distinct_encrypted_m2u_frames() {
     world.given_a_secure_ap().await;
 
     world
-        .given_raw_chip_registered_with_nullfunc(
+        .given_raw_chip_associated_to_ap(
             CHIP_1,
             STA_MAC_A,
             SECURE_AP_SHARED_HWSIM_ADDR,
@@ -401,7 +404,7 @@ async fn test_colliding_hwsim_stations_receive_distinct_encrypted_m2u_frames() {
         )
         .await;
     world
-        .given_raw_chip_registered_with_nullfunc(
+        .given_raw_chip_associated_to_ap(
             CHIP_2,
             STA_MAC_B,
             SECURE_AP_SHARED_HWSIM_ADDR,
@@ -410,7 +413,7 @@ async fn test_colliding_hwsim_stations_receive_distinct_encrypted_m2u_frames() {
         )
         .await;
     world
-        .given_raw_chip_registered_with_nullfunc(
+        .given_raw_chip_associated_to_ap(
             CHIP_3,
             STA_MAC_C,
             SECURE_AP_SHARED_HWSIM_ADDR,
@@ -432,4 +435,65 @@ async fn test_colliding_hwsim_stations_receive_distinct_encrypted_m2u_frames() {
     world.then_raw_chip_receives_encrypted_m2u_frame(CHIP_1, &tk1, "SecureMdnsPayload").await;
     world.then_raw_chip_receives_encrypted_m2u_frame(CHIP_2, &tk2, "SecureMdnsPayload").await;
     world.then_raw_chip_receives_encrypted_m2u_frame(CHIP_3, &tk3, "SecureMdnsPayload").await;
+}
+
+// Scenario: Empty ToDS QoS Null frame is ACKed and learns hosted open-AP BSSID for downlink
+#[tokio::test]
+async fn test_to_ds_qos_nullfunc_acks_and_learns_bssid_for_unicast_downlink() {
+    // Given a default open AP and a fresh station (Chip 1)
+    let mut world = World::new_with_mock_gateway().await;
+    world.given_default_open_ap().await;
+    world.given_raw_chip(CHIP_1, STA_MAC_A).await;
+    // When Chip 1 sends an empty ToDS QoS Null frame and the gateway injects unicast downlink
+    let ack = world
+        .when_raw_chip_sends_hosted_null_frame(
+            ChipId(CHIP_1),
+            HWSIM_RADIO_ADDR,
+            DEFAULT_OPEN_AP_BSSID,
+            DataSubType::QosNodata,
+            false,
+        )
+        .await;
+    let payload = b"DownlinkAfterQosNull";
+    world.when_gateway_injects_downlink(&GATEWAY_MAC, &STA_MAC_A, payload);
+    // Then the QoS Null frame is ACKed and Chip 1 receives the unicast downlink frame
+    assert!(ack, "Expected TxInfoFrame ACK on empty ToDS QoS Null frame");
+    world
+        .then_raw_chip_receives_downlink(
+            CHIP_1,
+            payload,
+            STA_MAC_A,
+            HWSIM_RADIO_ADDR,
+            Some(FREQ_2412),
+        )
+        .await;
+}
+
+// Scenario: Undecrypted protected ToDS NullFunc frame on a secure AP is NACKed
+#[tokio::test]
+async fn test_undecrypted_protected_to_ds_nullfunc_is_nacked() {
+    // Given a secure AP and an associated station without an installed PTK (Chip 1)
+    let mut world = World::new_with_mock_gateway().await;
+    world.given_a_secure_ap().await;
+    world
+        .given_raw_chip_associated_to_ap(
+            CHIP_1,
+            STA_MAC_A,
+            SECURE_AP_SHARED_HWSIM_ADDR,
+            AP_BSSID,
+            FREQ_2412,
+        )
+        .await;
+    // When Chip 1 sends a protected ToDS NullFunc frame without keys
+    let ack = world
+        .when_raw_chip_sends_hosted_null_frame(
+            ChipId(CHIP_1),
+            SECURE_AP_SHARED_HWSIM_ADDR,
+            AP_BSSID,
+            DataSubType::Nodata,
+            true,
+        )
+        .await;
+    // Then the undecrypted protected NullFunc frame is NACKed
+    assert!(!ack, "Expected undecrypted protected NullFunc to be NACKed");
 }
