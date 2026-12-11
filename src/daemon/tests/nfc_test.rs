@@ -73,7 +73,7 @@ async fn test_grpc_nfc_service() {
 }
 
 // Scenario: Start two Cuttlefish NFC instances via -s inherited FDs and isolate NCI and power
-#[cfg(all(target_os = "linux", feature = "cuttlefish"))]
+#[cfg(all(unix, feature = "cuttlefish"))]
 #[test]
 fn test_multi_instance_cuttlefish_fd_startup_str_nfc_isolation() {
     const INSTANCE_0: &str = "cvd-nfc-0";

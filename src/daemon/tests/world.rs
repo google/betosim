@@ -450,7 +450,7 @@ pub struct World {
     ws_port: Option<u16>,
     ws_client: Option<ManualWebSocketClient>,
     keepalive_streams: Vec<tokio::net::TcpStream>,
-    #[cfg(all(target_os = "linux", feature = "cuttlefish"))]
+    #[cfg(all(unix, feature = "cuttlefish"))]
     nfc_guests: Vec<cuttlefish_nfc::CuttlefishNfcGuest>,
     temp_dir: PathBuf,
 }
@@ -565,7 +565,7 @@ impl World {
             ws_port,
             ws_client: None,
             keepalive_streams: Vec::new(),
-            #[cfg(all(target_os = "linux", feature = "cuttlefish"))]
+            #[cfg(all(unix, feature = "cuttlefish"))]
             nfc_guests: Vec::new(),
             temp_dir,
         }
@@ -2172,7 +2172,7 @@ impl World {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "cuttlefish"))]
+#[cfg(all(unix, feature = "cuttlefish"))]
 mod cuttlefish_nfc {
     use std::{
         io::Write as _,

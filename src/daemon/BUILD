@@ -74,6 +74,10 @@ netsim_rust_library(
     select_test_deps = select({
         "//:cuttlefish_enabled": [],
         "//conditions:default": ["@bytes"],
+    }) + select({
+        "//:cuttlefish_linux": ["@command-fds"],
+        "//:cuttlefish_macos": ["@command-fds"],
+        "//conditions:default": [],
     }),
     select_testing_deps = select({
         "@bazel_tools//src/conditions:windows": ["@winapi-util"],
