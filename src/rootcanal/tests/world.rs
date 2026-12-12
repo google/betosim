@@ -158,7 +158,7 @@ impl World {
     fn controller_ll_address(&self, id: Id) -> LlAddress {
         let addr = self.rootcanal.get_address(id).expect("controller should be registered");
         let mut addr_bytes = [0u8; 8];
-        addr_bytes[..6].copy_from_slice(addr.as_bytes());
+        addr_bytes[..6].copy_from_slice(&addr.to_le_bytes());
         LlAddress::try_from(u64::from_le_bytes(addr_bytes)).expect("valid 48-bit Bluetooth address")
     }
 

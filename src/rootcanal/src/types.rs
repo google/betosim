@@ -18,10 +18,10 @@ use std::{ffi::c_int, str::FromStr};
 
 use crate::error::{Error, Result};
 
-/// A Bluetooth address.
+/// A Bluetooth address stored in human-readable big-endian (MSB-first) order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Address {
-    /// The 6-byte address.
+    /// The 6-byte address in big-endian (MSB-first) order.
     pub address: [u8; 6],
 }
 
@@ -57,9 +57,10 @@ impl std::fmt::Display for Address {
 }
 
 impl Address {
-    /// Returns the address as a byte slice.
-    pub fn as_bytes(&self) -> &[u8; 6] {
-        &self.address
+    /// Returns the address bytes in little-endian HCI wire order (LSB first).
+    pub const fn to_le_bytes(&self) -> [u8; 6] {
+        let [b0, b1, b2, b3, b4, b5] = self.address;
+        [b5, b4, b3, b2, b1, b0]
     }
 
     /// Returns `true` if the address is resolvable.
@@ -99,5 +100,16 @@ impl TryFrom<c_int> for Phy {
             1 => Ok(Phy::BrEdr),
             unknown => Err(unknown),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_address_to_le_bytes() {
+        let address = Address::from_str("BB:AA:99:12:34:01").unwrap();
+        assert_eq!(address.to_le_bytes(), [0x01, 0x34, 0x12, 0x99, 0xAA, 0xBB]);
     }
 }

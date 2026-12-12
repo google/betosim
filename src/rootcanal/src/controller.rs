@@ -156,14 +156,18 @@ impl ControllerImpl {
                 None => (std::ptr::null(), 0),
             };
 
+            let hci_address = address.to_le_bytes();
+
             // Call the FFI to get the real controller pointer.
-            // SAFETY: `address` points to a valid 6-byte address for this call (C++ copies
-            // it synchronously). `FfiController` retains ownership of `context_ptr` and
-            // reclaims it in `ControllerImpl::drop` only after `ffi_controller_delete`
-            // destroys the C++ controller and its captured lambdas.
+            // SAFETY: `hci_address` points to a valid 6-byte little-endian HCI
+            // address (C++ RootCanal copies it synchronously into its LSB-first
+            // address type). `FfiController` retains ownership of `context_ptr`
+            // and reclaims it in `ControllerImpl::drop` only after
+            // `ffi_controller_delete` destroys the C++ controller and its
+            // captured lambdas.
             let controller_ptr = unsafe {
                 ffi::ffi_controller_new(
-                    address.as_bytes().as_ptr(),
+                    hci_address.as_ptr(),
                     Some(send_hci_trampoline),
                     Some(send_ll_trampoline),
                     Some(invalid_packet_trampoline),
@@ -885,10 +889,12 @@ mod tests {
         }
     }
 
-    fn new_recording_controller() -> (Controller, Arc<RecordedCallbacks>, Arc<RecordedBtOps>) {
+    fn new_recording_controller_with_address(
+        address: &str,
+    ) -> (Controller, Arc<RecordedCallbacks>, Arc<RecordedBtOps>) {
         let recorded_cbs = Arc::new(RecordedCallbacks::default());
         let recorded_ops = Arc::new(RecordedBtOps::default());
-        let address = Address::from_str(TEST_ADDRESS).unwrap();
+        let address = Address::from_str(address).unwrap();
         let controller = ControllerImpl::new(
             TEST_CONTROLLER_ID,
             address,
@@ -899,10 +905,57 @@ mod tests {
         (controller, recorded_cbs, recorded_ops)
     }
 
+    fn new_recording_controller() -> (Controller, Arc<RecordedCallbacks>, Arc<RecordedBtOps>) {
+        new_recording_controller_with_address(TEST_ADDRESS)
+    }
+
     const TEST_HCI_IDC_EVT: c_int = 0x04;
     const TEST_INVALID_REASON: c_int = 7;
     const TEST_TX_POWER: c_int = -12;
     const TEST_INVALID_NONZERO_LEN: usize = 4;
+    const HCI_COMMAND_PACKET: u8 = 0x01;
+    const HCI_EVENT_PACKET: u8 = 0x04;
+    const HCI_COMMAND_COMPLETE_EVENT: u8 = 0x0E;
+    const READ_BD_ADDR_OPCODE_LO: u8 = 0x09;
+    const READ_BD_ADDR_OPCODE_HI: u8 = 0x10;
+    const READ_BD_ADDR_PARAM_LEN: u8 = 0x0A;
+    const HCI_NUM_COMMAND_PACKETS: u8 = 0x01;
+    const HCI_STATUS_SUCCESS: u8 = 0x00;
+    const ASYMMETRIC_TEST_ADDRESS: &str = "BB:AA:99:12:34:01";
+
+    #[test]
+    fn test_read_bd_addr_returns_hci_le_wire_order() {
+        let (controller, recorded_cbs, _ops) =
+            new_recording_controller_with_address(ASYMMETRIC_TEST_ADDRESS);
+
+        controller.receive_hci(Bytes::from_static(&[
+            HCI_COMMAND_PACKET,
+            READ_BD_ADDR_OPCODE_LO,
+            READ_BD_ADDR_OPCODE_HI,
+            0x00,
+        ]));
+
+        // Bluetooth Core Spec HCI Read_BD_ADDR returns BD_ADDR LSB-first.
+        const EXPECTED_EVENT: [u8; 13] = [
+            HCI_EVENT_PACKET,
+            HCI_COMMAND_COMPLETE_EVENT,
+            READ_BD_ADDR_PARAM_LEN,
+            HCI_NUM_COMMAND_PACKETS,
+            READ_BD_ADDR_OPCODE_LO,
+            READ_BD_ADDR_OPCODE_HI,
+            HCI_STATUS_SUCCESS,
+            0x01,
+            0x34,
+            0x12,
+            0x99,
+            0xAA,
+            0xBB,
+        ];
+        assert_eq!(
+            *recorded_cbs.hci_packets.lock(),
+            vec![(TEST_CONTROLLER_ID, Bytes::from_static(&EXPECTED_EVENT))]
+        );
+    }
 
     #[test]
     fn test_ffi_bytes_rejects_len_above_isize_max() {

@@ -176,7 +176,7 @@ fn configure(
             primary_advertising_channel_map: ADV_CHANNELS_ALL,
             own_address_type: OwnAddressType::PUBLIC_DEVICE_ADDRESS,
             peer_address_type: PeerAddressType::PUBLIC_DEVICE_OR_IDENTITY_ADDRESS,
-            peer_address: PacketsAddress { bytes: address.address },
+            peer_address: PacketsAddress { bytes: address.to_le_bytes() },
             advertising_filter_policy: AdvertisingFilterPolicy::ALL_DEVICES,
             advertising_tx_power: tx_power_dbm,
             primary_advertising_phy: PrimaryPhyType::LE_1M,

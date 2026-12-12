@@ -932,9 +932,8 @@ impl World {
     pub async fn then_scanner_sees_adv_from(&mut self, scanner_name: &str, beacon_name: &str) {
         let beacon_id =
             *self.chips.get(beacon_name).expect(&format!("Beacon '{}' not found", beacon_name));
-        // Beacons created by World have address ...:ID.
-        // We know from previous analysis that raw packet data is Big Endian [0, 0, 0,
-        // 0, 0, ID]. So we just check the last byte.
+        // Beacons created by World advertise with address 60:70:80:90:HI:LO;
+        // `parse_hci_scan_report` returns human-readable MSB-first bytes.
         let expected_byte_5 = (beacon_id.0 & 0xFF) as u8;
         let expected_byte_4 = ((beacon_id.0 >> 8) & 0xFF) as u8;
 

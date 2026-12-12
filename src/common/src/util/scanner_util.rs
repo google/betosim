@@ -20,6 +20,7 @@ const REPORT_HEADER_LEN: usize = 9;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScanResult {
+    /// 6-byte Bluetooth address in human-readable big-endian (MSB-first) order.
     pub mac: [u8; 6],
     pub event_type: u8,
     pub rssi: i8,
@@ -46,12 +47,14 @@ pub fn parse_hci_scan_report(data: &[u8]) -> Result<Vec<ScanResult>, &'static st
     let mut remaining = rest_data;
 
     for _ in 0..num_reports {
-        // Packet is already Big Endian (human readable), do not reverse.
-        let Some((&[event_type, _addr_type, mac @ .., payload_len_raw], after_hdr)) =
+        let Some((&[event_type, _addr_type, b0, b1, b2, b3, b4, b5, payload_len_raw], after_hdr)) =
             remaining.split_first_chunk::<REPORT_HEADER_LEN>()
         else {
             return Err("Packet truncated: header exceeds buffer");
         };
+        // HCI LE Advertising Report carries BD_ADDR in little-endian wire order
+        // (LSB first); reverse into human-readable MSB-first order.
+        let mac = [b5, b4, b3, b2, b1, b0];
         let payload_len = payload_len_raw as usize;
         let Some((payload_slice, after_payload)) = after_hdr.split_at_checked(payload_len) else {
             return Err("Packet truncated: payload exceeds buffer");
@@ -99,7 +102,7 @@ mod tests {
         fn to_bytes(&self) -> impl Iterator<Item = u8> + 'a {
             [self.event_type, self.address_type]
                 .into_iter()
-                .chain(self.mac)
+                .chain(self.mac.into_iter().rev())
                 .chain([self.payload.len() as u8])
                 .chain(self.payload.iter().copied())
                 .chain([self.rssi as u8])
@@ -116,6 +119,30 @@ mod tests {
             .into_iter()
             .chain(reports)
             .collect()
+    }
+
+    #[test]
+    fn test_parse_hci_scan_report_reverses_le_wire_mac() {
+        // Raw LE Advertising Report entry for 11:22:33:44:55:66,
+        // LSB-first on the wire as [0x66, 0x55, 0x44, 0x33, 0x22, 0x11].
+        const RAW_RSSI_MINUS_50: u8 = (-50i8).cast_unsigned();
+        const RAW_REPORT: [u8; 10] = [
+            ADV_IND,
+            ADDR_TYPE_PUBLIC,
+            0x66,
+            0x55,
+            0x44,
+            0x33,
+            0x22,
+            0x11,
+            0x00,
+            RAW_RSSI_MINUS_50,
+        ];
+        let packet = build_hci_scan_report_packet(1, RAW_REPORT);
+
+        let results = parse_hci_scan_report(&packet).expect("Failed to parse LE wire scan report");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results.first().map(|r| r.mac), Some(TEST_MAC_1));
     }
 
     #[test]

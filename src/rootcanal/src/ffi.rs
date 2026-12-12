@@ -35,7 +35,8 @@ unsafe extern "C" {
     ///
     /// # Safety
     /// * `address` must be a valid, non-null pointer to a contiguous array of
-    ///   exactly 6 bytes (`[u8; 6]`).
+    ///   exactly 6 bytes (`[u8; 6]`) in little-endian HCI wire order (LSB
+    ///   first).
     /// * If `proto_bytes` is not null, `proto_len` must accurately reflect the
     ///   size of the readable memory it points to, and it must contain a valid
     ///   serialized Protobuf configuration.
