@@ -320,6 +320,9 @@ pub fn init(prefix: &'static str, is_verbose: bool) {
 
     let error_stats_layer = ErrorStatsLayer::new().with_filter(LevelFilter::WARN);
 
+    // Disable internal error logging explicitly: tracing-subscriber docs state
+    // the default is `true` (falling back to `eprintln!` and panicking on a broken
+    // stderr pipe), even though 0.3.23's `Layer::default()` currently uses `false`.
     #[cfg(not(feature = "cuttlefish"))]
     {
         let log_filter = if is_verbose { "debug" } else { "info" };
@@ -327,6 +330,7 @@ pub fn init(prefix: &'static str, is_verbose: bool) {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(log_filter));
         let fmt_layer = tracing_subscriber::fmt::layer()
             .with_writer(std::io::stderr)
+            .log_internal_errors(false)
             .event_format(CustomFormatter { prefix })
             .with_filter(filter);
         let _ = tracing_subscriber::registry().with(error_stats_layer).with(fmt_layer).try_init();
@@ -337,6 +341,7 @@ pub fn init(prefix: &'static str, is_verbose: bool) {
         let level = if is_verbose { LevelFilter::DEBUG } else { LevelFilter::INFO };
         let fmt_layer = tracing_subscriber::fmt::layer()
             .with_writer(std::io::stderr)
+            .log_internal_errors(false)
             .event_format(CustomFormatter { prefix })
             .with_filter(level);
         let _ = tracing_subscriber::registry().with(error_stats_layer).with(fmt_layer).try_init();
@@ -1004,6 +1009,31 @@ mod tests {
         assert!(snap.iter().any(|&(code, count)| code == 10001 && count >= 1));
     }
 
+    const CHILD_TEST_PASS_MARKER: &str = "1 passed; 0 failed";
+    const SUBPROCESS_SCRUBBED_ENV_VARS: &[&str] = &[
+        "RUST_LOG",
+        "XML_OUTPUT_FILE",
+        "GUNIT_OUTPUT",
+        "TESTBRIDGE_TEST_ONLY",
+        "TEST_SHARD_INDEX",
+        "TEST_TOTAL_SHARDS",
+        "TEST_SHARD_STATUS_FILE",
+    ];
+
+    fn isolated_child_command(env_var: &str, test_name: &str) -> (String, std::process::Command) {
+        let exact_filter = module_path!()
+            .split_once("::")
+            .map_or_else(|| test_name.to_string(), |(_, rel)| format!("{rel}::{test_name}"));
+        let current_exe = std::env::current_exe().expect("resolve current test binary");
+        let mut cmd = std::process::Command::new(current_exe);
+        cmd.args(["--exact", &exact_filter, "--test-threads=1", "--nocapture"])
+            .env(env_var, test_name);
+        for &var in SUBPROCESS_SCRUBBED_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        (exact_filter, cmd)
+    }
+
     // Run in a fresh subprocess because sibling tests (`test_init_for_test`,
     // `test_format_matches_legacy`) install a global subscriber in-process, which would mask
     // `Rebuilder::JustOne` regressions when running the full crate test binary.
@@ -1013,16 +1043,6 @@ mod tests {
         const SUBPROCESS_TEST_ENV: &str = "NETSIM_COMMON_LOGGER_TEST_SUBPROCESS";
         const CHILD_TEST_NAME: &str =
             "test_isolated_error_stats_prevents_unsubscribed_callsite_poisoning";
-        const CHILD_TEST_PASS_MARKER: &str = "1 passed; 0 failed";
-        const SCRUBBED_ENV_VARS: &[&str] = &[
-            "RUST_LOG",
-            "XML_OUTPUT_FILE",
-            "GUNIT_OUTPUT",
-            "TESTBRIDGE_TEST_ONLY",
-            "TEST_SHARD_INDEX",
-            "TEST_TOTAL_SHARDS",
-            "TEST_SHARD_STATUS_FILE",
-        ];
 
         if std::env::var_os(SUBPROCESS_TEST_ENV).as_deref()
             == Some(std::ffi::OsStr::new(CHILD_TEST_NAME))
@@ -1042,18 +1062,7 @@ mod tests {
             return;
         }
 
-        let exact_filter = module_path!().split_once("::").map_or_else(
-            || CHILD_TEST_NAME.to_string(),
-            |(_, rel)| format!("{rel}::{CHILD_TEST_NAME}"),
-        );
-        let current_exe = std::env::current_exe().expect("resolve current test binary");
-        let mut cmd = std::process::Command::new(current_exe);
-        cmd.args(["--exact", &exact_filter, "--test-threads=1", "--nocapture"])
-            .env(SUBPROCESS_TEST_ENV, CHILD_TEST_NAME);
-        for &var in SCRUBBED_ENV_VARS {
-            cmd.env_remove(var);
-        }
-
+        let (exact_filter, mut cmd) = isolated_child_command(SUBPROCESS_TEST_ENV, CHILD_TEST_NAME);
         let output = cmd.output().expect("run isolated logger child test");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1061,6 +1070,78 @@ mod tests {
             output.status.success() && stdout.contains(CHILD_TEST_PASS_MARKER),
             "Isolated child test {exact_filter} failed (status={:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
             output.status,
+        );
+    }
+
+    #[test]
+    fn test_init_survives_broken_stderr_and_records_error_stats() {
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            process::Stdio,
+        };
+
+        const TEST_ERROR_CODE: u32 = 110_001;
+        const SUBPROCESS_TEST_ENV: &str = "NETSIM_COMMON_BROKEN_STDERR_CHILD";
+        const CHILD_TEST_NAME: &str = "test_init_survives_broken_stderr_and_records_error_stats";
+        const READY_MARKER: &str = "NETSIM_BROKEN_STDERR_READY";
+        const GO_SIGNAL: &[u8] = b"G";
+
+        if std::env::var_os(SUBPROCESS_TEST_ENV).as_deref()
+            == Some(std::ffi::OsStr::new(CHILD_TEST_NAME))
+        {
+            // Redirect panic output to stdout so failures after stderr closes remain visible.
+            std::panic::set_hook(Box::new(|info| {
+                let mut out = std::io::stdout();
+                let _ = writeln!(out, "child panic: {info}");
+                let _ = out.flush();
+            }));
+            init("netsim", false);
+            let mut stdout = std::io::stdout();
+            // Leading newline separates the marker from libtest's in-progress `test ... ` prefix.
+            writeln!(stdout, "\n{READY_MARKER}").expect("write ready marker");
+            stdout.flush().expect("flush ready marker");
+            let mut go = [0u8; 1];
+            std::io::stdin().read_exact(&mut go).expect("read go signal");
+            assert_eq!(&go, GO_SIGNAL);
+
+            tracing::info!("info log on broken stderr");
+            tracing::error!(code = TEST_ERROR_CODE, "error log on broken stderr");
+            assert_eq!(snapshot_error_stats(), vec![(TEST_ERROR_CODE, 1)]);
+            return;
+        }
+
+        let (exact_filter, mut cmd) = isolated_child_command(SUBPROCESS_TEST_ENV, CHILD_TEST_NAME);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().expect("spawn broken-stderr child test");
+        let mut stdout = BufReader::new(child.stdout.take().expect("take child stdout"));
+        let mut seen_ready = false;
+        let mut banner = String::new();
+        let mut line = String::new();
+        while stdout.read_line(&mut line).expect("read child stdout") > 0 {
+            banner.push_str(&line);
+            if line.trim_end() == READY_MARKER {
+                seen_ready = true;
+                break;
+            }
+            line.clear();
+        }
+        assert!(seen_ready, "Child {exact_filter} exited before ready marker\nstdout:\n{banner}");
+
+        // Close the read end of the child stderr pipe so subsequent stderr writes fail with EPIPE.
+        drop(child.stderr.take());
+
+        let mut stdin = child.stdin.take().expect("take child stdin");
+        stdin.write_all(GO_SIGNAL).expect("signal child after closing stderr");
+        stdin.flush().expect("flush child stdin");
+        drop(stdin);
+
+        let mut rest = String::new();
+        let _ = stdout.read_to_string(&mut rest);
+        let status = child.wait().expect("wait for broken-stderr child test");
+        assert!(
+            status.success() && rest.contains(CHILD_TEST_PASS_MARKER),
+            "Broken-stderr child test {exact_filter} failed (status={status:?})\nstdout:\n{banner}{rest}",
         );
     }
 }
