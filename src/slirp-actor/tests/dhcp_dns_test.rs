@@ -124,8 +124,10 @@ fn create_dns_query_packet(
 const DHCP_CLIENT_MAC: [u8; 6] = [0x02, 0x15, 0xb2, 0x00, 0x00, 0x00];
 const DHCP_MAGIC_COOKIE: [u8; 4] = [0x63, 0x82, 0x53, 0x63];
 
-/// Builds a broadcast BOOTP/DHCP DISCOVER from `client_mac` (RFC 2131 §2).
-fn create_dhcp_discover_packet(client_mac: [u8; 6], xid: u32) -> bytes::Bytes {
+/// Builds a broadcast BOOTREQUEST from `client_mac` (RFC 2131 §2) with
+/// `options` placed after the magic cookie. Empty `options` makes a legacy
+/// BOOTP request with no DHCP message type.
+fn create_bootp_request_packet(client_mac: [u8; 6], xid: u32, options: &[u8]) -> bytes::Bytes {
     // Fixed-format BOOTP header is 236 bytes, then the magic cookie and options.
     let mut dhcp = vec![0u8; 236];
     dhcp[0] = 1; // op: BOOTREQUEST
@@ -135,7 +137,7 @@ fn create_dhcp_discover_packet(client_mac: [u8; 6], xid: u32) -> bytes::Bytes {
     dhcp[10..12].copy_from_slice(&0x8000u16.to_be_bytes()); // flags: broadcast
     dhcp[28..34].copy_from_slice(&client_mac); // chaddr
     dhcp.extend_from_slice(&DHCP_MAGIC_COOKIE);
-    dhcp.extend_from_slice(&[53, 1, 1]); // Option 53: DHCPDISCOVER
+    dhcp.extend_from_slice(options);
     dhcp.push(255); // End
 
     let mut udp_data = vec![0u8; 8 + dhcp.len()];
@@ -162,6 +164,56 @@ fn create_dhcp_discover_packet(client_mac: [u8; 6], xid: u32) -> bytes::Bytes {
     eth_payload_slice.copy_from_slice(&ip_data);
 
     bytes::Bytes::from(eth_data)
+}
+
+/// Builds a broadcast DHCP DISCOVER from `client_mac`.
+fn create_dhcp_discover_packet(client_mac: [u8; 6], xid: u32) -> bytes::Bytes {
+    create_bootp_request_packet(client_mac, xid, &[53, 1, 1])
+}
+
+/// Returns true for an IPv4 UDP frame sent from the DHCP server port.
+fn is_from_dhcp_server(frame: &bytes::Bytes) -> bool {
+    EthernetFrame::parse(frame)
+        .filter(|(eth, _)| eth.ethertype.get() == 0x0800)
+        .and_then(|(_, payload)| Ipv4Header::parse(payload))
+        .filter(|(ip, _)| ip.protocol == IP_P_UDP)
+        .and_then(|(_, payload)| UdpHeader::parse(payload))
+        .is_some_and(|(udp, _)| udp.source_port.get() == 67)
+}
+
+/// Waits for the next frame from the DHCP server port, skipping slirp's own
+/// ARP and NDP traffic, and returns its BOOTP payload after checking that it is
+/// a UDP 67 -> 68 BOOTREPLY for `xid` and `client_mac`.
+async fn expect_bootp_reply(
+    driver: &mut SlirpTestDriver,
+    xid: u32,
+    client_mac: [u8; 6],
+) -> Vec<u8> {
+    let reply = timeout(Duration::from_millis(500), driver.recv_matching(is_from_dhcp_server))
+        .await
+        .expect("Timed out waiting for BOOTP reply")
+        .expect("No BOOTP reply received");
+
+    let (eth, eth_payload) =
+        EthernetFrame::parse(&reply).expect("Failed to parse reply Ethernet frame");
+    assert_eq!(eth.ethertype.get(), 0x0800, "BOOTP reply must be IPv4");
+
+    let (ip, ip_payload) = Ipv4Header::parse(eth_payload).expect("Failed to parse IPv4 header");
+    assert_eq!(ip.protocol, IP_P_UDP, "BOOTP reply must be UDP");
+
+    let (udp, dhcp) = UdpHeader::parse(ip_payload).expect("Failed to parse UDP header");
+    assert_eq!(udp.source_port.get(), 67, "Reply must come from the DHCP server port");
+    assert_eq!(udp.dest_port.get(), 68, "Reply must target the DHCP client port");
+
+    assert_eq!(dhcp[0], 2, "Reply must be a BOOTREPLY");
+    assert_eq!(&dhcp[4..8], &xid.to_be_bytes(), "Reply must echo the request xid");
+    assert_eq!(&dhcp[28..34], &client_mac, "Reply must target the requesting MAC");
+    dhcp.to_vec()
+}
+
+/// Returns the `yiaddr` (assigned client address) field of a BOOTP payload.
+fn bootp_yiaddr(dhcp: &[u8]) -> Ipv4Addr {
+    Ipv4Addr::new(dhcp[16], dhcp[17], dhcp[18], dhcp[19])
 }
 
 /// Returns the value of DHCP option 53 (message type) from a BOOTP payload.
@@ -198,29 +250,9 @@ async fn run_dhcp_flow_test(backend: SlirpBackend) {
     // Then slirp's built-in DHCP server replies with an OFFER for this client.
     // DHCP is served inside slirp, so unlike the DNS tests this needs no host
     // network egress and the assertion can be unconditional.
-    let reply = timeout(Duration::from_millis(500), driver.recv_packet())
-        .await
-        .expect("Timed out waiting for DHCP OFFER")
-        .expect("No DHCP OFFER received");
-
-    let (eth, eth_payload) =
-        EthernetFrame::parse(&reply).expect("Failed to parse reply Ethernet frame");
-    assert_eq!(eth.ethertype.get(), 0x0800, "DHCP OFFER must be IPv4");
-
-    let (ip, ip_payload) = Ipv4Header::parse(eth_payload).expect("Failed to parse IPv4 header");
-    assert_eq!(ip.protocol, IP_P_UDP, "DHCP OFFER must be UDP");
-
-    let (udp, dhcp) = UdpHeader::parse(ip_payload).expect("Failed to parse UDP header");
-    assert_eq!(udp.source_port.get(), 67, "OFFER must come from the DHCP server port");
-    assert_eq!(udp.dest_port.get(), 68, "OFFER must target the DHCP client port");
-
-    assert_eq!(dhcp[0], 2, "OFFER must be a BOOTREPLY");
-    assert_eq!(&dhcp[4..8], &xid.to_be_bytes(), "OFFER must echo the request xid");
-    assert_eq!(&dhcp[28..34], &DHCP_CLIENT_MAC, "OFFER must target the requesting MAC");
-    assert_eq!(dhcp_message_type(dhcp), Some(2), "Expected a DHCPOFFER (option 53 == 2)");
-
-    let yiaddr = Ipv4Addr::new(dhcp[16], dhcp[17], dhcp[18], dhcp[19]);
-    assert_ne!(yiaddr, Ipv4Addr::UNSPECIFIED, "OFFER must assign a client address");
+    let offer = expect_bootp_reply(&mut driver, xid, DHCP_CLIENT_MAC).await;
+    assert_eq!(dhcp_message_type(&offer), Some(2), "Expected a DHCPOFFER (option 53 == 2)");
+    assert_ne!(bootp_yiaddr(&offer), Ipv4Addr::UNSPECIFIED, "OFFER must assign a client address");
 }
 
 #[tokio::test]
@@ -231,115 +263,36 @@ async fn test_dhcp_flow_parity() {
 }
 
 // -----------------------------------------------------------------------------
-// 2. DHCP DISCOVER / OFFER Handshake Test
+// 2. Legacy BOOTP Request Test
 // -----------------------------------------------------------------------------
 
-async fn run_dhcp_discover_handshake_test(backend: SlirpBackend) {
+async fn run_legacy_bootp_request_test(backend: SlirpBackend) {
     // Given a Slirp driver running the specified backend
     let mut driver = SlirpTestDriver::new(backend, None).await;
 
-    // When guest sends DHCP DISCOVER broadcast packet (0.0.0.0:68 ->
-    // 255.255.255.255:67)
-    let mut dhcp_payload = vec![0u8; 240];
-    dhcp_payload[0] = 1; // Boot Request
-    dhcp_payload[1] = 1; // Ethernet
-    dhcp_payload[2] = 6; // Hlen
+    // When the guest broadcasts a BOOTREQUEST with no DHCP message type option
+    let xid = 0x0b00_7001u32;
+    let request = create_bootp_request_packet(DHCP_CLIENT_MAC, xid, &[]);
+    assert!(driver.send_packet(request).await.is_ok(), "Failed to send BOOTP request");
 
-    // Magic cookie (0x63, 0x82, 0x53, 0x63)
-    dhcp_payload[236..240].copy_from_slice(&[0x63, 0x82, 0x53, 0x63]);
-
-    let mut udp_data = vec![0u8; 8 + dhcp_payload.len()];
-    let mut udp_builder = UdpPacketBuilder::new(&mut udp_data, 68, 67).unwrap();
-    udp_builder.payload_mut()[..dhcp_payload.len()].copy_from_slice(&dhcp_payload);
-    udp_builder.payload_len(dhcp_payload.len());
-    udp_builder.build();
-
-    let mut ip_data = vec![0u8; 20 + udp_data.len()];
-    let mut ipv4_builder = Ipv4Builder::new(
-        &mut ip_data,
-        IP_P_UDP,
-        Ipv4Addr::new(0, 0, 0, 0),
-        Ipv4Addr::new(255, 255, 255, 255),
-    )
-    .unwrap();
-    ipv4_builder.payload(&udp_data).unwrap();
-    ipv4_builder.build().unwrap();
-
-    let mut eth_data = vec![0u8; 14 + ip_data.len()];
-    let (eth_header_slice, eth_payload_slice) = eth_data.split_at_mut(14);
-    let eth_frame = EthernetFrame::mut_from_bytes(eth_header_slice).unwrap();
-    eth_frame.dst_addr = MacAddr { bytes: [0xff; 6] };
-    eth_frame.src_addr = MacAddr { bytes: [0x02, 0x15, 0xb2, 0x00, 0x00, 0x00] };
-    eth_frame.ethertype = 0x0800.into();
-    eth_payload_slice.copy_from_slice(&ip_data);
-
-    let result = driver.send_packet(bytes::Bytes::from(eth_data)).await;
-
-    // Then DHCP DISCOVER packet is accepted
-    assert!(result.is_ok());
+    // Then slirp answers with a BOOTREPLY assigning a guest address on the
+    // 10.0.2.0/24 virtual network. The first pool address depends on the
+    // build's SlirpConfig, so only the subnet is checked.
+    let reply = expect_bootp_reply(&mut driver, xid, DHCP_CLIENT_MAC).await;
+    let yiaddr = bootp_yiaddr(&reply);
+    assert_eq!(yiaddr.octets()[..3], [10, 0, 2], "yiaddr {yiaddr} must be in 10.0.2.0/24");
+    assert_ne!(yiaddr, Ipv4Addr::new(10, 0, 2, 2), "yiaddr must not be the gateway");
 }
 
 #[tokio::test]
-async fn test_dhcp_discover_handshake() {
+async fn test_legacy_bootp_request() {
     for backend in [SlirpBackend::CFfi, SlirpBackend::Native] {
-        run_dhcp_discover_handshake_test(backend).await;
+        run_legacy_bootp_request_test(backend).await;
     }
 }
 
 // -----------------------------------------------------------------------------
-// 3. DHCP REQUEST Lease Renewal Test
-// -----------------------------------------------------------------------------
-
-async fn run_dhcp_request_renewal_test(backend: SlirpBackend) {
-    // Given a Slirp driver running the specified backend
-    let mut driver = SlirpTestDriver::new(backend, None).await;
-
-    // When guest sends DHCP REQUEST packet for 10.0.2.15 to renew lease
-    let mut dhcp_payload = vec![0u8; 240];
-    dhcp_payload[0] = 1; // Boot Request
-    dhcp_payload[12..16].copy_from_slice(&[10, 0, 2, 15]); // Requested IP
-    dhcp_payload[236..240].copy_from_slice(&[0x63, 0x82, 0x53, 0x63]); // Magic Cookie
-
-    let mut udp_data = vec![0u8; 8 + dhcp_payload.len()];
-    let mut udp_builder = UdpPacketBuilder::new(&mut udp_data, 68, 67).unwrap();
-    udp_builder.payload_mut()[..dhcp_payload.len()].copy_from_slice(&dhcp_payload);
-    udp_builder.payload_len(dhcp_payload.len());
-    udp_builder.build();
-
-    let mut ip_data = vec![0u8; 20 + udp_data.len()];
-    let mut ipv4_builder = Ipv4Builder::new(
-        &mut ip_data,
-        IP_P_UDP,
-        Ipv4Addr::new(10, 0, 2, 15),
-        Ipv4Addr::new(10, 0, 2, 2),
-    )
-    .unwrap();
-    ipv4_builder.payload(&udp_data).unwrap();
-    ipv4_builder.build().unwrap();
-
-    let mut eth_data = vec![0u8; 14 + ip_data.len()];
-    let (eth_header_slice, eth_payload_slice) = eth_data.split_at_mut(14);
-    let eth_frame = EthernetFrame::mut_from_bytes(eth_header_slice).unwrap();
-    eth_frame.dst_addr = MacAddr { bytes: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56] };
-    eth_frame.src_addr = MacAddr { bytes: [0x02, 0x15, 0xb2, 0x00, 0x00, 0x00] };
-    eth_frame.ethertype = 0x0800.into();
-    eth_payload_slice.copy_from_slice(&ip_data);
-
-    let result = driver.send_packet(bytes::Bytes::from(eth_data)).await;
-
-    // Then DHCP REQUEST renewal packet is accepted
-    assert!(result.is_ok());
-}
-
-#[tokio::test]
-async fn test_dhcp_request_renewal() {
-    for backend in [SlirpBackend::CFfi, SlirpBackend::Native] {
-        run_dhcp_request_renewal_test(backend).await;
-    }
-}
-
-// -----------------------------------------------------------------------------
-// 4. DNS Proxy IPv4 "A" Record Query Test
+// 3. DNS Proxy IPv4 "A" Record Query Test
 // -----------------------------------------------------------------------------
 
 async fn run_dns_a_record_query_test(backend: SlirpBackend) {
@@ -368,7 +321,7 @@ async fn test_dns_a_record_query() {
 }
 
 // -----------------------------------------------------------------------------
-// 5. DNS Proxy IPv6 "AAAA" Record Query Test
+// 4. DNS Proxy IPv6 "AAAA" Record Query Test
 // -----------------------------------------------------------------------------
 
 async fn run_dns_aaaa_record_query_test(backend: SlirpBackend) {
@@ -397,7 +350,7 @@ async fn test_dns_aaaa_record_query() {
 }
 
 // -----------------------------------------------------------------------------
-// 6. DNS Proxy ICMP / UDP Ping Test
+// 5. DNS Proxy ICMP / UDP Ping Test
 // -----------------------------------------------------------------------------
 
 async fn run_icmp_ping_dns_test(backend: SlirpBackend) {
