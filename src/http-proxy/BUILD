@@ -22,6 +22,9 @@ netsim_rust_library(
     crate_name = "http_proxy",
     crate_root = "src/lib.rs",
     edition = "2024",
+    test_deps = [
+        "//src/testing",
+    ],
     deps = [
         "//src/packets",
         "//src/slirp",

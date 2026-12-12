@@ -252,6 +252,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    use netsim_testing::ReservedClosedPort;
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
@@ -435,9 +436,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_try_connect_stream_io_error_preserves_kind() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind listener");
-        let proxy_addr = listener.local_addr().expect("local addr");
-        drop(listener);
+        const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+        let reserved_port = ReservedClosedPort::try_new().await.expect("reserve closed port");
+        let proxy_addr = reserved_port.addr();
 
         let (_tx, rx) = mpsc::channel();
         let manager =
@@ -448,7 +449,11 @@ mod tests {
 
         assert!(manager.try_connect(target_addr, 1, Box::new(stream_connect)));
 
-        let (result, addr) = rx_stream.await.expect("oneshot receive");
+        let (result, addr) = timeout(CONNECT_TIMEOUT, rx_stream)
+            .await
+            .expect("connect should fail promptly")
+            .expect("oneshot receive");
+        drop(reserved_port);
         assert_eq!(addr, target_addr);
         assert_eq!(
             result.expect_err("expected connect error").kind(),

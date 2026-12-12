@@ -76,6 +76,7 @@ rust_test_host {
     rustlibs: [
         "libbase64_rust",
         "libbytes",
+        "libnetsim_next_netsim_testing_testing",
         "libnetsim_next_packets_testing",
         "libnetsim_next_slirp_testing",
         "libparking_lot",
@@ -109,6 +110,7 @@ rust_test_host {
         "libbase64_rust",
         "libbytes",
         "libnetsim_next_http_proxy_testing",
+        "libnetsim_next_netsim_testing_testing",
         "libnetsim_next_packets_testing",
         "libnetsim_next_slirp_testing",
         "libparking_lot",

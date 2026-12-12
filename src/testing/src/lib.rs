@@ -23,3 +23,8 @@ pub use logger::setup;
 mod mocks;
 #[cfg(feature = "testing")]
 pub use mocks::{DisconnectedSink, PinnedSink, mock_broken_sink, mock_sink, mock_stream};
+
+#[cfg(feature = "testing")]
+mod net;
+#[cfg(feature = "testing")]
+pub use net::ReservedClosedPort;
