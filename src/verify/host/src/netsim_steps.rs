@@ -22,6 +22,12 @@ use crate::{
 
 pub struct NetsimWorld;
 
+impl Default for NetsimWorld {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl NetsimWorld {
     pub fn new() -> Self {
         Self
@@ -48,48 +54,37 @@ pub mod steps {
     const DEFAULT_POSITION_DELTA: f32 = 0.001;
 
     fn evaluate_condition(key: &str, actual: &str, expected: &str) -> Result<(), String> {
+        use std::cmp::Ordering;
+
         if expected == "*" {
             return Ok(());
         }
-        if expected.starts_with(">=") {
-            let exp_val =
-                expected[2..].parse::<f64>().map_err(|e| format!("Parse expected value: {}", e))?;
-            let act_val =
-                actual.parse::<f64>().map_err(|e| format!("Parse actual value: {}", e))?;
-            if !(act_val >= exp_val) {
-                return Err(format!("Expected '{}' >= {}, but got {}", key, exp_val, act_val));
+        if let Some(rest) = expected.strip_prefix(">=") {
+            let exp_val = rest.parse::<f64>().map_err(|e| format!("Parse expected value: {e}"))?;
+            let act_val = actual.parse::<f64>().map_err(|e| format!("Parse actual value: {e}"))?;
+            if !matches!(act_val.partial_cmp(&exp_val), Some(Ordering::Greater | Ordering::Equal)) {
+                return Err(format!("Expected '{key}' >= {exp_val}, but got {act_val}"));
             }
-        } else if expected.starts_with(">") {
-            let exp_val =
-                expected[1..].parse::<f64>().map_err(|e| format!("Parse expected value: {}", e))?;
-            let act_val =
-                actual.parse::<f64>().map_err(|e| format!("Parse actual value: {}", e))?;
-            if !(act_val > exp_val) {
-                return Err(format!("Expected '{}' > {}, but got {}", key, exp_val, act_val));
+        } else if let Some(rest) = expected.strip_prefix('>') {
+            let exp_val = rest.parse::<f64>().map_err(|e| format!("Parse expected value: {e}"))?;
+            let act_val = actual.parse::<f64>().map_err(|e| format!("Parse actual value: {e}"))?;
+            if !matches!(act_val.partial_cmp(&exp_val), Some(Ordering::Greater)) {
+                return Err(format!("Expected '{key}' > {exp_val}, but got {act_val}"));
             }
-        } else if expected.starts_with("<=") {
-            let exp_val =
-                expected[2..].parse::<f64>().map_err(|e| format!("Parse expected value: {}", e))?;
-            let act_val =
-                actual.parse::<f64>().map_err(|e| format!("Parse actual value: {}", e))?;
-            if !(act_val <= exp_val) {
-                return Err(format!("Expected '{}' <= {}, but got {}", key, exp_val, act_val));
+        } else if let Some(rest) = expected.strip_prefix("<=") {
+            let exp_val = rest.parse::<f64>().map_err(|e| format!("Parse expected value: {e}"))?;
+            let act_val = actual.parse::<f64>().map_err(|e| format!("Parse actual value: {e}"))?;
+            if !matches!(act_val.partial_cmp(&exp_val), Some(Ordering::Less | Ordering::Equal)) {
+                return Err(format!("Expected '{key}' <= {exp_val}, but got {act_val}"));
             }
-        } else if expected.starts_with("<") {
-            let exp_val =
-                expected[1..].parse::<f64>().map_err(|e| format!("Parse expected value: {}", e))?;
-            let act_val =
-                actual.parse::<f64>().map_err(|e| format!("Parse actual value: {}", e))?;
-            if !(act_val < exp_val) {
-                return Err(format!("Expected '{}' < {}, but got {}", key, exp_val, act_val));
+        } else if let Some(rest) = expected.strip_prefix('<') {
+            let exp_val = rest.parse::<f64>().map_err(|e| format!("Parse expected value: {e}"))?;
+            let act_val = actual.parse::<f64>().map_err(|e| format!("Parse actual value: {e}"))?;
+            if !matches!(act_val.partial_cmp(&exp_val), Some(Ordering::Less)) {
+                return Err(format!("Expected '{key}' < {exp_val}, but got {act_val}"));
             }
-        } else {
-            if actual.trim() != expected.trim() {
-                return Err(format!(
-                    "Expected '{}' to be '{}', but got '{}'",
-                    key, expected, actual
-                ));
-            }
+        } else if actual.trim() != expected.trim() {
+            return Err(format!("Expected '{key}' to be '{expected}', but got '{actual}'"));
         }
         Ok(())
     }
@@ -108,15 +103,15 @@ pub mod steps {
         y: f32,
         z: f32,
     ) -> Result<(), String> {
-        let resolved_actor = w.resolve_placeholders(&format!("@{}", actor));
+        let resolved_actor = w.resolve_placeholders(&format!("@{actor}"));
         let netsim_device = w
             .map_actor_to_netsim(&resolved_actor)
-            .map_err(|e| format!("got netsim device name: {}", e))?;
+            .map_err(|e| format!("got netsim device name: {e}"))?;
 
         w.log_step(
             "@netsim",
             "->",
-            &format!("Moves {} ({}) to {}, {}, {}", resolved_actor, netsim_device, x, y, z),
+            &format!("Moves {resolved_actor} ({netsim_device}) to {x}, {y}, {z}"),
         );
         if w.is_dry_run {
             return Ok(());
@@ -240,11 +235,11 @@ pub mod steps {
         w.log_step(
             "@netsim",
             "THEN",
-            &format!("observes \"{}\" should be \"{}\"", key, expected_value),
+            &format!("observes \"{key}\" should be \"{expected_value}\""),
         );
         w.fetch_observables().await?;
         let actual_value =
-            w.variables.get(&key).ok_or_else(|| format!("Observable '{}' not found", key))?;
+            w.variables.get(&key).ok_or_else(|| format!("Observable '{key}' not found"))?;
         evaluate_condition(&key, actual_value, &expected_value)?;
         Ok(())
     }
@@ -259,9 +254,9 @@ pub mod steps {
         let expected_fields = features::vertical_table_to_map(&table);
 
         for (key, expected_value) in expected_fields {
-            w.log_step("@netsim", "INFO", &format!("  | {} | {} |", key, expected_value));
+            w.log_step("@netsim", "INFO", &format!("  | {key} | {expected_value} |"));
             let actual_value =
-                w.variables.get(&key).ok_or_else(|| format!("Observable '{}' not found", key))?;
+                w.variables.get(&key).ok_or_else(|| format!("Observable '{key}' not found"))?;
             evaluate_condition(&key, actual_value, &expected_value)?;
         }
         Ok(())
@@ -336,15 +331,15 @@ pub mod steps {
         z: f32,
         delta: f32,
     ) -> Result<(), String> {
-        let resolved_actor = w.resolve_placeholders(&format!("@{}", actor));
+        let resolved_actor = w.resolve_placeholders(&format!("@{actor}"));
         let netsim_device = w
             .map_actor_to_netsim(&resolved_actor)
-            .map_err(|e| format!("got netsim device name: {}", e))?;
+            .map_err(|e| format!("got netsim device name: {e}"))?;
 
         w.log_step(
             "@netsim",
             "THEN",
-            &format!("Device '{}' ({}) is at {}, {}, {}", resolved_actor, netsim_device, x, y, z),
+            &format!("Device '{resolved_actor}' ({netsim_device}) is at {x}, {y}, {z}"),
         );
 
         if w.is_dry_run {
@@ -353,13 +348,13 @@ pub mod steps {
 
         let output = w.run_netsim_command(&["devices", "--json"])?;
         let json: serde_json::Value = serde_json::from_slice(&output.stdout)
-            .map_err(|e| format!("Failed to parse netsim devices JSON: {}", e))?;
+            .map_err(|e| format!("Failed to parse netsim devices JSON: {e}"))?;
 
         let devices = json["devices"].as_array().ok_or("Invalid JSON: missing devices array")?;
         let device = devices
             .iter()
             .find(|d| d["name"].as_str() == Some(&netsim_device))
-            .ok_or_else(|| format!("Device '{}' not found in netsim devices", netsim_device))?;
+            .ok_or_else(|| format!("Device '{netsim_device}' not found in netsim devices"))?;
 
         let pos = device.get("pose").and_then(|p| p.get("position")).unwrap_or(&device["position"]);
         let act_x = pos["x"].as_f64().unwrap_or(0.0) as f32;
@@ -368,8 +363,7 @@ pub mod steps {
 
         if (act_x - x).abs() > delta || (act_y - y).abs() > delta || (act_z - z).abs() > delta {
             return Err(format!(
-                "Device '{}' position mismatch. Expected: {}, {}, {}. Actual: {}, {}, {}",
-                netsim_device, x, y, z, act_x, act_y, act_z
+                "Device '{netsim_device}' position mismatch. Expected: {x}, {y}, {z}. Actual: {act_x}, {act_y}, {act_z}"
             ));
         }
         Ok(())
@@ -488,7 +482,7 @@ pub mod steps {
         w: &mut TestContext,
         expected_version: String,
     ) -> Result<(), String> {
-        w.log_step("@netsim", "THEN", &format!("Version is '{}'", expected_version));
+        w.log_step("@netsim", "THEN", &format!("Version is '{expected_version}'"));
 
         if w.is_dry_run {
             return Ok(());
@@ -500,8 +494,7 @@ pub mod steps {
 
         if version != expected_version {
             return Err(format!(
-                "Version mismatch. Expected: {}. Actual: {}",
-                expected_version, version
+                "Version mismatch. Expected: {expected_version}. Actual: {version}"
             ));
         }
         Ok(())
@@ -512,7 +505,7 @@ pub mod steps {
         w: &mut TestContext,
         expected_count: usize,
     ) -> Result<(), String> {
-        w.log_step("@netsim", "THEN", &format!("Has at least {} devices", expected_count));
+        w.log_step("@netsim", "THEN", &format!("Has at least {expected_count} devices"));
 
         if w.is_dry_run {
             return Ok(());
@@ -520,14 +513,13 @@ pub mod steps {
 
         let output = w.run_netsim_command(&["devices", "--json"])?;
         let json: serde_json::Value = serde_json::from_slice(&output.stdout)
-            .map_err(|e| format!("Failed to parse netsim devices JSON: {}", e))?;
+            .map_err(|e| format!("Failed to parse netsim devices JSON: {e}"))?;
 
-        let devices = json["devices"].as_array().map(|a| a.len()).unwrap_or(0);
+        let devices = json["devices"].as_array().map_or(0, Vec::len);
 
         if devices < expected_count {
             return Err(format!(
-                "Device count too low. Expected at least: {}. Actual: {}",
-                expected_count, devices
+                "Device count too low. Expected at least: {expected_count}. Actual: {devices}"
             ));
         }
         Ok(())

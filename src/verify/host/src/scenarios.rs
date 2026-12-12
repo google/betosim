@@ -33,10 +33,10 @@ async fn run_feature(
     name: &str,
     content: &str,
 ) -> Result<(), String> {
-    if let Some(f) = &ctx.filter {
-        if !name.contains(f) {
-            return Ok(());
-        }
+    if let Some(f) = &ctx.filter
+        && !name.contains(f)
+    {
+        return Ok(());
     }
     if ctx.is_dry_run {
         features.dry_run_list(content);
@@ -50,7 +50,7 @@ async fn run_feature(
         }
 
         match features.execute_from_memory(content, ctx).await {
-            Ok(_) => {
+            Ok(()) => {
                 if is_retry {
                     println!("INFO: Feature succeeded on retry after hard reset.");
                 }
@@ -58,14 +58,13 @@ async fn run_feature(
                 break;
             }
             Err(e) => {
-                if !is_retry {
-                    println!("WARN: Feature failed: {}. Attempting isolation recovery...", e);
-                } else {
-                    println!("ERROR: Feature failed again on retry: {}", e);
+                if is_retry {
+                    println!("ERROR: Feature failed again on retry: {e}");
                     // Reset actors again (hard) to be safe for next scenarios if keep_going is true
                     ctx.reset_actors(true).await?;
                     return Err(e);
                 }
+                println!("WARN: Feature failed: {e}. Attempting isolation recovery...");
             }
         }
     }
@@ -80,7 +79,7 @@ fn find_feature_files(
     let read_dir = match std::fs::read_dir(dir) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("WARN: Failed to read directory {:?}: {}", dir, e);
+            eprintln!("WARN: Failed to read directory {}: {e}", dir.display());
             return;
         }
     };
@@ -89,7 +88,7 @@ fn find_feature_files(
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                eprintln!("WARN: Failed to read entry: {}", e);
+                eprintln!("WARN: Failed to read entry: {e}");
                 continue;
             }
         };
@@ -103,14 +102,14 @@ fn find_feature_files(
             let canonical = match path.canonicalize() {
                 Ok(c) => c,
                 Err(e) => {
-                    eprintln!("WARN: Failed to canonicalize path {:?}: {}", path, e);
+                    eprintln!("WARN: Failed to canonicalize path {}: {e}", path.display());
                     continue;
                 }
             };
             if visited.insert(canonical.clone()) {
                 find_feature_files(&path, entries, visited);
             }
-        } else if path.is_file() && path.extension().map_or(false, |ext| ext == "feature") {
+        } else if path.is_file() && path.extension().is_some_and(|ext| ext == "feature") {
             entries.push(path);
         }
     }
@@ -121,19 +120,18 @@ pub async fn run_suite(
     mut features: features::Features<TestContext>,
     spec_dir: Option<String>,
 ) -> Result<(), String> {
-    let dir_path = match spec_dir {
-        Some(path) => path,
-        None => return Err("No spec directory provided. Use --spec-dir.".to_string()),
+    let Some(dir_path) = spec_dir else {
+        return Err("No spec directory provided. Use --spec-dir.".to_string());
     };
     let dir = std::path::Path::new(&dir_path);
     if !dir.is_dir() {
-        return Err(format!("Features directory not found: {}", dir_path));
+        return Err(format!("Features directory not found: {dir_path}"));
     }
 
     let mut entries = Vec::new();
     let mut visited = std::collections::HashSet::new();
     visited.insert(dir.canonicalize().map_err(|e| e.to_string())?);
-    find_feature_files(&dir, &mut entries, &mut visited);
+    find_feature_files(dir, &mut entries, &mut visited);
     // Sort for deterministic order
     entries.sort();
 
@@ -143,9 +141,9 @@ pub async fn run_suite(
         let filename = path.file_name().unwrap().to_string_lossy().into_owned();
         let content = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
         match run_feature(&mut features, ctx, &filename, &content).await {
-            Ok(_) => {}
+            Ok(()) => {}
             Err(e) => {
-                error_messages.push(format!("{}: {:?}", filename, e));
+                error_messages.push(format!("{filename}: {e:?}"));
                 if !ctx.keep_going {
                     return Err(e);
                 }
@@ -156,7 +154,7 @@ pub async fn run_suite(
     if !error_messages.is_empty() {
         println!("\n--- Test Failures Summary ---");
         for msg in &error_messages {
-            println!("{}", msg);
+            println!("{msg}");
         }
         return Err("Some specifications failed".to_string());
     }

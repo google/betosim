@@ -115,7 +115,7 @@ pub async fn run(
     if let Some(tags) = args.ignore_tags {
         features.ignore_tags_str(&tags);
     }
-    scenarios::run_suite(&mut ctx, features, args.spec_dir).await.map_err(|e| e.to_string())?;
+    scenarios::run_suite(&mut ctx, features, args.spec_dir).await?;
     Ok(())
 }
 
@@ -151,7 +151,7 @@ pub async fn list_scenarios(
         guest_instrumentation: "com.android.verify.vbs/com.android.verify.vbs.VbsInstrumentation"
             .to_string(),
     };
-    scenarios::run_suite(&mut ctx, features, spec_dir).await.map_err(|e| e.to_string())?;
+    scenarios::run_suite(&mut ctx, features, spec_dir).await?;
     Ok(())
 }
 
@@ -187,7 +187,7 @@ impl features::World for TestContext {
                 if let Some(agent) = self.android.devices.get_mut(&key) {
                     // "resets world" is defined in LifecycleSteps.kt
                     if let Err(e) = agent.execute_step("resets world", 60).await {
-                        eprintln!("WARN: Failed to reset world on {}: {}", key, e);
+                        eprintln!("WARN: Failed to reset world on {key}: {e}");
                     }
                 }
             }
@@ -206,11 +206,8 @@ impl features::World for TestContext {
                 } else {
                     let android = self
                         .get_android_actor_mut(&key)
-                        .ok_or_else(|| format!("Android actor '{}' not found", key))?;
-                    let vars = android
-                        .execute_step("fetch feature observables", 60)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                        .ok_or_else(|| format!("Android actor '{key}' not found"))?;
+                    let vars = android.execute_step("fetch feature observables", 60).await?;
                     self.variables.extend(vars);
                 }
             }
@@ -224,9 +221,8 @@ impl features::World for TestContext {
                 let devices_output = self.run_netsim_command(&["devices", "--json"])?;
                 let devices_json: serde_json::Value =
                     serde_json::from_slice(&devices_output.stdout)
-                        .map_err(|e| format!("Failed to parse netsim devices JSON: {}", e))?;
-                let devices_count =
-                    devices_json["devices"].as_array().map(|a| a.len()).unwrap_or(0);
+                        .map_err(|e| format!("Failed to parse netsim devices JSON: {e}"))?;
+                let devices_count = devices_json["devices"].as_array().map_or(0, Vec::len);
                 self.variables.insert("connected-devices".to_string(), devices_count.to_string());
 
                 // Fetch version
@@ -249,7 +245,7 @@ impl TestContext {
             std::process::Command::new("netsim")
         };
         cmd.args(args);
-        let output = cmd.output().map_err(|e| format!("Failed to run netsim command: {}", e))?;
+        let output = cmd.output().map_err(|e| format!("Failed to run netsim command: {e}"))?;
         if !output.status.success() {
             return Err(format!(
                 "netsim command failed: {}",
@@ -331,17 +327,17 @@ impl TestContext {
         params.target = self.resolve_placeholders(&params.target);
 
         if actor == "@host" {
-            return self.host.run_client(params).await.map_err(|e| e.to_string());
+            return self.host.run_client(params).await;
         } else if actor == "@adb" {
-            return self.adb.run_client(params).await.map_err(|e| e.to_string());
+            return self.adb.run_client(params).await;
         } else if actor == "@netsim" {
-            return self.netsim.run_client(params).await.map_err(|e| e.to_string());
+            return self.netsim.run_client(params).await;
         }
 
         if let Some(agent) = self.get_android_actor_mut(actor) {
-            Ok(agent.run_client(params).await.map_err(|e| e.to_string())?)
+            agent.run_client(params).await
         } else {
-            Err(format!("Unknown actor: {}", actor))
+            Err(format!("Unknown actor: {actor}"))
         }
     }
 
@@ -374,7 +370,7 @@ impl TestContext {
                 } else {
                     let agent = self
                         .get_android_actor_mut(actor)
-                        .ok_or_else(|| format!("Unknown actor: {}", actor))?;
+                        .ok_or_else(|| format!("Unknown actor: {actor}"))?;
                     agent.set_silent(true);
                 }
             }
@@ -412,7 +408,7 @@ impl TestContext {
                 } else {
                     let agent = self
                         .get_android_actor_mut(actor)
-                        .ok_or_else(|| format!("Unknown actor: {}", actor))?;
+                        .ok_or_else(|| format!("Unknown actor: {actor}"))?;
                     agent.set_silent(false);
                 }
             }
@@ -434,14 +430,14 @@ impl TestContext {
             return Ok(());
         }
 
-        self.host.reset_actor().await.map_err(|e| e.to_string())?;
-        self.adb.reset_actor().await.map_err(|e| e.to_string())?;
+        self.host.reset_actor().await?;
+        self.adb.reset_actor().await?;
 
         // Reset netsim via CLI
         self.run_netsim_command(&["reset"])?;
 
         for agent in self.android.devices.values_mut() {
-            agent.reset_actor(hard).await.map_err(|e| e.to_string())?;
+            agent.reset_actor(hard).await?;
         }
         Ok(())
     }
@@ -457,7 +453,7 @@ impl TestContext {
             } else {
                 resolved
             };
-            eprintln!("    {:<6} {} {}", prefix, tag, capitalized);
+            eprintln!("    {prefix:<6} {tag} {capitalized}");
         }
     }
 
@@ -465,7 +461,7 @@ impl TestContext {
     pub fn log_info(&self, actor: &str, msg: &str) {
         if self.is_verbose {
             let tag = self.actor_tag(actor);
-            eprintln!("INFO   {:<20} {}", tag, msg);
+            eprintln!("INFO   {tag:<20} {msg}");
         }
     }
 
@@ -486,9 +482,9 @@ impl TestContext {
             actor.to_string()
         };
         if !label.starts_with('@') {
-            label = format!("@{}", label);
+            label = format!("@{label}");
         }
-        format!("{:width$}", label, width = LABEL_WIDTH)
+        format!("{label:LABEL_WIDTH$}")
     }
 
     fn log_iperf_line(&self, actor: &str, tp: Throughput, start: f64) {
@@ -530,7 +526,7 @@ impl TestContext {
 
         // Resolve variables from HashMap
         for (key, val) in &self.variables {
-            res = res.replace(&format!("{{{}}}", key), val);
+            res = res.replace(&format!("{{{key}}}"), val);
         }
 
         // Helpers
@@ -549,9 +545,10 @@ impl TestContext {
         // Resolve @avd:N placeholders
         for (i, key) in self.android.avd_keys.iter().enumerate() {
             let n = i + 1;
-            let tag = format!("@avd:{}", n);
-            let label = self.android.devices.get(key).map(|e| e.get_label()).unwrap_or(key.clone());
-            res = res.replace(&tag, &format!("@{}", label));
+            let tag = format!("@avd:{n}");
+            let label =
+                self.android.devices.get(key).map_or_else(|| key.clone(), AndroidDevice::get_label);
+            res = res.replace(&tag, &format!("@{label}"));
         }
 
         // Fallback for @avd
@@ -560,9 +557,8 @@ impl TestContext {
                 .android
                 .devices
                 .get(&self.android.avd_keys[0])
-                .map(|e| e.get_label())
-                .unwrap_or("@avd:1".to_string());
-            res = res.replace("@avd", &format!("@{}", label));
+                .map_or_else(|| "@avd:1".to_string(), AndroidDevice::get_label);
+            res = res.replace("@avd", &format!("@{label}"));
         }
 
         res

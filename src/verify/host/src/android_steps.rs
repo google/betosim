@@ -71,6 +71,12 @@ pub struct AndroidWorld {
     pub avd_keys: Vec<String>,
 }
 
+impl Default for AndroidWorld {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AndroidWorld {
     pub fn new() -> Self {
         Self { devices: HashMap::new(), avd_keys: Vec::new() }
@@ -78,7 +84,7 @@ impl AndroidWorld {
 
     pub fn register(&mut self, agent: AndroidDevice) {
         let idx = self.avd_keys.len() + 1;
-        let key = format!("@avd:{}", idx);
+        let key = format!("@avd:{idx}");
         self.devices.insert(key.clone(), agent);
         self.avd_keys.push(key);
     }
@@ -94,7 +100,7 @@ impl AndroidWorld {
     }
 
     pub fn get_all_serials(&self) -> HashSet<String> {
-        self.devices.values().filter_map(|a| a.get_serial()).collect()
+        self.devices.values().filter_map(AndroidDevice::get_serial).collect()
     }
 
     pub fn resolve_key(&self, actor: &str) -> Option<String> {
@@ -110,23 +116,23 @@ impl AndroidWorld {
         }
 
         // Handle @avd:N
-        if let Some(idx_str) = actor.strip_prefix("@avd:") {
-            if let Ok(idx) = idx_str.parse::<usize>() {
-                if idx > 0 && idx <= self.avd_keys.len() {
-                    return Some(self.avd_keys[idx - 1].clone());
-                }
-                return Some(format!("@avd:{}", idx));
+        if let Some(idx_str) = actor.strip_prefix("@avd:")
+            && let Ok(idx) = idx_str.parse::<usize>()
+        {
+            if idx > 0 && idx <= self.avd_keys.len() {
+                return Some(self.avd_keys[idx - 1].clone());
             }
+            return Some(format!("@avd:{idx}"));
         }
 
         // Handle @android:N
-        if let Some(idx_str) = actor.strip_prefix("@android:") {
-            if let Ok(idx) = idx_str.parse::<usize>() {
-                if idx > 0 && idx <= self.avd_keys.len() {
-                    return Some(self.avd_keys[idx - 1].clone());
-                }
-                return Some(format!("@avd:{}", idx));
+        if let Some(idx_str) = actor.strip_prefix("@android:")
+            && let Ok(idx) = idx_str.parse::<usize>()
+        {
+            if idx > 0 && idx <= self.avd_keys.len() {
+                return Some(self.avd_keys[idx - 1].clone());
             }
+            return Some(format!("@avd:{idx}"));
         }
 
         Some(actor.to_string())
@@ -250,7 +256,7 @@ impl AndroidDevice {
                 .status()
                 .map_err(|e| e.to_string())?;
             if !status.success() {
-                return Err(format!("Failed to install APK: {}", apk));
+                return Err(format!("Failed to install APK: {apk}"));
             }
         }
         Ok(())
@@ -275,8 +281,8 @@ impl AndroidDevice {
         self.feedback_port = Some(port);
         self.adb_command()
             .arg("reverse")
-            .arg(format!("tcp:{}", port))
-            .arg(format!("tcp:{}", port))
+            .arg(format!("tcp:{port}"))
+            .arg(format!("tcp:{port}"))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -322,7 +328,7 @@ impl AndroidDevice {
                                         let json_str = match String::from_utf8(bytes.to_vec()) {
                                             Ok(s) => s,
                                             Err(e) => {
-                                                eprintln!("!! ERR: Invalid UTF-8: {}", e);
+                                                eprintln!("!! ERR: Invalid UTF-8: {e}");
                                                 continue;
                                             }
                                         };
@@ -332,13 +338,10 @@ impl AndroidDevice {
                                         {
                                             match msg {
                                                 GuestMessage::Event { event_type, message } => {
-                                                    if event_type == "Log" {
-                                                        if !silent_clone.load(Ordering::SeqCst) {
-                                                            Self::print_hdd_line(
-                                                                &name_clone,
-                                                                &message,
-                                                            );
-                                                        }
+                                                    if event_type == "Log"
+                                                        && !silent_clone.load(Ordering::SeqCst)
+                                                    {
+                                                        Self::print_hdd_line(&name_clone, &message);
                                                     }
                                                 }
                                                 GuestMessage::Response { .. }
@@ -347,11 +350,11 @@ impl AndroidDevice {
                                                 }
                                             }
                                         } else {
-                                            eprintln!("!! ERR: Failed to parse JSON: {}", json_str);
+                                            eprintln!("!! ERR: Failed to parse JSON: {json_str}");
                                         }
                                     }
                                     Err(e) => {
-                                        eprintln!("!! ERR: Failed to read frame: {}", e);
+                                        eprintln!("!! ERR: Failed to read frame: {e}");
                                         break;
                                     }
                                 }
@@ -359,7 +362,7 @@ impl AndroidDevice {
                         });
                     }
                     Err(e) => {
-                        eprintln!("!! ERR: Failed to accept feedback connection: {}", e);
+                        eprintln!("!! ERR: Failed to accept feedback connection: {e}");
                     }
                 }
             }
@@ -369,7 +372,7 @@ impl AndroidDevice {
 
     fn print_hdd_line(name: &str, line: &str) {
         let line = line.trim();
-        let actor_tag = format!("@{:width$}", name, width = LABEL_WIDTH);
+        let actor_tag = format!("@{name:LABEL_WIDTH$}");
         if line.starts_with("GIVEN")
             || line.starts_with("WHEN")
             || line.starts_with("AND")
@@ -448,7 +451,7 @@ impl AndroidDevice {
                 }
             }
         }
-        Err(format!("Timeout waiting for response ID: {}", expected_id))
+        Err(format!("Timeout waiting for response ID: {expected_id}"))
     }
 }
 
@@ -477,7 +480,7 @@ impl AndroidDevice {
                 .filter_map(|s| match regex::Regex::new(&s) {
                     Ok(re) => Some(re),
                     Err(e) => {
-                        eprintln!("Invalid regex from guest: '{}' - {}", s, e);
+                        eprintln!("Invalid regex from guest: '{s}' - {e}");
                         None
                     }
                 })
@@ -504,7 +507,7 @@ impl AndroidDevice {
         if let GuestMessage::Response { status, error_message, variables, .. } = response {
             if status == "Failure" {
                 let msg = error_message.unwrap_or_else(|| "Unknown actor-side error".to_string());
-                return Err(format!("Step failed on actor: {}", msg));
+                return Err(format!("Step failed on actor: {msg}"));
             }
             return Ok(variables);
         }
@@ -540,7 +543,7 @@ impl AndroidDevice {
         );
 
         let start = Instant::now();
-        let timeout_secs = std::cmp::max(60, (params.timeout_ms / 1000) as u64);
+        let timeout_secs = std::cmp::max(60, params.timeout_ms / 1000);
         self.execute_step(&step, timeout_secs).await?;
         let duration = start.elapsed();
 
@@ -553,7 +556,7 @@ impl AndroidDevice {
         let cmd = RunnerMessage::Quit { id };
 
         if let Err(e) = self.send_message(&cmd).await {
-            eprintln!("WARN Failed to send Quit message during reset: {}", e);
+            eprintln!("WARN Failed to send Quit message during reset: {e}");
         }
 
         {
@@ -576,7 +579,7 @@ impl AndroidDevice {
         if hard {
             self.hard_reset().await?;
         } else if let Err(e) = self.stop_scenario().await {
-            eprintln!("WARN Failed to stop scenario during reset: {}", e);
+            eprintln!("WARN Failed to stop scenario during reset: {e}");
             // Fallback to hard reset if soft reset fails
             self.hard_reset().await?;
         }
@@ -617,7 +620,7 @@ pub mod steps {
                 android
                     .get_steps()
                     .await
-                    .map_err(|e| format!("Failed to fetch steps from Android: {}", e))?;
+                    .map_err(|e| format!("Failed to fetch steps from Android: {e}"))?;
             }
 
             if !android.steps.iter().any(|re| {
@@ -628,18 +631,17 @@ pub mod steps {
                 }
             }) {
                 return Err(format!(
-                    "Step '{}' does not match any registered step on guest {}",
-                    step, actor
+                    "Step '{step}' does not match any registered step on guest {actor}"
                 ));
             }
 
             android
                 .execute_step(&step, timeout_secs)
                 .await
-                .map_err(|e| format!("Android step execution failed: {}", e))?
+                .map_err(|e| format!("Android step execution failed: {e}"))?
         };
         for (k, v) in vars {
-            let prefixed_key = format!("{}:{}", actor, k);
+            let prefixed_key = format!("{actor}:{k}");
             w.set_variable(&prefixed_key, v);
         }
         Ok(())
@@ -659,24 +661,23 @@ pub mod steps {
         let payload_size = match unit.as_str() {
             "KB" => size_val * 1024,
             "MB" => size_val * 1024 * 1024,
-            "B" => size_val,
             _ => size_val,
         };
 
-        let actor = if label.is_empty() { "@avd:1".to_string() } else { format!("@avd:{}", label) };
+        let actor = if label.is_empty() { "@avd:1".to_string() } else { format!("@avd:{label}") };
         w.run_benchmark(
             &actor,
             ClientParams { proto, target, payload_size, expect_eof: false, timeout_ms: 60000 },
             samples,
         )
         .await
-        .map_err(|e| format!("Benchmark failed: {}", e))?;
+        .map_err(|e| format!("Benchmark failed: {e}"))?;
         Ok(())
     }
 
     #[step(r#"Android connects to Wi-Fi SSID "([^"]+)""#)]
     async fn android_connects_to_wifi(w: &mut TestContext, ssid: String) -> Result<(), String> {
-        let step = format!("When Android connects to Wi-Fi SSID \"{}\"", ssid);
+        let step = format!("When Android connects to Wi-Fi SSID \"{ssid}\"");
         generic_execution(w, "@avd:1".to_string(), step, 120).await
     }
 
@@ -686,22 +687,20 @@ pub mod steps {
         ssid: String,
         password: String,
     ) -> Result<(), String> {
-        let step = format!(
-            "When Android connects to Wi-Fi SSID \"{}\" with password \"{}\"",
-            ssid, password
-        );
+        let step =
+            format!("When Android connects to Wi-Fi SSID \"{ssid}\" with password \"{password}\"");
         generic_execution(w, "@avd:1".to_string(), step, 120).await
     }
 
     #[step(r#"Android is connected to Wi-Fi SSID "([^"]+)""#)]
     async fn android_is_connected_to_wifi(w: &mut TestContext, ssid: String) -> Result<(), String> {
-        let step = format!("Then Android is connected to Wi-Fi SSID \"{}\"", ssid);
+        let step = format!("Then Android is connected to Wi-Fi SSID \"{ssid}\"");
         generic_execution(w, "@avd:1".to_string(), step, 60).await
     }
 
     #[step(r#"Wi-Fi device info shows SSID "([^"]+)""#)]
     async fn wifi_device_info_shows_ssid(w: &mut TestContext, ssid: String) -> Result<(), String> {
-        let step = format!("Then Wi-Fi device info shows SSID \"{}\"", ssid);
+        let step = format!("Then Wi-Fi device info shows SSID \"{ssid}\"");
         generic_execution(w, "@avd:1".to_string(), step, 60).await
     }
 
@@ -718,25 +717,24 @@ pub mod steps {
         feature: String,
         expected_value: String,
     ) -> Result<(), String> {
-        let actor = if actor.starts_with("@avd") && !actor.contains(":") {
-            format!("{}:1", actor)
+        let actor = if actor.starts_with("@avd") && !actor.contains(':') {
+            format!("{actor}:1")
         } else {
             actor
         };
         w.log_step(
             &actor,
             "THEN",
-            &format!("observes \"{}\" should be \"{}\"", feature, expected_value),
+            &format!("observes \"{feature}\" should be \"{expected_value}\""),
         );
-        let prefixed_key = format!("{}:{}", actor, feature);
+        let prefixed_key = format!("{actor}:{feature}");
         let actual_value = w.variables.get(&prefixed_key).ok_or_else(|| {
             let keys: Vec<&String> = w.variables.keys().collect();
-            format!("Feature observable '{}' not found. Available observables: {:?}", feature, keys)
+            format!("Feature observable '{feature}' not found. Available observables: {keys:?}")
         })?;
         if actual_value != &expected_value {
             return Err(format!(
-                "Expected feature '{}' to be '{}', but got '{}'",
-                feature, expected_value, actual_value
+                "Expected feature '{feature}' to be '{expected_value}', but got '{actual_value}'"
             ));
         }
         Ok(())
@@ -749,31 +747,29 @@ pub mod steps {
         feature: String,
         expected_min: i64,
     ) -> Result<(), String> {
-        let actor = if actor.starts_with("@avd") && !actor.contains(":") {
-            format!("{}:1", actor)
+        let actor = if actor.starts_with("@avd") && !actor.contains(':') {
+            format!("{actor}:1")
         } else {
             actor
         };
         w.log_step(
             &actor,
             "THEN",
-            &format!("observes \"{}\" should be greater than {}", feature, expected_min),
+            &format!("observes \"{feature}\" should be greater than {expected_min}"),
         );
-        let prefixed_key = format!("{}:{}", actor, feature);
+        let prefixed_key = format!("{actor}:{feature}");
         let actual_value_str = w.variables.get(&prefixed_key).ok_or_else(|| {
             let keys: Vec<&String> = w.variables.keys().collect();
-            format!("Feature observable '{}' not found. Available observables: {:?}", feature, keys)
+            format!("Feature observable '{feature}' not found. Available observables: {keys:?}")
         })?;
         let actual_value = actual_value_str.parse::<i64>().map_err(|e| {
             format!(
-                "Failed to parse feature '{}' value '{}' as integer: {}",
-                feature, actual_value_str, e
+                "Failed to parse feature '{feature}' value '{actual_value_str}' as integer: {e}"
             )
         })?;
         if actual_value <= expected_min {
             return Err(format!(
-                "Expected feature '{}' to be greater than {}, but got {}",
-                feature, expected_min, actual_value
+                "Expected feature '{feature}' to be greater than {expected_min}, but got {actual_value}"
             ));
         }
         Ok(())
@@ -785,26 +781,26 @@ pub mod steps {
         label: String,
         state: String,
     ) -> Result<(), String> {
-        let actor = if label.is_empty() { "@avd:1".to_string() } else { format!("@avd:{}", label) };
-        let step = format!("sets Wi-Fi to {} via UI", state);
+        let actor = if label.is_empty() { "@avd:1".to_string() } else { format!("@avd:{label}") };
+        let step = format!("sets Wi-Fi to {state} via UI");
         generic_execution(w, actor, step, 60).await
     }
 
     #[step(r#"(?:@avd|@android)(?::(\S+))? Android Wi-Fi is disabled"#)]
     async fn android_wifi_is_disabled(w: &mut TestContext, label: String) -> Result<(), String> {
-        let actor = if label.is_empty() { "@avd:1".to_string() } else { format!("@avd:{}", label) };
+        let actor = if label.is_empty() { "@avd:1".to_string() } else { format!("@avd:{label}") };
         generic_execution(w, actor, "Android Wi-Fi is disabled".to_string(), 60).await
     }
 
     #[step(r#"(?:@avd|@android)(?::(\S+))? Android Wi-Fi is enabled"#)]
     async fn android_wifi_is_enabled(w: &mut TestContext, label: String) -> Result<(), String> {
-        let actor = if label.is_empty() { "@avd:1".to_string() } else { format!("@avd:{}", label) };
+        let actor = if label.is_empty() { "@avd:1".to_string() } else { format!("@avd:{label}") };
         generic_execution(w, actor, "Android Wi-Fi is enabled".to_string(), 60).await
     }
 
     #[step(r#"(?:@avd|@android)(?::(\S+))? fetch feature observables"#)]
     async fn fetch_observables_step(w: &mut TestContext, label: String) -> Result<(), String> {
-        let actor = if label.is_empty() { "@avd:1".to_string() } else { format!("@avd:{}", label) };
+        let actor = if label.is_empty() { "@avd:1".to_string() } else { format!("@avd:{label}") };
         w.log_step(&actor, "->", "fetch feature observables");
 
         if !w.is_dry_run {

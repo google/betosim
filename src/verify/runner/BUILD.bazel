@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_rust//rust:defs.bzl", "rust_binary")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_clippy")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -24,6 +24,7 @@ rust_binary(
         "//src/cli:netsim",
     ],
     edition = "2024",
+    lint_config = "//src:clippy_lint_config",
     deps = [
         "//src/verify/host:verify_host_lib",
         "@clap",
@@ -31,4 +32,10 @@ rust_binary(
         "@tracing",
         "@tracing-subscriber",
     ],
+)
+
+rust_clippy(
+    name = "runner_clippy",
+    testonly = True,
+    deps = [":runner"],
 )

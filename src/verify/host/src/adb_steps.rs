@@ -101,7 +101,7 @@ impl AdbWorld {
             let out = std::process::Command::new(&adb)
                 .arg("devices")
                 .output()
-                .map_err(|e| format!("Failed to execute adb devices: {}", e))?;
+                .map_err(|e| format!("Failed to execute adb devices: {e}"))?;
 
             for line in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
                 if known_serials.len() >= expected {
@@ -131,7 +131,7 @@ impl AdbWorld {
                     // HARDCODED: Enable pcap for debugging as requested
                     let args = self.netsim_args.clone().unwrap_or_default() + " --pcap";
                     if let Err(e) = exec.launch_netsim(&self.netsim_path, &Some(args)) {
-                        eprintln!("WARN   Failed to launch netsim: {}", e);
+                        eprintln!("WARN   Failed to launch netsim: {e}");
                     }
                     launch_netsim = false;
                 }
@@ -144,7 +144,7 @@ impl AdbWorld {
                 let _ = exec.uninstall_apk(&self.guest_package);
 
                 if let Err(e) = exec.install_apk() {
-                    eprintln!("WARN   Failed to install APK on {}: {}", serial, e);
+                    eprintln!("WARN   Failed to install APK on {serial}: {e}");
                     // Retry in next loop iteration
                     continue;
                 }
@@ -171,7 +171,7 @@ impl AdbWorld {
                     .status();
 
                 if let Err(e) = exec.setup_feedback().await {
-                    eprintln!("WARN   Failed to setup feedback on {}: {}", serial, e);
+                    eprintln!("WARN   Failed to setup feedback on {serial}: {e}");
                     continue;
                 }
 
@@ -187,12 +187,12 @@ impl AdbWorld {
                     eprintln!("INFO   @{} Launching VBS instrumentation...", exec.get_label());
                 }
                 if let Err(e) = exec.launch_agent() {
-                    eprintln!("WARN   Failed to launch VBS on {}: {}", serial, e);
+                    eprintln!("WARN   Failed to launch VBS on {serial}: {e}");
                     continue;
                 }
 
                 if let Err(e) = exec.wait_for_feedback().await {
-                    eprintln!("WARN   Failed to connect to VBS on {}: {}", serial, e);
+                    eprintln!("WARN   Failed to connect to VBS on {serial}: {e}");
                     continue;
                 }
 
@@ -237,7 +237,7 @@ impl AdbWorld {
         {
             let sdk = String::from_utf8_lossy(&out.stdout).trim().to_string();
             tracing::info!("Device {} has SDK version: {}", serial, sdk);
-            eprintln!("Device {} has SDK version: {}", serial, sdk);
+            eprintln!("Device {serial} has SDK version: {sdk}");
         }
         Ok(())
     }
@@ -257,13 +257,10 @@ pub mod steps {
             let mut cmd = android.adb_command();
             cmd.arg("shell").arg("cmd").arg("wifi").arg("status");
 
-            let out = match tokio::task::spawn_blocking(move || cmd.output()).await {
-                Ok(Ok(output)) => output,
-                _ => {
-                    tracing::warn!("Failed to get wifi status");
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    continue;
-                }
+            let Ok(Ok(out)) = tokio::task::spawn_blocking(move || cmd.output()).await else {
+                tracing::warn!("Failed to get wifi status");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                continue;
             };
 
             let stdout = String::from_utf8_lossy(&out.stdout);
@@ -278,8 +275,8 @@ pub mod steps {
 
     #[step(r#"@(\S+) has (\d+) attached device(?:s)?"#)]
     async fn given_devices(w: &mut TestContext, actor: String, count: usize) -> Result<(), String> {
-        let actor = format!("@{}", actor);
-        w.log_step(&actor, "GIVEN", &format!("Has {} or more attached devices", count));
+        let actor = format!("@{actor}");
+        w.log_step(&actor, "GIVEN", &format!("Has {count} or more attached devices"));
         if w.is_dry_run {
             let known = w.get_all_serials();
             if known.len() >= count {
@@ -309,7 +306,7 @@ pub mod steps {
         let new_agents = adb_agent
             .discover(known, count, w.is_verbose)
             .await
-            .map_err(|e| format!("Discovery failed: {}", e))?;
+            .map_err(|e| format!("Discovery failed: {e}"))?;
 
         for agent in new_agents {
             w.register_android_actor(agent);
@@ -323,8 +320,8 @@ pub mod steps {
         label: String,
         ssid: String,
     ) -> Result<(), String> {
-        let actor = if label.is_empty() { "@avd:1".to_string() } else { format!("@avd:{}", label) };
-        w.log_step(&actor, "->", &format!("Connects to open WiFi network '{}'", ssid));
+        let actor = if label.is_empty() { "@avd:1".to_string() } else { format!("@avd:{label}") };
+        w.log_step(&actor, "->", &format!("Connects to open WiFi network '{ssid}'"));
 
         if w.is_dry_run {
             return Ok(());
@@ -332,7 +329,7 @@ pub mod steps {
 
         let android = w
             .get_android_actor(&actor)
-            .ok_or_else(|| format!("Actor {} not found or is not an Android VBS", actor))?;
+            .ok_or_else(|| format!("Actor {actor} not found or is not an Android VBS"))?;
 
         let mut connect_cmd = android.adb_command();
         connect_cmd
@@ -347,19 +344,19 @@ pub mod steps {
 
         let status = tokio::task::spawn_blocking(move || connect_cmd.status())
             .await
-            .map_err(|e| format!("tokio spawn failed: {}", e))?
-            .map_err(|e| format!("Failed to execute adb shell cmd wifi: {}", e))?;
+            .map_err(|e| format!("tokio spawn failed: {e}"))?
+            .map_err(|e| format!("Failed to execute adb shell cmd wifi: {e}"))?;
 
         if !status.success() {
-            return Err(format!("Failed to connect to Wi-Fi network {}", ssid));
+            return Err(format!("Failed to connect to Wi-Fi network {ssid}"));
         }
 
         // Wait for Wi-Fi connection to show the SSID
         poll_wifi_status(
             android,
             |stdout| stdout.contains(&ssid),
-            &format!("Wi-Fi connected to {}", ssid),
-            &format!("Timed out waiting for Wi-Fi to connect to {}!", ssid),
+            &format!("Wi-Fi connected to {ssid}"),
+            &format!("Timed out waiting for Wi-Fi to connect to {ssid}!"),
         )
         .await?;
         Ok(())
@@ -372,8 +369,8 @@ pub mod steps {
         ssid: String,
         password: String,
     ) -> Result<(), String> {
-        let actor = if label.is_empty() { "@avd:1".to_string() } else { format!("@avd:{}", label) };
-        w.log_step(&actor, "->", &format!("Connects to WiFi network '{}'", ssid));
+        let actor = if label.is_empty() { "@avd:1".to_string() } else { format!("@avd:{label}") };
+        w.log_step(&actor, "->", &format!("Connects to WiFi network '{ssid}'"));
 
         if w.is_dry_run {
             return Ok(());
@@ -381,7 +378,7 @@ pub mod steps {
 
         let android = w
             .get_android_actor(&actor)
-            .ok_or_else(|| format!("Actor {} not found or is not an Android VBS", actor))?;
+            .ok_or_else(|| format!("Actor {actor} not found or is not an Android VBS"))?;
 
         let mut connect_cmd = android.adb_command();
         connect_cmd
@@ -397,18 +394,18 @@ pub mod steps {
 
         let status = tokio::task::spawn_blocking(move || connect_cmd.status())
             .await
-            .map_err(|e| format!("tokio spawn failed: {}", e))?
-            .map_err(|e| format!("Failed to execute adb shell cmd wifi: {}", e))?;
+            .map_err(|e| format!("tokio spawn failed: {e}"))?
+            .map_err(|e| format!("Failed to execute adb shell cmd wifi: {e}"))?;
 
         if !status.success() {
-            return Err(format!("Failed to connect to Wi-Fi network {}", ssid));
+            return Err(format!("Failed to connect to Wi-Fi network {ssid}"));
         }
         // Wait for Wi-Fi connection to show the SSID
         poll_wifi_status(
             android,
             |stdout| stdout.contains(&ssid),
-            &format!("Wi-Fi connected to {}", ssid),
-            &format!("Timed out waiting for Wi-Fi to connect to {}!", ssid),
+            &format!("Wi-Fi connected to {ssid}"),
+            &format!("Timed out waiting for Wi-Fi to connect to {ssid}!"),
         )
         .await?;
         Ok(())
@@ -420,8 +417,8 @@ pub mod steps {
         label: String,
         expected_ssid: String,
     ) -> Result<(), String> {
-        let actor = if label.is_empty() { "@avd:1".to_string() } else { format!("@avd:{}", label) };
-        w.log_step(&actor, "<-", &format!("Verifies connected WiFi is '{}'", expected_ssid));
+        let actor = if label.is_empty() { "@avd:1".to_string() } else { format!("@avd:{label}") };
+        w.log_step(&actor, "<-", &format!("Verifies connected WiFi is '{expected_ssid}'"));
 
         if w.is_dry_run {
             return Ok(());
@@ -429,18 +426,18 @@ pub mod steps {
 
         let android = w
             .get_android_actor(&actor)
-            .ok_or_else(|| format!("Actor {} not found or is not an Android VBS", actor))?;
+            .ok_or_else(|| format!("Actor {actor} not found or is not an Android VBS"))?;
 
         let mut cmd = android.adb_command();
         cmd.arg("shell").arg("cmd").arg("wifi").arg("status");
 
         let out = tokio::task::spawn_blocking(move || cmd.output())
             .await
-            .map_err(|e| format!("tokio spawn failed: {}", e))?
-            .map_err(|e| format!("Failed to execute adb shell cmd wifi status: {}", e))?;
+            .map_err(|e| format!("tokio spawn failed: {e}"))?
+            .map_err(|e| format!("Failed to execute adb shell cmd wifi status: {e}"))?;
 
         if !out.status.success() {
-            return Err(format!("Failed to get wifi status on {}", actor));
+            return Err(format!("Failed to get wifi status on {actor}"));
         }
 
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -448,8 +445,7 @@ pub mod steps {
 
         if !stdout.contains(&expected_ssid) {
             return Err(format!(
-                "Expected SSID '{}' not found in wifi status: {}",
-                expected_ssid, stdout
+                "Expected SSID '{expected_ssid}' not found in wifi status: {stdout}"
             ));
         }
         Ok(())
@@ -457,7 +453,7 @@ pub mod steps {
 
     #[step(r#"(?:@adb)(?::(\S+))? disconnects from wifi"#)]
     async fn adb_disconnects_wifi(w: &mut TestContext, label: String) -> Result<(), String> {
-        let actor = if label.is_empty() { "@avd:1".to_string() } else { format!("@avd:{}", label) };
+        let actor = if label.is_empty() { "@avd:1".to_string() } else { format!("@avd:{label}") };
         w.log_step(&actor, "->", "Disconnects from WiFi");
 
         if w.is_dry_run {
@@ -466,7 +462,7 @@ pub mod steps {
 
         let android = w
             .get_android_actor(&actor)
-            .ok_or_else(|| format!("Actor {} not found or is not an Android VBS", actor))?;
+            .ok_or_else(|| format!("Actor {actor} not found or is not an Android VBS"))?;
 
         // Disable Wi-Fi
         let mut disable_cmd = android.adb_command();
@@ -481,11 +477,11 @@ pub mod steps {
 
         let status = tokio::task::spawn_blocking(move || disable_cmd.status())
             .await
-            .map_err(|e| format!("tokio spawn failed: {}", e))?
-            .map_err(|e| format!("Failed to execute svc wifi disable: {}", e))?;
+            .map_err(|e| format!("tokio spawn failed: {e}"))?
+            .map_err(|e| format!("Failed to execute svc wifi disable: {e}"))?;
 
         if !status.success() {
-            return Err(format!("Failed to disable Wi-Fi on {}", actor));
+            return Err(format!("Failed to disable Wi-Fi on {actor}"));
         }
 
         // Wait for Wi-Fi to actually turn off
@@ -509,11 +505,11 @@ pub mod steps {
 
         let status = tokio::task::spawn_blocking(move || enable_cmd.status())
             .await
-            .map_err(|e| format!("tokio spawn failed: {}", e))?
-            .map_err(|e| format!("Failed to execute svc wifi enable: {}", e))?;
+            .map_err(|e| format!("tokio spawn failed: {e}"))?
+            .map_err(|e| format!("Failed to execute svc wifi enable: {e}"))?;
 
         if !status.success() {
-            return Err(format!("Failed to enable Wi-Fi on {}", actor));
+            return Err(format!("Failed to enable Wi-Fi on {actor}"));
         }
 
         // Wait for Wi-Fi to actually turn on and be ready
@@ -527,8 +523,8 @@ pub mod steps {
         label: String,
         ssid: String,
     ) -> Result<(), String> {
-        let actor = if label.is_empty() { "@avd:1".to_string() } else { format!("@avd:{}", label) };
-        w.log_step(&actor, "->", &format!("Forgets network '{}'", ssid));
+        let actor = if label.is_empty() { "@avd:1".to_string() } else { format!("@avd:{label}") };
+        w.log_step(&actor, "->", &format!("Forgets network '{ssid}'"));
 
         if w.is_dry_run {
             return Ok(());
@@ -536,31 +532,31 @@ pub mod steps {
 
         let android = w
             .get_android_actor(&actor)
-            .ok_or_else(|| format!("Actor {} not found or is not an Android VBS", actor))?;
+            .ok_or_else(|| format!("Actor {actor} not found or is not an Android VBS"))?;
 
         // 1. Get network list to find ID
         let mut list_cmd = android.adb_command();
         list_cmd.arg("shell").arg("cmd").arg("wifi").arg("list-networks");
         let output = list_cmd
             .output()
-            .map_err(|e| format!("failed to execute cmd wifi list-networks: {}", e))?;
+            .map_err(|e| format!("failed to execute cmd wifi list-networks: {e}"))?;
         let stdout = String::from_utf8_lossy(&output.stdout);
 
         let mut network_id: Option<u32> = None;
         for line in stdout.lines() {
             if line.contains(&ssid) {
                 let parts: Vec<&str> = line.split_whitespace().collect();
-                if !parts.is_empty() {
-                    if let Ok(parsed_id) = parts[0].parse::<u32>() {
-                        network_id = Some(parsed_id);
-                        break;
-                    }
+                if !parts.is_empty()
+                    && let Ok(parsed_id) = parts[0].parse::<u32>()
+                {
+                    network_id = Some(parsed_id);
+                    break;
                 }
             }
         }
 
         let Some(network_id) = network_id else {
-            return Err(format!("Network with SSID '{}' not found in saved networks", ssid));
+            return Err(format!("Network with SSID '{ssid}' not found in saved networks"));
         };
 
         // 2. Forget network
@@ -574,7 +570,7 @@ pub mod steps {
 
         let output = forget_cmd
             .output()
-            .map_err(|e| format!("failed to execute cmd wifi forget-network: {}", e))?;
+            .map_err(|e| format!("failed to execute cmd wifi forget-network: {e}"))?;
         if !output.status.success() {
             return Err(format!(
                 "Failed to forget network on {}: {}",
@@ -587,11 +583,11 @@ pub mod steps {
 
     #[step(r#"(?:@adb)(?::(\S+))? disables cellular data"#)]
     async fn adb_disables_cellular(w: &mut TestContext, label: String) -> Result<(), String> {
-        let actor = if label.is_empty() { "@avd:1".to_string() } else { format!("@avd:{}", label) };
+        let actor = if label.is_empty() { "@avd:1".to_string() } else { format!("@avd:{label}") };
 
         let android = w
             .get_android_actor(&actor)
-            .ok_or_else(|| format!("Actor {} not found or is not an Android VBS", actor))?;
+            .ok_or_else(|| format!("Actor {actor} not found or is not an Android VBS"))?;
 
         info!("{} Disabling Cellular Data...", actor);
 
@@ -610,11 +606,11 @@ pub mod steps {
 
         let status = tokio::task::spawn_blocking(move || svc_cmd.status())
             .await
-            .map_err(|e| format!("tokio spawn failed: {}", e))?
-            .map_err(|e| format!("Failed to execute svc data disable: {}", e))?;
+            .map_err(|e| format!("tokio spawn failed: {e}"))?
+            .map_err(|e| format!("Failed to execute svc data disable: {e}"))?;
 
         if !status.success() {
-            return Err(format!("Failed to disable cellular data on {}", actor));
+            return Err(format!("Failed to disable cellular data on {actor}"));
         }
         Ok(())
     }

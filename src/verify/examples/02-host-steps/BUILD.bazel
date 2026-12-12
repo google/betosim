@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_rust//rust:defs.bzl", "rust_binary")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_clippy")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -21,6 +21,7 @@ rust_binary(
     testonly = True,
     srcs = ["src/main.rs"],
     edition = "2024",
+    lint_config = "//src:test_clippy_lint_config",
     proc_macro_deps = [
         "//src/verify/macros:verify_macros",
     ],
@@ -30,4 +31,10 @@ rust_binary(
         "@clap",
         "@tokio",
     ],
+)
+
+rust_clippy(
+    name = "custom_host_runner_clippy",
+    testonly = True,
+    deps = [":custom_host_runner"],
 )

@@ -37,7 +37,7 @@ pub mod steps {
         var_name: String,
     ) -> Result<(), String> {
         let port =
-            w.host.start_server(0).await.map_err(|e| format!("Failed to start server: {}", e))?;
+            w.host.start_server(0).await.map_err(|e| format!("Failed to start server: {e}"))?;
         // Store full address (GatewayIP:Port) so usage {var} works directly
         let full_addr = format!("{}:{}", w.gateway_ip, port);
         w.log_step(
@@ -57,7 +57,7 @@ pub mod steps {
         proto: String,
     ) -> Result<(), String> {
         let actor = "@host";
-        w.log_step(actor, "THEN", &format!("Receives {}{} {} data", size_val, unit, proto));
+        w.log_step(actor, "THEN", &format!("Receives {size_val}{unit} {proto} data"));
         Ok(())
     }
 
@@ -74,7 +74,7 @@ pub mod steps {
         service: String,
     ) -> Result<(), String> {
         let actor = "@host";
-        w.log_step(actor, "WHEN", &format!("Advertises mDNS service '{}'", service));
+        w.log_step(actor, "WHEN", &format!("Advertises mDNS service '{service}'"));
 
         if w.host.is_dry_run {
             return Ok(());
@@ -114,16 +114,16 @@ pub mod steps {
 
         let socket = tokio::net::UdpSocket::bind(("0.0.0.0", 0))
             .await
-            .map_err(|e| format!("Failed to bind UDP socket for advertisement: {}", e))?;
+            .map_err(|e| format!("Failed to bind UDP socket for advertisement: {e}"))?;
         socket
             .set_multicast_loop_v4(true)
-            .map_err(|e| format!("Failed to set multicast loop: {}", e))?;
+            .map_err(|e| format!("Failed to set multicast loop: {e}"))?;
 
         let mdns_addr = "224.0.0.251:5353";
         socket
             .send_to(&packet, mdns_addr)
             .await
-            .map_err(|e| format!("Failed to send mDNS advertisement: {}", e))?;
+            .map_err(|e| format!("Failed to send mDNS advertisement: {e}"))?;
         Ok(())
     }
 }
@@ -161,7 +161,7 @@ impl HostWorld {
 
 impl HostWorld {
     pub fn new(is_dry_run: bool) -> Self {
-        Self { server_token: None, last_port: None, is_dry_run: is_dry_run }
+        Self { server_token: None, last_port: None, is_dry_run }
     }
 
     pub async fn start_server(&mut self, port: u16) -> Result<u16, String> {
@@ -204,7 +204,6 @@ async fn run_server(port: u16, token: CancellationToken) -> Result<u16, String> 
                 if port != 0 {
                     return Err(e.to_string());
                 }
-                continue;
             }
         }
     };
@@ -215,10 +214,10 @@ async fn run_server(port: u16, token: CancellationToken) -> Result<u16, String> 
     let udp_sock_clone = udp_socket.clone();
     let udp_token = token.clone();
     tokio::spawn(async move {
-        let mut buf = [0u8; BUFFER_SIZE_UDP];
+        let mut buf = vec![0u8; BUFFER_SIZE_UDP];
         loop {
             tokio::select! {
-                _ = udp_token.cancelled() => break,
+                () = udp_token.cancelled() => break,
                 res = udp_sock_clone.recv_from(&mut buf) => {
                     if let Ok((size, peer)) = res {
                         let _ = udp_sock_clone.send_to(&buf[..size], peer).await;
@@ -233,15 +232,15 @@ async fn run_server(port: u16, token: CancellationToken) -> Result<u16, String> 
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = tcp_token.cancelled() => break,
+                () = tcp_token.cancelled() => break,
                 res = tcp_listener.accept() => {
                     if let Ok((mut socket, _)) = res {
                         let inner_token = tcp_token.clone();
                         tokio::spawn(async move {
-                            let mut buf = [0u8; BUFFER_SIZE_TCP];
+                            let mut buf = vec![0u8; BUFFER_SIZE_TCP];
                             loop {
                                 tokio::select! {
-                                    _ = inner_token.cancelled() => break,
+                                    () = inner_token.cancelled() => break,
                                     res = socket.read(&mut buf) => {
                                         match res {
                                             Ok(0) | Err(_) => break,

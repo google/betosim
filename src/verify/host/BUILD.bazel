@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_rust//rust:defs.bzl", "rust_library")
+load("@rules_rust//rust:defs.bzl", "rust_clippy", "rust_library")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -21,6 +21,7 @@ rust_library(
     testonly = True,
     srcs = glob(["src/**/*.rs"]),
     edition = "2024",
+    lint_config = "//src:test_clippy_lint_config",
     proc_macro_deps = [
         "@async-trait",
         "//src/verify/macros:verify_macros",
@@ -39,4 +40,10 @@ rust_library(
         "@tracing-subscriber",
         "@which",
     ],
+)
+
+rust_clippy(
+    name = "verify_host_lib_clippy",
+    testonly = True,
+    deps = [":verify_host_lib"],
 )

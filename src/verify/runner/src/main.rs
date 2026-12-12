@@ -29,7 +29,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Run e2e tests
-    Run(verify_host_lib::orchestrator::RunArgs),
+    Run(Box<verify_host_lib::orchestrator::RunArgs>),
     /// List available test scenarios
     Scenarios {
         #[arg(long, help = "Directory containing feature files (specs)")]
@@ -57,27 +57,20 @@ async fn main() -> Result<(), String> {
 
     match cli.command {
         Commands::Run(mut args) => {
-            let resolved_android_home = match args
-                .android_home
-                .clone()
-                .or_else(|| std::env::var("ANDROID_HOME").ok())
-            {
-                Some(path) => path,
-                None => {
-                    return Err("ANDROID_HOME environment variable is not set. Please set it to your Android SDK path or pass it via --android-home.".to_string());
-                }
+            let Some(resolved_android_home) =
+                args.android_home.clone().or_else(|| std::env::var("ANDROID_HOME").ok())
+            else {
+                return Err("ANDROID_HOME environment variable is not set. Please set it to your Android SDK path or pass it via --android-home.".to_string());
             };
             let p = std::path::Path::new(&resolved_android_home);
             if !p.is_dir() {
                 return Err(format!(
-                    "ANDROID_HOME path is not a directory: {}",
-                    resolved_android_home
+                    "ANDROID_HOME path is not a directory: {resolved_android_home}"
                 ));
             }
             if !p.join("platform-tools").join("adb").exists() && !p.join("adb").exists() {
                 return Err(format!(
-                    "ANDROID_HOME does not point to a valid Android SDK (missing adb). Path: {}",
-                    resolved_android_home
+                    "ANDROID_HOME does not point to a valid Android SDK (missing adb). Path: {resolved_android_home}"
                 ));
             }
             args.android_home = Some(resolved_android_home);
@@ -88,7 +81,7 @@ async fn main() -> Result<(), String> {
             host_steps::register_steps(&mut features);
             netsim_steps::register_steps(&mut features);
 
-            orchestrator::run(args, features).await?;
+            orchestrator::run(*args, features).await?;
         }
         Commands::Scenarios { spec_dir, ignore_tags } => {
             let mut features = Features::<TestContext>::new();

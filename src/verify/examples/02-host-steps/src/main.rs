@@ -34,8 +34,8 @@ pub mod custom_steps {
     use super::*;
 
     #[step(r#"Host says hello to "([^"]+)""#)]
-    async fn host_says_hello(w: &mut TestContext, name: String) -> Result<(), String> {
-        println!("Hello, {} from host!", name);
+    async fn host_says_hello(_w: &mut TestContext, name: String) -> Result<(), String> {
+        println!("Hello, {name} from host!");
         Ok(())
     }
 
@@ -47,7 +47,7 @@ pub mod custom_steps {
             return Err("Failed to run adb devices".to_string());
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
-        println!("Adb devices output:\n{}", stdout);
+        println!("Adb devices output:\n{stdout}");
         Ok(())
     }
 }
