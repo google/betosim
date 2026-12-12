@@ -72,8 +72,10 @@ where
 {
     let mut v4_supported: Option<bool> = None;
     let mut v6_supported: Option<bool> = None;
+    let mut resolved_port: Option<u16> = None;
     let mut addrs = Vec::new();
     for addr in resolved {
+        resolved_port.get_or_insert(addr.port());
         let supported = match addr {
             SocketAddr::V4(_) => *v4_supported.get_or_insert_with(&mut is_v4_supported),
             SocketAddr::V6(_) => *v6_supported.get_or_insert_with(&mut is_v6_supported),
@@ -81,6 +83,16 @@ where
         if supported && addrs.iter().all(|existing: &SocketAddr| existing.ip() != addr.ip()) {
             addrs.push(addr);
         }
+    }
+    // gRPC C-core (c-ares) may synthesize [::1] for "localhost" even when OS
+    // hostname lookup returns only IPv4. Bind [::1] whenever the kernel
+    // supports IPv6 loopback so localhost clients cannot hit another process.
+    let ipv6_loopback = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    if let Some(port) = resolved_port
+        && addrs.iter().all(|existing| existing.ip() != ipv6_loopback)
+        && *v6_supported.get_or_insert_with(&mut is_v6_supported)
+    {
+        addrs.push(SocketAddr::new(ipv6_loopback, port));
     }
     addrs
 }
@@ -635,6 +647,51 @@ mod tests {
     }
 
     #[test]
+    fn test_filter_supported_loopback_addrs_adds_ipv6_when_lookup_returns_ipv4_only() {
+        let mut v4_probes = 0usize;
+        let mut v6_probes = 0usize;
+        let addrs = filter_supported_loopback_addrs(
+            [V4_LOOPBACK_TEST],
+            count_true(&mut v4_probes),
+            count_true(&mut v6_probes),
+        );
+        assert_eq!(addrs, vec![V4_LOOPBACK_TEST, V6_LOOPBACK_TEST]);
+        assert_eq!(v4_probes, 1);
+        assert_eq!(v6_probes, 1);
+    }
+
+    #[test]
+    fn test_filter_supported_loopback_addrs_ipv4_only_host_omits_unsupported_ipv6() {
+        let mut v4_probes = 0usize;
+        let mut v6_probes = 0usize;
+        let addrs =
+            filter_supported_loopback_addrs([V4_LOOPBACK_TEST], count_true(&mut v4_probes), || {
+                v6_probes += 1;
+                false
+            });
+        assert_eq!(addrs, vec![V4_LOOPBACK_TEST]);
+        assert_eq!(v4_probes, 1);
+        assert_eq!(v6_probes, 1);
+    }
+
+    #[test]
+    fn test_filter_supported_loopback_addrs_ipv6_fallback_when_ipv4_unsupported() {
+        let mut v4_probes = 0usize;
+        let mut v6_probes = 0usize;
+        let addrs = filter_supported_loopback_addrs(
+            [V4_LOOPBACK_TEST],
+            || {
+                v4_probes += 1;
+                false
+            },
+            count_true(&mut v6_probes),
+        );
+        assert_eq!(addrs, vec![V6_LOOPBACK_TEST]);
+        assert_eq!(v4_probes, 1);
+        assert_eq!(v6_probes, 1);
+    }
+
+    #[test]
     fn test_pick_free_port_for_addrs_single_ip_succeeds() {
         let mut attempts = 0usize;
         let port = pick_free_port_for_addrs(&[V4_LOOPBACK_0], |addr| {
@@ -905,6 +962,29 @@ mod tests {
         let invalid_port = u32::from(u16::MAX) + 1;
         let result = bind_loopback_ports(&mut server, invalid_port);
         assert!(matches!(result, Err(grpcio::Error::BindFail(..))));
+    }
+
+    #[test]
+    fn test_bind_resolved_loopback_ports_rejects_ipv6_occupied_port_on_ipv4_only_lookup() {
+        let occupied_v6 = match TcpListener::bind(V6_LOOPBACK_0) {
+            Ok(listener) => listener,
+            Err(err) if common::util::net::is_addr_family_unsupported(&err) => return,
+            Err(err) => panic!("Failed to bind [::1]:0: {err}"),
+        };
+        let occupied_port = occupied_v6.local_addr().unwrap().port();
+        let addrs = filter_supported_loopback_addrs(
+            [SocketAddr::from((Ipv4Addr::LOCALHOST, occupied_port))],
+            || is_loopback_family_supported(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            || is_loopback_family_supported(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+        );
+        let env = SHARED_ENV.get_or_init(|| Arc::new(Environment::new(1))).clone();
+        let ch_args = ChannelBuilder::new(env.clone()).reuse_port(false).build_args();
+        let mut server = ServerBuilder::new(env).channel_args(ch_args).build().unwrap();
+        let result = bind_resolved_loopback_ports(&mut server, &addrs, occupied_port);
+        assert!(
+            matches!(result, Err(grpcio::Error::BindFail(..))),
+            "Expected BindFail when [::1]:{occupied_port} is occupied"
+        );
     }
 
     #[test]
