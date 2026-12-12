@@ -148,6 +148,93 @@ where
     }
 }
 
+/// Keeps an accepted loopback TCP connection open on non-Windows platforms so
+/// the released listener port stays reserved against non-`SO_REUSEADDR` binds
+/// until dropped.
+#[cfg(all(not(windows), any(test, feature = "testing")))]
+#[must_use = "Dropping the guard releases the reserved loopback port."]
+#[derive(Debug)]
+pub struct LoopbackPortGuard {
+    _client_stream: tokio::net::TcpStream,
+    _server_stream: tokio::net::TcpStream,
+}
+
+// Stays below the 128-entry backlog in `create_listener` so polling probes
+// cannot fill the queue and stall `connect()`, while allowing up to 5s for
+// slow sandboxed subprocess spawns on macOS to release a duplicated fd.
+#[cfg(any(test, all(feature = "testing", target_os = "macos")))]
+const LISTENER_CLOSE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+#[cfg(any(test, all(feature = "testing", target_os = "macos")))]
+const LISTENER_CLOSE_MAX_ATTEMPTS: usize = 100;
+
+#[cfg(any(test, all(feature = "testing", target_os = "macos")))]
+async fn wait_until_listener_closed(addr: SocketAddr) -> std::io::Result<()> {
+    for _ in 0..LISTENER_CLOSE_MAX_ATTEMPTS {
+        match tokio::net::TcpStream::connect(addr).await {
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => return Ok(()),
+            Ok(_) => {}
+            // Treat reset/aborted mid-handshake probes as still closing:
+            // tearing down the last listener fd sends RST to queued children.
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) => {}
+            Err(err) => return Err(err),
+        }
+        tokio::task::spawn_blocking(|| std::thread::sleep(LISTENER_CLOSE_POLL_INTERVAL))
+            .await
+            .map_err(std::io::Error::other)?;
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("loopback listener on {addr} remained open after dropping"),
+    ))
+}
+
+/// Releases a loopback TCP `listener` on non-Windows platforms while holding an
+/// accepted connection open so its port stays reserved against
+/// non-`SO_REUSEADDR` binds until the returned guard is dropped.
+///
+/// Pass a listener with an accept backlog larger than 100 (for example, one
+/// returned by [`bind_tcp_loopback`], which listens with backlog 128). On
+/// macOS, close polling issues up to 100 loopback `connect` probes, which can
+/// fill a small backlog such as `listen(1)` and stall `connect()` on SYN
+/// retransmits.
+///
+/// On Linux, shuts the listener down before dropping it so a sibling thread's
+/// concurrent subprocess spawn cannot keep it in `TCP_LISTEN` until `execve`.
+/// On macOS, where `shutdown` returns `ENOTCONN` for unconnected listeners and
+/// `socket2` cannot pass `SOCK_CLOEXEC` atomically, polls `connect` until it
+/// fails with [`std::io::ErrorKind::ConnectionRefused`] so any transient spawn
+/// copy has closed.
+///
+/// On Windows, holding only an accepted stream pair does not block another
+/// socket from binding the same port, so this helper is omitted there.
+///
+/// # Errors
+///
+/// Returns an `io::Error` if reading `local_addr`, establishing the loopback
+/// guard connection, or (on Linux) shutting down the listener fails. On macOS,
+/// also returns [`std::io::ErrorKind::TimedOut`] if a duplicated listener
+/// descriptor keeps the port open past the 5-second polling window, or
+/// propagates unexpected probe `connect` or blocking-task join errors.
+#[cfg(all(not(windows), any(test, feature = "testing")))]
+pub async fn release_loopback_listener(
+    listener: TcpListener,
+) -> std::io::Result<(SocketAddr, LoopbackPortGuard)> {
+    let addr = listener.local_addr()?;
+    let (client_stream, (server_stream, _)) =
+        tokio::try_join!(tokio::net::TcpStream::connect(addr), listener.accept())?;
+    // Non-Linux platforms return `ENOTCONN` on `shutdown` for unconnected listeners.
+    #[cfg(target_os = "linux")]
+    socket2::SockRef::from(&listener).shutdown(std::net::Shutdown::Both)?;
+    drop(listener);
+    #[cfg(target_os = "macos")]
+    wait_until_listener_closed(addr).await?;
+    Ok((addr, LoopbackPortGuard { _client_stream: client_stream, _server_stream: server_stream }))
+}
+
 #[cfg(test)]
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -230,18 +317,65 @@ mod tests {
     #[tokio::test]
     async fn test_bind_tcp_loopback_reuseaddr() {
         let listener = bind_tcp_loopback(0).expect("Failed to bind ephemeral port");
-        let addr = listener.local_addr().unwrap();
-        // Hold an accepted connection on `addr` so the port stays in the kernel
-        // bind table across listener drop (avoiding ephemeral port theft) and
-        // rebinding genuinely requires SO_REUSEADDR.
-        let (_client_stream, (_server_stream, _)) =
-            tokio::try_join!(tokio::net::TcpStream::connect(addr), listener.accept())
-                .expect("Failed to establish loopback connection");
-        drop(listener);
+        let (addr, _guard) =
+            release_loopback_listener(listener).await.expect("Failed to release loopback listener");
 
         let rebound = bind_tcp_loopback(addr.port()).expect("Rebind with SO_REUSEADDR failed");
         assert_eq!(rebound.local_addr().unwrap().port(), addr.port());
         assert!(socket2::SockRef::from(&rebound).reuse_address().unwrap());
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn test_release_loopback_listener_refuses_new_connections() {
+        let listener = bind_tcp_loopback(0).expect("Failed to bind ephemeral port");
+        let (addr, _guard) =
+            release_loopback_listener(listener).await.expect("Failed to release loopback listener");
+
+        let err = tokio::net::TcpStream::connect(addr).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn test_release_loopback_listener_blocks_bind_without_reuseaddr() {
+        let listener = bind_tcp_loopback(0).expect("Failed to bind ephemeral port");
+        let (addr, _guard) =
+            release_loopback_listener(listener).await.expect("Failed to release loopback listener");
+
+        let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))
+            .expect("Failed to create TCP socket");
+        socket.set_reuse_address(false).expect("Failed to disable SO_REUSEADDR");
+        let err = socket.bind(&addr.into()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+    }
+
+    #[tokio::test]
+    async fn test_wait_until_listener_closed_waits_for_duplicate_fd() {
+        let listener = bind_tcp_loopback(0).expect("Failed to bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let std_listener = listener.into_std().unwrap();
+        let duplicate = std_listener.try_clone().unwrap();
+        let (probed_tx, probed_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            duplicate.set_nonblocking(false).unwrap();
+            let _probe = duplicate.accept().unwrap();
+            probed_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        drop(std_listener);
+
+        let mut wait_task = tokio::spawn(wait_until_listener_closed(addr));
+        tokio::select! {
+            res = probed_rx => res.unwrap(),
+            res = &mut wait_task => panic!("wait_until_listener_closed exited before probe: {res:?}"),
+        }
+        assert!(!wait_task.is_finished());
+
+        release_tx.send(()).unwrap();
+        tokio::task::spawn_blocking(move || holder.join().unwrap()).await.unwrap();
+        wait_task.await.unwrap().expect("wait_until_listener_closed failed");
     }
 
     #[tokio::test]
