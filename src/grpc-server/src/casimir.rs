@@ -32,6 +32,14 @@ use tracing::{error, info, warn};
 
 use crate::err::Code;
 
+fn internal_error(message: impl Into<String>) -> RpcStatus {
+    RpcStatus::with_message(RpcStatusCode::INTERNAL, message.into())
+}
+
+fn invalid_argument(message: impl Into<String>) -> RpcStatus {
+    RpcStatus::with_message(RpcStatusCode::INVALID_ARGUMENT, message.into())
+}
+
 // Hex helpers using the hex crate
 fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
     let clean_s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
@@ -204,6 +212,29 @@ impl CasimirControlServiceImpl {
         }
     }
 
+    fn spawn_connected<T, F, Fut>(&self, sink: UnarySink<T>, handler: F)
+    where
+        T: Send + 'static,
+        F: FnOnce(Self, mpsc::UnboundedSender<rf::RfPacket>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, RpcStatus>> + Send + 'static,
+    {
+        let svc = self.clone();
+        self.tokio_handle.spawn(async move {
+            let res = match svc.get_or_create_connection().await {
+                Ok(tx) => handler(svc, tx).await,
+                Err(e) => Err(internal_error(e)),
+            };
+            match res {
+                Ok(reply) => {
+                    let _ = sink.success(reply).await;
+                }
+                Err(status) => {
+                    let _ = sink.fail(status).await;
+                }
+            }
+        });
+    }
+
     async fn get_or_create_connection(
         &self,
     ) -> Result<mpsc::UnboundedSender<rf::RfPacket>, String> {
@@ -315,63 +346,32 @@ impl CasimirControlService for CasimirControlServiceImpl {
         req: SendApduRequest,
         sink: UnarySink<SendApduReply>,
     ) {
-        let self_clone = self.clone();
-        let handle = self_clone.tokio_handle.clone();
-        handle.spawn(async move {
-            let tx = match self_clone.get_or_create_connection().await {
-                Ok(tx) => tx,
-                Err(e) => {
-                    let _ = sink.fail(RpcStatus::with_message(RpcStatusCode::INTERNAL, e)).await;
-                    return;
-                }
-            };
-
+        self.spawn_connected(sink, move |svc, tx| async move {
             // Parse input APDUs from hex strings
-            let mut apdu_bytes = Vec::new();
-            for apdu_hex in &req.apdu_hex_strings {
-                match hex_decode(apdu_hex) {
-                    Ok(bytes) => apdu_bytes.push(bytes),
-                    Err(e) => {
-                        let _ = sink
-                            .fail(RpcStatus::with_message(
-                                RpcStatusCode::INVALID_ARGUMENT,
-                                format!("Failed to parse input APDU hex: {e}"),
-                            ))
-                            .await;
-                        return;
-                    }
-                }
-            }
+            let apdu_bytes = req
+                .apdu_hex_strings
+                .iter()
+                .map(|apdu_hex| {
+                    hex_decode(apdu_hex).map_err(|e| {
+                        invalid_argument(format!("Failed to parse input APDU hex: {e}"))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
 
             // Determine target ID (1-based in proto, 0-based internally)
             let target_id: u16 = if let Some(sender_id) = req.sender_id {
                 if sender_id == 0 || sender_id > u32::from(u16::MAX) + 1 {
-                    let _ = sink
-                        .fail(RpcStatus::with_message(
-                            RpcStatusCode::INVALID_ARGUMENT,
-                            format!(
-                                "Invalid sender_id: {sender_id}. Must be between 1 and {}",
-                                u32::from(u16::MAX) + 1
-                            ),
-                        ))
-                        .await;
-                    return;
+                    return Err(invalid_argument(format!(
+                        "Invalid sender_id: {sender_id}. Must be between 1 and {}",
+                        u32::from(u16::MAX) + 1
+                    )));
                 }
                 (sender_id - 1) as u16
             } else {
                 // Auto-poll if sender_id is not provided
-                match self_clone.poll_internal(&tx).await {
-                    Ok(id) => id,
-                    Err(e) => {
-                        let _ = sink
-                            .fail(RpcStatus::with_message(
-                                RpcStatusCode::INTERNAL,
-                                format!("Auto-poll failed: {e}"),
-                            ))
-                            .await;
-                        return;
-                    }
-                }
+                svc.poll_internal(&tx)
+                    .await
+                    .map_err(|e| internal_error(format!("Auto-poll failed: {e}")))?
             };
 
             let receiver_id = target_id;
@@ -380,7 +380,7 @@ impl CasimirControlService for CasimirControlServiceImpl {
             for apdu in apdu_bytes {
                 let (apdu_tx, apdu_rx) = oneshot::channel();
                 let (power_level, sender_id) = {
-                    let mut state = self_clone.state.lock().await;
+                    let mut state = svc.state.lock().await;
                     state.pending_apdus.insert(receiver_id, apdu_tx);
                     (state.power_level, state.device_id)
                 };
@@ -395,88 +395,44 @@ impl CasimirControlService for CasimirControlServiceImpl {
                     data: apdu,
                 };
 
-                let rf_packet = match data_packet.try_into() {
-                    Ok(p) => p,
-                    Err(e) => {
-                        let _ = sink
-                            .fail(RpcStatus::with_message(
-                                RpcStatusCode::INTERNAL,
-                                format!("Failed to serialize data packet: {e}"),
-                            ))
-                            .await;
-                        return;
-                    }
-                };
+                let rf_packet = data_packet
+                    .try_into()
+                    .map_err(|e| internal_error(format!("Failed to serialize data packet: {e}")))?;
 
-                if let Err(e) = tx.send(rf_packet) {
-                    let _ = sink
-                        .fail(RpcStatus::with_message(RpcStatusCode::INTERNAL, e.to_string()))
-                        .await;
-                    return;
-                }
+                tx.send(rf_packet).map_err(|e| internal_error(e.to_string()))?;
 
-                if let Ok(Ok(response_packet)) =
+                let Ok(Ok(response_packet)) =
                     tokio::time::timeout(Duration::from_secs(3), apdu_rx).await
-                {
-                    response_hex_strings.push(hex_encode(&response_packet.data));
-                } else {
-                    self_clone.state.lock().await.pending_apdus.remove(&receiver_id);
-                    let _ = sink
-                        .fail(RpcStatus::with_message(
-                            RpcStatusCode::DEADLINE_EXCEEDED,
-                            "APDU response timeout".into(),
-                        ))
-                        .await;
-                    return;
-                }
+                else {
+                    svc.state.lock().await.pending_apdus.remove(&receiver_id);
+                    return Err(RpcStatus::with_message(
+                        RpcStatusCode::DEADLINE_EXCEEDED,
+                        "APDU response timeout".into(),
+                    ));
+                };
+                response_hex_strings.push(hex_encode(&response_packet.data));
             }
 
             let mut reply = SendApduReply::new();
             reply.response_hex_strings = response_hex_strings;
-            let _ = sink.success(reply).await;
+            Ok(reply)
         });
     }
 
     fn poll_a(&mut self, _ctx: RpcContext, _req: Void, sink: UnarySink<SenderId>) {
-        let self_clone = self.clone();
-        let handle = self_clone.tokio_handle.clone();
-        handle.spawn(async move {
-            let tx = match self_clone.get_or_create_connection().await {
-                Ok(tx) => tx,
-                Err(e) => {
-                    let _ = sink.fail(RpcStatus::with_message(RpcStatusCode::INTERNAL, e)).await;
-                    return;
-                }
-            };
-
-            match self_clone.poll_internal(&tx).await {
-                Ok(sender_id) => {
-                    let mut reply = SenderId::new();
-                    // Workaround: 1-based ID
-                    reply.sender_id = u32::from(sender_id) + 1;
-                    let _ = sink.success(reply).await;
-                }
-                Err(e) => {
-                    let _ = sink.fail(RpcStatus::with_message(RpcStatusCode::INTERNAL, e)).await;
-                }
-            }
+        self.spawn_connected(sink, |svc, tx| async move {
+            let sender_id = svc.poll_internal(&tx).await.map_err(internal_error)?;
+            let mut reply = SenderId::new();
+            // Workaround: 1-based ID
+            reply.sender_id = u32::from(sender_id) + 1;
+            Ok(reply)
         });
     }
 
     fn set_radio_state(&mut self, _ctx: RpcContext, req: RadioState, sink: UnarySink<Void>) {
-        let self_clone = self.clone();
-        let handle = self_clone.tokio_handle.clone();
-        handle.spawn(async move {
-            let tx = match self_clone.get_or_create_connection().await {
-                Ok(tx) => tx,
-                Err(e) => {
-                    let _ = sink.fail(RpcStatus::with_message(RpcStatusCode::INTERNAL, e)).await;
-                    return;
-                }
-            };
-
+        self.spawn_connected(sink, move |svc, tx| async move {
             let (power_level, sender_id) = {
-                let state = self_clone.state.lock().await;
+                let state = svc.state.lock().await;
                 (state.power_level, state.device_id)
             };
 
@@ -493,27 +449,12 @@ impl CasimirControlService for CasimirControlServiceImpl {
                 field_status,
             };
 
-            let rf_packet = match field_info.try_into() {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = sink
-                        .fail(RpcStatus::with_message(
-                            RpcStatusCode::INTERNAL,
-                            format!("Failed to serialize field info: {e}"),
-                        ))
-                        .await;
-                    return;
-                }
-            };
+            let rf_packet = field_info
+                .try_into()
+                .map_err(|e| internal_error(format!("Failed to serialize field info: {e}")))?;
 
-            if let Err(e) = tx.send(rf_packet) {
-                let _ = sink
-                    .fail(RpcStatus::with_message(RpcStatusCode::INTERNAL, e.to_string()))
-                    .await;
-                return;
-            }
-
-            let _ = sink.success(Void::new()).await;
+            tx.send(rf_packet).map_err(|e| internal_error(e.to_string()))?;
+            Ok(Void::new())
         });
     }
 
@@ -535,17 +476,7 @@ impl CasimirControlService for CasimirControlServiceImpl {
         req: SendBroadcastRequest,
         sink: UnarySink<SendBroadcastResponse>,
     ) {
-        let self_clone = self.clone();
-        let handle = self_clone.tokio_handle.clone();
-        handle.spawn(async move {
-            let tx = match self_clone.get_or_create_connection().await {
-                Ok(tx) => tx,
-                Err(e) => {
-                    let _ = sink.fail(RpcStatus::with_message(RpcStatusCode::INTERNAL, e)).await;
-                    return;
-                }
-            };
-
+        self.spawn_connected(sink, move |svc, tx| async move {
             // Default configuration
             let mut req_type = "A".to_string();
             let mut req_crc = true;
@@ -593,15 +524,7 @@ impl CasimirControlService for CasimirControlServiceImpl {
                 3390 => rf::BitRate::BitRate3390KbitS,
                 6780 => rf::BitRate::BitRate6780KbitS,
                 26 => rf::BitRate::BitRate26KbitS,
-                _ => {
-                    let _ = sink
-                        .fail(RpcStatus::with_message(
-                            RpcStatusCode::INVALID_ARGUMENT,
-                            "Invalid bitrate".into(),
-                        ))
-                        .await;
-                    return;
-                }
+                _ => return Err(invalid_argument("Invalid bitrate")),
             };
 
             let format = if req_bits == 8 {
@@ -614,18 +537,8 @@ impl CasimirControlService for CasimirControlServiceImpl {
             let power_level = (req_power * 12.0 / 100.0).round() as u8;
 
             // Decode data from hex
-            let mut payload = match hex_decode(&req.data) {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    let _ = sink
-                        .fail(RpcStatus::with_message(
-                            RpcStatusCode::INVALID_ARGUMENT,
-                            format!("Failed to parse input data hex: {e}"),
-                        ))
-                        .await;
-                    return;
-                }
-            };
+            let mut payload = hex_decode(&req.data)
+                .map_err(|e| invalid_argument(format!("Failed to parse input data hex: {e}")))?;
 
             // CRC calculation
             if req_crc {
@@ -637,7 +550,7 @@ impl CasimirControlService for CasimirControlServiceImpl {
             }
 
             let sender_id = {
-                let state = self_clone.state.lock().await;
+                let state = svc.state.lock().await;
                 state.device_id
             };
 
@@ -652,54 +565,29 @@ impl CasimirControlService for CasimirControlServiceImpl {
                 payload,
             };
 
-            let rf_packet = match poll_cmd.try_into() {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = sink
-                        .fail(RpcStatus::with_message(
-                            RpcStatusCode::INTERNAL,
-                            format!("Failed to serialize poll command: {e}"),
-                        ))
-                        .await;
-                    return;
-                }
-            };
+            let rf_packet = poll_cmd
+                .try_into()
+                .map_err(|e| internal_error(format!("Failed to serialize poll command: {e}")))?;
 
             let (any_tx, any_rx) = oneshot::channel();
             if req_timeout != 0 {
-                let mut state = self_clone.state.lock().await;
+                let mut state = svc.state.lock().await;
                 state.pending_any = Some(any_tx);
             }
 
-            if let Err(e) = tx.send(rf_packet) {
-                let _ = sink
-                    .fail(RpcStatus::with_message(RpcStatusCode::INTERNAL, e.to_string()))
-                    .await;
-                return;
-            }
+            tx.send(rf_packet).map_err(|e| internal_error(e.to_string()))?;
 
             if req_timeout != 0 {
                 let _ = tokio::time::timeout(Duration::from_micros(u64::from(req_timeout)), any_rx)
                     .await;
             }
 
-            let _ = sink.success(SendBroadcastResponse::new()).await;
+            Ok(SendBroadcastResponse::new())
         });
     }
 
     fn init(&mut self, _ctx: RpcContext, _req: Void, sink: UnarySink<Void>) {
-        let self_clone = self.clone();
-        let handle = self_clone.tokio_handle.clone();
-        handle.spawn(async move {
-            match self_clone.get_or_create_connection().await {
-                Ok(_) => {
-                    let _ = sink.success(Void::new()).await;
-                }
-                Err(e) => {
-                    let _ = sink.fail(RpcStatus::with_message(RpcStatusCode::INTERNAL, e)).await;
-                }
-            }
-        });
+        self.spawn_connected(sink, |_svc, _tx| async { Ok(Void::new()) });
     }
 
     fn close(&mut self, _ctx: RpcContext, _req: Void, sink: UnarySink<Void>) {
