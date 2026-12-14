@@ -28,8 +28,8 @@ common:standalone --define=standalone=true
 common:standalone --repo_env=NETSIM_STANDALONE=1
 common:standalone --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=0
 build:standalone --host_platform='@platforms//host'
-build:standalone --cxxopt=-std=c++20
-build:standalone --host_cxxopt=-std=c++20
+build:standalone --cxxopt=-std=c++23
+build:standalone --host_cxxopt=-std=c++23
 
 # Host ares.h (e.g. Homebrew on Intel macOS) leaks into gRPC's layering_check.
 build:standalone --define grpc_no_ares=true
@@ -162,8 +162,9 @@ common:standalone_windows --repo_env=BAZEL_LLVM="C:/Program Files/LLVM"
 # Windows tar restore in setup-bazel breaks symlinks (e.g. cxx-1.0.175
 # gen/cmd/src/gen -> ../../src) inside Bazel 9's {--repository_cache}/contents.
 common:standalone_windows --repo_contents_cache=
-build:standalone_windows --cxxopt=/std:c++20 --host_cxxopt=/std:c++20
-# clang-cl ignores build:standalone's GNU-style -std=c++20.
+build:standalone_windows --cxxopt=/std:c++23preview --host_cxxopt=/std:c++23preview
+# clang-cl ignores build:standalone's GNU-style -std=c++23, and LLVM 22 requires
+# /std:c++23preview (mapped to -std=c++23; alias of /std:c++23 in LLVM 24+).
 build:standalone_windows --copt=-Wno-unknown-argument --host_copt=-Wno-unknown-argument
 build:standalone_windows --features=static_link_msvcrt
 build:standalone_windows --@rules_rust//rust/settings:extra_rustc_flag=-Ctarget-feature=+crt-static

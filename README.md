@@ -10,7 +10,7 @@ Default `.bazelrc` settings target an in-tree Android checkout. In a standalone 
 
 - Bazelisk or a Bazel release matching `.bazelversion`.
 - Python 3 (`python3` on Linux and macOS, `python` on Windows) for `scripts/version_stamp.py`.
-- Linux and macOS: a host C++20 compiler toolchain (such as Clang).
+- Linux and macOS: a host C++23 compiler toolchain (such as Clang).
 - Windows (x64 and ARM64):
   - Visual Studio or Visual Studio Build Tools with the C++ desktop workload and Windows SDK.
   - LLVM 22 (`clang-cl` at `C:/Program Files/LLVM`, matching `BAZEL_LLVM` in `.bazelrc`; e.g., `choco install llvm --version=22.1.8 -y --force`).
