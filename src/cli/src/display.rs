@@ -591,7 +591,7 @@ mod tests {
         // We need to set indent to 2 to match how it is printed in Device
         let mut displayer = Displayer::new(&chip, false);
         displayer.indent = 2;
-        let output = format!("{}", displayer);
+        let output = format!("{displayer}");
 
         // Expect: \n  cellular: up       | rx_count:        10 | tx_count:        20
         let expected = "\n  cellular: up       | rx_count:        10 | tx_count:        20";
@@ -616,7 +616,7 @@ mod tests {
 
         let mut displayer = Displayer::new(&chip, false);
         displayer.indent = 2;
-        let output = format!("{}", displayer);
+        let output = format!("{displayer}");
 
         let expected = "\n  cellular: state: idle | rssi: 15 | voice: home | data: roaming";
         assert_eq!(output, expected);
@@ -647,7 +647,7 @@ mod tests {
 
         let mut displayer = Displayer::new(&chip, true); // verbose = true
         displayer.indent = 2;
-        let output = format!("{}", displayer);
+        let output = format!("{displayer}");
 
         let expected = "\n  cellular: state: active | rssi: 15 | ber: 2 | sms_count: 5 | voice: home | data: roaming | active_calls: 12345(active)";
         assert_eq!(output, expected);
@@ -671,7 +671,7 @@ mod tests {
 
         let mut displayer = Displayer::new(&chip, false);
         displayer.indent = 2;
-        let output = format!("{}", displayer);
+        let output = format!("{displayer}");
 
         let expected = "\n  nfc:     up       | rx_count:        10 | tx_count:        20";
         assert_eq!(output, expected);
@@ -690,7 +690,7 @@ mod tests {
 
         let mut displayer = Displayer::new(&chip, false);
         displayer.indent = 2;
-        let output = format!("{}", displayer);
+        let output = format!("{displayer}");
 
         let expected = "\n  ethernet: up       | rx_count:         5 | tx_count:        15";
         assert_eq!(output, expected);
@@ -714,7 +714,7 @@ mod tests {
 
         let mut displayer = Displayer::new(&chip, false);
         displayer.indent = 2;
-        let output = format!("{}", displayer);
+        let output = format!("{displayer}");
 
         let expected = "\n  cellular-data: up       | rx_count:       100 | tx_count:       200";
         assert_eq!(output, expected);

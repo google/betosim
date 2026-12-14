@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_rust//rust:defs.bzl", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_clippy", "rust_test")
 load("//src:defs.bzl", "netsim_rust_library")
 
 package(default_visibility = ["//visibility:public"])
@@ -57,6 +57,7 @@ rust_test(
     srcs = glob(["tests/**/*.rs"]),
     crate_root = "tests/mod.rs",
     edition = "2024",
+    lint_config = "//src:test_clippy_lint_config",
     proc_macro_deps = ["@async-trait"],
     rustc_flags = [
         "-C",
@@ -88,4 +89,10 @@ rust_test(
         "@tracing-subscriber",
         "@zerocopy",
     ],
+)
+
+rust_clippy(
+    name = "integration-test_clippy",
+    testonly = True,
+    deps = [":integration-test"],
 )

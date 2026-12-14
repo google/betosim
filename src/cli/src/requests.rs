@@ -800,7 +800,7 @@ mod tests {
             "netsim-cli move 1 1 2 3",
             Command::Move(Move { name: "1".to_string(), x: 1.0, y: 2.0, z: Some(3.0) }),
             get_expected_move(1.0, 2.0, Some(3.0)),
-        )
+        );
     }
 
     #[test]
@@ -809,7 +809,7 @@ mod tests {
             "netsim-cli move 1000 1.2 3.4 5.6",
             Command::Move(Move { name: "1000".to_string(), x: 1.2, y: 3.4, z: Some(5.6) }),
             get_expected_move(1.2, 3.4, Some(5.6)),
-        )
+        );
     }
 
     #[test]
@@ -818,7 +818,7 @@ mod tests {
             "netsim-cli move 1000 1.1 2 3.4",
             Command::Move(Move { name: "1000".to_string(), x: 1.1, y: 2.0, z: Some(3.4) }),
             get_expected_move(1.1, 2.0, Some(3.4)),
-        )
+        );
     }
 
     #[test]
@@ -827,7 +827,7 @@ mod tests {
             "netsim-cli move 1000 1.2 3.4",
             Command::Move(Move { name: "1000".to_string(), x: 1.2, y: 3.4, z: None }),
             get_expected_move(1.2, 3.4, None),
-        )
+        );
     }
 
     #[test]
@@ -1323,7 +1323,7 @@ mod tests {
             .as_str(),
             command,
             request,
-        )
+        );
     }
 
     #[test]
@@ -1384,7 +1384,7 @@ mod tests {
             .as_str(),
             command,
             request,
-        )
+        );
     }
 
     #[test]
@@ -1522,7 +1522,7 @@ mod tests {
             .as_str(),
             command,
             request,
-        )
+        );
     }
 
     #[test]
@@ -1540,7 +1540,7 @@ mod tests {
             ..Default::default()
         })));
 
-        test_beacon_create_ble_command("netsim-cli beacon create ble", command, request)
+        test_beacon_create_ble_command("netsim-cli beacon create ble", command, request);
     }
 
     #[test]
@@ -1581,7 +1581,7 @@ mod tests {
             .as_str(),
             command,
             request,
-        )
+        );
     }
 
     #[test]
@@ -1605,7 +1605,7 @@ mod tests {
             format!("netsim-cli beacon create ble --address {address}").as_str(),
             command,
             request,
-        )
+        );
     }
 
     #[test]
@@ -1635,7 +1635,7 @@ mod tests {
                 .as_str(),
             command,
             request,
-        )
+        );
     }
 
     #[test]
@@ -1666,7 +1666,7 @@ mod tests {
             format!("netsim-cli beacon patch ble {device_name} {chip_name} --timeout 0").as_str(),
             command,
             request,
-        )
+        );
     }
 
     #[test]
@@ -1678,7 +1678,7 @@ mod tests {
     #[test]
     fn test_create_beacon_large_tx_power_fails() {
         let command =
-            format!("netsim-cli beacon create ble --tx-power-level {}", (i8::MAX as i32) + 1);
+            format!("netsim-cli beacon create ble --tx-power-level {}", i32::from(i8::MAX) + 1);
         assert!(NetsimArgs::try_parse_from(command.split_whitespace()).is_err());
     }
 
@@ -1697,7 +1697,7 @@ mod tests {
     #[test]
     fn test_patch_beacon_large_tx_power_fails() {
         let command =
-            format!("netsim-cli beacon patch ble --tx-power-level {}", (i8::MAX as i32) + 1);
+            format!("netsim-cli beacon patch ble --tx-power-level {}", i32::from(i8::MAX) + 1);
         assert!(NetsimArgs::try_parse_from(command.split_whitespace()).is_err());
     }
 

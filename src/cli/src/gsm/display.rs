@@ -127,7 +127,7 @@ mod tests {
     fn test_display_list_cells_response_empty() {
         let response = ListCellsResponse::new();
         let displayer = Displayer::new(&response, false);
-        let output = format!("{}", displayer);
+        let output = format!("{displayer}");
         assert_eq!(output, "No cellular devices are currently simulated.");
     }
 
@@ -146,7 +146,7 @@ mod tests {
         response.cells.push(cell1);
 
         let displayer = Displayer::new(&response, false);
-        let output = format!("{}", displayer);
+        let output = format!("{displayer}");
 
         // Check that header is present
         assert!(output.contains("ID"));
@@ -161,7 +161,7 @@ mod tests {
     fn test_display_cell_default() {
         let cell = Cell::new();
         let displayer = Displayer::new(&cell, false);
-        let output = format!("{}", displayer);
+        let output = format!("{displayer}");
 
         let expected = "\
 Cell ID: 0
@@ -199,7 +199,7 @@ Active Calls: None";
         cell.active_calls.push(call2);
 
         let displayer = Displayer::new(&cell, false);
-        let output = format!("{}", displayer);
+        let output = format!("{displayer}");
 
         let expected = "\
 Cell ID: 42

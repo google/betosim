@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_rust//rust:defs.bzl", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_clippy", "rust_test")
 load(
     "//src:defs.bzl",
     "netsim_rust_binary",
@@ -52,6 +52,7 @@ rust_test(
     srcs = glob(["src/**/*.rs"]),
     crate_root = "src/main.rs",
     edition = "2024",
+    lint_config = "//src:test_clippy_lint_config",
     deps = [
         "//proto",
         "//src/common",
@@ -71,6 +72,12 @@ rust_test(
         "@tracing",
         "@tungstenite",
     ],
+)
+
+rust_clippy(
+    name = "netsim_test_clippy",
+    testonly = True,
+    deps = [":netsim_test"],
 )
 
 stripped_binaries(

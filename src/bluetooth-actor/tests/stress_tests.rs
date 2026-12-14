@@ -28,7 +28,7 @@ async fn beacon_scan_stress_test() {
 
     // Add beacons to the world
     for i in 0..num_beacons {
-        world.given_beacon(&format!("Beacon-{}", i)).await;
+        world.given_beacon(&format!("Beacon-{i}")).await;
         // Small delay to prevent overwhelming the initial setup
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
@@ -42,20 +42,16 @@ async fn beacon_scan_stress_test() {
         let reports = world.receive_scan_report(scanner_name).await;
         for report in reports {
             // Beacons created by World have address 00:00:00:00:HIGH:LOW.
-            let id = ((report.mac[4] as u32) << 8) | (report.mac[5] as u32);
+            let id = (u32::from(report.mac[4]) << 8) | u32::from(report.mac[5]);
             seen_beacons.insert(id);
         }
     }
 
     let final_count = seen_beacons.len();
-    println!("Seen beacons count: {}", final_count);
+    println!("Seen beacons count: {final_count}");
 
     // Verify all beacons were seen
-    assert_eq!(
-        final_count, num_beacons,
-        "Lost BLE scan results! Seen {}/{}",
-        final_count, num_beacons
-    );
+    assert_eq!(final_count, num_beacons, "Lost BLE scan results! Seen {final_count}/{num_beacons}");
 }
 
 // Scenario: Handle heavy load without drops

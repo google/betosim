@@ -90,7 +90,7 @@ async fn test_beacon_interval() {
     world
         .given_beacon_with_interval(
             "Beacon-250ms",
-            netsim_model::Interval::AdvertiseMode(netsim_model::AdvertiseMode::Balanced.into()),
+            netsim_model::Interval::AdvertiseMode(netsim_model::AdvertiseMode::Balanced),
         )
         .await;
 
@@ -179,7 +179,7 @@ async fn test_beacon_advertises_configured_tx_power() {
             return;
         }
     }
-    panic!("Scanner did not observe patched TX power payload {:?}", expected);
+    panic!("Scanner did not observe patched TX power payload {expected:?}");
 }
 
 // Scenario: Beacon patch updates manufacturer data dynamically
@@ -222,7 +222,7 @@ async fn test_beacon_patch_updates_advertising_data() {
             return;
         }
     }
-    panic!("Scanner did not observe patched advertising data {:?}", expected);
+    panic!("Scanner did not observe patched advertising data {expected:?}");
 }
 
 // Scenario: Beacon stops advertising after configured timeout expires

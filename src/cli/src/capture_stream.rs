@@ -444,14 +444,9 @@ pub(crate) mod tests {
             let mut ws = accept_upgrade(&listener, "/v1/capture?chip_id=1");
             ws.send(Message::binary(PCAP_GLOBAL_HEADER.to_vec())).unwrap();
             ws.send(Message::Ping(b"keepalive".to_vec().into())).unwrap();
-            loop {
-                match ws.read().unwrap() {
-                    Message::Pong(payload) => {
-                        assert_eq!(&payload[..], b"keepalive");
-                        break;
-                    }
-                    other => panic!("expected Pong, got {other:?}"),
-                }
+            match ws.read().unwrap() {
+                Message::Pong(payload) => assert_eq!(&payload[..], b"keepalive"),
+                other => panic!("expected Pong, got {other:?}"),
             }
             ws.send(Message::binary(vec![0x5a; 200])).unwrap();
             ws.close(None).unwrap();

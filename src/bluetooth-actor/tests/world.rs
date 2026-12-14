@@ -314,7 +314,7 @@ impl World {
         let params = ChipCreate { packet_stream, packet_sink, chip, device_name: None };
 
         if let Err(e) = self.client.0.create_with_id(id, params).await {
-            panic!("Failed to create chip {}: {:?}", name, e);
+            panic!("Failed to create chip {name}: {e:?}");
         }
 
         self.chips.insert(name.to_string(), id);
@@ -360,7 +360,7 @@ impl World {
         sink: PacketSink,
     ) {
         if self.chips.contains_key(name) {
-            panic!("Chip with name '{}' already exists", name);
+            panic!("Chip with name '{name}' already exists");
         }
 
         let (stream, stream_tx) = crate::test_utils::mock_stream();
@@ -452,14 +452,14 @@ impl World {
         tokio::time::timeout(timeout, async {
             loop {
                 let packet = self.receive_packet(scanner_name).await;
-                if let Ok(reports) = parse_hci_scan_report(&packet) {
-                    if let Some(report) = reports.into_iter().find(|r| {
+                if let Ok(reports) = parse_hci_scan_report(&packet)
+                    && let Some(report) = reports.into_iter().find(|r| {
                         r.mac[4] == expected_byte_4
                             && r.mac[5] == expected_byte_5
                             && expected_event_type.is_none_or(|et| r.event_type == et)
-                    }) {
-                        return report;
-                    }
+                    })
+                {
+                    return report;
                 }
             }
         })
@@ -512,7 +512,7 @@ impl World {
         let id = self.next_chip_id();
         let mode = BluetoothMode::Beacon(Box::new(BeaconParams {
             ble_beacon: BleBeacon {
-                address: "".to_string(),
+                address: String::new(),
                 settings: Some(AdvertiseSettings { scannable: true, ..Default::default() }),
                 ..Default::default()
             },
@@ -524,7 +524,7 @@ impl World {
         chip.variant = Some(ChipVariant::Bluetooth(Box::new(netsim_model::Bluetooth {
             low_energy: Default::default(),
             classic: Default::default(),
-            address: "".to_string(),
+            address: String::new(),
             bt_properties: Default::default(),
             mode,
             ..Default::default()
@@ -533,7 +533,7 @@ impl World {
         let params = ChipCreate { packet_stream: None, packet_sink: None, chip, device_name: None };
 
         if let Err(e) = self.client.0.create_with_id(id, params).await {
-            panic!("Failed to create default beacon: {:?}", e);
+            panic!("Failed to create default beacon: {e:?}");
         }
         id
     }
@@ -560,7 +560,7 @@ impl World {
             "Low" => AdvertiseTxPower::Low,
             "Medium" => AdvertiseTxPower::Medium,
             "High" => AdvertiseTxPower::High,
-            _ => panic!("Unknown Tx Power level: {}", tx_power),
+            _ => panic!("Unknown Tx Power level: {tx_power}"),
         };
 
         self.create_beacon_chip(name, None, Some(power_level)).await;
@@ -568,7 +568,7 @@ impl World {
 
     pub async fn given_scanner(&mut self, name: &str) {
         if self.chips.contains_key(name) {
-            panic!("Chip with name '{}' already exists", name);
+            panic!("Chip with name '{name}' already exists");
         }
 
         let (sink, sink_rx) = crate::test_utils::mock_sink();
@@ -587,7 +587,7 @@ impl World {
 
     pub async fn given_active_scanner(&mut self, name: &str) {
         if self.chips.contains_key(name) {
-            panic!("Chip with name '{}' already exists", name);
+            panic!("Chip with name '{name}' already exists");
         }
 
         let (sink, sink_rx) = crate::test_utils::mock_sink();
@@ -833,7 +833,7 @@ impl World {
 
     pub async fn then_chip_count_is(&self, expected: usize) {
         let count = self.client.0.list().await.expect("Failed to list chips").len();
-        assert_eq!(count, expected, "Chip count should be {}", expected);
+        assert_eq!(count, expected, "Chip count should be {expected}");
     }
 
     pub async fn then_chip_name_is(&self, id: ChipId, expected: &str) {
@@ -859,15 +859,15 @@ impl World {
             parameter_total_length: payload.as_bytes().len() as u8,
         };
         let h4_packet = std::iter::once(PacketType::COMMAND.value() as u8)
-            .chain(header.as_bytes().into_iter().copied())
-            .chain(payload.as_bytes().into_iter().copied())
+            .chain(header.as_bytes().iter().copied())
+            .chain(payload.as_bytes().iter().copied())
             .collect();
         self.when_packet_sent(name, h4_packet).await;
     }
 
     pub async fn then_packet_received(&mut self, name: &str, expected: &[u8]) {
         let actual = self.receive_packet(name).await;
-        assert_eq!(actual, expected, "Packet received by {} does not match expected", name);
+        assert_eq!(actual, expected, "Packet received by {name} does not match expected");
     }
 
     pub async fn receive_packet(&mut self, name: &str) -> Vec<u8> {
@@ -886,7 +886,7 @@ impl World {
         let timeout = std::time::Duration::from_secs(5);
         loop {
             if start.elapsed() > timeout {
-                panic!("Timed out waiting for scan report from {}", name);
+                panic!("Timed out waiting for scan report from {name}");
             }
             let packet = self.receive_packet(name).await;
             match parse_hci_scan_report(&packet) {
@@ -922,16 +922,17 @@ impl World {
             }
         }
         panic!(
-            "Scanner '{}' did not see adv with event type {} within timeout",
-            scanner_name, expected_event_type
+            "Scanner '{scanner_name}' did not see adv with event type {expected_event_type} within timeout",
         );
     }
 
     /// Verifies that the scanner receives an advertisement from the specified
     /// beacon using BDD style.
     pub async fn then_scanner_sees_adv_from(&mut self, scanner_name: &str, beacon_name: &str) {
-        let beacon_id =
-            *self.chips.get(beacon_name).expect(&format!("Beacon '{}' not found", beacon_name));
+        let beacon_id = *self
+            .chips
+            .get(beacon_name)
+            .unwrap_or_else(|| panic!("Beacon '{beacon_name}' not found"));
         // Beacons created by World advertise with address 60:70:80:90:HI:LO;
         // `parse_hci_scan_report` returns human-readable MSB-first bytes.
         let expected_byte_5 = (beacon_id.0 & 0xFF) as u8;
@@ -998,7 +999,7 @@ impl World {
         let beacon_id = *self
             .chips
             .get(beacon_name)
-            .unwrap_or_else(|| panic!("Beacon '{}' not found", beacon_name));
+            .unwrap_or_else(|| panic!("Beacon '{beacon_name}' not found"));
         let expected_byte_5 = (beacon_id.0 & 0xFF) as u8;
         let expected_byte_4 = ((beacon_id.0 >> 8) & 0xFF) as u8;
 
@@ -1011,13 +1012,13 @@ impl World {
             let reports = self.receive_scan_report(scanner_name).await;
             let now = std::time::Instant::now();
             for report in reports {
-                if report.mac[5] == expected_byte_5 && report.mac[4] == expected_byte_4 {
-                    if timestamps.is_empty()
+                if report.mac[5] == expected_byte_5
+                    && report.mac[4] == expected_byte_4
+                    && (timestamps.is_empty()
                         || now.duration_since(*timestamps.last().unwrap())
-                            > std::time::Duration::from_millis((expected_ms / 2).min(50))
-                    {
-                        timestamps.push(now);
-                    }
+                            > std::time::Duration::from_millis((expected_ms / 2).min(50)))
+                {
+                    timestamps.push(now);
                 }
             }
         }
@@ -1043,15 +1044,7 @@ impl World {
 
         assert!(
             count >= min_count && count <= max_count,
-            "Beacon '{}' advertisement count {} out of bounds [{}..{}] over {}ms (expected interval {}ms, measured avg interval {}ms). Timestamps: {:?}",
-            beacon_name,
-            count,
-            min_count,
-            max_count,
-            window_ms,
-            expected_ms,
-            avg_interval,
-            timestamps
+            "Beacon '{beacon_name}' advertisement count {count} out of bounds [{min_count}..{max_count}] over {window_ms}ms (expected interval {expected_ms}ms, measured avg interval {avg_interval}ms). Timestamps: {timestamps:?}",
         );
     }
 

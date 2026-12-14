@@ -36,7 +36,7 @@ async fn test_update_position() {
 
     // When the position is updated
     let new_pos = Position { x: 10.0, y: 20.0, z: 30.0 };
-    world.when_update_chip_position("A", new_pos.clone()).await;
+    world.when_update_chip_position("A", new_pos).await;
 
     // Then the chip reflects the new position
     world.then_chip_position_is("A", new_pos).await;
