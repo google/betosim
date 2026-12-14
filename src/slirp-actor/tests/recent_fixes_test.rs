@@ -134,7 +134,6 @@ async fn run_icmp_echo_id_rewriting_fix_test(backend: SlirpBackend) {
 
     // And the guest has resolved the gateway MAC via ARP
     let gw_mac = driver.resolve_gateway_mac(guest_mac, guest_ip).await;
-    let is_effective_native = driver.backend() == SlirpBackend::Native;
 
     let echo_req_packet = create_icmp_echo_request_packet(
         guest_mac, gw_mac, guest_ip, host_ip, test_id, test_seq, payload,
@@ -155,34 +154,32 @@ async fn run_icmp_echo_id_rewriting_fix_test(backend: SlirpBackend) {
         tokio::time::timeout(std::time::Duration::from_millis(500), driver.recv_matching(is_icmp))
             .await;
 
-    // C-FFI requires host ping_group_range / timer-driven NDP neighbor retry;
-    // Native replies in-process
-    if is_effective_native || reply_res.is_ok() {
-        let reply_bytes = reply_res.expect("Missing ICMP Echo Reply").expect("Stream closed");
-        let (eth_frame, eth_payload) =
-            EthernetFrame::parse(&reply_bytes).expect("Failed to parse Ethernet frame");
-        assert_eq!(eth_frame.ethertype.get(), 0x0800);
+    let reply_bytes = reply_res
+        .unwrap_or_else(|_| panic!("[backend={backend:?}] Missing ICMP Echo Reply"))
+        .expect("Stream closed");
+    let (eth_frame, eth_payload) =
+        EthernetFrame::parse(&reply_bytes).expect("Failed to parse Ethernet frame");
+    assert_eq!(eth_frame.ethertype.get(), 0x0800);
 
-        let (ipv4_hdr, ipv4_payload) =
-            Ipv4Header::parse(eth_payload).expect("Failed to parse IPv4 header");
-        assert_eq!(ipv4_hdr.protocol, IP_P_ICMP);
-        assert_eq!(Ipv4Addr::from(ipv4_hdr.source_addr), host_ip);
-        assert_eq!(Ipv4Addr::from(ipv4_hdr.dest_addr), guest_ip);
+    let (ipv4_hdr, ipv4_payload) =
+        Ipv4Header::parse(eth_payload).expect("Failed to parse IPv4 header");
+    assert_eq!(ipv4_hdr.protocol, IP_P_ICMP);
+    assert_eq!(Ipv4Addr::from(ipv4_hdr.source_addr), host_ip);
+    assert_eq!(Ipv4Addr::from(ipv4_hdr.dest_addr), guest_ip);
 
-        let (icmp_hdr, icmp_payload) =
-            IcmpHeader::parse(ipv4_payload).expect("Failed to parse ICMP header");
-        assert_eq!(icmp_hdr.icmp_type, IcmpType::EchoReply as u8);
-        assert_eq!(icmp_hdr.icmp_code, 0);
+    let (icmp_hdr, icmp_payload) =
+        IcmpHeader::parse(ipv4_payload).expect("Failed to parse ICMP header");
+    assert_eq!(icmp_hdr.icmp_type, IcmpType::EchoReply as u8);
+    assert_eq!(icmp_hdr.icmp_code, 0);
 
-        let reply_id = u16::from_be_bytes([icmp_hdr.rest[0], icmp_hdr.rest[1]]);
-        let reply_seq = u16::from_be_bytes([icmp_hdr.rest[2], icmp_hdr.rest[3]]);
-        assert_eq!(reply_id, test_id);
-        assert_eq!(reply_seq, test_seq);
-        assert_eq!(icmp_payload, payload);
+    let reply_id = u16::from_be_bytes([icmp_hdr.rest[0], icmp_hdr.rest[1]]);
+    let reply_seq = u16::from_be_bytes([icmp_hdr.rest[2], icmp_hdr.rest[3]]);
+    assert_eq!(reply_id, test_id);
+    assert_eq!(reply_seq, test_seq);
+    assert_eq!(icmp_payload, payload);
 
-        let computed_checksum = ipv4_checksum(ipv4_payload);
-        assert_eq!(computed_checksum, 0, "ICMP Echo Reply checksum must be valid");
-    }
+    let computed_checksum = ipv4_checksum(ipv4_payload);
+    assert_eq!(computed_checksum, 0, "ICMP Echo Reply checksum must be valid");
 }
 
 // Scenario: Verify ICMP Echo ID and checksum rewriting across C-FFI and Native backends
@@ -204,7 +201,6 @@ async fn run_icmpv6_echo_id_rewriting_fix_test(backend: SlirpBackend) {
     let guest_mac = [0x02, 0x15, 0xb2, 0x00, 0x00, 0x00];
     // And the guest has resolved the gateway MAC via ARP
     let gw_mac = driver.resolve_gateway_mac(guest_mac, Ipv4Addr::new(10, 0, 2, 15)).await;
-    let is_effective_native = driver.backend() == SlirpBackend::Native;
 
     // And an ICMPv6 Echo Request with a specific identifier, sequence number, and
     // payload
@@ -213,6 +209,12 @@ async fn run_icmpv6_echo_id_rewriting_fix_test(backend: SlirpBackend) {
     let test_id: u16 = 0x5678;
     let test_seq: u16 = 0x0084;
     let payload = b"pingv6_napt_id_rewrite_test";
+
+    // Prime SLiRP's IPv6 neighbor table for guest_ipv6 before sending the echo
+    // request, because C libslirp only records guest MACs in ndp_input.
+    let ndp_ns_packet =
+        netsim_packets::build_icmpv6_ns_frame(guest_mac, gw_mac, guest_ipv6, host_ipv6, host_ipv6);
+    assert!(driver.send_packet(ndp_ns_packet).await.is_ok());
 
     let echo_req_packet = create_icmpv6_echo_request_packet(
         guest_mac, gw_mac, guest_ipv6, host_ipv6, test_id, test_seq, payload,
@@ -237,34 +239,31 @@ async fn run_icmpv6_echo_id_rewriting_fix_test(backend: SlirpBackend) {
     )
     .await;
 
-    // C-FFI requires host ping_group_range / timer-driven NDP neighbor retry;
-    // Native replies in-process
-    if is_effective_native || reply_res.is_ok() {
-        let reply_bytes = reply_res.expect("Missing ICMPv6 Echo Reply").expect("Stream closed");
-        let (eth_frame, eth_payload) =
-            EthernetFrame::parse(&reply_bytes).expect("Failed to parse Ethernet frame");
-        assert_eq!(eth_frame.ethertype.get(), 0x86DD);
+    let reply_bytes = reply_res
+        .unwrap_or_else(|_| panic!("[backend={backend:?}] Missing ICMPv6 Echo Reply"))
+        .expect("Stream closed");
+    let (eth_frame, eth_payload) =
+        EthernetFrame::parse(&reply_bytes).expect("Failed to parse Ethernet frame");
+    assert_eq!(eth_frame.ethertype.get(), 0x86DD);
 
-        let (ipv6_hdr, ipv6_payload) =
-            Ipv6Header::parse(eth_payload).expect("Failed to parse IPv6 header");
-        assert_eq!(ipv6_hdr.next_header, IP_P_ICMPV6);
-        assert_eq!(Ipv6Addr::from(ipv6_hdr.source_addr), host_ipv6);
-        assert_eq!(Ipv6Addr::from(ipv6_hdr.dest_addr), guest_ipv6);
+    let (ipv6_hdr, ipv6_payload) =
+        Ipv6Header::parse(eth_payload).expect("Failed to parse IPv6 header");
+    assert_eq!(ipv6_hdr.next_header, IP_P_ICMPV6);
+    assert_eq!(Ipv6Addr::from(ipv6_hdr.source_addr), host_ipv6);
+    assert_eq!(Ipv6Addr::from(ipv6_hdr.dest_addr), guest_ipv6);
 
-        let (icmpv6_hdr, icmpv6_payload) =
-            Icmpv6Header::parse(ipv6_payload).expect("Failed to parse ICMPv6 header");
-        assert_eq!(icmpv6_hdr.icmpv6_type, Icmpv6Type::EchoReply as u8);
-        assert_eq!(icmpv6_hdr.icmpv6_code, 0);
+    let (icmpv6_hdr, icmpv6_payload) =
+        Icmpv6Header::parse(ipv6_payload).expect("Failed to parse ICMPv6 header");
+    assert_eq!(icmpv6_hdr.icmpv6_type, Icmpv6Type::EchoReply as u8);
+    assert_eq!(icmpv6_hdr.icmpv6_code, 0);
 
-        let (reply_id, reply_seq) =
-            icmpv6_hdr.echo_fields().expect("Failed to extract echo fields");
-        assert_eq!(reply_id, test_id);
-        assert_eq!(reply_seq, test_seq);
-        assert_eq!(icmpv6_payload, payload);
+    let (reply_id, reply_seq) = icmpv6_hdr.echo_fields().expect("Failed to extract echo fields");
+    assert_eq!(reply_id, test_id);
+    assert_eq!(reply_seq, test_seq);
+    assert_eq!(icmpv6_payload, payload);
 
-        let computed_checksum = icmpv6_checksum(ipv6_payload, host_ipv6, guest_ipv6);
-        assert_eq!(computed_checksum, 0, "ICMPv6 Echo Reply checksum must be valid");
-    }
+    let computed_checksum = icmpv6_checksum(ipv6_payload, host_ipv6, guest_ipv6);
+    assert_eq!(computed_checksum, 0, "ICMPv6 Echo Reply checksum must be valid");
 }
 
 // Scenario: Verify ICMPv6 Echo ID and checksum rewriting across C-FFI and Native backends

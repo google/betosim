@@ -156,11 +156,6 @@ impl SlirpTestDriver {
         arp.sender_hardware_addr.bytes
     }
 
-    /// Returns the active SLiRP backend after any feature fallback.
-    pub fn backend(&self) -> SlirpBackend {
-        self.actor.backend()
-    }
-
     /// Sends a packet into the Slirp stack.
     pub async fn send_packet(&mut self, packet: bytes::Bytes) -> Result<(), ()> {
         let req = SlirpReq::SendPacket(packet);
