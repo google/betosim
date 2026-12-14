@@ -39,6 +39,7 @@ rust_proc_macro(
     crate_name = "hayes_derive",
     crate_root = "src/lib.rs",
     edition = "2024",
+    lint_config = "//src:clippy_lint_config",
     deps = [
         "@nom",
         "@proc-macro2",

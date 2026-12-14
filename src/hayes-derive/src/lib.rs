@@ -21,22 +21,28 @@ use syn::{Data, DeriveInput, Fields, Ident, Type, parse_macro_input};
 #[proc_macro_derive(ParsableEnum)]
 pub fn parsable_enum_derive(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
+    expand_parsable_enum(&input).unwrap_or_else(syn::Error::into_compile_error).into()
+}
+
+fn expand_parsable_enum(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let name = &input.ident;
-    let variants = match &input.data {
-        Data::Enum(data) => &data.variants,
-        _ => panic!("#[derive(ParsableEnum)] is only supported for enums"),
+    let Data::Enum(data) = &input.data else {
+        return Err(syn::Error::new_spanned(
+            name,
+            "#[derive(ParsableEnum)] is only supported for enums",
+        ));
     };
 
     let mut match_arms = Vec::new();
     let mut next_discriminant = 0u8;
 
-    for variant in variants {
+    for variant in &data.variants {
         let v_name = &variant.ident;
         let val: u8 =
             if let Some((_, syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(lit_int), .. }))) =
                 &variant.discriminant
             {
-                lit_int.base10_parse().expect("Discriminant must be u8")
+                lit_int.base10_parse()?
             } else {
                 next_discriminant
             };
@@ -47,7 +53,7 @@ pub fn parsable_enum_derive(input: TokenStream) -> TokenStream {
         });
     }
 
-    let expanded = quote! {
+    Ok(quote! {
         impl<'a> crate::types::Parsable<'a> for #name {
             fn parse(input: &'a [u8]) -> nom::IResult<&'a [u8], Self> {
                 let (input, val) = <u8 as crate::types::Parsable>::parse(input)?;
@@ -57,54 +63,62 @@ pub fn parsable_enum_derive(input: TokenStream) -> TokenStream {
                 }
             }
         }
-    };
-
-    TokenStream::from(expanded)
+    })
 }
 
 #[proc_macro_derive(CommandParser, attributes(command, parser))]
 pub fn command_parser_derive(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
+    expand_command_parser(&input).unwrap_or_else(syn::Error::into_compile_error).into()
+}
+
+fn expand_command_parser(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let name = &input.ident;
     let has_lifetime = input.generics.lifetimes().next().is_some();
     let (generics, lt) =
         if has_lifetime { (quote!(<'a>), quote!('a)) } else { (quote!(), quote!()) };
 
-    let variants = match &input.data {
-        Data::Enum(data) => &data.variants,
-        _ => panic!("#[derive(CommandParser)] is only supported for enums"),
+    let Data::Enum(data) = &input.data else {
+        return Err(syn::Error::new_spanned(
+            name,
+            "#[derive(CommandParser)] is only supported for enums",
+        ));
     };
 
     let mut parser_fns = Vec::new();
     let mut parser_fn_names = Vec::new();
-    for variant in variants {
+    for variant in &data.variants {
         let variant_name = &variant.ident;
         let parser_fn_name = Ident::new(
             &format!("parse_{}", variant_name.to_string().to_lowercase()),
             variant_name.span(),
         );
 
-        let tag_attr = variant
-            .attrs
-            .iter()
-            .find(|a| a.path().is_ident("command"))
-            .expect("All variants must have a #[command(tag = ...)] attribute");
-        let tag = if let syn::Meta::List(list) = &tag_attr.meta {
-            let nested =
-                list.parse_args::<syn::MetaNameValue>().expect("Failed to parse nested meta");
-            if let syn::Expr::Lit(expr_lit) = nested.value {
-                if let syn::Lit::Str(lit_str) = expr_lit.lit {
-                    let b = syn::LitByteStr::new(lit_str.value().as_bytes(), lit_str.span());
-                    quote! { #b }
-                } else {
-                    panic!("command attribute value must be a string literal");
-                }
-            } else {
-                panic!("command attribute value must be a literal expression");
-            }
-        } else {
-            panic!("command attribute must be a list");
+        let tag_attr =
+            variant.attrs.iter().find(|a| a.path().is_ident("command")).ok_or_else(|| {
+                syn::Error::new_spanned(
+                    variant,
+                    "All variants must have a #[command(tag = ...)] attribute",
+                )
+            })?;
+        let syn::Meta::List(list) = &tag_attr.meta else {
+            return Err(syn::Error::new_spanned(tag_attr, "command attribute must be a list"));
         };
+        let nested = list.parse_args::<syn::MetaNameValue>()?;
+        let syn::Expr::Lit(expr_lit) = nested.value else {
+            return Err(syn::Error::new_spanned(
+                &nested.value,
+                "command attribute value must be a literal expression",
+            ));
+        };
+        let syn::Lit::Str(lit_str) = expr_lit.lit else {
+            return Err(syn::Error::new_spanned(
+                &expr_lit.lit,
+                "command attribute value must be a string literal",
+            ));
+        };
+        let b = syn::LitByteStr::new(lit_str.value().as_bytes(), lit_str.span());
+        let tag = quote! { #b };
 
         let (field_names, field_parsers) = match &variant.fields {
             Fields::Unnamed(fields) => {
@@ -114,8 +128,10 @@ pub fn command_parser_derive(input: TokenStream) -> TokenStream {
                     .enumerate()
                     .map(|(i, field)| {
                         let field_name = Ident::new(&format!("field_{i}"), variant_name.span());
-                        (quote! { #field_name }, generate_field_parser(&field_name, field))
+                        Ok((quote! { #field_name }, generate_field_parser(&field_name, field)?))
                     })
+                    .collect::<syn::Result<Vec<_>>>()?
+                    .into_iter()
                     .unzip();
                 (quote! { ( #(#names),* ) }, parsers)
             }
@@ -124,9 +140,13 @@ pub fn command_parser_derive(input: TokenStream) -> TokenStream {
                     .named
                     .iter()
                     .map(|field| {
-                        let field_name = field.ident.as_ref().unwrap();
-                        (quote! { #field_name }, generate_field_parser(field_name, field))
+                        let field_name = field.ident.as_ref().ok_or_else(|| {
+                            syn::Error::new_spanned(field, "Named field must have an identifier")
+                        })?;
+                        Ok((quote! { #field_name }, generate_field_parser(field_name, field)?))
                     })
+                    .collect::<syn::Result<Vec<_>>>()?
+                    .into_iter()
                     .unzip();
                 (quote! { { #(#names),* } }, parsers)
             }
@@ -143,7 +163,7 @@ pub fn command_parser_derive(input: TokenStream) -> TokenStream {
         parser_fn_names.push(parser_fn_name);
     }
 
-    let impl_block = quote! {
+    Ok(quote! {
         impl #generics #name #generics {
             #(#parser_fns)*
 
@@ -156,17 +176,18 @@ pub fn command_parser_derive(input: TokenStream) -> TokenStream {
                 Err(nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Alt)))
             }
         }
-    };
-
-    TokenStream::from(impl_block)
+    })
 }
 
-fn generate_field_parser(field_name: &Ident, field: &syn::Field) -> proc_macro2::TokenStream {
+fn generate_field_parser(
+    field_name: &Ident,
+    field: &syn::Field,
+) -> syn::Result<proc_macro2::TokenStream> {
     let field_type = &field.ty;
 
     let parse_field =
         if let Some(parser_attr) = field.attrs.iter().find(|a| a.path().is_ident("parser")) {
-            let parser: syn::Expr = parser_attr.parse_args().unwrap();
+            let parser: syn::Expr = parser_attr.parse_args()?;
             quote! { let (input, #field_name) = #parser(input)?; }
         } else if let Some(inner_ty) = get_option_inner_type(field_type) {
             // Slot-aligned parsing: an optional field is None only when its comma- or
@@ -191,27 +212,27 @@ fn generate_field_parser(field_name: &Ident, field: &syn::Field) -> proc_macro2:
             }
         };
 
-    quote! {
+    Ok(quote! {
         #parse_field
         let (input, _) = nom::combinator::opt(nom::bytes::complete::tag(b","))(input)?;
-    }
+    })
 }
 
 fn get_option_inner_type(ty: &Type) -> Option<&Type> {
     let Type::Path(type_path) = ty else { return None };
-    if type_path.path.segments.len() != 1 {
+    let mut segments = type_path.path.segments.iter();
+    let (Some(seg), None) = (segments.next(), segments.next()) else {
         return None;
-    }
-    let seg = &type_path.path.segments[0];
+    };
     if seg.ident != "Option" {
         return None;
     }
     let syn::PathArguments::AngleBracketed(args) = &seg.arguments else { return None };
-    if args.args.len() != 1 {
+    let mut generic_args = args.args.iter();
+    let (Some(syn::GenericArgument::Type(inner_ty)), None) =
+        (generic_args.next(), generic_args.next())
+    else {
         return None;
-    }
-    match &args.args[0] {
-        syn::GenericArgument::Type(inner_ty) => Some(inner_ty),
-        _ => None,
-    }
+    };
+    Some(inner_ty)
 }
