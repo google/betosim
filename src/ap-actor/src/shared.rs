@@ -20,6 +20,7 @@ use std::{
     },
 };
 
+use netsim_model::Position;
 use netsim_packets::{CcmpHeader, Ieee80211, MacAddress};
 use parking_lot::RwLock;
 use tokio::sync::mpsc::UnboundedSender;
@@ -80,6 +81,15 @@ pub struct PortAuthorizedEvent {
     pub sta_addr: MacAddress,
     pub bssid: MacAddress,
     pub epoch: u64,
+}
+
+/// Metadata for a hosted Access Point mirrored into the Wi-Fi medium.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ApStationInfo {
+    pub id: crate::ap_actor::ApId,
+    pub bssid: MacAddress,
+    pub position: Position,
+    pub channel: u8,
 }
 
 type AuthTx = UnboundedSender<PortAuthorizedEvent>;
@@ -166,6 +176,8 @@ struct KeyStoreState {
     secure_bssids: HashSet<MacAddress>,
     controlled_port_bssids: HashSet<MacAddress>,
     bssid_freqs: HashMap<MacAddress, u32>,
+    ap_stations: HashMap<crate::ap_actor::ApId, ApStationInfo>,
+    ap_stations_version: u64,
     stations: HashMap<MacAddress, StationState>,
     hwsim_aliases: HashMap<MacAddress, MacAddress>,
     pending_hwsim_aliases: HashMap<MacAddress, PendingHwsimAlias>,
@@ -289,6 +301,9 @@ impl KeyStoreState {
     fn apply_bssid_mode(&mut self, bssid: MacAddress, is_secure: bool, enterprise: bool) {
         set_bssid_flag(&mut self.secure_bssids, bssid, is_secure);
         set_bssid_flag(&mut self.controlled_port_bssids, bssid, is_secure || enterprise);
+        if !is_secure {
+            self.gtks.remove(&bssid);
+        }
     }
 
     fn apply_bssid_freq(&mut self, bssid: MacAddress, freq_mhz: Option<u32>) {
@@ -351,6 +366,23 @@ impl SharedKeyStore {
     #[cfg(any(test, feature = "testing"))]
     pub fn add_bssid_with_freq(&self, bssid: MacAddress, freq_mhz: u32) {
         self.register_bssid(bssid, false, false, Some(freq_mhz));
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn add_ap_station(&self, info: ApStationInfo) {
+        self.register_ap(info, false, false, None);
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn remove_ap_station(&self, id: crate::ap_actor::ApId) {
+        self.remove_ap_station_by_id(id);
+    }
+
+    /// Returns `(version, ap_stations)` when hosted AP metadata changed since `last_version`.
+    pub fn ap_stations_if_changed(&self, last_version: u64) -> Option<(u64, Vec<ApStationInfo>)> {
+        let state = self.state.read();
+        (state.ap_stations_version != last_version)
+            .then(|| (state.ap_stations_version, state.ap_stations.values().copied().collect()))
     }
 
     pub fn has_bssid(&self, bssid: &MacAddress) -> bool {
@@ -473,9 +505,25 @@ impl SharedKeyStore {
         self.state.write().port_authorized_tx = Some(sender);
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn register_bssid(
         &self,
         bssid: MacAddress,
+        is_secure: bool,
+        enterprise: bool,
+        freq_mhz: Option<u32>,
+    ) {
+        self.register_bssid_inner(bssid, None, is_secure, enterprise, freq_mhz);
+    }
+
+    pub(crate) fn register_ap(&self, ap: ApStationInfo, sec: bool, ent: bool, freq: Option<u32>) {
+        self.register_bssid_inner(ap.bssid, Some(ap), sec, ent, freq);
+    }
+
+    fn register_bssid_inner(
+        &self,
+        bssid: MacAddress,
+        ap: Option<ApStationInfo>,
         is_secure: bool,
         enterprise: bool,
         freq_mhz: Option<u32>,
@@ -485,6 +533,23 @@ impl SharedKeyStore {
         bssids.insert(bssid);
         state.apply_bssid_mode(bssid, is_secure, enterprise);
         state.apply_bssid_freq(bssid, freq_mhz);
+        if let Some(info) = ap {
+            state.ap_stations.insert(info.id, info);
+            state.ap_stations_version += 1;
+        }
+    }
+
+    pub(crate) fn update_ap_station(&self, info: ApStationInfo) {
+        let mut state = self.state.write();
+        state.ap_stations.insert(info.id, info);
+        state.ap_stations_version += 1;
+    }
+
+    pub(crate) fn remove_ap_station_by_id(&self, id: crate::ap_actor::ApId) {
+        let mut state = self.state.write();
+        if state.ap_stations.remove(&id).is_some() {
+            state.ap_stations_version += 1;
+        }
     }
 
     #[cfg(test)]
@@ -761,15 +826,30 @@ impl SharedKeyStore {
         state.secure_bssids.remove(bssid);
         state.controlled_port_bssids.remove(bssid);
         state.bssid_freqs.remove(bssid);
+        let prev = state.ap_stations.len();
+        state.ap_stations.retain(|_, info| info.bssid != *bssid);
+        if state.ap_stations.len() != prev {
+            state.ap_stations_version += 1;
+        }
         state.gtks.remove(bssid);
         state.stations.retain(|_, station| station.bssid != Some(*bssid));
         state.hwsim_aliases.retain(|_, sta| state.stations.contains_key(sta));
         state.pending_hwsim_aliases.retain(|_, pending| pending.bssid != *bssid);
     }
 
-    pub(crate) fn reset_with_mode(
+    #[cfg(test)]
+    fn reset_with_mode(&self, bssid: MacAddress, sec: bool, ent: bool, freq: Option<u32>) {
+        self.reset_inner(bssid, None, sec, ent, freq);
+    }
+
+    pub(crate) fn reset_with_ap(&self, ap: ApStationInfo, sec: bool, ent: bool, freq: Option<u32>) {
+        self.reset_inner(ap.bssid, Some(ap), sec, ent, freq);
+    }
+
+    fn reset_inner(
         &self,
         default_bssid: MacAddress,
+        ap: Option<ApStationInfo>,
         is_secure: bool,
         enterprise: bool,
         freq_mhz: Option<u32>,
@@ -780,7 +860,16 @@ impl SharedKeyStore {
         *bssids = HashSet::from([default_bssid]);
         let port_authorized_tx = state.port_authorized_tx.take();
         let next_epoch = state.next_epoch;
-        *state = KeyStoreState { port_authorized_tx, next_epoch, ..Default::default() };
+        let ap_stations_version = state.ap_stations_version + 1;
+        *state = KeyStoreState {
+            ap_stations_version,
+            port_authorized_tx,
+            next_epoch,
+            ..Default::default()
+        };
+        if let Some(info) = ap {
+            state.ap_stations.insert(info.id, info);
+        }
         state.apply_bssid_mode(default_bssid, is_secure, enterprise);
         state.apply_bssid_freq(default_bssid, freq_mhz);
     }
@@ -1760,9 +1849,11 @@ mod tests {
     fn test_register_bssid_downgrade_to_open_clears_flags() {
         let store = bssid_store();
         for bssid in [TEST_BSSID_2, TEST_BSSID_3] {
+            store.set_gtk(bssid, [0xAB; 16]);
             store.register_bssid(bssid, false, false, None);
             assert!(!store.is_secure_bssid(&bssid));
             assert!(!store.requires_controlled_port(&bssid));
+            assert!(store.get_gtk(&bssid).is_none());
         }
     }
 
@@ -2173,5 +2264,61 @@ mod tests {
         let policy =
             store.hosted_rx_policy(&TEST_STA_MAC_2, &TEST_BSSID_2, Some(TEST_HWSIM_MAC)).unwrap();
         assert!(policy.hwsim_alias_current);
+    }
+
+    fn ap_info(id: u32, bssid: MacAddress, channel: u8) -> ApStationInfo {
+        let position = Position { x: 1.0, y: 2.0, z: 3.0 };
+        ApStationInfo { id: crate::ap_actor::ApId(id), bssid, position, channel }
+    }
+
+    #[test]
+    fn test_ap_stations_if_changed_returns_registered_ap_once_per_version() {
+        let (store, info) = (SharedKeyStore::new(), ap_info(0, TEST_BSSID_1, 36));
+        assert!(store.ap_stations_if_changed(0).is_none());
+        store.register_ap(info, false, false, None);
+        let (v1, st) = store.ap_stations_if_changed(0).unwrap();
+        assert_eq!((st.len(), st[0].bssid, st[0].channel), (1, TEST_BSSID_1, 36));
+        assert!(store.ap_stations_if_changed(v1).is_none());
+    }
+
+    fn store_with_ap(id: u32, bssid: MacAddress, ch: u8) -> (SharedKeyStore, u64) {
+        let store = SharedKeyStore::new();
+        store.register_ap(ap_info(id, bssid, ch), false, false, None);
+        let v = store.ap_stations_if_changed(0).unwrap().0;
+        (store, v)
+    }
+
+    #[test]
+    fn test_update_ap_station_updates_channel_and_bumps_version() {
+        let (store, v1) = store_with_ap(0, TEST_BSSID_1, 36);
+        store.update_ap_station(ap_info(0, TEST_BSSID_1, 1));
+        assert_eq!(store.ap_stations_if_changed(v1).unwrap().1[0].channel, 1);
+    }
+
+    #[test]
+    fn test_remove_bssid_removes_ap_station_and_bumps_version() {
+        let (store, v1) = store_with_ap(0, TEST_BSSID_1, 36);
+        store.remove_bssid(&TEST_BSSID_1);
+        assert!(store.ap_stations_if_changed(v1).unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn test_reset_with_ap_replaces_ap_stations() {
+        let (store, _) = store_with_ap(0, TEST_BSSID_1, 36);
+        store.register_ap(ap_info(1, TEST_BSSID_2, 1), false, false, None);
+        let v_before = store.ap_stations_if_changed(0).unwrap().0;
+        store.reset_with_ap(ap_info(0, TEST_BSSID_1, 36), false, false, None);
+        let (_, st) = store.ap_stations_if_changed(v_before).unwrap();
+        assert_eq!((st.len(), st[0].bssid), (1, TEST_BSSID_1));
+    }
+
+    #[test]
+    fn test_remove_ap_station_isolates_duplicate_bssid() {
+        let (store, _) = store_with_ap(0, TEST_BSSID_1, 36);
+        store.register_ap(ap_info(1, TEST_BSSID_1, 1), false, false, None);
+        let v1 = store.ap_stations_if_changed(0).unwrap().0;
+        store.remove_ap_station(crate::ap_actor::ApId(0));
+        let (_, st) = store.ap_stations_if_changed(v1).unwrap();
+        assert_eq!((st.len(), st[0].id.0), (1, 1));
     }
 }

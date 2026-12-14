@@ -28,11 +28,12 @@ const NLMSG_MIN_TYPE: u16 = 0x10;
 const NL_AUTO_SEQ: u16 = 0;
 const NL_AUTO_PORT: u32 = 0;
 
-pub(crate) fn create_hwsim_msg_with_attrs(
+pub(super) fn create_hwsim_msg_with_attrs(
     frame: &HwsimFrame,
     ieee80211: &Ieee80211,
     dest_hwsim_addr: &MacAddress,
     freq_override: Option<u32>,
+    signal_dbm: i32,
 ) -> WifiResult<HwsimMsg> {
     let attrs = &frame.attrs;
     let frame_bytes = ieee80211.as_bytes();
@@ -43,7 +44,7 @@ pub(crate) fn create_hwsim_msg_with_attrs(
         None, // Legacy did not include transmitter for RX frames
         freq_override.or(attrs.freq),
         Some(attrs.rx_rate_idx.unwrap_or(RX_RATE)),
-        Some(attrs.signal.unwrap_or(SIGNAL)),
+        Some(signal_dbm.cast_unsigned()),
         attrs.flags,
         None, // Do not echo the TX cookie to the RX path
         attrs.tx_info.as_deref(),
@@ -94,6 +95,22 @@ pub fn create_hwsim_msg_from_frame(
     freq: u32,
     transmitter: Option<&MacAddress>,
 ) -> WifiResult<HwsimMsg> {
+    create_hwsim_msg_from_frame_with_signal(
+        ieee80211,
+        dest_hwsim_addr,
+        freq,
+        transmitter,
+        DEFAULT_SIGNAL_DBM,
+    )
+}
+
+pub(super) fn create_hwsim_msg_from_frame_with_signal(
+    ieee80211: &Ieee80211,
+    dest_hwsim_addr: &MacAddress,
+    freq: u32,
+    transmitter: Option<&MacAddress>,
+    signal_dbm: i32,
+) -> WifiResult<HwsimMsg> {
     let frame_bytes = ieee80211.as_bytes();
     construct_hwsim_msg(
         &dest_hwsim_addr.bytes,
@@ -101,7 +118,7 @@ pub fn create_hwsim_msg_from_frame(
         transmitter.map(|t| &t.bytes),
         Some(freq),
         Some(RX_RATE),
-        Some(SIGNAL),
+        Some(signal_dbm.cast_unsigned()),
         Some(0),   // flags
         Some(0),   // cookie
         Some(&[]), // tx_info
@@ -226,20 +243,21 @@ pub(super) fn parse_mac_addr_attrs(
     cmd: HwsimCmd,
     raw_attrs: &[u8],
     chip_id: ChipId,
-) -> WifiResult<MacAddress> {
+) -> WifiResult<(MacAddress, MacAddress)> {
     let attrs = HwsimAttrSet::parse(raw_attrs).map_err(|e| {
         WifiError::Client(Box::from(format!(
             "Invalid HwsimAttrSet in {cmd:?} for client {chip_id}: {e}"
         )))
     })?;
-    attrs.transmitter.ok_or_else(|| {
+    let transmitter = attrs.transmitter.ok_or_else(|| {
         WifiError::Client(Box::from(format!(
             "Missing transmitter attribute in {cmd:?} for client {chip_id}"
         )))
     })?;
-    attrs.receiver.ok_or_else(|| {
+    let receiver = attrs.receiver.ok_or_else(|| {
         WifiError::Client(Box::from(format!(
             "Missing receiver attribute in {cmd:?} for client {chip_id}"
         )))
-    })
+    })?;
+    Ok((transmitter, receiver))
 }

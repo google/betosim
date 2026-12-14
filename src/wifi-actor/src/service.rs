@@ -24,6 +24,15 @@ use crate::{
     wifi_actor::{WifiActor, WifiReq, WifiResponse},
 };
 
+impl WifiActor {
+    fn sync_chip_medium_state(&mut self, id: ChipId, chip: &Chip) {
+        self.medium.set_chip_position(id, chip.pose.position);
+        if !chip.links.is_empty() {
+            self.medium.set_chip_links(id, &chip.links);
+        }
+    }
+}
+
 impl ActorService for WifiActor {
     type Id = ChipId;
     type Create = netsim_model::ChipCreate;
@@ -81,11 +90,10 @@ impl ActorService for WifiActor {
 
         let mut chip = params.chip;
         chip.id = id.0;
+        self.medium.add(id.0);
+        self.sync_chip_medium_state(id, &chip);
         self.active_chips.insert(id, chip.clone());
         self.initial_chips.insert(id, chip);
-
-        // Notify Medium about new chip
-        self.medium.add(id.0);
 
         // Notify Gateway about new chip (e.g. attach TAP)
         self.gateway.on_chip_create(id, ctx).await;
@@ -110,8 +118,14 @@ impl ActorService for WifiActor {
         let chip =
             self.active_chips.get_mut(&id).ok_or(WifiError::Chip(ChipError::ChipNotFound(id)))?;
 
-        // Apply update to chip
         update.apply(chip);
+
+        if let Some(position) = update.pose.position {
+            self.medium.set_chip_position(id, position);
+        }
+        if let Some(links) = &update.links {
+            self.medium.set_chip_links(id, links);
+        }
 
         // Enable medium if either radio state or chip enabled state is set to true in
         // the update.
@@ -190,7 +204,31 @@ impl ActorService for WifiActor {
                 self.medium.reset(id.0);
                 *chip = initial_chip.clone();
                 let chip = chip.clone();
+                self.sync_chip_medium_state(id, &chip);
                 Ok(WifiResponse::Chip(Box::new(chip)))
+            }
+            #[cfg(any(test, feature = "testing"))]
+            WifiReq::ListStations => {
+                Ok(WifiResponse::Stations(self.medium.list_stations().into_boxed_slice()))
+            }
+            #[cfg(any(test, feature = "testing"))]
+            WifiReq::SetPosition { mac, position } => {
+                if let Some(chip_id) = self.medium.set_position(mac, position)?
+                    && let Some(chip) = self.active_chips.get_mut(&chip_id)
+                {
+                    chip.pose.position = position;
+                }
+                Ok(WifiResponse::Ok)
+            }
+            #[cfg(any(test, feature = "testing"))]
+            WifiReq::SetTxPower { mac, tx_power_dbm } => {
+                self.medium.set_tx_power(mac, tx_power_dbm)?;
+                Ok(WifiResponse::Ok)
+            }
+            #[cfg(any(test, feature = "testing"))]
+            WifiReq::SetSnr { mac1, mac2, snr } => {
+                self.medium.set_snr(mac1, mac2, snr)?;
+                Ok(WifiResponse::Ok)
             }
         }
     }

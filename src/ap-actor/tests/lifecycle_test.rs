@@ -328,3 +328,18 @@ async fn test_ap_lifecycle_updates_shared_key_store_bssid_freq() {
     // Then: The default AP BSSID frequency is restored to channel 11 (2462 MHz).
     assert_eq!(world.shared_keys.get_bssid_freq(&default_bssid), Some(2462));
 }
+
+/// Scenario: Deleting a duplicate-BSSID AP restores the surviving AP's frequency and port mode.
+#[tokio::test]
+async fn test_delete_duplicate_bssid_restores_surviving_ap_state() {
+    let world = ApWorld::new().await;
+    let bssid = MacAddr::new([0x02, 0xAA, 0x00, 0x00, 0x00, 0x02]);
+    let cfg1 = ap_actor::ApConfig { bssid, channel: 1, ..ap_actor::ApConfig::default() };
+    let cfg2 = ap_actor::ApConfig { channel: 36, enterprise_enabled: true, ..cfg1.clone() };
+    world.client.create_ap(Some(1), cfg1).await.unwrap();
+    world.client.create_ap(Some(2), cfg2).await.unwrap();
+    assert_eq!(world.shared_keys.get_bssid_freq(&bssid), Some(5180));
+    world.client.destroy_ap(2).await.unwrap();
+    assert_eq!(world.shared_keys.get_bssid_freq(&bssid), Some(2412));
+    assert!(!world.shared_keys.requires_controlled_port(&bssid));
+}

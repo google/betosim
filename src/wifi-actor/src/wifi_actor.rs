@@ -43,6 +43,24 @@ pub enum WifiReq {
     Reset {
         id: ChipId,
     },
+    #[cfg(any(test, feature = "testing"))]
+    ListStations,
+    #[cfg(any(test, feature = "testing"))]
+    SetPosition {
+        mac: netsim_packets::MacAddress,
+        position: netsim_model::Position,
+    },
+    #[cfg(any(test, feature = "testing"))]
+    SetTxPower {
+        mac: netsim_packets::MacAddress,
+        tx_power_dbm: i32,
+    },
+    #[cfg(any(test, feature = "testing"))]
+    SetSnr {
+        mac1: netsim_packets::MacAddress,
+        mac2: netsim_packets::MacAddress,
+        snr: i32,
+    },
 }
 
 /// Responses from the WifiActor (Output).
@@ -54,6 +72,8 @@ pub enum WifiResponse {
     #[cfg(any(test, feature = "testing"))]
     HostMdnsForwardingEnabled(bool),
     Chip(Box<netsim_model::Chip>),
+    #[cfg(any(test, feature = "testing"))]
+    Stations(Box<[crate::medium::types::Station]>),
 }
 
 pub(crate) type SlirpPendingRequest = (

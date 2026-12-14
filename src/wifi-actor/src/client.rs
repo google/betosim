@@ -13,13 +13,19 @@
 // limitations under the License.
 
 use actor_framework::ResourceClient;
+#[cfg(any(test, feature = "testing"))]
+use netsim_model::Position;
 use netsim_model::{
     Chip, ChipClient, ChipCreate, ChipError, ChipId, ChipUpdate, ChipVariantUpdate, ClientError,
     NetsimRadioStats,
 };
+#[cfg(any(test, feature = "testing"))]
+use netsim_packets::MacAddress;
 use netsim_proto::protobuf::Message;
 
 use crate::wifi_actor::WifiActor;
+#[cfg(any(test, feature = "testing"))]
+use crate::wifi_actor::{WifiReq, WifiResponse};
 
 #[derive(Clone)]
 pub struct WifiClient {
@@ -79,6 +85,53 @@ impl WifiClient {
             Ok(_) => Err(ClientError::Recv("Unexpected action result".into())),
             Err(e) => Err(ClientError::Send(e.to_string())),
         }
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn list_stations(&self) -> Result<Vec<crate::medium::types::Station>, ClientError> {
+        match self.inner.perform_action(None, crate::wifi_actor::WifiReq::ListStations).await {
+            Ok(crate::wifi_actor::WifiResponse::Stations(stations)) => Ok(stations.into_vec()),
+            Ok(_) => Err(ClientError::Recv("Unexpected action result".into())),
+            Err(e) => Err(ClientError::Send(e.to_string())),
+        }
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    async fn perform_ok_action(&self, req: WifiReq) -> Result<(), ClientError> {
+        match self.inner.perform_action(None, req).await {
+            Ok(WifiResponse::Ok) => Ok(()),
+            Ok(_) => Err(ClientError::Recv("Unexpected action result".into())),
+            Err(e) => Err(ClientError::Send(e.to_string())),
+        }
+    }
+
+    /// Hosted AP positions affect medium FSPL RSSI only; AP FTM ignores them until b/574478847.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn set_position(
+        &self,
+        mac: MacAddress,
+        position: Position,
+    ) -> Result<(), ClientError> {
+        self.perform_ok_action(WifiReq::SetPosition { mac, position }).await
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn set_tx_power(
+        &self,
+        mac: MacAddress,
+        tx_power_dbm: i32,
+    ) -> Result<(), ClientError> {
+        self.perform_ok_action(WifiReq::SetTxPower { mac, tx_power_dbm }).await
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn set_snr(
+        &self,
+        mac1: MacAddress,
+        mac2: MacAddress,
+        snr: i32,
+    ) -> Result<(), ClientError> {
+        self.perform_ok_action(WifiReq::SetSnr { mac1, mac2, snr }).await
     }
 }
 

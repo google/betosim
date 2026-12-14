@@ -38,7 +38,7 @@ const CHANNEL_14: u8 = 14;
 const MIN_5GHZ_CHANNEL: u8 = 32;
 const MAX_5GHZ_CHANNEL: u8 = 177;
 
-const fn channel_to_freq(channel: u8) -> Option<u32> {
+pub const fn channel_to_freq(channel: u8) -> Option<u32> {
     match channel {
         MIN_24GHZ_CHANNEL..=MAX_24GHZ_LINEAR_CHANNEL => {
             Some(BAND_24GHZ_BASE_MHZ + CHANNEL_SPACING_MHZ * (channel as u32))
@@ -87,7 +87,7 @@ impl ActorService for ApActor {
         if id_val == DEFAULT_AP_ID {
             self.default_ap_config = Some(state.config.clone());
         }
-        self.register_bssid(&state.config);
+        self.register_ap_station(id_val, &state.config);
         self.aps.insert(id_val, state);
 
         info!("Created AP with ID: {}", id_val);
@@ -110,6 +110,7 @@ impl ActorService for ApActor {
     ) -> Result<Self::Entity, Self::Error> {
         let ap_state = self.aps.get_mut(&id).ok_or(ApError::ApNotFound(id.0))?;
 
+        let mut station_changed = patch.position.is_some();
         if let Some(pos) = patch.position {
             ap_state.config.position = pos;
         }
@@ -121,6 +122,7 @@ impl ActorService for ApActor {
             if let Some(channel) = ap_u.channel {
                 ap_state.config.channel = channel;
                 self.shared_keys.set_bssid_freq(ap_state.config.bssid, channel_to_freq(channel));
+                station_changed = true;
             }
             for mac_str in ap_u.force_disconnect {
                 // Find MAC for this string
@@ -149,6 +151,10 @@ impl ActorService for ApActor {
             ap_state.enabled = enabled;
         }
 
+        if station_changed {
+            self.shared_keys.update_ap_station(ap_station_info(id, &ap_state.config));
+        }
+
         Ok(ap_state.clone())
     }
 
@@ -159,9 +165,21 @@ impl ActorService for ApActor {
     ) -> Result<(), Self::Error> {
         if let Some(mut state) = self.aps.remove(&id) {
             for mac in std::mem::take(&mut state.associations) {
+                if self.aps.values().any(|other| {
+                    other.config.bssid == state.config.bssid && other.associations.contains(&mac)
+                }) {
+                    continue;
+                }
                 send_deauth(self.sink.as_ref(), &self.manager, &mut state, mac);
+                self.shared_keys.remove_station_for_bssid(&mac, &state.config.bssid);
             }
-            self.shared_keys.remove_bssid(&state.config.bssid);
+            self.shared_keys.remove_ap_station_by_id(id);
+            let survivors = self.aps.iter().filter(|(_, ap)| ap.config.bssid == state.config.bssid);
+            if let Some((&oid, other)) = survivors.min_by_key(|(oid, _)| oid.0) {
+                self.register_ap_station(oid, &other.config);
+            } else {
+                self.shared_keys.remove_bssid(&state.config.bssid);
+            }
             info!("Deleted AP with ID: {}", id);
         } else {
             warn!(
@@ -197,6 +215,9 @@ impl ActorService for ApActor {
                 // Register new ApActor instances in the global shared keys context
                 // No longer need Contextual Strangler because shared_keys supports HashSet.
                 self.shared_keys = shared_keys;
+                for (&ap_id, ap_state) in &self.aps {
+                    self.register_ap_station(ap_id, &ap_state.config);
+                }
 
                 let tus = (beacon_interval.as_micros() / TU_INTERVAL_US) as u16;
                 self.beacon_interval = Some(tus);
@@ -235,10 +256,10 @@ impl ActorService for ApActor {
 }
 
 impl ApActor {
-    fn register_bssid(&self, config: &ApConfig) {
+    fn register_ap_station(&self, id: ApId, config: &ApConfig) {
         let (is_secure, enterprise) = bssid_mode_flags(config);
-        self.shared_keys.register_bssid(
-            config.bssid,
+        self.shared_keys.register_ap(
+            ap_station_info(id, config),
             is_secure,
             enterprise,
             channel_to_freq(config.channel),
@@ -250,8 +271,8 @@ impl ApActor {
         let base_config =
             self.default_ap_config.clone().unwrap_or_else(|| ApState::default().config);
         let (is_secure, enterprise) = bssid_mode_flags(&base_config);
-        self.shared_keys.reset_with_mode(
-            base_config.bssid,
+        self.shared_keys.reset_with_ap(
+            ap_station_info(DEFAULT_AP_ID, &base_config),
             is_secure,
             enterprise,
             channel_to_freq(base_config.channel),
@@ -263,6 +284,10 @@ impl ApActor {
         }
         self.next_ap_id = DEFAULT_AP_ID.0 + 1;
     }
+}
+
+fn ap_station_info(id: ApId, c: &ApConfig) -> crate::shared::ApStationInfo {
+    crate::shared::ApStationInfo { id, bssid: c.bssid, position: c.position, channel: c.channel }
 }
 
 fn bssid_mode_flags(cfg: &ApConfig) -> (bool, bool) {

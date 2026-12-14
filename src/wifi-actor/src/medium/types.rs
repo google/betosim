@@ -12,11 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use netsim_model::Position;
 use netsim_packets::MacAddress;
 
 use crate::error::WifiError;
 
 pub(crate) type WifiResult<T> = Result<T, WifiError>;
+
+pub(super) const DEFAULT_TX_POWER_DBM: i32 = 10;
 
 #[derive(Clone, Debug)]
 pub struct Station {
@@ -24,11 +27,40 @@ pub struct Station {
     pub addr: MacAddress,
     pub hwsim_addr: MacAddress,
     pub freq: u32,
+    pub position: Position,
+    pub last_synced_position: Position,
+    pub tx_power_dbm: i32,
+    pub is_ap: bool,
 }
 
 impl Station {
     pub fn new(client_id: u32, addr: MacAddress, hwsim_addr: MacAddress) -> Self {
-        Self { client_id, addr, hwsim_addr, freq: 0 }
+        Self {
+            client_id,
+            addr,
+            hwsim_addr,
+            freq: 0,
+            position: Position::default(),
+            last_synced_position: Position::default(),
+            tx_power_dbm: DEFAULT_TX_POWER_DBM,
+            is_ap: false,
+        }
+    }
+
+    pub(super) fn new_ap(info: ap_actor::ApStationInfo, addr: MacAddress, freq: u32) -> Self {
+        let base = Self::new(info.id.0, addr, info.bssid);
+        Self {
+            freq,
+            position: info.position,
+            last_synced_position: info.position,
+            is_ap: true,
+            ..base
+        }
+    }
+
+    pub(super) fn inherit_radio_config(&mut self, other: &Station) {
+        self.position = other.position;
+        self.tx_power_dbm = other.tx_power_dbm;
     }
 
     pub fn update_freq(&mut self, freq: u32) {
@@ -41,7 +73,7 @@ const P2P_SOCIAL_CH11_FREQ: u32 = 2462;
 const MAX_CONCURRENT_CHANNELS: usize = 2;
 // Cap tracked hwsim MAC refcounts so canceled hardware scans (mac80211_hwsim_cancel_hw_scan
 // skips DEL_MAC_ADDR) cannot grow per-client state without bound.
-const MAX_TRACKED_MAC_REFS: usize = 16;
+pub(super) const MAX_TRACKED_MAC_REFS: usize = 16;
 // 30 ms active scan dwell; 58-68 ms final-channel return.
 const SCAN_DWELL_TTL_MS: u64 = 80;
 // Ceil of 300 TU (307.2 ms) for p2p_listen_in_find; covers answered GAS_INIT_REQ while below 337.7 ms timeout.
@@ -51,8 +83,16 @@ const P2P_ACTION_TTL_MS: u64 = 500;
 // mac80211_hwsim max_remain_on_channel_duration = 1000 ms.
 const P2P_PROBE_RESP_LISTEN_TTL_MS: u64 = 1_000;
 
+type OptMac = Option<MacAddress>;
+type MacPair = (MacAddress, MacAddress);
+
+fn matches_radio(slot: OptMac, hwsim: MacAddress) -> bool {
+    slot.is_none_or(|h| h == hwsim)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TimedFreq {
+    hwsim: OptMac,
     mac: MacAddress,
     freq: u32,
     started_ms: u64,
@@ -60,8 +100,8 @@ struct TimedFreq {
 }
 
 impl TimedFreq {
-    fn new(mac: MacAddress, freq: u32, started_ms: u64, ttl_ms: u64) -> Self {
-        Self { mac, freq, started_ms, ttl_ms }
+    fn new(hwsim: OptMac, mac: MacAddress, freq: u32, started_ms: u64, ttl_ms: u64) -> Self {
+        Self { hwsim, mac, freq, started_ms, ttl_ms }
     }
 
     fn is_active(&self, now_ms: u64) -> bool {
@@ -72,6 +112,7 @@ impl TimedFreq {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HomeChannel {
+    hwsim: OptMac,
     mac: MacAddress,
     freq: u32,
     hosted_ap: bool,
@@ -123,6 +164,7 @@ pub(super) enum TxActivity {
 
 #[derive(Clone, Copy, Debug)]
 struct TrackedMac {
+    hwsim: MacAddress,
     mac: MacAddress,
     count: u32,
     non_scan_tx: bool,
@@ -175,10 +217,11 @@ impl Client {
     }
 
     fn is_protected_mac(&self, entry: &TrackedMac) -> bool {
+        let hit = |s, m| m == entry.mac && matches_radio(s, entry.hwsim);
         entry.count > 1
             || entry.non_scan_tx
-            || self.home_channels.iter().flatten().any(|h| h.mac == entry.mac)
-            || self.timed_windows().any(|w| w.mac == entry.mac)
+            || self.home_channels.iter().flatten().any(|h| hit(h.hwsim, h.mac))
+            || self.timed_windows().any(|w| hit(w.hwsim, w.mac))
     }
 
     fn clear_scan_for(&mut self, mac: MacAddress) {
@@ -218,28 +261,30 @@ impl Client {
         }
     }
 
-    fn upsert_p2p_action(&mut self, mac: MacAddress, freq: u32, now_ms: u64) {
+    fn upsert_p2p_action(&mut self, hwsim: OptMac, mac: MacAddress, freq: u32, now_ms: u64) {
         let replace_pos = self
             .p2p_action
             .iter()
-            .position(|slot| slot.is_some_and(|w| w.mac == mac))
+            .position(|slot| slot.is_some_and(|w| w.mac == mac && w.hwsim == hwsim))
             .or_else(|| {
                 self.p2p_action.iter().position(|slot| !slot.is_some_and(|w| w.is_active(now_ms)))
             });
         Self::upsert_mru_slot(
             &mut self.p2p_action,
             replace_pos,
-            TimedFreq::new(mac, freq, now_ms, P2P_ACTION_TTL_MS),
+            TimedFreq::new(hwsim, mac, freq, now_ms, P2P_ACTION_TTL_MS),
         );
     }
 
-    fn upsert_home_channel(&mut self, mac: MacAddress, freq: u32, hosted_ap: bool) {
-        let replace_pos =
-            self.home_channels.iter().position(|slot| slot.is_some_and(|h| h.mac == mac));
+    fn upsert_home_channel(&mut self, hwsim: OptMac, mac: MacAddress, freq: u32, hosted_ap: bool) {
+        let replace_pos = self
+            .home_channels
+            .iter()
+            .position(|slot| slot.is_some_and(|h| h.mac == mac && h.hwsim == hwsim));
         Self::upsert_mru_slot(
             &mut self.home_channels,
             replace_pos,
-            HomeChannel { mac, freq, hosted_ap },
+            HomeChannel { hwsim, mac, freq, hosted_ap },
         );
     }
 
@@ -270,11 +315,12 @@ impl Client {
         }
     }
 
-    fn retire_mac(&mut self, mac: MacAddress) {
-        if let Some(suffix) = self
+    pub(super) fn retire_mac(&mut self, hwsim: MacAddress, mac: MacAddress) {
+        let hit = |s, m| m == mac && matches_radio(s, hwsim);
+        while let Some(suffix) = self
             .home_channels
             .iter()
-            .position(|slot| slot.is_some_and(|h| h.mac == mac))
+            .position(|slot| slot.is_some_and(|h| hit(h.hwsim, h.mac)))
             .and_then(|pos| self.home_channels.get_mut(pos..))
         {
             suffix.rotate_left(1);
@@ -282,11 +328,33 @@ impl Client {
                 *last = None;
             }
         }
-        self.clear_timed_windows_for(mac);
+        self.scan.take_if(|w| hit(w.hwsim, w.mac));
+        self.p2p_action.iter_mut().for_each(|s| _ = s.take_if(|w| hit(w.hwsim, w.mac)));
+        self.p2p_listen.take_if(|l| hit(l.timed().hwsim, l.timed().mac));
     }
 
-    pub(super) fn add_mac_addr(&mut self, mac: MacAddress) -> Option<MacAddress> {
-        if let Some(pos) = self.tracked_macs.iter().position(|t| t.mac == mac) {
+    pub(super) fn has_tracked_radio(&self, hwsim: MacAddress) -> bool {
+        self.tracked_macs.iter().any(|t| t.hwsim == hwsim)
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) fn tracked_radios_for_alias(
+        &self,
+        alias: MacAddress,
+    ) -> impl Iterator<Item = MacAddress> + '_ {
+        self.tracked_macs
+            .iter()
+            .filter(move |t| t.mac == alias && t.hwsim != alias)
+            .map(|t| t.hwsim)
+    }
+
+    pub(super) fn add_mac_addr_for(
+        &mut self,
+        hwsim: MacAddress,
+        mac: MacAddress,
+        live: bool,
+    ) -> Option<MacPair> {
+        if let Some(pos) = self.tracked_macs.iter().position(|t| t.hwsim == hwsim && t.mac == mac) {
             let mut entry = self.tracked_macs.remove(pos);
             entry.count = entry.count.saturating_add(1);
             self.tracked_macs.push(entry);
@@ -299,16 +367,23 @@ impl Client {
                 .position(|t| !self.is_protected_mac(t) && t.scan_tx)
                 .or_else(|| self.tracked_macs.iter().rposition(|t| !self.is_protected_mac(t)))
                 .unwrap_or(0);
-            let mac = self.tracked_macs.remove(idx).mac;
-            self.retire_mac(mac);
-            mac
+            let removed = self.tracked_macs.remove(idx);
+            self.retire_mac(removed.hwsim, removed.mac);
+            (removed.hwsim, removed.mac)
         });
-        self.tracked_macs.push(TrackedMac { mac, count: 1, non_scan_tx: false, scan_tx: false });
+        let count = 1 + u32::from(live);
+        self.tracked_macs.push(TrackedMac {
+            hwsim,
+            mac,
+            count,
+            non_scan_tx: false,
+            scan_tx: false,
+        });
         evicted
     }
 
-    pub(super) fn del_mac_addr(&mut self, mac: MacAddress) -> bool {
-        if let Some(pos) = self.tracked_macs.iter().position(|t| t.mac == mac) {
+    pub(super) fn del_mac_addr_for(&mut self, hw: MacAddress, mac: MacAddress, peer: bool) -> bool {
+        if let Some(pos) = self.tracked_macs.iter().position(|t| t.hwsim == hw && t.mac == mac) {
             if let Some(entry) = self.tracked_macs.get_mut(pos)
                 && entry.count > 1
             {
@@ -316,13 +391,33 @@ impl Client {
                 return false;
             }
             self.tracked_macs.remove(pos);
+            return true;
         }
-        self.retire_mac(mac);
+        !peer && !self.tracked_macs.iter().any(|t| t.mac == mac)
+    }
+
+    #[cfg(test)]
+    fn add_mac_addr(&mut self, mac: MacAddress) -> Option<MacAddress> {
+        self.add_mac_addr_for(mac, mac, false).map(|(_, m)| m)
+    }
+
+    #[cfg(test)]
+    fn del_mac_addr(&mut self, mac: MacAddress) -> bool {
+        if !self.del_mac_addr_for(mac, mac, false) {
+            return false;
+        }
+        self.retire_mac(mac, mac);
         true
     }
 
-    pub(super) fn record_tx(
+    #[cfg(test)]
+    pub(super) fn record_tx(&mut self, src: MacAddress, act: TxActivity, freq: u32, now_ms: u64) {
+        self.record_tx_for(None, src, act, freq, now_ms);
+    }
+
+    pub(super) fn record_tx_for(
         &mut self,
+        hwsim: Option<MacAddress>,
         src_mac: MacAddress,
         activity: TxActivity,
         freq: u32,
@@ -332,7 +427,11 @@ impl Client {
             return;
         }
         self.has_seen_tx = true;
-        if let Some(pos) = self.tracked_macs.iter().position(|t| t.mac == src_mac) {
+        let pos = match hwsim {
+            Some(h) => self.tracked_macs.iter().position(|t| t.hwsim == h && t.mac == src_mac),
+            None => self.tracked_macs.iter().position(|t| t.mac == src_mac),
+        };
+        if let Some(pos) = pos {
             let mut entry = self.tracked_macs.remove(pos);
             if matches!(activity, TxActivity::ScanProbe) {
                 if entry.count == 1 {
@@ -346,12 +445,13 @@ impl Client {
         match activity {
             TxActivity::HostedAp => {
                 self.clear_scan_for(src_mac);
-                self.upsert_home_channel(src_mac, freq, true);
+                self.upsert_home_channel(hwsim, src_mac, freq, true);
             }
             TxActivity::P2pSearchProbe { listen_freq } if freq == P2P_SOCIAL_CH11_FREQ => {
                 self.clear_p2p_action_for(src_mac);
                 self.clear_scan_for(src_mac);
                 self.p2p_listen = Some(P2pListen::Find(TimedFreq::new(
+                    hwsim,
                     src_mac,
                     listen_freq.unwrap_or(freq),
                     now_ms,
@@ -363,7 +463,7 @@ impl Client {
                     self.p2p_listen = None;
                 }
                 self.clear_p2p_action_for(src_mac);
-                self.scan = Some(TimedFreq::new(src_mac, freq, now_ms, SCAN_DWELL_TTL_MS));
+                self.scan = Some(TimedFreq::new(hwsim, src_mac, freq, now_ms, SCAN_DWELL_TTL_MS));
             }
             TxActivity::P2pListenProbeResp => {
                 self.clear_scan_for(src_mac);
@@ -376,6 +476,7 @@ impl Client {
                 );
                 if !preserve_find {
                     self.p2p_listen = Some(P2pListen::ProbeResp(TimedFreq::new(
+                        hwsim,
                         src_mac,
                         freq,
                         now_ms,
@@ -385,11 +486,11 @@ impl Client {
             }
             TxActivity::P2pAction => {
                 self.clear_scan_for(src_mac);
-                self.upsert_p2p_action(src_mac, freq, now_ms);
+                self.upsert_p2p_action(hwsim, src_mac, freq, now_ms);
             }
             TxActivity::Other => {
                 self.clear_timed_windows_for(src_mac);
-                self.upsert_home_channel(src_mac, freq, false);
+                self.upsert_home_channel(hwsim, src_mac, freq, false);
             }
         }
     }

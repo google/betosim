@@ -49,6 +49,7 @@ use zerocopy::{FromBytes, IntoBytes};
 use crate::hwsim_helper::*;
 
 pub const AP_BSSID: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x00];
+pub const TEST_AP_PERM_MAC: [u8; 6] = [0x42, 0x00, 0x00, 0x03, 0xe9, 0x00];
 const HWSIM_TX_STAT_ACK: u32 = 1 << 2;
 
 #[derive(Clone, Copy, Debug)]
@@ -3548,6 +3549,63 @@ impl World {
             diff <= tolerance_ps,
             "RTT {rtt} ps too far from expected {expected_rtt_ps} ps (diff: {diff} ps)"
         );
+    }
+
+    pub async fn send_mac_addr(&mut self, id: u32, cmd: HwsimCmd, tx: [u8; 6], rx: [u8; 6]) {
+        let msg = Bytes::from(build_hwsim_mac_addr_cmd(cmd, Some(tx), Some(rx)));
+        self.raw_chips.get_mut(&id).expect("Chip not found").sink_tx.send(msg).await.unwrap();
+    }
+
+    pub async fn then_station_appears_in_list(&self, addr: MacAddress) -> wifi_actor::Station {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let list = self.wifi_client.list_stations().await.expect("list_stations failed");
+                if let Some(station) = list.into_iter().find(|s| s.addr == addr) {
+                    return station;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("Timeout waiting for station {addr} in list_stations"))
+    }
+
+    pub async fn given_raw_chip_with_vif(&mut self, id: u32, primary: [u8; 6], vif: [u8; 6]) {
+        self.given_raw_chip(id, vif).await;
+        self.send_mac_addr(id, HwsimCmd::AddMacAddr, primary, vif).await;
+        self.then_station_appears_in_list(MacAddress::new(primary)).await;
+    }
+
+    pub async fn when_ap_is_patched(&self, ap_id: u32, pos: Position, ch: u8) {
+        self.ap_client.update_ap(ap_id, None, Some(pos)).await.unwrap();
+        self.ap_client.update_ap_config(ap_id, None, Some(ch), None, None).await.unwrap();
+    }
+
+    pub async fn then_station_not_in_list(&self, addr: MacAddress) {
+        let stations = self.wifi_client.list_stations().await.expect("list_stations failed");
+        assert!(!stations.iter().any(|s| s.addr == addr), "Unexpected station {addr}");
+    }
+
+    pub async fn then_chip_receives_signal_dbm(&mut self, chip_idx: usize, payload: &[u8]) -> i32 {
+        let chip = &mut self.chips[chip_idx];
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let pkt = chip.stream_rx.recv().await.expect("Stream closed waiting for HWSIM");
+                let msg = HwsimMsg::decode_full(&pkt).expect("Failed to decode HwsimMsg");
+                if msg.hwsim_hdr.hwsim_cmd == HwsimCmd::Frame {
+                    let attrs = HwsimAttrSet::parse(&msg.attributes).unwrap();
+                    if attrs
+                        .frame
+                        .as_deref()
+                        .is_some_and(|f| f.windows(payload.len()).any(|w| w == payload))
+                    {
+                        return attrs.signal.expect("Expected HWSIM_ATTR_SIGNAL").cast_signed();
+                    }
+                }
+            }
+        })
+        .await
+        .expect("Timeout waiting for Frame with HWSIM_ATTR_SIGNAL")
     }
 }
 

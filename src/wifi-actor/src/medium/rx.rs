@@ -86,7 +86,13 @@ impl Medium {
                 && let Some(client) = self.clients.get_mut(&client_id)
             {
                 let now_ms = self.clock.now_millis();
-                client.record_tx(frame.ieee80211.get_addr2(), activity, freq, now_ms);
+                client.record_tx_for(
+                    frame.attrs.transmitter,
+                    frame.ieee80211.get_addr2(),
+                    activity,
+                    freq,
+                    now_ms,
+                );
             }
         }
 

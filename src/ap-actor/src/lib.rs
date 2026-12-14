@@ -32,15 +32,16 @@ use actor_framework::ResourceActor;
 
 pub use crate::{
     ap_actor::{
-        ApActor, ApActorUpdate, ApConfig, ApReq, ApResponse, ApState, ApUpdate, DEFAULT_AP_BSSID,
-        EXPECTED_DEFAULT_AP_BSSID, expected_default_ap_bssid,
+        ApActor, ApActorUpdate, ApConfig, ApId, ApReq, ApResponse, ApState, ApUpdate,
+        DEFAULT_AP_BSSID, EXPECTED_DEFAULT_AP_BSSID, expected_default_ap_bssid,
     },
     ap_client::ApClient,
     error::ApError,
     sae::SaeStateMachine,
+    service::channel_to_freq,
     shared::{
-        DownlinkPortAction, HostedRxPolicy, MAX_BUFFERED_FRAMES_PER_STATION, PortAuthorizedEvent,
-        SharedKeyStore,
+        ApStationInfo, DownlinkPortAction, HostedRxPolicy, MAX_BUFFERED_FRAMES_PER_STATION,
+        PortAuthorizedEvent, SharedKeyStore,
     },
 };
 

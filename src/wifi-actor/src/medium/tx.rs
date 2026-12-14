@@ -29,7 +29,11 @@ use crate::{
     error::WifiError,
     medium::{
         core::Medium,
-        types::{MulticastTargetPreference, MulticastTargetRank, Station, TxActivity, WifiResult},
+        path_loss,
+        types::{
+            DEFAULT_TX_POWER_DBM, MulticastTargetPreference, MulticastTargetRank, Station,
+            TxActivity, WifiResult,
+        },
         utils::{self, build_tx_info},
     },
     stats::WifiApi,
@@ -275,6 +279,14 @@ impl Medium {
         ieee80211: Ieee80211,
         out_queue: &mut Vec<(u32, Bytes)>,
     ) -> WifiResult<()> {
+        self.sync_ap_stations();
+        let tx_station = if ieee80211.is_from_ds() {
+            ieee80211.get_bssid().and_then(|b| self.find_ap_station_by_bssid(&b))
+        } else {
+            let src = ieee80211.get_source();
+            self.find_ap_station_by_bssid(&src).or_else(|| self.stations.get(&src))
+        }
+        .cloned();
         let dest_addr = ieee80211.get_destination();
         let via_infra_ap = self.is_hosted_ap_frame(&ieee80211);
         let ap_freq = self.hosted_ap_freq(&ieee80211);
@@ -331,11 +343,20 @@ impl Medium {
                     continue;
                 };
 
-                let msg = utils::create_hwsim_msg_from_frame(
+                let frame_freq = ap_freq.unwrap_or(dest.freq);
+                let signal_dbm = tx_station.as_ref().map_or_else(
+                    || path_loss::compute_fspl_rssi(DEFAULT_TX_POWER_DBM, 0.0, frame_freq),
+                    |s| {
+                        let f = ap_freq.unwrap_or(if s.freq != 0 { s.freq } else { dest.freq });
+                        self.compute_signal_dbm(s, &dest, f)
+                    },
+                );
+                let msg = utils::create_hwsim_msg_from_frame_with_signal(
                     &frame_to_send,
                     &dest.hwsim_addr,
-                    ap_freq.unwrap_or(dest.freq),
+                    frame_freq,
                     None,
+                    signal_dbm,
                 )?;
                 self.wifi_stats.incr_hwsim_frames_tx();
                 self.push_packet(dest.client_id, &msg, out_queue)?;
@@ -387,6 +408,15 @@ impl Medium {
         self.parse_action_frame(ieee80211);
         let source_addr = ieee80211.get_source();
         let source = self.get_station(&source_addr)?.clone();
+        let addr2_sta =
+            ieee80211.is_from_ds().then(|| self.stations.get(&ieee80211.get_addr2())).flatten();
+        let cid = addr2_sta.map_or(source.client_id, |s| s.client_id);
+        let tx_radio = frame
+            .transmitter
+            .and_then(|tx| self.find_station_by_hwsim(cid, tx))
+            .or(addr2_sta)
+            .unwrap_or(&source)
+            .clone();
         let dest_addr = ieee80211.get_destination();
         let via_infra_ap = self.is_hosted_ap_frame(ieee80211);
         let is_hosted_to_ap = via_infra_ap && ieee80211.is_to_ap();
@@ -442,6 +472,12 @@ impl Medium {
         let targets_len = targets.len();
         let now_ms = self.clock.now_millis();
         let tx_freq = frame.attrs.freq.filter(|&freq| freq != 0);
+        let reflected_ap_tx = if self.simulate_ap_reflection && ieee80211.is_to_ap() && is_infra {
+            self.sync_ap_stations();
+            ieee80211.get_bssid().and_then(|b| self.find_ap_station_by_bssid(&b)).cloned()
+        } else {
+            None
+        };
 
         let dedup_mcast =
             is_hosted_to_ap && ap_freq.is_some() && dest_addr.is_multicast() && !is_m2u_conversion;
@@ -490,11 +526,15 @@ impl Medium {
                     continue; // Skip on decode failure in transmit
                 };
 
+                let effective_tx = reflected_ap_tx.as_ref().unwrap_or(&tx_radio);
+                let rssi_freq = ap_freq.or(tx_freq).unwrap_or(effective_tx.freq);
+                let signal_dbm = self.compute_signal_dbm(effective_tx, &dest, rssi_freq);
                 let msg_result = utils::create_hwsim_msg_with_attrs(
                     frame,
                     &frame_to_send,
                     &dest.hwsim_addr,
                     ap_freq,
+                    signal_dbm,
                 );
 
                 match msg_result {
