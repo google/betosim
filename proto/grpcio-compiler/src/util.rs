@@ -21,7 +21,7 @@ struct NameSpliter<'a> {
     pos: usize,
 }
 
-impl<'a> NameSpliter<'a> {
+impl NameSpliter<'_> {
     fn new(s: &str) -> NameSpliter<'_> {
         NameSpliter { name: s.as_bytes(), pos: 0 }
     }
@@ -35,14 +35,14 @@ impl<'a> Iterator for NameSpliter<'a> {
             return None;
         }
         // skip all prefix '_'
-        while self.pos < self.name.len() && self.name[self.pos] == b'_' {
+        while self.name.get(self.pos) == Some(&b'_') {
             self.pos += 1;
         }
         let mut pos = self.name.len();
         let mut upper_len = 0;
         let mut meet_lower = false;
-        for i in self.pos..self.name.len() {
-            let c = self.name[i];
+        for (offset, &c) in self.name.get(self.pos..).unwrap_or_default().iter().enumerate() {
+            let i = self.pos + offset;
             if c.is_ascii_uppercase() {
                 if meet_lower {
                     // So it should be AaA or aaA
@@ -62,7 +62,7 @@ impl<'a> Iterator for NameSpliter<'a> {
                 }
             }
         }
-        let s = str::from_utf8(&self.name[self.pos..pos]).unwrap();
+        let s = str::from_utf8(self.name.get(self.pos..pos)?).ok()?;
         self.pos = pos;
         Some(s)
     }
@@ -84,8 +84,10 @@ pub fn to_camel_case(name: &str) -> String {
     let mut camel_case_name = String::with_capacity(name.len());
     for s in NameSpliter::new(name) {
         let mut chs = s.chars();
-        camel_case_name.extend(chs.next().unwrap().to_uppercase());
-        camel_case_name.push_str(&s[1..].to_lowercase());
+        if let Some(first) = chs.next() {
+            camel_case_name.extend(first.to_uppercase());
+            camel_case_name.push_str(&chs.as_str().to_lowercase());
+        }
     }
     camel_case_name
 }
@@ -96,7 +98,7 @@ pub fn fq_grpc(item: &str) -> String {
 
 pub fn proto_path_to_rust_mod(path: &str) -> String {
     let without_extension = path.trim_end_matches(".proto");
-    without_extension.replace('.', "_").replace('-', "_")
+    without_extension.replace(['.', '-'], "_")
 }
 
 pub enum MethodType {

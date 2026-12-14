@@ -31,7 +31,7 @@ pub struct GenResult {
 
 impl<'a> CodeWriter<'a> {
     pub fn new(writer: &'a mut dyn Write) -> CodeWriter<'a> {
-        CodeWriter { writer, indent: "".to_string() }
+        CodeWriter { writer, indent: String::new() }
     }
 
     pub fn write_line<S: AsRef<str>>(&mut self, line: S) {
@@ -41,7 +41,7 @@ impl<'a> CodeWriter<'a> {
             let s: String = [self.indent.as_ref(), line.as_ref(), "\n"].concat();
             self.writer.write_all(s.as_bytes())
         })
-        .unwrap();
+        .expect("Failed to write generated gRPC line");
     }
 
     pub fn write_generated(&mut self) {
@@ -123,18 +123,18 @@ impl<'a> CodeWriter<'a> {
     }
 
     pub fn field_entry(&mut self, name: &str, value: &str) {
-        self.write_line(&format!("{name}: {value},"));
+        self.write_line(format!("{name}: {value},"));
     }
 
     pub fn field_decl(&mut self, name: &str, field_type: &str) {
-        self.write_line(&format!("{name}: {field_type},"));
+        self.write_line(format!("{name}: {field_type},"));
     }
 
     pub fn comment(&mut self, comment: &str) {
         if comment.is_empty() {
             self.write_line("//");
         } else {
-            self.write_line(&format!("// {comment}"));
+            self.write_line(format!("// {comment}"));
         }
     }
 
@@ -358,7 +358,7 @@ impl<'a> MethodGen<'a> {
             // Unary
             MethodType::Unary => {
                 w.pub_fn(&self.unary_opt(&method_name), |w| {
-                    w.write_line(&format!(
+                    w.write_line(format!(
                         "self.client.unary_call(&{}, req, opt)",
                         self.const_method_name()
                     ));
@@ -366,7 +366,7 @@ impl<'a> MethodGen<'a> {
                 w.write_line("");
 
                 w.pub_fn(&self.unary(&method_name), |w| {
-                    w.write_line(&format!(
+                    w.write_line(format!(
                         "self.{}_opt(req, {})",
                         method_name,
                         fq_grpc("CallOption::default()")
@@ -375,7 +375,7 @@ impl<'a> MethodGen<'a> {
                 w.write_line("");
 
                 w.pub_fn(&self.unary_async_opt(&method_name), |w| {
-                    w.write_line(&format!(
+                    w.write_line(format!(
                         "self.client.unary_call_async(&{}, req, opt)",
                         self.const_method_name()
                     ));
@@ -383,7 +383,7 @@ impl<'a> MethodGen<'a> {
                 w.write_line("");
 
                 w.pub_fn(&self.unary_async(&method_name), |w| {
-                    w.write_line(&format!(
+                    w.write_line(format!(
                         "self.{}_async_opt(req, {})",
                         method_name,
                         fq_grpc("CallOption::default()")
@@ -394,7 +394,7 @@ impl<'a> MethodGen<'a> {
             // Client streaming
             MethodType::ClientStreaming => {
                 w.pub_fn(&self.client_streaming_opt(&method_name), |w| {
-                    w.write_line(&format!(
+                    w.write_line(format!(
                         "self.client.client_streaming(&{}, opt)",
                         self.const_method_name()
                     ));
@@ -402,7 +402,7 @@ impl<'a> MethodGen<'a> {
                 w.write_line("");
 
                 w.pub_fn(&self.client_streaming(&method_name), |w| {
-                    w.write_line(&format!(
+                    w.write_line(format!(
                         "self.{}_opt({})",
                         method_name,
                         fq_grpc("CallOption::default()")
@@ -413,7 +413,7 @@ impl<'a> MethodGen<'a> {
             // Server streaming
             MethodType::ServerStreaming => {
                 w.pub_fn(&self.server_streaming_opt(&method_name), |w| {
-                    w.write_line(&format!(
+                    w.write_line(format!(
                         "self.client.server_streaming(&{}, req, opt)",
                         self.const_method_name()
                     ));
@@ -421,7 +421,7 @@ impl<'a> MethodGen<'a> {
                 w.write_line("");
 
                 w.pub_fn(&self.server_streaming(&method_name), |w| {
-                    w.write_line(&format!(
+                    w.write_line(format!(
                         "self.{}_opt(req, {})",
                         method_name,
                         fq_grpc("CallOption::default()")
@@ -432,7 +432,7 @@ impl<'a> MethodGen<'a> {
             // Duplex streaming
             MethodType::Duplex => {
                 w.pub_fn(&self.duplex_streaming_opt(&method_name), |w| {
-                    w.write_line(&format!(
+                    w.write_line(format!(
                         "self.client.duplex_streaming(&{}, opt)",
                         self.const_method_name()
                     ));
@@ -440,14 +440,14 @@ impl<'a> MethodGen<'a> {
                 w.write_line("");
 
                 w.pub_fn(&self.duplex_streaming(&method_name), |w| {
-                    w.write_line(&format!(
+                    w.write_line(format!(
                         "self.{}_opt({})",
                         method_name,
                         fq_grpc("CallOption::default()")
                     ));
                 });
             }
-        };
+        }
     }
 
     fn write_service(&self, w: &mut CodeWriter) {
@@ -487,7 +487,7 @@ impl<'a> MethodGen<'a> {
             ),
             "});",
             |w| {
-                w.write_line(&format!("instance.{}(ctx, req, resp)", self.name()));
+                w.write_line(format!("instance.{}(ctx, req, resp)", self.name()));
             },
         );
     }
@@ -524,7 +524,7 @@ impl<'a> ServiceGen<'a> {
 
     fn write_client(&self, w: &mut CodeWriter) {
         w.write_line("#[derive(Clone)]");
-        w.pub_struct(&self.client_name(), |w| {
+        w.pub_struct(self.client_name(), |w| {
             // This can also be exposed by a method. But it may introduce a name conflict
             // between service definition and method name. Marking it public may put extra
             // restrict on compatibility, but it should not be an issue.
@@ -533,7 +533,7 @@ impl<'a> ServiceGen<'a> {
 
         w.write_line("");
 
-        w.impl_self_block(&self.client_name(), |w| {
+        w.impl_self_block(self.client_name(), |w| {
             w.pub_fn("new(channel: ::grpcio::Channel) -> Self", |w| {
                 w.expr_block(&self.client_name(), |w| {
                     w.field_entry("client", "::grpcio::Client::new(channel)");
@@ -549,7 +549,7 @@ impl<'a> ServiceGen<'a> {
                 |w| {
                     w.write_line("self.client.spawn(f)");
                 },
-            )
+            );
         });
     }
 
@@ -570,13 +570,15 @@ impl<'a> ServiceGen<'a> {
         );
         w.pub_fn(&s, |w| {
             w.write_line("let mut builder = ::grpcio::ServiceBuilder::new();");
-            for method in &self.methods[0..self.methods.len() - 1] {
-                w.write_line("let mut instance = s.clone();");
-                method.write_bind(w);
-            }
+            if let Some((last, init)) = self.methods.split_last() {
+                for method in init {
+                    w.write_line("let mut instance = s.clone();");
+                    method.write_bind(w);
+                }
 
-            w.write_line("let mut instance = s;");
-            self.methods[self.methods.len() - 1].write_bind(w);
+                w.write_line("let mut instance = s;");
+                last.write_bind(w);
+            }
 
             w.write_line("builder.build()");
         });
@@ -632,13 +634,15 @@ fn generate(req: &CodeGeneratorRequest) -> anyhow::Result<Vec<GenResult>> {
 
     for file_name in files_to_generate {
         let file_name = file_name.as_str();
-        let file = files_map[file_name];
+        let file = files_map.get(file_name).ok_or_else(|| {
+            anyhow::anyhow!("Proto file not found in descriptor set: {file_name}")
+        })?;
 
         if file.service.is_empty() {
             continue;
         }
 
-        results.extend(gen_file(file).into_iter());
+        results.extend(gen_file(file));
     }
 
     Ok(results)
@@ -646,18 +650,19 @@ fn generate(req: &CodeGeneratorRequest) -> anyhow::Result<Vec<GenResult>> {
 
 pub fn protoc_gen_grpc_rust_main() {
     let mut is = std::io::stdin();
-    let req = CodeGeneratorRequest::parse_from_reader(&mut is).unwrap();
-    let result = generate(&req).unwrap();
+    let req = CodeGeneratorRequest::parse_from_reader(&mut is)
+        .expect("Failed to parse CodeGeneratorRequest from stdin");
+    let result = generate(&req).expect("Failed to generate gRPC Rust code");
     let mut resp = CodeGeneratorResponse::new();
     resp.set_supported_features(1); // FEATURE_PROTO3_OPTIONAL
     for r in result {
         let mut file = code_generator_response::File::new();
         file.set_name(r.name);
-        file.set_content(String::from_utf8(r.content).unwrap());
+        file.set_content(
+            String::from_utf8(r.content).expect("Generated gRPC source must be valid UTF-8"),
+        );
         resp.file.push(file);
     }
     let mut os = std::io::stdout();
-    resp.write_to_writer(&mut os).unwrap();
-    // As per protoc plugin protocol, we might need to handle errors by setting `error` field in response.
-    // For now unwrap is fine for netsim build.
+    resp.write_to_writer(&mut os).expect("Failed to write CodeGeneratorResponse to stdout");
 }

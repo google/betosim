@@ -13,13 +13,14 @@
 // limitations under the License.
 use std::{
     env, fs,
+    io::{self, Write},
     path::Path,
     process::{Command, exit},
 };
 fn main() {
     // Entry point for build_proto
 
-    let args: Vec<String> = env::args().collect();
+    let mut args = env::args().skip(1).peekable();
     let mut protoc = String::new();
     let mut plugin = String::new();
     let mut out_dir = String::new();
@@ -28,32 +29,30 @@ fn main() {
     let mut protos = Vec::new();
 
     // Simple argument parsing without 'clap' to avoid deps
-    let mut i = 1;
-    while i < args.len() {
-        if args[i].starts_with("--protoc=") {
-            protoc = args[i].splitn(2, '=').nth(1).unwrap().to_string();
-        } else if args[i].starts_with("--plugin=") {
-            plugin = args[i].splitn(2, '=').nth(1).unwrap().to_string();
-        } else if args[i].starts_with("--out-dir=") {
-            out_dir = args[i].splitn(2, '=').nth(1).unwrap().to_string();
-        } else if args[i].starts_with("--proto-path=") {
-            proto_paths.push(args[i].splitn(2, '=').nth(1).unwrap().to_string());
-        } else if args[i] == "--grpc-srcs" {
+    while let Some(arg) = args.next() {
+        if let Some(val) = arg.strip_prefix("--protoc=") {
+            protoc = val.to_string();
+        } else if let Some(val) = arg.strip_prefix("--plugin=") {
+            plugin = val.to_string();
+        } else if let Some(val) = arg.strip_prefix("--out-dir=") {
+            out_dir = val.to_string();
+        } else if let Some(val) = arg.strip_prefix("--proto-path=") {
+            proto_paths.push(val.to_string());
+        } else if arg == "--grpc-srcs" {
             // Handle space-separated list until next flag
-            i += 1;
-            while i < args.len() && !args[i].starts_with("--") {
-                grpc_srcs.push(args[i].clone());
-                i += 1;
+            while let Some(src) = args.next_if(|a| !a.starts_with("--")) {
+                grpc_srcs.push(src);
             }
-            continue; // Skip the increment at end of loop since we consumed args
-        } else if !args[i].starts_with("--") {
-            protos.push(args[i].clone());
+        } else if !arg.starts_with("--") {
+            protos.push(arg);
         }
-        i += 1;
     }
 
     if protoc.is_empty() || plugin.is_empty() || out_dir.is_empty() {
-        eprintln!("Usage: build_proto --protoc=... --plugin=... --out-dir=... [protos...]");
+        let _ = writeln!(
+            io::stderr(),
+            "Usage: build_proto --protoc=... --plugin=... --out-dir=... [protos...]"
+        );
         exit(1);
     }
 
@@ -86,22 +85,22 @@ fn main() {
 
     // Run protoc
     let mut cmd = Command::new(&protoc);
-    cmd.arg(format!("--plugin=protoc-gen-rust_community={}", plugin))
-        .arg(format!("--rust_community_out={}", out_dir))
+    cmd.arg(format!("--plugin=protoc-gen-rust_community={plugin}"))
+        .arg(format!("--rust_community_out={out_dir}"))
         .arg("--experimental_allow_proto3_optional");
 
     for p in &proto_paths {
-        cmd.arg(format!("--proto_path={}", p));
+        cmd.arg(format!("--proto_path={p}"));
     }
 
     cmd.args(&protos);
 
     // Print command for debugging (Bazel captures stderr)
-    eprintln!("Running: {:?}", cmd);
+    let _ = writeln!(io::stderr(), "Running: {cmd:?}");
 
     let status = cmd.status().expect("Failed to execute protoc");
     if !status.success() {
-        eprintln!("Protoc failed with status: {}", status);
+        let _ = writeln!(io::stderr(), "Protoc failed with status: {status}");
         exit(status.code().unwrap_or(1));
     }
 
@@ -112,11 +111,12 @@ fn main() {
         let path = entry.path();
 
         if path.is_file() {
-            let file_name = entry.file_name().into_string().unwrap();
+            let file_name =
+                entry.file_name().into_string().expect("Generated file name must be valid UTF-8");
 
             if file_name == "lib.rs"
                 || file_name.ends_with("_grpc.rs")
-                || !file_name.ends_with(".rs")
+                || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
             {
                 continue;
             }
@@ -153,7 +153,7 @@ fn main() {
     // Write lib.rs
     let lib_rs = out_path.join("lib.rs");
     let content = r#"
-#![allow(ambiguous_glob_reexports)]
+#![allow(warnings, clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 pub mod netsim {
   pub mod common;
   pub mod config;

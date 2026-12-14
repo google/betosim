@@ -17,7 +17,7 @@ load("@protobuf//bazel:cc_proto_library.bzl", "cc_proto_library")
 load("@protobuf//bazel:java_proto_library.bzl", "java_proto_library")
 load("@protobuf//bazel:proto_library.bzl", "proto_library")
 load("@rules_cc//cc:defs.bzl", "cc_library")
-load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_clippy", "rust_library")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -33,6 +33,7 @@ rust_library(
     crate_features = ["protobuf-codec"],
     crate_name = "grpcio_compiler",
     edition = "2018",
+    lint_config = "//src:clippy_lint_config",
     deps = [
         "@anyhow",
         "@protobuf-codegen//:protobuf_codegen",
@@ -44,6 +45,7 @@ rust_binary(
     name = "grpc_rust_plugin",
     srcs = ["grpcio-compiler/src/bin/grpc_rust_plugin.rs"],
     edition = "2018",
+    lint_config = "//src:clippy_lint_config",
     deps = [
         ":grpcio-compiler-lib",
         "@protobuf-rust//:protobuf-rust",
@@ -54,6 +56,7 @@ rust_binary(
     name = "build_proto",
     srcs = ["build_proto.rs"],
     edition = "2021",
+    lint_config = "//src:clippy_lint_config",
 )
 
 # Common
@@ -262,9 +265,20 @@ rust_library(
     ],
     crate_name = "netsim_proto",
     edition = "2021",
+    lint_config = "//src:clippy_lint_config",
     deps = [
         "@grpcio",
         "@protobuf-rust",
+    ],
+)
+
+rust_clippy(
+    name = "proto_clippy",
+    deps = [
+        ":build_proto",
+        ":grpc_rust_plugin",
+        ":grpcio-compiler-lib",
+        ":proto",
     ],
 )
 

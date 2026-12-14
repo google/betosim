@@ -124,6 +124,11 @@ alias(
     actual = "//src/daemon:netsimd",
 )
 
+alias(
+    name = "proto_clippy",
+    actual = "//proto:proto_clippy",
+)
+
 cuttlefish_binary(
     name = "netsim_cuttlefish",
     src = "//src/cli:netsim",
