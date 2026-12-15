@@ -41,6 +41,7 @@ netsim_rust_library(
         "//src/device-api:testing",
         "//src/testing",
         "@tracing-subscriber",
+        "@zerocopy",
     ],
     deps = [
         "//proto",
@@ -50,6 +51,7 @@ netsim_rust_library(
         "//src/model",
         "//src/packets",
         "//src/slirp-actor",
+        "//src/wifi",
         "@bytes",
         "@futures",
         "@socket2",
@@ -57,6 +59,5 @@ netsim_rust_library(
         "@tokio",
         "@tokio-stream",
         "@tracing",
-        "@zerocopy",
     ],
 )

@@ -44,7 +44,7 @@ pub fn build_to_ds_nullfunc_hwsim(
         payload: vec![],
     };
     let ieee80211: Ieee80211 = null_frame.try_into().expect("Failed to build ToDS NullFunc");
-    let msg = wifi_actor::create_hwsim_msg_from_frame(
+    let msg = wifi::create_hwsim_msg_from_frame(
         &ieee80211,
         &MacAddress::new(bssid),
         freq,
@@ -86,7 +86,7 @@ pub fn build_ibss_data_hwsim(
     frame_bytes.extend_from_slice(header.as_bytes());
     frame_bytes.extend_from_slice(payload);
     let ieee80211 = Ieee80211::decode(&frame_bytes).expect("Failed to decode IBSS data frame");
-    let msg = wifi_actor::create_hwsim_msg_from_frame(
+    let msg = wifi::create_hwsim_msg_from_frame(
         &ieee80211,
         &MacAddress::new(dst_mac),
         freq,
@@ -118,9 +118,8 @@ pub fn wrap_ethernet_in_hwsim(
     let src_addr = MacAddress::new(*src_hwsim_addr);
     let dest_addr = MacAddress::new(*dest_hwsim_addr);
 
-    let msg =
-        wifi_actor::create_hwsim_msg_from_frame(&ieee80211, &dest_addr, freq, Some(&src_addr))
-            .map_err(|e| format!("Failed to create HwsimMsg: {e}"))?;
+    let msg = wifi::create_hwsim_msg_from_frame(&ieee80211, &dest_addr, freq, Some(&src_addr))
+        .map_err(|e| format!("Failed to create HwsimMsg: {e}"))?;
 
     // 4. Encode to bytes
     msg.encode_to_vec().map_err(|e| format!("Failed to encode HwsimMsg: {e}"))

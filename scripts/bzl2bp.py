@@ -292,6 +292,7 @@ ALLOWED_TESTING_TARGETS = {
     "packet-stream",
     "ethernet-actor",
     "uwb-actor",
+    "wifi",
     "wifi-actor",
     "ap-actor",
     "slirp",

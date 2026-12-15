@@ -41,7 +41,7 @@ thiserror = "1"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 tracing = "0.1"
-zerocopy = { version = "0.8", features = ["derive"] }
+wifi = { path = "../wifi" }
 
 [dev-dependencies]
 actor-framework = { path = "../actor-framework", features = ["testing"] }
@@ -50,7 +50,9 @@ device-api = { path = "../device-api", features = ["testing"] }
 netsim-testing = { path = "../testing", features = ["testing"] }
 tempfile = "3"
 tracing-subscriber = "0.3"
+wifi = { path = "../wifi", features = ["testing"] }
 wifi-actor = { path = ".", features = ["testing"] }
+zerocopy = { version = "0.8", features = ["derive"] }
 
 [features]
 testing = [
@@ -59,4 +61,5 @@ testing = [
   "device-actor/testing",
   "netsim-model/testing",
   "slirp-actor/testing",
+  "wifi/testing",
 ]

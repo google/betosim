@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub(crate) mod core;
+mod core;
 mod path_loss;
-pub(crate) mod rx;
-pub(crate) mod tx;
-pub(crate) mod tx_packet_state;
-pub(crate) mod types;
-pub(crate) mod utils;
+mod rx;
+mod tx;
+pub mod tx_packet_state;
+mod types;
+mod utils;
 
-pub use self::core::Medium;
+pub use self::{core::Medium, types::Station, utils::create_hwsim_msg_from_frame};

@@ -49,6 +49,7 @@ members = [
   "uwb-actor",
   "verify/lib",
   "websocket-server",
+  "wifi",
   "wifi-actor",
 ]
 default-members = [
@@ -86,5 +87,6 @@ default-members = [
   "uwb-actor",
   "verify/lib",
   "websocket-server",
+  "wifi",
   "wifi-actor",
 ]

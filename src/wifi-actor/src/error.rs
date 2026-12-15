@@ -17,36 +17,34 @@ use std::error::Error as StdError;
 use netsim_model::ChipError;
 use thiserror::Error;
 
-use crate::core_error;
-
 type BoxError = Box<dyn StdError + Send + Sync>;
 
 #[derive(Error, Debug)]
 pub enum WifiError {
     #[error(transparent)]
-    Core(#[from] core_error::WifiError),
+    Core(#[from] wifi::WifiError),
     #[error("Chip error: {0}")]
     Chip(#[from] ChipError),
 }
 
 impl WifiError {
     pub fn hostapd(err: impl Into<BoxError>) -> Self {
-        Self::Core(core_error::WifiError::Hostapd(err.into()))
+        Self::Core(wifi::WifiError::Hostapd(err.into()))
     }
 
     pub fn network(err: impl Into<BoxError>) -> Self {
-        Self::Core(core_error::WifiError::Network(err.into()))
+        Self::Core(wifi::WifiError::Network(err.into()))
     }
 
     pub fn frame(err: impl Into<BoxError>) -> Self {
-        Self::Core(core_error::WifiError::Frame(err.into()))
+        Self::Core(wifi::WifiError::Frame(err.into()))
     }
 
     pub fn transmission(err: impl Into<BoxError>) -> Self {
-        Self::Core(core_error::WifiError::Transmission(err.into()))
+        Self::Core(wifi::WifiError::Transmission(err.into()))
     }
 
     pub fn internal(err: impl Into<BoxError>) -> Self {
-        Self::Core(core_error::WifiError::Internal(err.into()))
+        Self::Core(wifi::WifiError::Internal(err.into()))
     }
 }

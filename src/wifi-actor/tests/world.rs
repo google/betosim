@@ -43,7 +43,8 @@ use tokio::{sync::mpsc, time::Instant};
 use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 use tracing::{error, info, warn};
 use tracing_subscriber::{Layer, layer::SubscriberExt};
-use wifi_actor::{WifiActor, create_hwsim_msg_from_frame};
+use wifi::create_hwsim_msg_from_frame;
+use wifi_actor::WifiActor;
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::hwsim_helper::*;
@@ -916,7 +917,7 @@ impl World {
 
         // Wrap the 802.11 frame in a Hwsim message.
         // For ToDS frames, the Hwsim Destination is the AP (BSSID).
-        let msg = wifi_actor::create_hwsim_msg_from_frame(
+        let msg = wifi::create_hwsim_msg_from_frame(
             &ieee80211,
             &MacAddress::new(AP_BSSID), // Dest Hwsim (AP)
             2412,
@@ -952,7 +953,7 @@ impl World {
 
         let ieee80211: Ieee80211 = mgmt_frame.try_into().unwrap();
 
-        let msg = wifi_actor::create_hwsim_msg_from_frame(
+        let msg = wifi::create_hwsim_msg_from_frame(
             &ieee80211,
             &MacAddress::new(AP_BSSID),
             2412,
@@ -1402,7 +1403,7 @@ impl World {
 
         let ieee80211: Ieee80211 = to_ds_frame.try_into().unwrap();
 
-        let msg = wifi_actor::create_hwsim_msg_from_frame(
+        let msg = wifi::create_hwsim_msg_from_frame(
             &ieee80211,
             &MacAddress::new(AP_BSSID), // Dest Hwsim (AP)
             2412,
@@ -1635,7 +1636,7 @@ impl World {
         frame_bytes.extend_from_slice(body);
         let ieee80211 = Ieee80211::decode(&frame_bytes).expect("Failed to decode Ieee80211");
 
-        let msg = wifi_actor::create_hwsim_msg_from_frame(
+        let msg = wifi::create_hwsim_msg_from_frame(
             &ieee80211,
             &addr1,
             WIFI_CHANNEL_1_FREQ_MHZ,
@@ -1885,7 +1886,7 @@ impl World {
         freq: u32,
     ) {
         let src_mac = self.chips[sender_idx].mac;
-        let msg = wifi_actor::create_hwsim_msg_from_frame(
+        let msg = wifi::create_hwsim_msg_from_frame(
             ieee,
             &MacAddress::new(dst_hwsim),
             freq,
@@ -2283,8 +2284,7 @@ impl World {
             &[tags::SSID, 0],
         );
         let hwsim = MacAddress::new(hwsim_addr);
-        let msg =
-            wifi_actor::create_hwsim_msg_from_frame(&ieee, &bcast, freq, Some(&hwsim)).unwrap();
+        let msg = wifi::create_hwsim_msg_from_frame(&ieee, &bcast, freq, Some(&hwsim)).unwrap();
         chip.sink_tx.send(Bytes::from(msg.encode_to_vec().unwrap())).await.unwrap();
         assert!(recv_next_tx_info_ack(chip).await, "Expected ACK on ProbeReq from {chip_id}");
     }
@@ -2728,7 +2728,7 @@ impl World {
         );
         let raw = [header.as_bytes(), body].concat();
         let ieee = Ieee80211::decode(&raw).expect("Failed to decode management frame");
-        let msg = wifi_actor::create_hwsim_msg_from_frame(
+        let msg = wifi::create_hwsim_msg_from_frame(
             &ieee,
             &MacAddress::new(target_bssid),
             WIFI_CHANNEL_1_FREQ_MHZ,
@@ -2882,10 +2882,10 @@ impl World {
         let now = self.mock_clock.now();
         let chip_id = self.chips[chip_idx].id;
         let randomized_mac = self.chips[chip_idx].mac;
-        let mut medium = wifi_actor::Medium::new(
-            self.shared_keys.clone(),
-            wifi_actor::WifiStats::new(),
-            Arc::new(wifi_actor::DebugArgs::default()),
+        let mut medium = wifi::Medium::new(
+            wifi_actor::SharedKeyStoreAdapter(self.shared_keys.clone()),
+            wifi::WifiStats::new(),
+            Arc::new(wifi::DebugArgs::default()),
         );
         medium.add(chip_id);
         let reg_eth = Self::create_ethernet_frame(&randomized_mac, &AP_BSSID, b"Reg");
@@ -3558,7 +3558,7 @@ impl World {
         self.raw_chips.get_mut(&id).expect("Chip not found").sink_tx.send(msg).await.unwrap();
     }
 
-    pub async fn then_station_appears_in_list(&self, addr: MacAddress) -> wifi_actor::Station {
+    pub async fn then_station_appears_in_list(&self, addr: MacAddress) -> wifi::Station {
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
                 let list = self.wifi_client.list_stations().await.expect("list_stations failed");
@@ -3870,7 +3870,7 @@ impl wifi_actor::GatewayTrait for MockGateway {
         &self,
         _chip_id: ChipId,
         packet: Bytes,
-        medium: &mut wifi_actor::Medium,
+        medium: &mut wifi_actor::WifiMedium,
         _shared_keys: &ap_actor::SharedKeyStore,
         out_queue: &mut Vec<(u32, Bytes)>,
         now: std::time::Duration,
@@ -3958,7 +3958,7 @@ impl wifi_actor::GatewayTrait for TapDownlinkHarness {
         &self,
         chip_id: netsim_model::ChipId,
         packet: Bytes,
-        medium: &mut wifi_actor::Medium,
+        medium: &mut wifi_actor::WifiMedium,
         shared_keys: &ap_actor::SharedKeyStore,
         out_queue: &mut Vec<(u32, Bytes)>,
         now: std::time::Duration,

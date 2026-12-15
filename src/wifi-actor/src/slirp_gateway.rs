@@ -23,9 +23,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, warn};
 
 use crate::{
+    WifiMedium,
     gateway::GatewayTrait,
     lifecycle::SLIRP_ID,
-    medium::Medium,
     wifi_actor::{SlirpPendingRequest, WifiActor},
 };
 
@@ -96,7 +96,7 @@ impl GatewayTrait for SlirpGateway {
         &self,
         _chip_id: ChipId,
         packet: bytes::Bytes,
-        medium: &mut Medium,
+        medium: &mut WifiMedium,
         shared_keys: &SharedKeyStore,
         out_queue: &mut Vec<(u32, bytes::Bytes)>,
         now: std::time::Duration,
@@ -154,7 +154,7 @@ impl GatewayTrait for SlirpGateway {
         ) {
             Ok(frame) => frame,
             Err(e) => {
-                crate::actor_stats::log_and_incr_err_count(
+                crate::stats::log_and_incr_err_count(
                     &mut medium.wifi_stats,
                     &crate::error::WifiError::frame(e),
                 );
@@ -167,7 +167,7 @@ impl GatewayTrait for SlirpGateway {
                 let _ = medium.transmit_from_infra(&bytes::Bytes::from(bytes), out_queue, now);
             }
             Err(_) => {
-                crate::actor_stats::log_and_incr_err_count(
+                crate::stats::log_and_incr_err_count(
                     &mut medium.wifi_stats,
                     &crate::error::WifiError::frame("Failed to encode Slirp packet to 802.11"),
                 );
@@ -223,9 +223,10 @@ mod tests {
 
     use common::util::netsim_logger::{ErrorStatsLayer, ErrorStatsTable};
     use tracing_subscriber::layer::SubscriberExt;
+    use wifi::{DebugArgs, Medium, WifiStats};
 
     use super::*;
-    use crate::{DebugArgs, WifiStats};
+    use crate::SharedKeyStoreAdapter;
 
     #[test]
     fn test_handle_incoming_packet_too_short_records_error_stat() {
@@ -237,7 +238,8 @@ mod tests {
         let key_store = Arc::new(SharedKeyStore::new());
         let wifi_stats = WifiStats::new();
         let debug = Arc::new(DebugArgs::default());
-        let mut medium = Medium::new(Arc::clone(&key_store), wifi_stats, debug);
+        let mut medium =
+            Medium::new(SharedKeyStoreAdapter(Arc::clone(&key_store)), wifi_stats, debug);
         let gateway = SlirpGateway::new(None);
         let mut out_queue = Vec::new();
 

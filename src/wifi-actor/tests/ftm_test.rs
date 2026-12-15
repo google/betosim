@@ -13,67 +13,11 @@
 // limitations under the License.
 
 use netsim_model::Position;
-use netsim_packets::{
-    DataSubType, FRAME_CONTROL_ACTION, FrameControl, FrameType, Ieee80211, MacAddress,
-    MacHeader3Addr, SIFS_DURATION_PICOSECONDS, SequenceControl, category, decode_timestamp_48bit,
-    public_action,
-};
-use wifi_actor::{WifiPosition, handle_ftm_request};
-use zerocopy::IntoBytes;
 
-use crate::world::{WIFI_CHANNEL_6_FREQ_MHZ, World, decode_ftm_response};
+use crate::world::{WIFI_CHANNEL_6_FREQ_MHZ, World};
 
-const INITIATOR_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
-const RESPONDER_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
 const FTM_TRIGGER_STOP: u8 = 0;
 const FTM_TRIGGER_START: u8 = 1;
-
-fn build_ftm_frame(frame_control: FrameControl) -> Ieee80211 {
-    let header = MacHeader3Addr {
-        frame_control,
-        duration_id: zerocopy::U16::new(0),
-        addr1: MacAddress::from(RESPONDER_MAC),
-        addr2: MacAddress::from(INITIATOR_MAC),
-        addr3: MacAddress::from(RESPONDER_MAC),
-        sequence_control: SequenceControl::new(0),
-    };
-    let body = [category::PUBLIC, public_action::FTM_REQUEST, FTM_TRIGGER_START];
-    let frame_bytes = [header.as_bytes(), &body].concat();
-    Ieee80211::decode(&frame_bytes).expect("Failed to decode Ieee80211")
-}
-
-// Scenario: Direct FTM request handling computes RTT from 300m distance
-#[test]
-fn test_handle_ftm_request() {
-    // Given an initiator at the origin and a responder at (300.0, 0.0, 0.0)
-    // c = 299,792,458 m/s -> 300m / c ~= 1.000692 us -> RTT ~= 2,001,384 ps.
-    let initiator_pos = WifiPosition::default();
-    let responder_pos = WifiPosition { x: DISTANCE_M, y: 0.0, z: 0.0 };
-
-    // And a valid Public Action FTM Request frame with trigger 1
-    let packet = build_ftm_frame(FrameControl::new(FRAME_CONTROL_ACTION));
-
-    // When handle_ftm_request is called
-    let responses = handle_ftm_request(&packet, &initiator_pos, &responder_pos)
-        .expect("Should return responses");
-
-    // Then two response frames (Initial + Measurement) are generated
-    assert_eq!(responses.len(), 2);
-
-    // And the second frame contains the Fine Timing Measurement action
-    let (_mac, ftm) = decode_ftm_response(&responses[1], "FTM measurement");
-
-    // And the timestamps in the measurement frame reflect the distance-based RTT
-    let t1 = decode_timestamp_48bit(&ftm.tod);
-    let t4 = decode_timestamp_48bit(&ftm.toa);
-
-    // Per IEEE 802.11mc §11.24.6, RTT = (t4 - t1) - (t3 - t2)
-    // where (t3 - t2) is SIFS.
-    let rtt = (t4 - t1) - SIFS_DURATION_PICOSECONDS;
-    let diff = rtt.abs_diff(EXPECTED_300M_RTT_PS);
-
-    assert!(diff < RTT_TOLERANCE_PS, "RTT {rtt} too far from expected {EXPECTED_300M_RTT_PS}");
-}
 
 const STA_POS_X_M: f32 = 10.0;
 const STA_POS_Y_M: f32 = 20.0;
@@ -337,31 +281,6 @@ const FAR_DISTANCE_M: f32 = 600.0;
 const EXPECTED_300M_RTT_PS: u64 = 2_001_384;
 const EXPECTED_600M_RTT_PS: u64 = 4_002_769;
 const RTT_TOLERANCE_PS: u64 = 100;
-const FC_TYPE_SHIFT: u16 = 2;
-const FC_SUBTYPE_SHIFT: u16 = 4;
-
-// Scenario: handle_ftm_request ignores non-Management frames (e.g. Data frames)
-// even when their subtype matches Action and payload begins with FTM Request bytes
-#[test]
-fn test_handle_ftm_request_ignores_non_mgmt_frame_with_action_subtype() {
-    // Given an initiator at the origin and a responder at (300.0, 0.0, 0.0)
-    let initiator_pos = WifiPosition::default();
-    let responder_pos = WifiPosition { x: DISTANCE_M, y: 0.0, z: 0.0 };
-
-    // And a station-to-station Data packet with Action subtype carrying FTM Request bytes
-    let fc_val = ((FrameType::Data as u16) << FC_TYPE_SHIFT)
-        | (u16::from(u8::from(DataSubType::QosCfAck)) << FC_SUBTYPE_SHIFT);
-    let packet = build_ftm_frame(FrameControl::new(fc_val));
-
-    // When handle_ftm_request is called on the non-Management frame
-    let responses = handle_ftm_request(&packet, &initiator_pos, &responder_pos);
-
-    // Then handle_ftm_request rejects the non-Management frame and returns None
-    assert!(
-        responses.is_none(),
-        "handle_ftm_request should return None for non-management frame with Action subtype"
-    );
-}
 
 async fn setup_two_stations(pos0: Position, pos1: Position) -> World {
     let mut world = World::new().await;

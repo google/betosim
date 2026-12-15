@@ -20,10 +20,10 @@ use netsim_packets::{
 use tracing::{debug, warn};
 use zerocopy::FromBytes;
 
-use crate::{core_err::Code, types::Position};
+use crate::{Position, err::Code};
 
-pub(crate) const SPEED_OF_LIGHT: f64 = 299_792_458.0; // m/s
-pub(crate) const PICOSECONDS_PER_SECOND: f64 = 1_000_000_000_000.0;
+pub const SPEED_OF_LIGHT: f64 = 299_792_458.0; // m/s
+pub const PICOSECONDS_PER_SECOND: f64 = 1_000_000_000_000.0;
 const FTM_TRIGGER_TERMINATE: u8 = 0;
 /// Responder-assigned dialog token for the first FTM frame
 /// (IEEE 802.11-2016 §9.6.8.33; §9.6.8.32 FTM Requests carry no dialog token).
@@ -31,7 +31,7 @@ const INITIAL_DIALOG_TOKEN: u8 = 1;
 
 /// Checks if a frame is an 802.11 Public Action FTM Request header (26 bytes),
 /// even if the trailing `trigger` byte is absent.
-pub(crate) fn is_ftm_action_frame(packet: &Ieee80211) -> bool {
+pub fn is_ftm_action_frame(packet: &Ieee80211) -> bool {
     parse_ftm_action_body(packet).is_some()
 }
 
@@ -50,7 +50,7 @@ pub fn handle_ftm_request(
 ) -> Option<Vec<Bytes>> {
     let trigger = parse_ftm_request(packet)?;
 
-    debug!("FTM Request received. Trigger: {}", trigger);
+    debug!("FTM Request received. Trigger: {trigger}");
 
     if trigger == FTM_TRIGGER_TERMINATE {
         return Some(Vec::new());
@@ -107,13 +107,13 @@ fn parse_ftm_action_body(packet: &Ieee80211) -> Option<&[u8]> {
     Some(body)
 }
 
-pub(crate) fn parse_ftm_request(packet: &Ieee80211) -> Option<u8> {
+pub fn parse_ftm_request(packet: &Ieee80211) -> Option<u8> {
     netsim_packets::FtmRequest::ref_from_prefix(parse_ftm_action_body(packet)?)
         .ok()
         .map(|(req, _)| req.trigger)
 }
 
-pub(crate) fn calculate_distance(p1: &Position, p2: &Position) -> f64 {
+pub fn calculate_distance(p1: &Position, p2: &Position) -> f64 {
     let dx = f64::from(p1.x) - f64::from(p2.x);
     let dy = f64::from(p1.y) - f64::from(p2.y);
     let dz = f64::from(p1.z) - f64::from(p2.z);
@@ -320,6 +320,24 @@ mod tests {
     }
 
     #[test]
+    fn test_handle_ftm_request_positive_distance_computes_rtt() {
+        let initiator_pos = Position::default();
+        let responder_pos = Position { x: 300.0, y: 0.0, z: 0.0 };
+        let packet = build_test_ftm_request();
+
+        let responses = handle_ftm_request(&packet, &initiator_pos, &responder_pos)
+            .expect("should return responses");
+        assert_eq!(responses.len(), 2);
+
+        let ftm = decode_ftm_response(&responses[1]);
+        let t1 = decode_timestamp_48bit(&ftm.tod);
+        let t4 = decode_timestamp_48bit(&ftm.toa);
+        // IEEE 802.11mc §11.24.6: RTT = (t4 - t1) - SIFS; 300 m -> ~2,001,384 ps.
+        let rtt = (t4 - t1) - SIFS_DURATION_PICOSECONDS;
+        assert!(rtt.abs_diff(2_001_384) < 100, "unexpected 300m RTT {rtt}");
+    }
+
+    #[test]
     fn test_handle_ftm_request_zero_distance_returns_zero_rtt_without_warning() {
         assert_handle_ftm_request_returns_zero_rtt(Position::default(), 0);
     }
@@ -447,6 +465,14 @@ mod tests {
         let packet = build_action_frame_with_body(&[category::PUBLIC]);
         assert!(!is_ftm_action_frame(&packet));
         assert!(parse_ftm_request(&packet).is_none());
+        assert!(
+            handle_ftm_request(
+                &packet,
+                &Position::default(),
+                &Position { x: 300.0, y: 0.0, z: 0.0 }
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -465,6 +491,14 @@ mod tests {
         assert_eq!(packet.stype(), management_subtype::ACTION);
         assert!(!is_ftm_action_frame(&packet));
         assert!(parse_ftm_request(&packet).is_none());
+        assert!(
+            handle_ftm_request(
+                &packet,
+                &Position::default(),
+                &Position { x: 300.0, y: 0.0, z: 0.0 }
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -478,6 +512,14 @@ mod tests {
         assert!(packet.needs_decryption());
         assert!(!is_ftm_action_frame(&packet));
         assert!(parse_ftm_request(&packet).is_none());
+        assert!(
+            handle_ftm_request(
+                &packet,
+                &Position::default(),
+                &Position { x: 300.0, y: 0.0, z: 0.0 }
+            )
+            .is_none()
+        );
     }
 
     #[test]

@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::error::WifiError;
-type WifiResult<T> = Result<T, WifiError>;
-
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::{
@@ -32,7 +29,8 @@ use netsim_model::ChipId;
 use tokio::io::unix::AsyncFd;
 use tracing::{debug, error, info};
 
-use crate::{gateway::GatewayTrait, medium::Medium, wifi_actor::WifiActor};
+use crate::{WifiMedium, error::WifiError, gateway::GatewayTrait, wifi_actor::WifiActor};
+type WifiResult<T> = Result<T, WifiError>;
 
 /// Gateway implementation for Host TAP devices.
 ///
@@ -229,7 +227,7 @@ impl GatewayTrait for TapGateway {
         &self,
         chip_id: ChipId,
         packet: bytes::Bytes,
-        medium: &mut Medium,
+        medium: &mut WifiMedium,
         shared_keys: &SharedKeyStore,
         out_queue: &mut Vec<(u32, bytes::Bytes)>,
         now: std::time::Duration,
@@ -270,7 +268,7 @@ impl GatewayTrait for TapGateway {
 
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let Some(bytes) = convert_8023_to_80211(packet.clone(), Some(bssid), seq) else {
-            crate::actor_stats::log_and_incr_err_count(
+            crate::stats::log_and_incr_err_count(
                 &mut medium.wifi_stats,
                 &crate::error::WifiError::frame("Failed to convert TAP packet to 802.11"),
             );
@@ -690,14 +688,18 @@ mod tests {
     fn test_handle_incoming_packet_too_short_records_error_stat() {
         use common::util::netsim_logger::{ErrorStatsLayer, ErrorStatsTable};
         use tracing_subscriber::layer::SubscriberExt;
+        use wifi::{DebugArgs, Medium, WifiStats};
 
-        use crate::{DebugArgs, WifiStats, err::Code};
+        use crate::{SharedKeyStoreAdapter, err::Code};
 
         let gw = TapGateway::new("test-tap".to_string());
         let key_store = Arc::new(SharedKeyStore::new());
         let wifi_stats = WifiStats::new();
-        let mut medium =
-            Medium::new(Arc::clone(&key_store), wifi_stats, Arc::new(DebugArgs::default()));
+        let mut medium = Medium::new(
+            SharedKeyStoreAdapter(Arc::clone(&key_store)),
+            wifi_stats,
+            Arc::new(DebugArgs::default()),
+        );
         let mut out_queue = Vec::new();
 
         let _multi_dispatch_guard = tracing::Dispatch::new(tracing_subscriber::registry());

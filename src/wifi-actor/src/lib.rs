@@ -12,41 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod actor_stats;
 pub(crate) mod client;
-pub mod core_err;
-mod core_error;
 pub mod err;
 pub(crate) mod error;
-pub(crate) mod ftm;
 pub(crate) mod gateway;
+mod key_store;
 pub(crate) mod lifecycle;
 pub(crate) mod mdns_forwarder;
-pub(crate) mod medium;
-pub(crate) mod pmsr;
 pub(crate) mod service;
 pub(crate) mod slirp_gateway;
 pub(crate) mod stats;
 #[cfg(target_os = "linux")]
 pub(crate) mod tap_gateway;
-mod types;
 pub(crate) mod wifi_actor;
 
 use actor_framework::ResourceActor;
-pub use actor_stats::{Clock, MockClock, SystemClock};
 pub use client::WifiClient;
 pub use error::WifiError;
-pub use ftm::handle_ftm_request;
 pub use gateway::GatewayTrait;
-pub use medium::{Medium, types::Station, utils::create_hwsim_msg_from_frame};
-#[cfg(feature = "testing")]
-pub use pmsr::testing as pmsr_testing;
+pub use key_store::SharedKeyStoreAdapter;
 pub use slirp_gateway::SlirpGateway;
-pub use stats::WifiStats;
+pub use stats::{Clock, MockClock, SystemClock};
 #[cfg(target_os = "linux")]
 pub use tap_gateway::TapGateway;
-pub use types::{DebugArgs, Position as WifiPosition};
 pub use wifi_actor::{WifiActor, WifiReq, WifiResponse};
+
+pub type WifiMedium = wifi::Medium<SharedKeyStoreAdapter>;
 
 /// Creates a new WifiActor runner and client.
 pub fn new() -> (ResourceActor<WifiActor>, WifiClient) {
@@ -141,11 +132,12 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn unknown_station_test_fixture()
-    -> (Arc<ap_actor::SharedKeyStore>, crate::medium::Medium, bytes::Bytes) {
+    -> (Arc<ap_actor::SharedKeyStore>, WifiMedium, bytes::Bytes) {
         let key_store = Arc::new(ap_actor::SharedKeyStore::new());
-        let wifi_stats = stats::WifiStats::new();
-        let debug = Arc::new(DebugArgs::default());
-        let medium = crate::medium::Medium::new(key_store.clone(), wifi_stats, debug);
+        let wifi_stats = wifi::WifiStats::new();
+        let debug = Arc::new(wifi::DebugArgs::default());
+        let medium =
+            wifi::Medium::new(SharedKeyStoreAdapter(Arc::clone(&key_store)), wifi_stats, debug);
 
         (key_store, medium, bytes::Bytes::from_static(&UNKNOWN_STATION_ETHERNET_FRAME))
     }

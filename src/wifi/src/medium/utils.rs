@@ -17,7 +17,7 @@ use netsim_packets::{
     TxRate, TxRateFlag,
 };
 
-use crate::core_error::{WifiError, WifiResult};
+use crate::error::{WifiError, WifiResult};
 
 const RX_RATE: u32 = 1;
 const DEFAULT_SIGNAL_DBM: i32 = -50;
@@ -78,8 +78,6 @@ pub(super) fn parse_hwsim_frame(packet: &[u8], client_id: u32) -> WifiResult<Hws
             let _ = frame.cookie.ok_or(WifiError::Internal(Box::from(format!(
                 "Missing cookie attribute in frame for client: {client_id}"
             ))))?;
-            // Removed debug logging here to avoid log dependency in utils, or we can add
-            // it. Caller can log if needed.
             Ok(frame)
         }
         _ => Err(WifiError::Internal(Box::from(format!(
@@ -182,7 +180,7 @@ fn construct_hwsim_msg(
     Ok(HwsimMsg { nl_hdr, hwsim_hdr, attributes })
 }
 
-pub(crate) fn build_tx_info(hwsim_msg: &HwsimMsg, acked: bool) -> WifiResult<HwsimMsg> {
+pub(super) fn build_tx_info(hwsim_msg: &HwsimMsg, acked: bool) -> WifiResult<HwsimMsg> {
     let attrs = HwsimAttrSet::parse(&hwsim_msg.attributes)
         .map_err(|e| WifiError::Internal(Box::from(e.to_string())))?;
 

@@ -29,8 +29,9 @@ fn is_m2u_candidate(dest_mac: &netsim_packets::MacAddress) -> bool {
 }
 
 use crate::{
-    core_err::Code,
-    core_error::{WifiError, WifiResult},
+    KeyStore,
+    err::Code,
+    error::{WifiError, WifiResult},
     medium::{
         core::Medium,
         path_loss,
@@ -72,7 +73,7 @@ fn p2p_attrs(ies: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
 }
 
 // Packets flowing from Medium to Guest (Destination)
-impl Medium {
+impl<K: KeyStore> Medium<K> {
     /// Encodes a HwsimMsg and pushes it to the output queue.
     ///
     /// This helper simplifies the error handling and queue management for
@@ -186,7 +187,7 @@ impl Medium {
     /// Converts the Ethernet frame to an IEEE 802.11 frame and routes it.
     pub fn process_ieee8023_response(
         &mut self,
-        packet: &Bytes,
+        packet: &[u8],
         out_queue: &mut Vec<(u32, Bytes)>,
         now: Duration,
     ) -> WifiResult<()> {
@@ -202,8 +203,7 @@ impl Medium {
         let dest_mac = netsim_packets::MacAddress::new(*dest_mac_bytes);
 
         if dest_mac.is_broadcast() || dest_mac.is_multicast() {
-            let bssids = self.key_store.bssids.read().clone();
-            for bssid in bssids {
+            for bssid in self.key_store.bssids() {
                 let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if let Ok(ieee80211) = netsim_packets::Ieee80211::from_ieee8023_qos(
                     packet,
@@ -280,7 +280,7 @@ impl Medium {
     ///
     /// Handles encryption (if applicable), resolves targets, and delivers the
     /// packet.
-    pub(crate) fn route_infra_packet(
+    pub(super) fn route_infra_packet(
         &mut self,
         ieee80211: Ieee80211,
         out_queue: &mut Vec<(u32, Bytes)>,
@@ -394,7 +394,7 @@ impl Medium {
                     None
                 }
             }
-        } else if original_frame.get_bssid().is_some_and(|b| self.key_store.get_gtk(&b).is_some())
+        } else if original_frame.get_bssid().is_some_and(|b| self.key_store.has_gtk(&b))
             && original_frame.get_destination().is_multicast()
         {
             // Secure network fallback (keys not ready)
@@ -448,7 +448,7 @@ impl Medium {
                 flooded = !targets.is_empty();
             }
             if targets.is_empty() {
-                debug!("Dropped packet from {} to {}: no reachable target", source.addr, dest_addr);
+                debug!("Dropped packet from {} to {dest_addr}: no reachable target", source.addr);
                 return Ok(src_enabled && is_hosted_to_ap);
             }
         }
@@ -459,7 +459,7 @@ impl Medium {
                 self.wifi_stats.incr_mdns_count();
             }
         } else {
-            debug!("Frame deliver unicast from {} to {}", source.addr, dest_addr);
+            debug!("Frame deliver unicast from {} to {dest_addr}", source.addr);
             self.wifi_stats.incr_wmedium_unicast_frames_tx();
         }
 
@@ -574,7 +574,7 @@ impl Medium {
         Ok(acked)
     }
 
-    pub(crate) fn parse_action_frame(&mut self, ieee80211: &Ieee80211) {
+    pub(super) fn parse_action_frame(&mut self, ieee80211: &Ieee80211) {
         use netsim_packets::{
             ActionHeader, VendorSpecificPublicActionHeader, category, dpp, management_subtype, nan,
             p2p, public_action,
@@ -698,7 +698,7 @@ impl Medium {
         })
     }
 
-    pub(crate) fn has_p2p_ie(&self, ieee80211: &Ieee80211) -> bool {
+    pub(super) fn has_p2p_ie(&self, ieee80211: &Ieee80211) -> bool {
         use netsim_packets::management_subtype;
 
         let payload = ieee80211.get_payload();
@@ -840,15 +840,22 @@ impl Medium {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, sync::Arc, time::Duration};
+    use std::{
+        collections::HashSet,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
 
-    use ap_actor::SharedKeyStore;
     use bytes::Bytes;
     use netsim_packets::{
         DataSubType, FrameControl, FrameType, HwsimFrame, HwsimMsg, Ieee80211, Ieee80211ToAp,
         MacAddr, MacAddress, MacHeader3Addr, SequenceControl, category, management_subtype, nan,
         p2p, public_action, tags,
     };
+    use tracing_subscriber::layer::SubscriberExt;
     use zerocopy::IntoBytes;
 
     use super::{
@@ -857,6 +864,7 @@ mod tests {
     };
     use crate::{
         DebugArgs,
+        key_store::testing::TestKeyStore,
         medium::{
             core::Medium,
             types::{MulticastTargetPreference, Station, TxActivity},
@@ -889,12 +897,17 @@ mod tests {
     const NO_GROUP_CAP: u8 = 0x00;
     const TRUNCATED_CAP_LEN: u8 = 10;
     const NON_WFA_VENDOR_IE: [u8; 7] = [tags::VENDOR_SPECIFIC, 5, 0x00, 0x50, 0xF2, 0x01, 0x00];
+    const UNKNOWN_STATION_ETHERNET_FRAME: [u8; 14] = [
+        0x02, 0x00, 0x00, 0x00, 0x01, 0x01, // dst
+        0x02, 0x00, 0x00, 0x00, 0x01, 0x02, // src
+        0x08, 0x00, // EtherType: IPv4
+    ];
 
-    fn test_medium() -> Medium {
-        let key_store = Arc::new(SharedKeyStore::new());
+    fn test_medium() -> (Medium<TestKeyStore>, TestKeyStore) {
+        let key_store = TestKeyStore::new();
         let wifi_stats = WifiStats::new();
         let debug = Arc::new(DebugArgs::default());
-        Medium::new(key_store, wifi_stats, debug)
+        (Medium::new(key_store.clone(), wifi_stats, debug), key_store)
     }
 
     fn mgmt_frame_with_addrs(
@@ -963,11 +976,11 @@ mod tests {
         HwsimFrame::parse(&msg).unwrap()
     }
 
-    fn setup_medium_with_p2p_action(hosted_bssid: Option<MacAddress>) -> Medium {
-        let mut medium = test_medium();
+    fn setup_medium_with_p2p_action(hosted_bssid: Option<MacAddress>) -> Medium<TestKeyStore> {
+        let (mut medium, key_store) = test_medium();
         medium.add(1);
         if let Some(bssid) = hosted_bssid {
-            medium.key_store.add_bssid(bssid);
+            key_store.add_bssid(bssid);
         }
         let client = medium.clients.get_mut(&1).unwrap();
         let src = MacAddress::new(SRC_MAC);
@@ -1008,9 +1021,61 @@ mod tests {
         [P2P_ATTR_LISTEN_CHANNEL, LISTEN_CH_ATTR_LEN, 0, c0, c1, c2, LISTEN_CH_REG_CLASS, ch]
     }
 
+    fn count_unknown_station_drop_logs<F: FnOnce() -> R, R>(f: F) -> (R, usize, usize) {
+        struct LogCounter {
+            warn_count: Arc<AtomicUsize>,
+            debug_count: Arc<AtomicUsize>,
+        }
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogCounter {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                struct Visitor(String);
+                impl tracing::field::Visit for Visitor {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        if field.name() == "message" {
+                            self.0 = format!("{value:?}");
+                        }
+                    }
+                }
+
+                let mut visitor = Visitor(String::new());
+                event.record(&mut visitor);
+
+                if visitor.0.contains("Dropping unicast packet to unknown station") {
+                    match *event.metadata().level() {
+                        tracing::Level::WARN => {
+                            self.warn_count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        tracing::Level::DEBUG => {
+                            self.debug_count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let warn_count = Arc::new(AtomicUsize::new(0));
+        let debug_count = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry()
+            .with(LogCounter { warn_count: warn_count.clone(), debug_count: debug_count.clone() });
+        let _multi_dispatch_guard = tracing::Dispatch::new(tracing_subscriber::registry());
+
+        let res = tracing::subscriber::with_default(subscriber, f);
+        (res, warn_count.load(Ordering::Relaxed), debug_count.load(Ordering::Relaxed))
+    }
+
     #[test]
     fn test_resolve_targets_multicast_dedup_by_client_and_radio() {
-        let mut medium = test_medium();
+        let (mut medium, _) = test_medium();
         let shared_hwsim = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x00]);
         let sta_client1_wlan0 = MacAddress::new([0x02, 0x15, 0xb2, 0x00, 0x01, 0x00]);
         let sta_client1_p2p = MacAddress::new([0x02, 0x15, 0xb2, 0x00, 0x01, 0x01]);
@@ -1039,7 +1104,7 @@ mod tests {
 
     #[test]
     fn test_transmit_unknown_unicast_flood_dedup_by_client_and_radio() {
-        let mut medium = test_medium();
+        let (mut medium, _) = test_medium();
         let shared_hwsim = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x00]);
         let sta_client1 = MacAddress::new([0x02, 0x15, 0xb2, 0x00, 0x01, 0x00]);
         let sta_client2_wlan0 = MacAddress::new([0x02, 0x15, 0xb2, 0x00, 0x02, 0x00]);
@@ -1086,12 +1151,15 @@ mod tests {
 
     #[test]
     fn test_process_ieee8023_response_unknown_station_logs_at_debug() {
-        let (_, mut medium, frame) = crate::test_support::unknown_station_test_fixture();
+        let (mut medium, _) = test_medium();
         let mut out_queue = Vec::new();
-        let (res, warn_count, debug_count) =
-            crate::test_support::count_unknown_station_drop_logs(|| {
-                medium.process_ieee8023_response(&frame, &mut out_queue, Duration::ZERO)
-            });
+        let (res, warn_count, debug_count) = count_unknown_station_drop_logs(|| {
+            medium.process_ieee8023_response(
+                &UNKNOWN_STATION_ETHERNET_FRAME,
+                &mut out_queue,
+                Duration::ZERO,
+            )
+        });
 
         assert!(res.is_ok());
         assert_eq!(warn_count, 0, "unknown station unicast drop should not log warn");
@@ -1100,7 +1168,7 @@ mod tests {
 
     #[test]
     fn test_p2p_listen_freq_skips_non_p2p_ies_and_prior_attrs() {
-        let medium = test_medium();
+        let (medium, _) = test_medium();
         let nan_ie = wfa_ie(nan::OUI_TYPE, &listen_ch_attr(CH_11));
         assert_eq!(
             medium.p2p_listen_freq(&mgmt_frame(management_subtype::PROBE_REQUEST, &nan_ie)),
@@ -1119,7 +1187,7 @@ mod tests {
 
     #[test]
     fn test_p2p_listen_freq_handles_malformed_tlv_and_invalid_channel() {
-        let medium = test_medium();
+        let (medium, _) = test_medium();
         for ch in [INVALID_CH_LOW, INVALID_CH_HIGH] {
             let frame = mgmt_frame(management_subtype::PROBE_REQUEST, &p2p_ie(&listen_ch_attr(ch)));
             assert_eq!(medium.p2p_listen_freq(&frame), None);
@@ -1134,7 +1202,7 @@ mod tests {
 
     #[test]
     fn test_is_p2p_go_honors_fixed_params_offset() {
-        let medium = test_medium();
+        let (medium, _) = test_medium();
         let go_ie = p2p_go_ie();
         assert!(
             medium.is_p2p_go(&mgmt_frame_with_fixed_params(management_subtype::BEACON, &go_ie))
@@ -1160,7 +1228,7 @@ mod tests {
 
     #[test]
     fn test_is_p2p_go_requires_go_cap_bit_and_beacon_or_probe_resp() {
-        let medium = test_medium();
+        let (medium, _) = test_medium();
         let non_go_ie = p2p_ie(&p2p_cap_attr(NO_GROUP_CAP));
         assert!(
             !medium
@@ -1177,7 +1245,7 @@ mod tests {
 
     #[test]
     fn test_has_p2p_ie_respects_subtype_offset_and_empty_body() {
-        let medium = test_medium();
+        let (medium, _) = test_medium();
         let go_ie = p2p_go_ie();
         assert!(
             medium.has_p2p_ie(&mgmt_frame_with_fixed_params(
@@ -1213,7 +1281,7 @@ mod tests {
 
     #[test]
     fn test_classify_tx_activity_branches() {
-        let medium = test_medium();
+        let (medium, _) = test_medium();
         let listen_p2p_ie = p2p_ie(&listen_ch_attr(CH_6));
         let ssid_ie = [tags::SSID, 4, b't', b'e', b's', b't'];
         let fixed = [0u8; MGMT_FIXED_PARAMS_LEN];
@@ -1320,8 +1388,8 @@ mod tests {
 
     #[test]
     fn test_classify_tx_activity_hosted_ap_branches() {
-        let medium = test_medium();
-        medium.key_store.add_bssid(MacAddress::new(HOSTED_BSSID));
+        let (medium, key_store) = test_medium();
+        key_store.add_bssid(MacAddress::new(HOSTED_BSSID));
         let listen_p2p_ie = p2p_ie(&listen_ch_attr(CH_6));
 
         let tods_data: Ieee80211 = Ieee80211ToAp {
@@ -1473,16 +1541,26 @@ mod tests {
     const OTHER_AP_BSSID: [u8; 6] = [0x00, 0x13, 0x10, 0x85, 0xfe, 0x02];
     const SHARED_HWSIM_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x11, 0x00];
 
-    fn mock_medium() -> Medium {
-        let stats = WifiStats::new();
-        Medium::new(Arc::new(SharedKeyStore::new()), stats, Default::default())
+    fn mock_medium() -> Medium<TestKeyStore> {
+        test_medium().0
     }
 
-    fn record_tx(medium: &mut Medium, id: u32, mac: MacAddress, act: TxActivity, freq: u32) {
+    fn record_tx(
+        medium: &mut Medium<TestKeyStore>,
+        id: u32,
+        mac: MacAddress,
+        act: TxActivity,
+        freq: u32,
+    ) {
         medium.clients.get_mut(&id).unwrap().record_tx(mac, act, freq, TX_TEST_CLOCK_BASE);
     }
 
-    fn add_station(medium: &mut Medium, id: u32, mac: [u8; 6], freq: Option<u32>) -> MacAddress {
+    fn add_station(
+        medium: &mut Medium<TestKeyStore>,
+        id: u32,
+        mac: [u8; 6],
+        freq: Option<u32>,
+    ) -> MacAddress {
         let addr = MacAddress::new(mac);
         medium.add(id);
         let mut sta = Station::new(id, addr, addr);
@@ -1494,7 +1572,7 @@ mod tests {
         addr
     }
 
-    fn hosted_ap_medium(ap_freq: u32) -> (Medium, MacAddress) {
+    fn hosted_ap_medium(ap_freq: u32) -> (Medium<TestKeyStore>, MacAddress) {
         let medium = mock_medium();
         let bssid = MacAddress::new(HOSTED_BSSID);
         medium.key_store.add_bssid_with_freq(bssid, ap_freq);
@@ -1505,7 +1583,7 @@ mod tests {
         ap_freq: u32,
         f1: Option<u32>,
         f2: Option<u32>,
-    ) -> (Medium, MacAddress, MacAddress, MacAddress) {
+    ) -> (Medium<TestKeyStore>, MacAddress, MacAddress, MacAddress) {
         let (mut medium, bssid) = hosted_ap_medium(ap_freq);
         let sender = add_station(&mut medium, 1, STA_A_MAC, f1);
         let peer = add_station(&mut medium, 2, STA_B_MAC, f2);
@@ -1538,7 +1616,11 @@ mod tests {
         Ieee80211::decode(header.as_bytes()).unwrap()
     }
 
-    fn route_mgmt(medium: &mut Medium, stype: u8, bssid: [u8; 6]) -> Vec<(u32, Bytes)> {
+    fn route_mgmt(
+        medium: &mut Medium<TestKeyStore>,
+        stype: u8,
+        bssid: [u8; 6],
+    ) -> Vec<(u32, Bytes)> {
         let fc = u16::from(stype) << FC_SUBTYPE_SHIFT;
         let mut out = Vec::new();
         medium
@@ -1551,12 +1633,12 @@ mod tests {
         out
     }
 
-    fn route_beacon(medium: &mut Medium, bssid: [u8; 6]) -> Vec<(u32, Bytes)> {
+    fn route_beacon(medium: &mut Medium<TestKeyStore>, bssid: [u8; 6]) -> Vec<(u32, Bytes)> {
         route_mgmt(medium, management_subtype::BEACON, bssid)
     }
 
     fn tx_data(
-        m: &mut Medium,
+        m: &mut Medium<TestKeyStore>,
         flags: u16,
         a1: MacAddress,
         src: MacAddress,
@@ -1574,7 +1656,7 @@ mod tests {
     }
 
     fn tx_peer(
-        m: &mut Medium,
+        m: &mut Medium<TestKeyStore>,
         dst: MacAddress,
         src: MacAddress,
         f: u32,
@@ -1583,7 +1665,7 @@ mod tests {
     }
 
     fn tx_tods(
-        m: &mut Medium,
+        m: &mut Medium<TestKeyStore>,
         bssid: MacAddress,
         src: MacAddress,
         dst: MacAddress,
@@ -1592,7 +1674,12 @@ mod tests {
         tx_data(m, FC_TO_DS_BIT, bssid, src, dst, f)
     }
 
-    fn add_dual_mac_client(medium: &mut Medium, id: u32, macs: [([u8; 6], u32); 2], home: u32) {
+    fn add_dual_mac_client(
+        medium: &mut Medium<TestKeyStore>,
+        id: u32,
+        macs: [([u8; 6], u32); 2],
+        home: u32,
+    ) {
         let hwsim = MacAddress::new(SHARED_HWSIM_MAC);
         medium.add(id);
         record_tx(medium, id, MacAddress::new(macs[1].0), TxActivity::Other, home);
@@ -1793,9 +1880,9 @@ mod tests {
         first_activity: TxActivity,
         second_mac: MacAddress,
         second_activity: TxActivity,
-    ) -> Medium {
-        let mut medium = test_medium();
-        medium.key_store.add_bssid(MacAddress::new(HOSTED_BSSID));
+    ) -> Medium<TestKeyStore> {
+        let (mut medium, key_store) = test_medium();
+        key_store.add_bssid(MacAddress::new(HOSTED_BSSID));
         medium.add(1);
 
         let hwsim_addr = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x01, 0x00]);
@@ -1849,7 +1936,7 @@ mod tests {
     }
 
     fn transmit_from_peer_and_expect_client1_dst(
-        medium: &mut Medium,
+        medium: &mut Medium<TestKeyStore>,
         ieee80211: &Ieee80211,
         rx_hwsim_addr: [u8; 6],
     ) -> MacAddress {

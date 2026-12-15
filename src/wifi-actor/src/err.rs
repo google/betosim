@@ -88,9 +88,8 @@ mod tests {
 
     #[test]
     #[allow(deprecated)]
-    fn test_codes_disjoint_from_core_and_in_band() {
-        let core_codes: HashSet<u32> =
-            crate::core_err::ALL_CODES.iter().map(|&c| c as u32).collect();
+    fn test_codes_disjoint_from_wifi_and_in_band() {
+        let wifi_codes: HashSet<u32> = wifi::err::ALL_CODES.iter().map(|&c| c as u32).collect();
         for &code in ALL_CODES {
             match code {
                 Code::SlirpPktTooShort
@@ -118,7 +117,7 @@ mod tests {
                 (val % 1000) < 500,
                 "{code:?} ({val}) out of wifi-actor sub-band (+000..=+499)"
             );
-            assert!(!core_codes.contains(&val), "{code:?} ({val}) collides with core_err::Code");
+            assert!(!wifi_codes.contains(&val), "{code:?} ({val}) collides with wifi::err::Code");
         }
     }
 }

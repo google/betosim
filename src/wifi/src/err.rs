@@ -49,7 +49,7 @@ pub enum Code {
     FtmInvalidDistance = 66010,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 #[allow(deprecated)]
 pub const ALL_CODES: &[Code] = &[
     Code::StatsFrameError,

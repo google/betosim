@@ -188,9 +188,10 @@ mod tests {
     use netsim_packets::MacAddress;
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::layer::SubscriberExt;
+    use wifi::Station;
 
     use super::*;
-    use crate::{MockClock, Station, test_support::NoopContext};
+    use crate::{MockClock, test_support::NoopContext};
 
     const MDNS_TEST_CHIP_ID: ChipId = ChipId(1);
     const MDNS_TEST_STA_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x10];
@@ -263,7 +264,7 @@ mod tests {
         actor.on_typed_stream(MDNS_SUBSCRIPTION_ID, bytes::Bytes::from(mdns_eth), &mut ctx).await;
 
         assert!(rx.try_recv().is_err(), "host mDNS must drop cleanly when no AP is active");
-        let stats = crate::actor_stats::to_proto(&actor.medium.wifi_stats).wifi_stats;
+        let stats = crate::stats::to_proto(&actor.medium.wifi_stats).wifi_stats;
         assert_eq!(stats.hostapd_frames_rx(), 0);
         assert_eq!(stats.other_errors(), 0);
         assert_eq!(stats.mdns_count(), 0);
@@ -288,9 +289,9 @@ mod tests {
             .await;
 
         assert!(rx.try_recv().is_err(), "truncated mDNS packet must not deliver a frame");
-        let stats = crate::actor_stats::to_proto(&actor.medium.wifi_stats).wifi_stats;
+        let stats = crate::stats::to_proto(&actor.medium.wifi_stats).wifi_stats;
         assert_eq!(stats.hostapd_frames_rx(), 0);
         assert_eq!(stats.other_errors(), 1);
-        assert_eq!(table.snapshot(), vec![(crate::core_err::Code::StatsInternalError as u32, 1)]);
+        assert_eq!(table.snapshot(), vec![(wifi::err::Code::StatsInternalError as u32, 1)]);
     }
 }

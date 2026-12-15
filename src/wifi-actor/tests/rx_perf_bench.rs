@@ -31,7 +31,8 @@ use std::{
 use ap_actor::{ApActor, ApConfig, DownlinkPortAction, SharedKeyStore};
 use bytes::Bytes;
 use netsim_packets::{FrameDirection, Ieee80211, MacAddress};
-use wifi_actor::{DebugArgs, Medium, WifiStats, create_hwsim_msg_from_frame};
+use wifi::{DebugArgs, Medium, WifiStats, create_hwsim_msg_from_frame};
+use wifi_actor::{SharedKeyStoreAdapter, WifiMedium};
 
 const BSSID: [u8; 6] = [0x02, 0x15, 0xb2, 0x00, 0x01, 0x00];
 const STA_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x01, 0x01];
@@ -114,7 +115,7 @@ fn build_downlink_ieee(payload_len: usize) -> Ieee80211 {
     .expect("build FromAp Ieee80211")
 }
 
-fn setup_medium(mode: SecurityMode) -> (Arc<SharedKeyStore>, Medium) {
+fn setup_medium(mode: SecurityMode) -> (Arc<SharedKeyStore>, WifiMedium) {
     let bssid = MacAddress::new(BSSID);
     let sta = MacAddress::new(STA_MAC);
     let hwsim = MacAddress::new(HWSIM_ADDR);
@@ -155,7 +156,11 @@ fn setup_medium(mode: SecurityMode) -> (Arc<SharedKeyStore>, Medium) {
     assert_eq!(key_store.get_station_bssid(&hwsim), None);
 
     let stats = WifiStats::new();
-    let mut medium = Medium::new(key_store.clone(), stats, Arc::new(DebugArgs::default()));
+    let mut medium = Medium::new(
+        SharedKeyStoreAdapter(key_store.clone()),
+        stats,
+        Arc::new(DebugArgs::default()),
+    );
     medium.add(CHIP_ID);
     (key_store, medium)
 }
@@ -163,7 +168,7 @@ fn setup_medium(mode: SecurityMode) -> (Arc<SharedKeyStore>, Medium) {
 fn warmup_uplink_ring(
     mode: SecurityMode,
     payload_len: usize,
-) -> (Arc<SharedKeyStore>, Medium, Vec<Bytes>) {
+) -> (Arc<SharedKeyStore>, WifiMedium, Vec<Bytes>) {
     let (key_store, mut medium) = setup_medium(mode);
     let (ring, sample) = build_uplink_ring(mode, payload_len);
     if mode == SecurityMode::Wpa2 {
@@ -185,7 +190,7 @@ fn warmup_uplink_ring(
     (key_store, medium, ring)
 }
 
-fn time_uplink_loop(medium: &mut Medium, ring: &[Bytes], iters: usize) -> f64 {
+fn time_uplink_loop(medium: &mut WifiMedium, ring: &[Bytes], iters: usize) -> f64 {
     let start = Instant::now();
     for i in 0..iters {
         let pkt = &ring[i % RING_LEN];

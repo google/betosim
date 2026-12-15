@@ -971,7 +971,7 @@ async fn test_p2p_listen_channel_ack_and_unknown_unicast_routing() {
     let probe_ieee = Ieee80211::decode(&probe_bytes).unwrap();
 
     // 1. Mid-scan on Channel 1 (2412 MHz): Receiver is actively on 2412 MHz, NOT yet on 2437 MHz.
-    let probe_2412 = wifi_actor::create_hwsim_msg_from_frame(
+    let probe_2412 = wifi::create_hwsim_msg_from_frame(
         &probe_ieee,
         &MacAddress::new([0xFF; 6]),
         2412,
@@ -999,7 +999,7 @@ async fn test_p2p_listen_channel_ack_and_unknown_unicast_routing() {
     while world.chips[1].stream_rx.try_recv().is_ok() {}
 
     // 2. End of social scan on Channel 11 (2462 MHz): Receiver enters passive Listen on 2437 MHz.
-    let probe_2462 = wifi_actor::create_hwsim_msg_from_frame(
+    let probe_2462 = wifi::create_hwsim_msg_from_frame(
         &probe_ieee,
         &MacAddress::new([0xFF; 6]),
         2462,
@@ -1066,7 +1066,7 @@ async fn test_p2p_action_nack_recovery_non_p2p_scan_and_hosted_ap_nullfunc() {
         sequence_control: SequenceControl::new(1),
     };
     let nullfunc_ieee = Ieee80211::decode(nullfunc_hdr.as_bytes()).unwrap();
-    let nullfunc_msg = wifi_actor::create_hwsim_msg_from_frame(
+    let nullfunc_msg = wifi::create_hwsim_msg_from_frame(
         &nullfunc_ieee,
         &MacAddress::new(hosted_ap_bssid),
         2412,
@@ -1095,7 +1095,7 @@ async fn test_p2p_action_nack_recovery_non_p2p_scan_and_hosted_ap_nullfunc() {
     let p2p_probe_ieee = Ieee80211::decode(&p2p_probe_bytes).unwrap();
 
     // Send an off-channel-11 P2P Probe Request on 2412 MHz (opens an 80 ms scan window without setting P2P Listen).
-    let p2p_probe_2412 = wifi_actor::create_hwsim_msg_from_frame(
+    let p2p_probe_2412 = wifi::create_hwsim_msg_from_frame(
         &p2p_probe_ieee,
         &MacAddress::new([0xFF; 6]),
         2412,
@@ -1115,7 +1115,7 @@ async fn test_p2p_action_nack_recovery_non_p2p_scan_and_hosted_ap_nullfunc() {
     regular_probe_bytes.extend_from_slice(probe_hdr.as_bytes());
     regular_probe_bytes.extend_from_slice(&[0, 4, b't', b'e', b's', b't']); // SSID IE only
     let regular_probe_ieee = Ieee80211::decode(&regular_probe_bytes).unwrap();
-    let regular_probe_2462 = wifi_actor::create_hwsim_msg_from_frame(
+    let regular_probe_2462 = wifi::create_hwsim_msg_from_frame(
         &regular_probe_ieee,
         &MacAddress::new([0xFF; 6]),
         2462,
@@ -1148,7 +1148,7 @@ async fn test_p2p_action_nack_recovery_non_p2p_scan_and_hosted_ap_nullfunc() {
 
     // 3. Category 3 (Block Ack) vs Category 4 (Public Action) on `p2p_action` and NACK recovery:
     // First put receiver into P2P Listen on 2437 MHz (end of scan on 2462 MHz).
-    let p2p_probe_2462 = wifi_actor::create_hwsim_msg_from_frame(
+    let p2p_probe_2462 = wifi::create_hwsim_msg_from_frame(
         &p2p_probe_ieee,
         &MacAddress::new([0xFF; 6]),
         2462,
@@ -1177,7 +1177,7 @@ async fn test_p2p_action_nack_recovery_non_p2p_scan_and_hosted_ap_nullfunc() {
     block_ack_bytes.extend_from_slice(action_to_unknown_hdr.as_bytes());
     block_ack_bytes.extend_from_slice(&[3, 0]); // Category 3 (Block Ack)
     let block_ack_ieee = Ieee80211::decode(&block_ack_bytes).unwrap();
-    let block_ack_2412 = wifi_actor::create_hwsim_msg_from_frame(
+    let block_ack_2412 = wifi::create_hwsim_msg_from_frame(
         &block_ack_ieee,
         &MacAddress::new(unknown_p2p_mac),
         2412,
@@ -1217,7 +1217,7 @@ async fn test_p2p_action_nack_recovery_non_p2p_scan_and_hosted_ap_nullfunc() {
     public_action_unknown_bytes.extend_from_slice(action_to_unknown_hdr.as_bytes());
     public_action_unknown_bytes.extend_from_slice(&[4, 9, 0x50, 0x6F, 0x9A, 0x09]);
     let public_action_unknown_ieee = Ieee80211::decode(&public_action_unknown_bytes).unwrap();
-    let public_action_unknown_2412 = wifi_actor::create_hwsim_msg_from_frame(
+    let public_action_unknown_2412 = wifi::create_hwsim_msg_from_frame(
         &public_action_unknown_ieee,
         &MacAddress::new(unknown_p2p_mac),
         2412,

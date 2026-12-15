@@ -75,7 +75,7 @@ async fn test_ap_patch_updates_station_directory_frequency_and_position() {
     world.when_ap_is_patched(ap_id, new_pos, 36).await;
     // Then ListStations reports the updated 5180 MHz frequency and position
     let ap = world.then_station_appears_in_list(MacAddress::new(TEST_AP_PERM_MAC)).await;
-    assert_eq!((ap.freq, ap.position), (5180, wifi_actor::WifiPosition { x: 3.0, y: 4.0, z: 5.0 }));
+    assert_eq!((ap.freq, ap.position), (5180, wifi::Position { x: 3.0, y: 4.0, z: 5.0 }));
 }
 
 // Scenario: Deleting a hosted AP removes it from ListStations

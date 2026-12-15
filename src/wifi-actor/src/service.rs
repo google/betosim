@@ -183,7 +183,7 @@ impl ActorService for WifiActor {
                 Ok(WifiResponse::Statistics(stats.into_boxed_slice()))
             }
             WifiReq::GetGlobalStats => {
-                let stats = crate::actor_stats::to_proto(&self.medium.wifi_stats);
+                let stats = crate::stats::to_proto(&self.medium.wifi_stats);
                 Ok(WifiResponse::GlobalStats(Box::new(stats)))
             }
             #[cfg(any(test, feature = "testing"))]

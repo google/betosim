@@ -208,7 +208,7 @@ pub fn default_error_code_for_target(target: &str) -> u32 {
         "bluetooth_actor" | "rootcanal" | "rootcanal_rs" | "rootcanal_server" | "hci_server" => {
             BLUETOOTH
         }
-        "wifi_actor" => WIFI,
+        "wifi" | "wifi_actor" => WIFI,
         "ap_actor" | "hostapd_rs" => AP,
         "nfc_actor" => NFC,
         "casimir" => NFC_CASIMIR,
@@ -967,6 +967,7 @@ mod tests {
         assert_eq!(default_error_code_for_target("bluetooth_actor::actor"), 50000);
         assert_eq!(default_error_code_for_target("rootcanal::ffi"), 50000);
         assert_eq!(default_error_code_for_target("hci_server"), 50000);
+        assert_eq!(default_error_code_for_target("wifi::medium"), 60000);
         assert_eq!(default_error_code_for_target("wifi_actor::stats"), 60000);
         assert_eq!(default_error_code_for_target("ap_actor::hostapd"), 70000);
         assert_eq!(default_error_code_for_target("nfc_actor::actor"), 80000);

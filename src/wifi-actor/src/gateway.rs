@@ -17,7 +17,7 @@ use ap_actor::SharedKeyStore;
 use netsim_model::ChipId;
 use netsim_packets::Ieee80211;
 
-use crate::{error::WifiError, medium::Medium, wifi_actor::WifiActor};
+use crate::{WifiMedium, error::WifiError, wifi_actor::WifiActor};
 
 pub(crate) const ETHERNET_HEADER_LEN: usize = 14;
 
@@ -38,7 +38,7 @@ pub trait GatewayTrait: Send + Sync + std::fmt::Debug {
         &self,
         chip_id: ChipId,
         packet: bytes::Bytes,
-        medium: &mut Medium,
+        medium: &mut WifiMedium,
         shared_keys: &SharedKeyStore,
         out_queue: &mut Vec<(u32, bytes::Bytes)>,
         now: std::time::Duration,

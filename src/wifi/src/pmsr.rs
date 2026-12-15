@@ -23,9 +23,8 @@ use tracing::debug;
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::{
+    Position, Station,
     ftm::{PICOSECONDS_PER_SECOND, SPEED_OF_LIGHT, calculate_distance},
-    medium::types::Station,
-    types::Position,
 };
 
 const MM_PER_METER: f64 = 1_000.0;

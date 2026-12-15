@@ -24,15 +24,16 @@ use tokio::sync::mpsc::UnboundedSender;
 #[cfg(not(target_os = "linux"))]
 use tracing::warn;
 use tracing::{debug, trace};
+use wifi::{
+    DebugArgs, Medium, Position, WifiStats, handle_ftm_request, is_ftm_action_frame,
+    medium::tx_packet_state::{InfraTarget, TxPacketState},
+    parse_ftm_request,
+    pmsr::{PmsrTarget, handle_start_pmsr},
+};
 
 #[cfg(target_os = "linux")]
 use crate::tap_gateway::TapGateway;
-use crate::{
-    error::WifiError,
-    gateway::GatewayTrait,
-    medium::{Medium, tx_packet_state::InfraTarget},
-    slirp_gateway::SlirpGateway,
-};
+use crate::{error::WifiError, gateway::GatewayTrait, slirp_gateway::SlirpGateway};
 
 #[derive(Debug)]
 pub enum WifiReq {
@@ -73,7 +74,7 @@ pub enum WifiResponse {
     HostMdnsForwardingEnabled(bool),
     Chip(Box<netsim_model::Chip>),
     #[cfg(any(test, feature = "testing"))]
-    Stations(Box<[crate::medium::types::Station]>),
+    Stations(Box<[wifi::Station]>),
 }
 
 pub(crate) type SlirpPendingRequest = (
@@ -85,8 +86,8 @@ pub(crate) type SlirpPendingRequest = (
 #[derive(Debug)]
 pub struct WifiActor {
     pub(crate) ap_client: Option<Arc<ApClient>>,
-    pub(crate) medium: Medium,
-    pub(super) clock: Arc<dyn crate::actor_stats::Clock>,
+    pub(super) medium: crate::WifiMedium,
+    pub(super) clock: Arc<dyn crate::stats::Clock>,
     pub(crate) active_chips: HashMap<ChipId, Chip>,
     pub(crate) initial_chips: HashMap<ChipId, Chip>,
     pub(crate) senders: HashMap<ChipId, UnboundedSender<bytes::Bytes>>,
@@ -110,7 +111,7 @@ impl WifiActor {
         device_client: device_actor::DeviceClient,
         wifi_tap: Option<String>,
         shared_keys: Arc<SharedKeyStore>,
-        clock: Arc<dyn crate::actor_stats::Clock>,
+        clock: Arc<dyn crate::stats::Clock>,
         forward_host_mdns: bool,
     ) -> Self {
         // Fixup pending channels if we just created a SlirpGateway
@@ -147,13 +148,13 @@ impl WifiActor {
         gateway: Box<dyn GatewayTrait>,
         device_client: device_actor::DeviceClient,
         shared_keys: Arc<SharedKeyStore>,
-        clock: Arc<dyn crate::actor_stats::Clock>,
+        clock: Arc<dyn crate::stats::Clock>,
         forward_host_mdns: bool,
     ) -> Self {
         let medium = Medium::new(
-            shared_keys.clone(),
-            crate::stats::WifiStats::new(),
-            Arc::new(crate::DebugArgs::default()),
+            crate::SharedKeyStoreAdapter(shared_keys.clone()),
+            WifiStats::new(),
+            Arc::new(DebugArgs::default()),
         );
 
         Self {
@@ -241,11 +242,11 @@ impl WifiActor {
     async fn try_intercept_ap_ftm(
         &mut self,
         chip_id: u32,
-        tx_state: &crate::medium::tx_packet_state::TxPacketState,
+        tx_state: &TxPacketState,
         acked: bool,
     ) -> bool {
-        let frame = tx_state.get_ieee80211();
-        if !crate::ftm::is_ftm_action_frame(frame) {
+        let frame = tx_state.ieee80211();
+        if !is_ftm_action_frame(frame) {
             return false;
         }
 
@@ -294,7 +295,7 @@ impl WifiActor {
             return true;
         };
 
-        let Some(responses) = crate::ftm::handle_ftm_request(
+        let Some(responses) = handle_ftm_request(
             frame,
             &to_wifi_position(&initiator.pose.position),
             &to_wifi_position(&ap_state.config.position),
@@ -325,15 +326,13 @@ impl WifiActor {
             match hwsim_hdr.hwsim_cmd {
                 HwsimCmd::StartPmsr => {
                     if let Ok(hwsim_msg) = HwsimMsg::decode_full(&packet) {
-                        if let Some(resp) = crate::pmsr::handle_start_pmsr(
+                        if let Some(resp) = handle_start_pmsr(
                             &hwsim_msg,
                             chip_id,
                             |id| {
-                                self.active_chips.get(&ChipId(id)).map(|c| {
-                                    crate::pmsr::PmsrTarget {
-                                        position: to_wifi_position(&c.pose.position),
-                                        enabled: c.enabled,
-                                    }
+                                self.active_chips.get(&ChipId(id)).map(|c| PmsrTarget {
+                                    position: to_wifi_position(&c.pose.position),
+                                    enabled: c.enabled,
                                 })
                             },
                             &self.medium.stations,
@@ -377,9 +376,9 @@ impl WifiActor {
                         }
 
                         if let Some(to_ap) = &self.to_ap {
-                            crate::actor_stats::log_outcome(
+                            crate::stats::log_outcome(
                                 &mut self.medium.wifi_stats,
-                                to_ap.send(tx_state.get_ieee80211_bytes()).map_err(|e| {
+                                to_ap.send(tx_state.ieee80211_bytes()).map_err(|e| {
                                     WifiError::hostapd(format!("Failed to send to AP: {e}"))
                                 }),
                                 |stats, ()| stats.incr_hostapd_frames_tx(),
@@ -387,12 +386,12 @@ impl WifiActor {
                         }
                     }
                     InfraTarget::Slirp => {
-                        self.route_to_infra(chip_id, tx_state.get_ieee80211()).await;
+                        self.route_to_infra(chip_id, tx_state.ieee80211()).await;
                     }
                     InfraTarget::None => {
-                        let frame = tx_state.get_ieee80211();
+                        let frame = tx_state.ieee80211();
                         if tx_state.stations
-                            && crate::ftm::parse_ftm_request(frame).is_some()
+                            && parse_ftm_request(frame).is_some()
                             && let Some(peer_id) =
                                 self.medium.get_station_chip_id(&frame.get_destination())
                             && let (Some(initiator), Some(responder)) = (
@@ -409,7 +408,7 @@ impl WifiActor {
                                 );
                             let responses = if acked {
                                 debug!("Simulated FTM Response from {peer_id} to {chip_id}");
-                                crate::ftm::handle_ftm_request(
+                                handle_ftm_request(
                                     frame,
                                     &to_wifi_position(&initiator.pose.position),
                                     &to_wifi_position(&responder.pose.position),
@@ -430,7 +429,7 @@ impl WifiActor {
                 if tx_state.stations {
                     let res = self.medium.transmit(
                         &tx_state.frame,
-                        tx_state.get_ieee80211(),
+                        tx_state.ieee80211(),
                         &mut self.out_queue,
                         self.clock.now(),
                     );
@@ -472,13 +471,13 @@ impl WifiActor {
         debug!("ROUTING: Guest -> Infra");
         let res = self.gateway.send_80211(ChipId(chip_id), ieee80211).await;
         let clock = &self.clock;
-        crate::actor_stats::log_outcome(&mut self.medium.wifi_stats, res, |stats, payload_len| {
+        crate::stats::log_outcome(&mut self.medium.wifi_stats, res, |stats, payload_len| {
             stats.incr_network_packets_tx();
             stats.record_upload_bytes(payload_len, clock.now());
         });
     }
 }
 
-pub fn to_wifi_position(pos: &netsim_model::Position) -> crate::types::Position {
-    crate::types::Position { x: pos.x, y: pos.y, z: pos.z }
+pub fn to_wifi_position(pos: &netsim_model::Position) -> Position {
+    Position { x: pos.x, y: pos.y, z: pos.z }
 }

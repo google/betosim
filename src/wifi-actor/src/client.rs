@@ -88,7 +88,7 @@ impl WifiClient {
     }
 
     #[cfg(any(test, feature = "testing"))]
-    pub async fn list_stations(&self) -> Result<Vec<crate::medium::types::Station>, ClientError> {
+    pub async fn list_stations(&self) -> Result<Vec<wifi::Station>, ClientError> {
         match self.inner.perform_action(None, crate::wifi_actor::WifiReq::ListStations).await {
             Ok(crate::wifi_actor::WifiResponse::Stations(stations)) => Ok(stations.into_vec()),
             Ok(_) => Err(ClientError::Recv("Unexpected action result".into())),
