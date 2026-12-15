@@ -564,3 +564,397 @@ async fn test_downlink_arp_and_broadcast_scoping() {
     assert!(rx1_v6_pkt.is_some(), "non-isolated client must receive LAN IPv6 NS");
     assert!(rx2.try_recv().is_err(), "isolated client must not receive LAN IPv6 NS");
 }
+
+async fn register_test_client(
+    actor: &mut SlirpActor,
+    ctx: &mut MockContext,
+    client_id: u32,
+    isolated: bool,
+) -> mpsc::UnboundedReceiver<bytes::Bytes> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (_stream_tx, stream_rx) = mpsc::unbounded_channel();
+    let stream = Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(stream_rx));
+    let sink: netsim_model::PacketSink =
+        Box::pin(futures::sink::unfold(tx, |tx, bytes| async move {
+            let _ = tx.send(bytes);
+            Ok(tx)
+        }));
+    actor
+        .handle_action(
+            None,
+            SlirpReq::Register { client_id, stream, sink, notifier: None, isolated },
+            ctx,
+        )
+        .await
+        .unwrap();
+    rx
+}
+
+async fn recv_frame(rx: &mut mpsc::UnboundedReceiver<bytes::Bytes>, context: &str) -> bytes::Bytes {
+    tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for frame: {context}"))
+        .unwrap_or_else(|| panic!("client channel closed unexpectedly: {context}"))
+}
+
+fn build_local_ipv6_uplink_frame(src_mac: [u8; 6], src_ip: std::net::Ipv6Addr) -> bytes::Bytes {
+    // IPv6 next header 59 (No Next Header) to RFC 3849 address avoids external host egress.
+    const IPV6_NO_NEXT_HEADER: u8 = 59;
+    let dst_ip: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+    bytes::Bytes::from(
+        netsim_packets::PacketBuilder::new(
+            [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+            src_mac,
+            netsim_packets::ether_type::IPV6,
+        )
+        .ipv6(src_ip.octets(), dst_ip.octets(), IPV6_NO_NEXT_HEADER)
+        .payload(&[]),
+    )
+}
+
+fn build_ra_downlink_frame_to(
+    dst_mac: [u8; 6],
+    dst_ip: std::net::Ipv6Addr,
+    options: &[u8],
+) -> bytes::Bytes {
+    let gw_link_local = std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
+    let body = [&[0u8; size_of::<netsim_packets::RouterAdvertisement>()][..], options].concat();
+    bytes::Bytes::from(
+        netsim_packets::PacketBuilder::new(
+            dst_mac,
+            [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+            netsim_packets::ether_type::IPV6,
+        )
+        .ipv6(gw_link_local.octets(), dst_ip.octets(), netsim_packets::IP_P_ICMPV6)
+        .hop_limit(netsim_packets::NDP_HOP_LIMIT)
+        .icmpv6(netsim_packets::Icmpv6Type::RouterAdvertisement as u8, 0, [64, 0, 0x07, 0x08])
+        .payload(&body),
+    )
+}
+
+fn build_ra_downlink_frame(options: &[u8]) -> bytes::Bytes {
+    build_ra_downlink_frame_to(
+        [0x33, 0x33, 0x00, 0x00, 0x00, 0x01],
+        std::net::Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1),
+        options,
+    )
+}
+
+fn build_solicited_node_ns_downlink_frame(target: std::net::Ipv6Addr) -> bytes::Bytes {
+    let gw_link_local = std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
+    let octets = target.octets();
+    let solicited_dst = std::net::Ipv6Addr::new(
+        0xff02,
+        0,
+        0,
+        0,
+        0,
+        1,
+        u16::from_be_bytes([0xff, octets[13]]),
+        u16::from_be_bytes([octets[14], octets[15]]),
+    );
+    let solicited_mac = [0x33, 0x33, 0xff, octets[13], octets[14], octets[15]];
+    netsim_packets::build_icmpv6_ns_frame(
+        [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+        solicited_mac,
+        gw_link_local,
+        solicited_dst,
+        target,
+    )
+}
+
+fn extract_ra_pio_flags(pkt: &[u8]) -> u8 {
+    let parsed = netsim_packets::parse(pkt).expect("RA frame must parse");
+    let Some(netsim_packets::TransportPacket::Icmpv6(_, body)) = parsed.transport else {
+        panic!("expected ICMPv6");
+    };
+    netsim_packets::PrefixInformationOption::parse(
+        &body[size_of::<netsim_packets::RouterAdvertisement>()..],
+    )
+    .expect("PIO must parse")
+    .flags
+}
+
+#[tokio::test]
+async fn test_isolated_client_receives_offlink_ra_while_lan_keeps_onlink() {
+    use std::net::Ipv6Addr;
+
+    use netsim_packets::{
+        EthernetFrame, Ipv6Header, PrefixInformationOption, icmpv6_checksum, pio_flags,
+    };
+    use zerocopy::IntoBytes;
+
+    let mut actor = SlirpActor::new(Default::default(), None::<String>, None::<String>).await;
+    let mut ctx = MockContext;
+    let mut rx_isolated = register_test_client(&mut actor, &mut ctx, 1, true).await;
+    let mut rx_lan = register_test_client(&mut actor, &mut ctx, 2, false).await;
+
+    let pio = PrefixInformationOption::new(
+        64,
+        pio_flags::ON_LINK | pio_flags::AUTONOMOUS,
+        86_400,
+        14_400,
+        Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0).octets(),
+    );
+    actor.on_typed_stream(0, build_ra_downlink_frame(pio.as_bytes()), &mut ctx).await;
+
+    let iso_pkt = recv_frame(&mut rx_isolated, "isolated off-link RA").await;
+    let lan_pkt = recv_frame(&mut rx_lan, "LAN on-link RA").await;
+
+    let icmp_offset = size_of::<EthernetFrame>() + size_of::<Ipv6Header>();
+    let gw = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
+    let all_nodes = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
+    assert_eq!(icmpv6_checksum(&iso_pkt[icmp_offset..], gw, all_nodes), 0);
+    assert_eq!(icmpv6_checksum(&lan_pkt[icmp_offset..], gw, all_nodes), 0);
+
+    assert_eq!(extract_ra_pio_flags(&iso_pkt), pio_flags::AUTONOMOUS);
+    assert_eq!(extract_ra_pio_flags(&lan_pkt), pio_flags::ON_LINK | pio_flags::AUTONOMOUS);
+}
+
+#[tokio::test]
+async fn test_malformed_ra_drops_for_isolated_client_while_lan_receives_it() {
+    let mut actor = SlirpActor::new(Default::default(), None::<String>, None::<String>).await;
+    let mut ctx = MockContext;
+    let mut rx_isolated = register_test_client(&mut actor, &mut ctx, 1, true).await;
+    let mut rx_lan = register_test_client(&mut actor, &mut ctx, 2, false).await;
+
+    let bad_opt = [netsim_packets::ndp_option::PREFIX_INFORMATION, 0, 0, 0, 0, 0, 0, 0];
+    actor.on_typed_stream(0, build_ra_downlink_frame(&bad_opt), &mut ctx).await;
+
+    let _ = recv_frame(&mut rx_lan, "LAN receives unmodified malformed RA").await;
+    tokio::task::yield_now().await;
+    assert!(rx_isolated.try_recv().is_err(), "isolated client must drop malformed RA");
+}
+
+#[tokio::test]
+async fn test_isolated_client_ns_routing_enforces_exclusive_slaac_ownership() {
+    use std::net::Ipv6Addr;
+
+    let mut actor = SlirpActor::new(Default::default(), None::<String>, None::<String>).await;
+    let mut ctx = MockContext;
+    let mut rx_iso_1 = register_test_client(&mut actor, &mut ctx, 1, true).await;
+    let mut rx_lan = register_test_client(&mut actor, &mut ctx, 2, false).await;
+    let mut rx_iso_3 = register_test_client(&mut actor, &mut ctx, 3, true).await;
+
+    let slaac_ip: Ipv6Addr = "fec0::5054:ff:feeb:75ee".parse().unwrap();
+    actor
+        .on_stream(
+            1,
+            build_local_ipv6_uplink_frame([0x02, 0xaa, 0xbb, 0, 0, 1], slaac_ip),
+            &mut ctx,
+        )
+        .await;
+    actor
+        .on_stream(
+            3,
+            build_local_ipv6_uplink_frame([0x02, 0xaa, 0xbb, 0, 0, 3], slaac_ip),
+            &mut ctx,
+        )
+        .await;
+
+    actor.on_typed_stream(0, build_solicited_node_ns_downlink_frame(slaac_ip), &mut ctx).await;
+
+    let iso1_pkt = recv_frame(&mut rx_iso_1, "owning isolated client SLAAC NS").await;
+    let parsed = netsim_packets::parse(&iso1_pkt).expect("NS frame must parse");
+    let Some(netsim_packets::TransportPacket::Icmpv6(hdr, payload)) = parsed.transport else {
+        panic!("expected ICMPv6 NeighborSolicitation");
+    };
+    assert_eq!(hdr.icmpv6_type, netsim_packets::Icmpv6Type::NeighborSolicitation as u8);
+    let ns = netsim_packets::NeighborSolicitation::parse(payload).expect("NS body");
+    assert_eq!(Ipv6Addr::from(ns.target_addr), slaac_ip);
+
+    tokio::task::yield_now().await;
+    assert!(rx_lan.try_recv().is_err(), "LAN must not receive isolated client's NS");
+    assert!(rx_iso_3.try_recv().is_err(), "peer isolated client must not hijack learned IPv6 NS");
+}
+
+#[tokio::test]
+async fn test_isolated_ipv6_learning_ignores_special_source_addrs() {
+    use std::net::Ipv6Addr;
+
+    let mut actor = SlirpActor::new(Default::default(), None::<String>, None::<String>).await;
+    let mut ctx = MockContext;
+    let mut rx_iso = register_test_client(&mut actor, &mut ctx, 1, true).await;
+    let mut rx_lan = register_test_client(&mut actor, &mut ctx, 2, false).await;
+
+    let mac = [0x02, 0xaa, 0xbb, 0, 0, 1];
+    let special_addrs =
+        [Ipv6Addr::UNSPECIFIED, Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1), Ipv6Addr::LOCALHOST];
+    for addr in special_addrs {
+        actor.on_stream(1, build_local_ipv6_uplink_frame(mac, addr), &mut ctx).await;
+        actor.on_typed_stream(0, build_solicited_node_ns_downlink_frame(addr), &mut ctx).await;
+        let _ = recv_frame(&mut rx_lan, "LAN fallback NS for non-learnable IPv6").await;
+    }
+    tokio::task::yield_now().await;
+    assert!(rx_iso.try_recv().is_err(), "isolated client must not learn special IPv6 sources");
+}
+
+#[tokio::test]
+async fn test_isolated_ipv6_learning_clears_on_disconnect() {
+    use std::net::Ipv6Addr;
+
+    let mut actor = SlirpActor::new(Default::default(), None::<String>, None::<String>).await;
+    let mut ctx = MockContext;
+    let _rx_iso_old = register_test_client(&mut actor, &mut ctx, 1, true).await;
+    let mut rx_lan = register_test_client(&mut actor, &mut ctx, 2, false).await;
+
+    let slaac_ip: Ipv6Addr = "fec0::5054:ff:fe11:2233".parse().unwrap();
+    actor
+        .on_stream(
+            1,
+            build_local_ipv6_uplink_frame([0x02, 0xaa, 0xbb, 0, 0, 1], slaac_ip),
+            &mut ctx,
+        )
+        .await;
+    actor.on_stream_closed(1, &mut ctx).await;
+    let mut rx_iso_new = register_test_client(&mut actor, &mut ctx, 1, true).await;
+
+    actor.on_typed_stream(0, build_solicited_node_ns_downlink_frame(slaac_ip), &mut ctx).await;
+    let _ = recv_frame(&mut rx_lan, "LAN fallback NS after disconnect").await;
+    tokio::task::yield_now().await;
+    assert!(rx_iso_new.try_recv().is_err(), "re-registered client must not inherit stale IPv6");
+}
+
+#[tokio::test]
+async fn test_isolated_client_receives_offlink_unicast_ra_while_lan_keeps_onlink() {
+    use std::net::Ipv6Addr;
+
+    use netsim_packets::{
+        EthernetFrame, Ipv6Header, PrefixInformationOption, icmpv6_checksum, pio_flags,
+    };
+    use zerocopy::IntoBytes;
+
+    let mut actor = SlirpActor::new(Default::default(), None::<String>, None::<String>).await;
+    let mut ctx = MockContext;
+    let mut rx_iso = register_test_client(&mut actor, &mut ctx, 1, true).await;
+    let mut rx_lan = register_test_client(&mut actor, &mut ctx, 2, false).await;
+
+    let iso_mac = [0x02, 0xaa, 0xbb, 0, 0, 1];
+    let lan_mac = [0x02, 0xaa, 0xbb, 0, 0, 2];
+    let iso_ll: Ipv6Addr = "fe80::aa:bbff:fe00:1".parse().unwrap();
+    let lan_ll: Ipv6Addr = "fe80::aa:bbff:fe00:2".parse().unwrap();
+    actor.on_stream(1, build_local_ipv6_uplink_frame(iso_mac, iso_ll), &mut ctx).await;
+    actor.on_stream(2, build_local_ipv6_uplink_frame(lan_mac, lan_ll), &mut ctx).await;
+
+    let pio = PrefixInformationOption::new(
+        64,
+        pio_flags::ON_LINK | pio_flags::AUTONOMOUS,
+        86_400,
+        14_400,
+        Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0).octets(),
+    );
+    actor
+        .on_typed_stream(0, build_ra_downlink_frame_to(iso_mac, iso_ll, pio.as_bytes()), &mut ctx)
+        .await;
+    actor
+        .on_typed_stream(0, build_ra_downlink_frame_to(lan_mac, lan_ll, pio.as_bytes()), &mut ctx)
+        .await;
+
+    let iso_pkt = recv_frame(&mut rx_iso, "isolated unicast off-link RA").await;
+    let lan_pkt = recv_frame(&mut rx_lan, "LAN unicast on-link RA").await;
+
+    let icmp_offset = size_of::<EthernetFrame>() + size_of::<Ipv6Header>();
+    let gw = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
+    assert_eq!(icmpv6_checksum(&iso_pkt[icmp_offset..], gw, iso_ll), 0);
+    assert_eq!(icmpv6_checksum(&lan_pkt[icmp_offset..], gw, lan_ll), 0);
+
+    assert_eq!(extract_ra_pio_flags(&iso_pkt), pio_flags::AUTONOMOUS);
+    assert_eq!(extract_ra_pio_flags(&lan_pkt), pio_flags::ON_LINK | pio_flags::AUTONOMOUS);
+}
+
+#[tokio::test]
+async fn test_malformed_unicast_ra_drops_for_isolated_client() {
+    use std::net::Ipv6Addr;
+
+    use netsim_packets::{PrefixInformationOption, ndp_option, pio_flags};
+    use zerocopy::IntoBytes;
+
+    let mut actor = SlirpActor::new(Default::default(), None::<String>, None::<String>).await;
+    let mut ctx = MockContext;
+    let mut rx_iso = register_test_client(&mut actor, &mut ctx, 1, true).await;
+
+    let iso_mac = [0x02, 0xaa, 0xbb, 0, 0, 1];
+    let iso_ll: Ipv6Addr = "fe80::aa:bbff:fe00:1".parse().unwrap();
+    actor.on_stream(1, build_local_ipv6_uplink_frame(iso_mac, iso_ll), &mut ctx).await;
+
+    let bad_opt = [ndp_option::PREFIX_INFORMATION, 0, 0, 0, 0, 0, 0, 0];
+    let valid_pio = PrefixInformationOption::new(
+        64,
+        pio_flags::ON_LINK | pio_flags::AUTONOMOUS,
+        86_400,
+        14_400,
+        Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0).octets(),
+    );
+    actor.on_typed_stream(0, build_ra_downlink_frame_to(iso_mac, iso_ll, &bad_opt), &mut ctx).await;
+    actor
+        .on_typed_stream(
+            0,
+            build_ra_downlink_frame_to(iso_mac, iso_ll, valid_pio.as_bytes()),
+            &mut ctx,
+        )
+        .await;
+
+    // First received frame on the FIFO channel must be the valid rewritten RA, proving the malformed one dropped.
+    let pkt = recv_frame(&mut rx_iso, "valid unicast RA sentinel").await;
+    assert_eq!(extract_ra_pio_flags(&pkt), pio_flags::AUTONOMOUS);
+    assert!(rx_iso.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn test_isolated_client_cannot_hijack_static_ipv6_lease_ns() {
+    use netsim_model::ChipId;
+    use tokio::sync::oneshot;
+
+    let mut actor = SlirpActor::new(Default::default(), None::<String>, None::<String>).await;
+    let mut ctx = MockContext;
+    let mut rx_iso_1 = register_test_client(&mut actor, &mut ctx, 1, true).await;
+    let mut rx_lan = register_test_client(&mut actor, &mut ctx, 2, false).await;
+    let mut rx_iso_3 = register_test_client(&mut actor, &mut ctx, 3, true).await;
+
+    let (tx_alloc, rx_alloc) = oneshot::channel();
+    actor
+        .handle_action(
+            None,
+            SlirpReq::AllocateLease { chip_id: ChipId(3), respond_to: tx_alloc },
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+    let static_v6 = rx_alloc.await.unwrap().unwrap().v6.unwrap().ip_address;
+    actor
+        .on_stream(
+            1,
+            build_local_ipv6_uplink_frame([0x02, 0xaa, 0xbb, 0, 0, 1], static_v6),
+            &mut ctx,
+        )
+        .await;
+    actor.on_typed_stream(0, build_solicited_node_ns_downlink_frame(static_v6), &mut ctx).await;
+
+    let _ = recv_frame(&mut rx_iso_1, "static lease NS to isolated 1").await;
+    let _ = recv_frame(&mut rx_iso_3, "static lease NS still reaches isolated 3").await;
+    tokio::task::yield_now().await;
+    assert!(rx_lan.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn test_isolated_client_cannot_hijack_lan_ipv6_ns() {
+    use std::net::Ipv6Addr;
+
+    let mut actor = SlirpActor::new(Default::default(), None::<String>, None::<String>).await;
+    let mut ctx = MockContext;
+    let mut rx_iso_1 = register_test_client(&mut actor, &mut ctx, 1, true).await;
+    let mut rx_lan = register_test_client(&mut actor, &mut ctx, 2, false).await;
+
+    let lan_ip: Ipv6Addr = "fec0::5054:ff:fe99:8877".parse().unwrap();
+    actor
+        .on_stream(2, build_local_ipv6_uplink_frame([0x02, 0xaa, 0xbb, 0, 0, 2], lan_ip), &mut ctx)
+        .await;
+    actor
+        .on_stream(1, build_local_ipv6_uplink_frame([0x02, 0xaa, 0xbb, 0, 0, 1], lan_ip), &mut ctx)
+        .await;
+    actor.on_typed_stream(0, build_solicited_node_ns_downlink_frame(lan_ip), &mut ctx).await;
+
+    let _ = recv_frame(&mut rx_lan, "LAN client retains NS for its own IPv6").await;
+    tokio::task::yield_now().await;
+    assert!(rx_iso_1.try_recv().is_err(), "isolated client must not hijack LAN IPv6 NS");
+}

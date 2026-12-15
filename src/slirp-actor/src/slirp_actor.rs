@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
@@ -148,10 +148,14 @@ impl fmt::Debug for SlirpCreate {
     }
 }
 
+// Bounded to libslirp's global `NDP_TABLE_SIZE` (16), which caps active neighbor resolutions.
+const MAX_LEARNED_IPV6_PER_CLIENT: usize = 16;
+
 pub(crate) struct ClientInfo {
     sink: tokio_mpsc::UnboundedSender<bytes::Bytes>,
     notifier: Option<tokio_mpsc::UnboundedSender<netsim_model::ChipId>>,
     isolated: bool,
+    learned_ipv6: VecDeque<Ipv6Addr>,
 }
 
 impl ClientInfo {
@@ -160,7 +164,7 @@ impl ClientInfo {
         notifier: Option<tokio_mpsc::UnboundedSender<netsim_model::ChipId>>,
         isolated: bool,
     ) -> Self {
-        Self { sink, notifier, isolated }
+        Self { sink, notifier, isolated, learned_ipv6: VecDeque::new() }
     }
 
     pub(crate) fn send(&self, msg: bytes::Bytes) {
@@ -175,6 +179,25 @@ impl ClientInfo {
 
     pub(crate) fn is_isolated(&self) -> bool {
         self.isolated
+    }
+
+    pub fn learn_ipv6(&mut self, addr: Ipv6Addr) {
+        if self.learned_ipv6.back() == Some(&addr) {
+            return;
+        }
+        if let Some(pos) = self.learned_ipv6.iter().position(|&existing| existing == addr) {
+            self.learned_ipv6.remove(pos);
+            self.learned_ipv6.push_back(addr);
+            return;
+        }
+        if self.learned_ipv6.len() >= MAX_LEARNED_IPV6_PER_CLIENT {
+            self.learned_ipv6.pop_front();
+        }
+        self.learned_ipv6.push_back(addr);
+    }
+
+    pub fn has_learned_ipv6(&self, addr: Ipv6Addr) -> bool {
+        self.learned_ipv6.contains(&addr)
     }
 }
 
@@ -666,5 +689,26 @@ mod tests {
         )
         .await;
         assert_eq!(actor.configured_dns_servers(), vec!["192.0.2.1".parse::<IpAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn test_client_info_learn_ipv6_promotes_and_evicts_lru() {
+        let (tx, _rx) = tokio_mpsc::unbounded_channel();
+        let mut info = ClientInfo::new(tx, None, true);
+        for i in 1..=16u16 {
+            info.learn_ipv6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, i));
+        }
+        let addr_1 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        let addr_2 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
+        let addr_5 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 5);
+        let addr_new = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x99);
+        info.learn_ipv6(addr_5);
+        info.learn_ipv6(addr_1);
+        info.learn_ipv6(addr_new);
+
+        assert!(info.has_learned_ipv6(addr_1));
+        assert!(!info.has_learned_ipv6(addr_2));
+        assert!(info.has_learned_ipv6(addr_5));
+        assert!(info.has_learned_ipv6(addr_new));
     }
 }
