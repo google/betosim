@@ -20,7 +20,10 @@ use std::{
 use actor_framework::{ActorService, DynContext};
 use common::util::bluetooth_mac::{is_valid_mac_address, normalize_mac_address};
 use device_actor::DeviceClient;
-use netsim_model::{BluetoothMode, Chip, ChipCreate, ChipId, ChipUpdate, ChipVariant, DeviceId};
+use netsim_model::{
+    BluetoothMode, Chip, ChipCreate, ChipId, ChipUpdate, ChipVariant, DeviceId, InvalidPacket,
+    NetsimRadioStats, RadioKind,
+};
 use parking_lot::Mutex;
 use tracing::{info, instrument::WithSubscriber, warn};
 
@@ -260,8 +263,7 @@ impl ActorService for BluetoothActor {
         id: Self::Id,
         _ctx: &mut DynContext<Self>,
     ) -> Result<Option<Self::Entity>, Self::Error> {
-        let chips = self.chips.read();
-        Ok(chips.get(&id).cloned())
+        Ok(self.chips.read().get(&id).cloned())
     }
 
     // TODO: Implement radio state enforcement (stopping HCI/transmission when
@@ -295,18 +297,8 @@ impl ActorService for BluetoothActor {
             self.apply_chip_properties(id, &chip)?;
         }
 
-        if has_beacon_update
-            && let Some(ChipVariant::Bluetooth(bt)) = &chip.variant
-            && let BluetoothMode::Beacon(params) = &bt.mode
-        {
-            let new_handle =
-                crate::beacon::update(&self.rootcanal, id, params, beacon_device_name(&chip))?;
-            if let Some(old_handle) = self.beacon_timeouts.remove(&id) {
-                old_handle.abort();
-            }
-            if let Some(handle) = new_handle {
-                self.beacon_timeouts.insert(id, handle);
-            }
+        if has_beacon_update {
+            self.refresh_beacon(id, &chip)?;
         }
 
         self.chips.write().insert(id, chip.clone());
@@ -318,37 +310,29 @@ impl ActorService for BluetoothActor {
         id: Self::Id,
         ctx: &mut DynContext<Self>,
     ) -> Result<(), Self::Error> {
-        let chip_to_delete = {
-            let mut chips = self.chips.write();
-            chips.remove(&id)
-        };
-        if let Some(chip) = chip_to_delete {
-            ctx.abort(id);
-            ctx.remove_stream(id);
+        let chip = self.chips.write().remove(&id).ok_or_else(|| BluetoothError::not_found(id))?;
+        ctx.abort(id);
+        ctx.remove_stream(id);
 
-            let chip_id = ChipId(chip.id);
-            let device_id = chip.device_id;
+        let chip_id = ChipId(chip.id);
+        let device_id = chip.device_id;
 
-            if let Some(handle) = self.beacon_timeouts.remove(&chip_id) {
-                handle.abort();
-            }
-
-            info!("Deleting chip {chip_id}");
-            self.rootcanal.remove_controller(chip_id.0).to_chip_error()?;
-            self.initial_chips.remove(&id);
-            self.invalid_packets.remove(&id);
-
-            // Notify DeviceService
-            let dc = self.device_client.clone();
-            if device_id.0 != 0 {
-                tokio::spawn(async move {
-                    let _ = dc.notify_chip_removed(device_id, chip_id).await;
-                });
-            }
-            Ok(())
-        } else {
-            Err(BluetoothError::not_found(id))
+        if let Some(handle) = self.beacon_timeouts.remove(&chip_id) {
+            handle.abort();
         }
+
+        info!("Deleting chip {chip_id}");
+        self.rootcanal.remove_controller(chip_id.0).to_chip_error()?;
+        self.initial_chips.remove(&id);
+        self.invalid_packets.remove(&id);
+
+        if device_id.0 != 0 {
+            let dc = self.device_client.clone();
+            tokio::spawn(async move {
+                let _ = dc.notify_chip_removed(device_id, chip_id).await;
+            });
+        }
+        Ok(())
     }
 
     async fn handle_action(
@@ -380,63 +364,29 @@ impl ActorService for BluetoothActor {
                     *chip = initial_chip.clone();
                     chip.clone()
                 };
-                if let Some(ChipVariant::Bluetooth(bt)) = &chip.variant
-                    && let BluetoothMode::Beacon(params) = &bt.mode
-                    && let Some(handle) = crate::beacon::update(
-                        &self.rootcanal,
-                        id,
-                        params,
-                        beacon_device_name(&chip),
-                    )?
-                {
-                    self.beacon_timeouts.insert(id, handle);
-                }
+                self.refresh_beacon(id, &chip)?;
                 Ok(BluetoothActionResult::Chip(Box::new(chip)))
             }
             BluetoothAction::GetStatistics => {
-                let mut stats_list = Vec::new();
-                let chips_info: Vec<(ChipId, String)> = {
-                    let chips = self.chips.read();
-                    chips.values().map(|chip| (ChipId(chip.id), chip.name.clone())).collect()
-                };
-                for (id, name) in chips_info {
-                    if let Ok(stats) = self.rootcanal.get_stats(id.0) {
-                        let chip_invalid_packets: Vec<netsim_model::InvalidPacket> = self
+                let chips_info: Vec<(ChipId, String)> = self
+                    .chips
+                    .read()
+                    .values()
+                    .map(|chip| (ChipId(chip.id), chip.name.clone()))
+                    .collect();
+                let stats_list: Box<[NetsimRadioStats]> = chips_info
+                    .into_iter()
+                    .filter_map(|(id, name)| {
+                        let stats = self.rootcanal.get_stats(id.0).ok()?;
+                        let invalid_packets = self
                             .invalid_packets
                             .get(&id)
-                            .map(|lock| lock.lock().iter().cloned().collect())
-                            .unwrap_or_default();
-
-                        // BLE Stats
-                        let mut radio_stats = netsim_model::NetsimRadioStats::default();
-                        radio_stats.id = id.0;
-                        radio_stats.name.clone_from(&name);
-                        radio_stats.kind = netsim_model::RadioKind::BluetoothLowEnergy;
-                        radio_stats.tx_count = stats.ll_packets_out_ble;
-                        radio_stats.rx_count = stats.ll_packets_in_ble;
-                        radio_stats.p2p_tx_count = stats.ble_p2p_tx_count;
-                        radio_stats.p2p_rx_count = stats.ble_p2p_rx_count;
-                        for pkt in &chip_invalid_packets {
-                            radio_stats.push_invalid_packet(pkt.clone());
-                        }
-                        stats_list.push(radio_stats);
-
-                        // Classic Stats
-                        let mut radio_stats = netsim_model::NetsimRadioStats::default();
-                        radio_stats.id = id.0;
-                        radio_stats.name = name;
-                        radio_stats.kind = netsim_model::RadioKind::BluetoothClassic;
-                        radio_stats.tx_count = stats.ll_packets_out_classic;
-                        radio_stats.rx_count = stats.ll_packets_in_classic;
-                        radio_stats.p2p_tx_count = stats.classic_p2p_tx_count;
-                        radio_stats.p2p_rx_count = stats.classic_p2p_rx_count;
-                        for pkt in &chip_invalid_packets {
-                            radio_stats.push_invalid_packet(pkt.clone());
-                        }
-                        stats_list.push(radio_stats);
-                    }
-                }
-                Ok(BluetoothActionResult::Statistics(stats_list.into_boxed_slice()))
+                            .map_or_else(VecDeque::new, |lock| lock.lock().clone());
+                        Some(build_chip_radio_stats(id, name, &stats, invalid_packets))
+                    })
+                    .flatten()
+                    .collect();
+                Ok(BluetoothActionResult::Statistics(stats_list))
             }
         }
     }
@@ -445,8 +395,7 @@ impl ActorService for BluetoothActor {
         &mut self,
         _ctx: &mut DynContext<Self>,
     ) -> Result<Vec<Self::Entity>, Self::Error> {
-        let chips = self.chips.read();
-        Ok(chips.values().cloned().collect())
+        Ok(self.chips.read().values().cloned().collect())
     }
 }
 
@@ -486,6 +435,36 @@ fn validate_mac_address(raw: &str) -> Result<(), BluetoothError> {
 
 fn beacon_device_name(chip: &Chip) -> &str {
     if chip.product_name.is_empty() { &chip.name } else { &chip.product_name }
+}
+
+fn build_chip_radio_stats(
+    id: ChipId,
+    name: String,
+    stats: &rootcanal::Stats,
+    invalid_packets: VecDeque<InvalidPacket>,
+) -> [NetsimRadioStats; 2] {
+    let mut base = NetsimRadioStats::default();
+    base.id = id.0;
+    base.name = name;
+    for pkt in invalid_packets {
+        base.push_invalid_packet(pkt);
+    }
+
+    let mut ble = base.clone();
+    ble.kind = RadioKind::BluetoothLowEnergy;
+    ble.tx_count = stats.ll_packets_out_ble;
+    ble.rx_count = stats.ll_packets_in_ble;
+    ble.p2p_tx_count = stats.ble_p2p_tx_count;
+    ble.p2p_rx_count = stats.ble_p2p_rx_count;
+
+    let mut classic = base;
+    classic.kind = RadioKind::BluetoothClassic;
+    classic.tx_count = stats.ll_packets_out_classic;
+    classic.rx_count = stats.ll_packets_in_classic;
+    classic.p2p_tx_count = stats.classic_p2p_tx_count;
+    classic.p2p_rx_count = stats.classic_p2p_rx_count;
+
+    [ble, classic]
 }
 
 async fn sync_device_name_once(dc: DeviceClient, device_id: DeviceId, name: String) {
@@ -537,6 +516,22 @@ impl BluetoothActor {
             self.rootcanal
                 .set_properties(id.0, &bytes)
                 .map_err(|e| BluetoothError::Rootcanal(Box::new(e)))?;
+        }
+        Ok(())
+    }
+
+    fn refresh_beacon(&mut self, id: ChipId, chip: &Chip) -> Result<(), BluetoothError> {
+        if let Some(ChipVariant::Bluetooth(bt)) = &chip.variant
+            && let BluetoothMode::Beacon(params) = &bt.mode
+        {
+            let new_handle =
+                crate::beacon::update(&self.rootcanal, id, params, beacon_device_name(chip))?;
+            if let Some(old_handle) = self.beacon_timeouts.remove(&id) {
+                old_handle.abort();
+            }
+            if let Some(handle) = new_handle {
+                self.beacon_timeouts.insert(id, handle);
+            }
         }
         Ok(())
     }
@@ -1016,5 +1011,104 @@ mod tests {
         chip.product_name.clear();
 
         assert_eq!(beacon_device_name(&chip), "chip-fallback");
+    }
+
+    #[test]
+    fn test_build_chip_radio_stats_populates_ble_and_classic_entries() {
+        let stats = rootcanal::Stats {
+            ll_packets_out_ble: 11,
+            ll_packets_in_ble: 13,
+            ble_p2p_tx_count: 17,
+            ble_p2p_rx_count: 19,
+            ll_packets_out_classic: 23,
+            ll_packets_in_classic: 29,
+            classic_p2p_tx_count: 31,
+            classic_p2p_rx_count: 37,
+            ..Default::default()
+        };
+        let invalid = VecDeque::from([
+            InvalidPacket {
+                reason: netsim_model::InvalidPacketReason::ParseError,
+                description: "bad-crc".to_string(),
+            },
+            InvalidPacket {
+                reason: netsim_model::InvalidPacketReason::Unsupported,
+                description: "unknown-opcode".to_string(),
+            },
+        ]);
+
+        let [ble, classic] =
+            build_chip_radio_stats(ChipId(7), "bt-radio".to_string(), &stats, invalid.clone());
+
+        assert_eq!(ble.id, 7);
+        assert_eq!(ble.name, "bt-radio");
+        assert_eq!(ble.kind, RadioKind::BluetoothLowEnergy);
+        assert_eq!(
+            (ble.tx_count, ble.rx_count, ble.p2p_tx_count, ble.p2p_rx_count),
+            (11, 13, 17, 19)
+        );
+        assert_eq!(ble.invalid_packets(), &invalid);
+
+        assert_eq!(classic.id, 7);
+        assert_eq!(classic.name, "bt-radio");
+        assert_eq!(classic.kind, RadioKind::BluetoothClassic);
+        assert_eq!(
+            (classic.tx_count, classic.rx_count, classic.p2p_tx_count, classic.p2p_rx_count),
+            (23, 29, 31, 37)
+        );
+        assert_eq!(classic.invalid_packets(), &invalid);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_get_statistics_returns_ble_and_classic_entries_with_invalid_packets() {
+        let mut actor = test_actor();
+        let mut ctx = NoopContext;
+        let id = ChipId(5);
+        let params = ChipCreate {
+            packet_stream: None,
+            packet_sink: None,
+            chip: bt_chip(id, "bt-stats", Bluetooth::default()),
+            device_name: None,
+        };
+        actor.handle_create(Some(id), params, &mut ctx).await.unwrap();
+        let pkt = InvalidPacket {
+            reason: netsim_model::InvalidPacketReason::ParseError,
+            description: "truncated-hci".to_string(),
+        };
+        actor.invalid_packets.get(&id).unwrap().lock().push_back(pkt.clone());
+
+        let result = actor
+            .handle_action(None, BluetoothAction::GetStatistics, &mut ctx)
+            .await
+            .expect("get statistics");
+        let BluetoothActionResult::Statistics(entries) = result else {
+            panic!("expected Statistics result, got {result:?}");
+        };
+
+        let expected_invalid = VecDeque::from([pkt]);
+        let [ble, classic] = entries.as_ref() else {
+            panic!("expected 2 radio stats entries, got {}", entries.len());
+        };
+        assert_eq!(
+            (ble.id, ble.name.as_str(), ble.kind),
+            (id.0, "bt-stats", RadioKind::BluetoothLowEnergy)
+        );
+        assert_eq!(ble.invalid_packets(), &expected_invalid);
+        assert_eq!(
+            (classic.id, classic.name.as_str(), classic.kind),
+            (id.0, "bt-stats", RadioKind::BluetoothClassic)
+        );
+        assert_eq!(classic.invalid_packets(), &expected_invalid);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_handle_delete_absent_chip_returns_not_found() {
+        let mut actor = test_actor();
+        let mut ctx = RecordingContext::default();
+
+        let err = actor.handle_delete(ChipId(99), &mut ctx).await.unwrap_err();
+
+        assert!(matches!(err, BluetoothError::Chip(ChipError::ChipNotFound(ChipId(99)))));
+        assert_eq!((ctx.remove_streams, ctx.aborts), (0, 0));
     }
 }
