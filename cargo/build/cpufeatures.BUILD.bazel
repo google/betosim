@@ -14,17 +14,28 @@
 
 """cpufeatures bazel build rule"""
 
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 load("@rules_rust//rust:defs.bzl", "rust_library")
 
 package(default_visibility = ["//visibility:public"])
 
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    edition = "2024",
+    version = "0.3.2",
+)
+
 rust_library(
     name = "cpufeatures",
-    srcs = glob(["**/*.rs"]),
+    srcs = glob(["src/**/*.rs"]),
     compile_data = ["README.md"],
     crate_name = "cpufeatures",
-    edition = "2021",
-    deps = select({
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    deps = [
+        ":build_script",
+    ] + select({
         "@platforms//os:macos": ["@libc"],
         "//conditions:default": [],
     }),
