@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use netsim_packets::{FrameDirection, HwsimFrame, HwsimMsg, Ieee80211, management_subtype};
@@ -26,13 +29,14 @@ fn is_m2u_candidate(dest_mac: &netsim_packets::MacAddress) -> bool {
 }
 
 use crate::{
-    error::WifiError,
+    core_err::Code,
+    core_error::{WifiError, WifiResult},
     medium::{
         core::Medium,
         path_loss,
         types::{
             DEFAULT_TX_POWER_DBM, MulticastTargetPreference, MulticastTargetRank, Station,
-            TxActivity, WifiResult,
+            TxActivity,
         },
         utils::{self, build_tx_info},
     },
@@ -184,6 +188,7 @@ impl Medium {
         &mut self,
         packet: &Bytes,
         out_queue: &mut Vec<(u32, Bytes)>,
+        now: Duration,
     ) -> WifiResult<()> {
         if self.debug.debug_no_traffic || self.debug.debug_no_network {
             return Ok(());
@@ -207,7 +212,7 @@ impl Medium {
                     true,
                     seq,
                 ) {
-                    let _ = self.route_infra_packet(ieee80211, out_queue);
+                    let _ = self.route_infra_packet(ieee80211, out_queue, now);
                 }
             }
             return Ok(());
@@ -227,7 +232,7 @@ impl Medium {
             seq,
         )
         .map_err(|e| WifiError::Internal(Box::from(e)))?;
-        self.route_infra_packet(ieee80211, out_queue)
+        self.route_infra_packet(ieee80211, out_queue, now)
     }
 
     /// Entry point for transmitting raw IEEE 802.11 bytes from the
@@ -236,8 +241,9 @@ impl Medium {
     /// Decodes the packet and delegates to `route_infra_packet`.
     pub fn transmit_from_infra(
         &mut self,
-        packet: &Bytes,
+        packet: &[u8],
         out_queue: &mut Vec<(u32, Bytes)>,
+        now: Duration,
     ) -> WifiResult<()> {
         if self.debug.debug_no_traffic {
             return Ok(());
@@ -245,7 +251,7 @@ impl Medium {
         let ieee80211 = Ieee80211::decode_full(packet).map_err(|e| {
             WifiError::Internal(Box::from(format!("Failed to process IEEE 802.11 response: {e}")))
         })?;
-        self.route_infra_packet(ieee80211, out_queue)
+        self.route_infra_packet(ieee80211, out_queue, now)
     }
 
     /// Returns whether `client_id` can receive a non-Beacon hosted-AP frame on `freq`.
@@ -255,14 +261,14 @@ impl Medium {
         &self,
         client_id: u32,
         freq: Option<u32>,
-        now_ms: u64,
+        now: Duration,
     ) -> bool {
         let Some(freq) = freq else {
             return true;
         };
         self.clients
             .get(&client_id)
-            .is_some_and(|client| client.can_receive_infra_on_freq(freq, now_ms))
+            .is_some_and(|client| client.can_receive_infra_on_freq(freq, now))
     }
 
     fn hosted_ap_freq(&self, ieee80211: &Ieee80211) -> Option<u32> {
@@ -278,6 +284,7 @@ impl Medium {
         &mut self,
         ieee80211: Ieee80211,
         out_queue: &mut Vec<(u32, Bytes)>,
+        now: Duration,
     ) -> WifiResult<()> {
         self.sync_ap_stations();
         let tx_station = if ieee80211.is_from_ds() {
@@ -290,7 +297,6 @@ impl Medium {
         let dest_addr = ieee80211.get_destination();
         let via_infra_ap = self.is_hosted_ap_frame(&ieee80211);
         let ap_freq = self.hosted_ap_freq(&ieee80211);
-        let now_ms = self.clock.now_millis();
         let mut targets = self.resolve_targets(
             &dest_addr,
             Self::multicast_target_preference(&ieee80211, via_infra_ap),
@@ -326,7 +332,7 @@ impl Medium {
                     && ap_freq.is_some_and(|f| dest.freq == f);
                 if (!is_beacon
                     && !unicast_on_ap_freq
-                    && !self.can_client_receive_infra_on_freq(dest.client_id, ap_freq, now_ms))
+                    && !self.can_client_receive_infra_on_freq(dest.client_id, ap_freq, now))
                     || (dedup_mcast && !delivered_radios.insert((dest.client_id, dest.hwsim_addr)))
                 {
                     continue;
@@ -381,7 +387,7 @@ impl Medium {
                 Ok(decoded) => Some(decoded),
                 Err(error) => {
                     tracing::error!(
-                        code = crate::err::Code::TxEncryptedFrameDecodeFailed as u32,
+                        code = Code::TxEncryptedFrameDecodeFailed as u32,
                         %error,
                         "Failed to decode encrypted frame"
                     );
@@ -404,6 +410,7 @@ impl Medium {
         frame: &HwsimFrame,
         ieee80211: &Ieee80211,
         out_queue: &mut Vec<(u32, Bytes)>,
+        now: Duration,
     ) -> WifiResult<bool> {
         self.parse_action_frame(ieee80211);
         let source_addr = ieee80211.get_source();
@@ -470,7 +477,6 @@ impl Medium {
         // Hosted-AP ToDS frames are ACKed by the AP even if the peer is off-channel, disabled, or self.
         let mut acked = src_enabled && (dest_addr.is_multicast() || is_hosted_to_ap);
         let targets_len = targets.len();
-        let now_ms = self.clock.now_millis();
         let tx_freq = frame.attrs.freq.filter(|&freq| freq != 0);
         let reflected_ap_tx = if self.simulate_ap_reflection && ieee80211.is_to_ap() && is_infra {
             self.sync_ap_stations();
@@ -547,7 +553,7 @@ impl Medium {
                             && self
                                 .clients
                                 .get(&dest.client_id)
-                                .is_some_and(|client| client.is_reachable_on_freq(tx_freq, now_ms))
+                                .is_some_and(|client| client.is_reachable_on_freq(tx_freq, now))
                         {
                             acked = true;
                         }
@@ -834,7 +840,7 @@ impl Medium {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, sync::Arc};
+    use std::{collections::HashSet, sync::Arc, time::Duration};
 
     use ap_actor::SharedKeyStore;
     use bytes::Bytes;
@@ -856,7 +862,7 @@ mod tests {
             types::{MulticastTargetPreference, Station, TxActivity},
             utils::create_hwsim_msg_from_frame,
         },
-        stats::{Clock, MockClock, SystemClock, WifiStats},
+        stats::WifiStats,
     };
 
     const FREQ_2412: u32 = 2412;
@@ -869,7 +875,7 @@ mod tests {
     const FC_TO_DS_BIT: u16 = 0x0100;
     const FC_FROM_DS_BIT: u16 = 0x0200;
     const FC_PROTECTED_BIT: u16 = 0x4000;
-    const TX_TEST_CLOCK_BASE_MS: u64 = 1_000;
+    const TX_TEST_CLOCK_BASE: Duration = Duration::from_millis(1_000);
     const SRC_MAC: [u8; 6] = [0x02, 0x15, 0xb2, 0x00, 0x01, 0x00];
     const PEER_MAC: [u8; 6] = [0x02, 0x15, 0xb2, 0x00, 0x02, 0x00];
     const HOSTED_BSSID: [u8; 6] = [0x00, 0x13, 0x10, 0x85, 0xfe, 0x01];
@@ -886,10 +892,9 @@ mod tests {
 
     fn test_medium() -> Medium {
         let key_store = Arc::new(SharedKeyStore::new());
-        let clock = Arc::new(SystemClock);
-        let wifi_stats = WifiStats::new(Arc::clone(&clock) as Arc<dyn Clock>);
+        let wifi_stats = WifiStats::new();
         let debug = Arc::new(DebugArgs::default());
-        Medium::new(key_store, wifi_stats, clock, debug)
+        Medium::new(key_store, wifi_stats, debug)
     }
 
     fn mgmt_frame_with_addrs(
@@ -966,8 +971,8 @@ mod tests {
         }
         let client = medium.clients.get_mut(&1).unwrap();
         let src = MacAddress::new(SRC_MAC);
-        client.record_tx(src, TxActivity::Other, FREQ_2412, TX_TEST_CLOCK_BASE_MS);
-        client.record_tx(src, TxActivity::P2pAction, FREQ_2462, TX_TEST_CLOCK_BASE_MS);
+        client.record_tx(src, TxActivity::Other, FREQ_2412, TX_TEST_CLOCK_BASE);
+        client.record_tx(src, TxActivity::P2pAction, FREQ_2462, TX_TEST_CLOCK_BASE);
         medium
     }
 
@@ -1072,7 +1077,7 @@ mod tests {
         let frame = HwsimFrame::parse(&msg).unwrap();
 
         let mut out_queue = Vec::new();
-        let acked = medium.transmit(&frame, &ieee80211, &mut out_queue).unwrap();
+        let acked = medium.transmit(&frame, &ieee80211, &mut out_queue, Duration::ZERO).unwrap();
         assert!(!acked);
         let dest_clients: HashSet<u32> = out_queue.iter().map(|(c, _)| *c).collect();
         assert_eq!(out_queue.len(), 2);
@@ -1085,7 +1090,7 @@ mod tests {
         let mut out_queue = Vec::new();
         let (res, warn_count, debug_count) =
             crate::test_support::count_unknown_station_drop_logs(|| {
-                medium.process_ieee8023_response(&frame, &mut out_queue)
+                medium.process_ieee8023_response(&frame, &mut out_queue, Duration::ZERO)
             });
 
         assert!(res.is_ok());
@@ -1437,8 +1442,8 @@ mod tests {
         let mut out_queue = Vec::new();
         medium.ack_frame(1, &frame, false, &mut out_queue).unwrap();
 
-        assert!(medium.clients[&1].is_reachable_on_freq(Some(FREQ_2462), TX_TEST_CLOCK_BASE_MS));
-        assert!(!medium.clients[&1].is_reachable_on_freq(Some(FREQ_2412), TX_TEST_CLOCK_BASE_MS));
+        assert!(medium.clients[&1].is_reachable_on_freq(Some(FREQ_2462), TX_TEST_CLOCK_BASE));
+        assert!(!medium.clients[&1].is_reachable_on_freq(Some(FREQ_2412), TX_TEST_CLOCK_BASE));
     }
 
     #[test]
@@ -1452,13 +1457,13 @@ mod tests {
         let mut out_queue = Vec::new();
         medium.ack_frame(1, &frame, false, &mut out_queue).unwrap();
 
-        assert!(medium.clients[&1].is_reachable_on_freq(Some(FREQ_2462), TX_TEST_CLOCK_BASE_MS));
-        assert!(!medium.clients[&1].is_reachable_on_freq(Some(FREQ_2412), TX_TEST_CLOCK_BASE_MS));
+        assert!(medium.clients[&1].is_reachable_on_freq(Some(FREQ_2462), TX_TEST_CLOCK_BASE));
+        assert!(!medium.clients[&1].is_reachable_on_freq(Some(FREQ_2412), TX_TEST_CLOCK_BASE));
 
         frame.attrs.freq = Some(0);
         medium.ack_frame(1, &frame, false, &mut out_queue).unwrap();
-        assert!(medium.clients[&1].is_reachable_on_freq(Some(FREQ_2462), TX_TEST_CLOCK_BASE_MS));
-        assert!(!medium.clients[&1].is_reachable_on_freq(Some(FREQ_2412), TX_TEST_CLOCK_BASE_MS));
+        assert!(medium.clients[&1].is_reachable_on_freq(Some(FREQ_2462), TX_TEST_CLOCK_BASE));
+        assert!(!medium.clients[&1].is_reachable_on_freq(Some(FREQ_2412), TX_TEST_CLOCK_BASE));
     }
 
     const FREQ_5180: u32 = 5180;
@@ -1468,17 +1473,13 @@ mod tests {
     const OTHER_AP_BSSID: [u8; 6] = [0x00, 0x13, 0x10, 0x85, 0xfe, 0x02];
     const SHARED_HWSIM_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x11, 0x00];
 
-    fn mock_medium() -> (Medium, Arc<MockClock>) {
-        let clock = Arc::new(MockClock::new());
-        clock.store(TX_TEST_CLOCK_BASE_MS);
-        let stats = WifiStats::new(Arc::clone(&clock) as Arc<dyn Clock>);
-        let medium =
-            Medium::new(Arc::new(SharedKeyStore::new()), stats, clock.clone(), Default::default());
-        (medium, clock)
+    fn mock_medium() -> Medium {
+        let stats = WifiStats::new();
+        Medium::new(Arc::new(SharedKeyStore::new()), stats, Default::default())
     }
 
     fn record_tx(medium: &mut Medium, id: u32, mac: MacAddress, act: TxActivity, freq: u32) {
-        medium.clients.get_mut(&id).unwrap().record_tx(mac, act, freq, TX_TEST_CLOCK_BASE_MS);
+        medium.clients.get_mut(&id).unwrap().record_tx(mac, act, freq, TX_TEST_CLOCK_BASE);
     }
 
     fn add_station(medium: &mut Medium, id: u32, mac: [u8; 6], freq: Option<u32>) -> MacAddress {
@@ -1494,7 +1495,7 @@ mod tests {
     }
 
     fn hosted_ap_medium(ap_freq: u32) -> (Medium, MacAddress) {
-        let (medium, _) = mock_medium();
+        let medium = mock_medium();
         let bssid = MacAddress::new(HOSTED_BSSID);
         medium.key_store.add_bssid_with_freq(bssid, ap_freq);
         (medium, bssid)
@@ -1540,7 +1541,13 @@ mod tests {
     fn route_mgmt(medium: &mut Medium, stype: u8, bssid: [u8; 6]) -> Vec<(u32, Bytes)> {
         let fc = u16::from(stype) << FC_SUBTYPE_SHIFT;
         let mut out = Vec::new();
-        medium.route_infra_packet(make_hdr(fc, BROADCAST_MAC, bssid, bssid), &mut out).unwrap();
+        medium
+            .route_infra_packet(
+                make_hdr(fc, BROADCAST_MAC, bssid, bssid),
+                &mut out,
+                TX_TEST_CLOCK_BASE,
+            )
+            .unwrap();
         out
     }
 
@@ -1563,7 +1570,7 @@ mod tests {
         let msg = create_hwsim_msg_from_frame(&ieee, &a1, freq, Some(&src)).unwrap();
         let frame = HwsimFrame::parse(&msg).unwrap();
         let mut out = Vec::new();
-        (m.transmit(&frame, &ieee, &mut out).unwrap(), out)
+        (m.transmit(&frame, &ieee, &mut out, TX_TEST_CLOCK_BASE).unwrap(), out)
     }
 
     fn tx_peer(
@@ -1606,7 +1613,7 @@ mod tests {
 
     #[test]
     fn test_route_infra_packet_falls_back_to_station_freq_when_ap_freq_unset() {
-        let (mut medium, _) = mock_medium();
+        let mut medium = mock_medium();
         medium.key_store.add_bssid(MacAddress::new(HOSTED_BSSID));
         let sta_mac = add_station(&mut medium, 1, STA_A_MAC, None);
         medium.stations.get_mut(&sta_mac).unwrap().update_freq(FREQ_2412);
@@ -1660,7 +1667,7 @@ mod tests {
         let fc = u16::from(management_subtype::AUTHENTICATION) << FC_SUBTYPE_SHIFT;
         let auth_resp = make_hdr(fc, STA_A_MAC, HOSTED_BSSID, HOSTED_BSSID);
         let mut out = Vec::new();
-        medium.route_infra_packet(auth_resp, &mut out).unwrap();
+        medium.route_infra_packet(auth_resp, &mut out, TX_TEST_CLOCK_BASE).unwrap();
         assert_single_rx(&out, 1, FREQ_5180);
         assert!(
             route_mgmt(&mut medium, management_subtype::PROBE_RESPONSE, HOSTED_BSSID).is_empty()
@@ -1677,7 +1684,7 @@ mod tests {
 
     #[test]
     fn test_transmit_delivers_peer_broadcast_with_sender_freq_for_passive_listen() {
-        let (mut medium, _) = mock_medium();
+        let mut medium = mock_medium();
         medium.simulate_ap_reflection = false;
         let sender = add_station(&mut medium, 1, STA_A_MAC, Some(FREQ_5180));
         add_station(&mut medium, 2, STA_B_MAC, Some(FREQ_2412));
@@ -1691,7 +1698,7 @@ mod tests {
 
     #[test]
     fn test_transmit_nacks_off_channel_unicast_while_preserving_sender_freq() {
-        let (mut medium, _) = mock_medium();
+        let mut medium = mock_medium();
         medium.simulate_ap_reflection = false;
         let sender = add_station(&mut medium, 1, STA_A_MAC, Some(FREQ_2412));
         let peer_other = add_station(&mut medium, 2, STA_C_MAC, Some(FREQ_5180));
@@ -1702,7 +1709,7 @@ mod tests {
 
     #[test]
     fn test_transmit_acks_p2p_social_channel_2462_listen() {
-        let (mut medium, _) = mock_medium();
+        let mut medium = mock_medium();
         let sender = add_station(&mut medium, 1, STA_A_MAC, Some(FREQ_2462));
         let peer = add_station(&mut medium, 2, STA_B_MAC, Some(FREQ_5180));
         let probe = TxActivity::P2pSearchProbe { listen_freq: None };
@@ -1773,7 +1780,7 @@ mod tests {
 
     #[test]
     fn test_transmit_acks_and_delivers_zero_freq_unicast() {
-        let (mut m, _) = mock_medium();
+        let mut m = mock_medium();
         let src = add_station(&mut m, 1, STA_A_MAC, Some(FREQ_2412));
         let peer = add_station(&mut m, 2, STA_B_MAC, Some(FREQ_5180));
         let (acked, out) = tx_peer(&mut m, peer, src, 0);
@@ -1800,8 +1807,13 @@ mod tests {
         medium.stations.insert(second_mac, sta_second);
 
         let client = medium.clients.get_mut(&1).unwrap();
-        client.record_tx(first_mac, first_activity, FREQ_2437, TX_TEST_CLOCK_BASE_MS);
-        client.record_tx(second_mac, second_activity, FREQ_2437, TX_TEST_CLOCK_BASE_MS + 10);
+        client.record_tx(first_mac, first_activity, FREQ_2437, TX_TEST_CLOCK_BASE);
+        client.record_tx(
+            second_mac,
+            second_activity,
+            FREQ_2437,
+            TX_TEST_CLOCK_BASE + Duration::from_millis(10),
+        );
         medium
     }
 
@@ -1827,7 +1839,7 @@ mod tests {
         );
         let ieee80211 = Ieee80211::decode(header.as_bytes()).unwrap();
         let mut out_queue = Vec::new();
-        medium.route_infra_packet(ieee80211, &mut out_queue).unwrap();
+        medium.route_infra_packet(ieee80211, &mut out_queue, TX_TEST_CLOCK_BASE).unwrap();
 
         assert_eq!(out_queue.len(), 1);
         assert_eq!(out_queue[0].0, 1);
@@ -1858,7 +1870,7 @@ mod tests {
         let frame = HwsimFrame::parse(&hwsim_msg).unwrap();
 
         let mut out_queue = Vec::new();
-        medium.transmit(&frame, ieee80211, &mut out_queue).unwrap();
+        medium.transmit(&frame, ieee80211, &mut out_queue, TX_TEST_CLOCK_BASE).unwrap();
 
         let client1_frames: Vec<_> = out_queue.iter().filter(|(cid, _)| *cid == 1).collect();
         assert_eq!(client1_frames.len(), 1);

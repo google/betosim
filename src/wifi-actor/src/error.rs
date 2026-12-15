@@ -12,25 +12,41 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::error::Error as StdError;
+
 use netsim_model::ChipError;
 use thiserror::Error;
 
+use crate::core_error;
+
+type BoxError = Box<dyn StdError + Send + Sync>;
+
 #[derive(Error, Debug)]
 pub enum WifiError {
-    #[error("Hostapd error: {0}")]
-    Hostapd(Box<dyn std::error::Error + Send + Sync>),
-    #[error("Network error: {0}")]
-    Network(Box<dyn std::error::Error + Send + Sync>),
-    #[error("Client error: {0}")]
-    Client(Box<dyn std::error::Error + Send + Sync>),
-    #[error("Frame error: {0}")]
-    Frame(Box<dyn std::error::Error + Send + Sync>),
-    #[error("Transmission error: {0}")]
-    Transmission(Box<dyn std::error::Error + Send + Sync>),
+    #[error(transparent)]
+    Core(#[from] core_error::WifiError),
     #[error("Chip error: {0}")]
     Chip(#[from] ChipError),
-    #[error("Other error: {0}")]
-    Other(Box<dyn std::error::Error + Send + Sync>),
-    #[error("Internal error: {0}")]
-    Internal(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl WifiError {
+    pub fn hostapd(err: impl Into<BoxError>) -> Self {
+        Self::Core(core_error::WifiError::Hostapd(err.into()))
+    }
+
+    pub fn network(err: impl Into<BoxError>) -> Self {
+        Self::Core(core_error::WifiError::Network(err.into()))
+    }
+
+    pub fn frame(err: impl Into<BoxError>) -> Self {
+        Self::Core(core_error::WifiError::Frame(err.into()))
+    }
+
+    pub fn transmission(err: impl Into<BoxError>) -> Self {
+        Self::Core(core_error::WifiError::Transmission(err.into()))
+    }
+
+    pub fn internal(err: impl Into<BoxError>) -> Self {
+        Self::Core(core_error::WifiError::Internal(err.into()))
+    }
 }

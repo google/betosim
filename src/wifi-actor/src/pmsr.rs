@@ -15,7 +15,6 @@
 use std::collections::HashMap;
 
 use bytes::Bytes;
-use netsim_model::{Chip, ChipId, Position};
 use netsim_packets::{
     HwsimAttrEnum, HwsimCmd, HwsimMsg, HwsimMsgHdr, MacAddress, NLA_F_NESTED, NLA_TYPE_MASK,
     NlAttrHdr, NlMsgHdr, nla_align,
@@ -26,6 +25,7 @@ use zerocopy::{FromBytes, IntoBytes};
 use crate::{
     ftm::{PICOSECONDS_PER_SECOND, SPEED_OF_LIGHT, calculate_distance},
     medium::types::Station,
+    types::Position,
 };
 
 const MM_PER_METER: f64 = 1_000.0;
@@ -75,6 +75,13 @@ const NL80211_PMSR_FTM_RESP_ATTR_DIST_VARIANCE: u16 = 17;
 const NL80211_PMSR_FTM_RESP_ATTR_DIST_SPREAD: u16 = 18;
 const NL80211_PMSR_FTM_RESP_ATTR_LCI: u16 = 19;
 const NL80211_PMSR_FTM_RESP_ATTR_CIVICLOC: u16 = 20;
+
+/// Position and radio-enable state for a peer participating in PMSR.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PmsrTarget {
+    pub position: Position,
+    pub enabled: bool,
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct PmsrFtmRequest {
@@ -330,16 +337,16 @@ fn build_pmsr_report<'a>(
     HwsimMsg { nl_hdr, hwsim_hdr, attributes: payload }.encode_to_vec().ok().map(Bytes::from)
 }
 
-pub(crate) fn handle_start_pmsr(
+pub fn handle_start_pmsr(
     msg: &HwsimMsg,
-    initiator_id: ChipId,
-    active_chips: &HashMap<ChipId, Chip>,
+    initiator_id: u32,
+    lookup_target: impl Fn(u32) -> Option<PmsrTarget>,
     stations: &HashMap<MacAddress, Station>,
 ) -> Option<Bytes> {
-    debug!("Received HWSIM_CMD_START_PMSR from chip {initiator_id}");
+    debug!("Received HWSIM_CMD_START_PMSR from client {initiator_id}");
 
     let Some((transmitter, pmsr_req_payload)) = parse_top_level(&msg.attributes) else {
-        debug!("Ignoring malformed HWSIM_CMD_START_PMSR from chip {initiator_id}");
+        debug!("Ignoring malformed HWSIM_CMD_START_PMSR from client {initiator_id}");
         return None;
     };
 
@@ -348,35 +355,37 @@ pub(crate) fn handle_start_pmsr(
     let empty_report = || build_pmsr_report(msg, None, transmitter, &[], |_| None);
 
     let Some(peers) = pmsr_req_payload.and_then(parse_pmsr_peers) else {
-        debug!("Rejected PMSR from chip {initiator_id}; sending empty report");
+        debug!("Rejected PMSR from client {initiator_id}; sending empty report");
         return empty_report();
     };
 
-    let initiator_pos =
-        active_chips.get(&initiator_id).filter(|c| c.enabled).map(|c| &c.pose.position);
+    let initiator_pos = lookup_target(initiator_id).filter(|t| t.enabled).map(|t| t.position);
 
     let enabled_peer = |s: &Station| {
-        let cid = ChipId(s.client_id);
-        (cid != initiator_id).then(|| active_chips.get(&cid).filter(|c| c.enabled))?
+        if s.client_id == initiator_id {
+            None
+        } else {
+            lookup_target(s.client_id).filter(|t| t.enabled)
+        }
     };
 
-    build_pmsr_report(msg, initiator_pos, transmitter, &peers, |peer_mac| {
+    build_pmsr_report(msg, initiator_pos.as_ref(), transmitter, &peers, |peer_mac| {
         let peer_mac = MacAddress::from(peer_mac);
-        let responder_chip = match stations.get(&peer_mac) {
+        let responder = match stations.get(&peer_mac) {
             Some(station) => enabled_peer(station)?,
             None => {
                 stations
                     .values()
                     .filter(|s| s.hwsim_addr == peer_mac)
-                    .filter_map(|s| enabled_peer(s).map(|chip| (s.client_id, chip)))
+                    .filter_map(|s| enabled_peer(s).map(|target| (s.client_id, target)))
                     .min_by_key(|(id, _)| *id)?
                     .1
             }
         };
-        Some(PmsrPeer { position: responder_chip.pose.position, lci: None, civicloc: None })
+        Some(PmsrPeer { position: responder.position, lci: None, civicloc: None })
     })
     .or_else(|| {
-        debug!("Oversized PMSR report for chip {initiator_id}; sending empty report");
+        debug!("Oversized PMSR report for client {initiator_id}; sending empty report");
         empty_report()
     })
 }
@@ -508,24 +517,19 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use netsim_model::Pose;
-
     use super::{testing::*, *};
 
-    const INIT_ID: ChipId = ChipId(1);
+    const INIT_ID: u32 = 1;
     const INIT_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
     const RESP_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
     const RAND_MAC: [u8; 6] = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02];
     const PEER2_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x03];
     const UNK_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x99];
 
-    fn chip_map(entries: &[(u32, Position, bool)]) -> HashMap<ChipId, Chip> {
+    fn target_map(entries: &[(u32, Position, bool)]) -> HashMap<u32, PmsrTarget> {
         entries
             .iter()
-            .map(|&(id, position, enabled)| {
-                let pose = Pose { position, ..Default::default() };
-                (ChipId(id), Chip { id, pose, enabled, ..Default::default() })
-            })
+            .map(|&(id, position, enabled)| (id, PmsrTarget { position, enabled }))
             .collect()
     }
 
@@ -567,13 +571,15 @@ mod tests {
     fn test_handle_start_pmsr_kernel_layout_and_3d_distance() {
         // 3D Pythagorean quadruple: sqrt(3^2 + 4^2 + 12^2) = 13.0 m.
         let p2 = Position { x: 3.0, y: 4.0, z: 12.0 };
-        let chips = chip_map(&[(1, Position::default(), true), (2, p2, true)]);
+        let targets = target_map(&[(1, Position::default(), true), (2, p2, true)]);
         let stations = station_map(&[(2, RESP_MAC, RESP_MAC)]);
         let mut ftm =
             PmsrFtmRequest { num_bursts_exp: 1, burst_duration: 15, ..Default::default() };
         ftm.ftms_per_burst = 8;
         let msg = start_msg(&[PmsrPeerRequest { addr: RESP_MAC, ftm }]);
-        let resp_bytes = handle_start_pmsr(&msg, INIT_ID, &chips, &stations).expect("PMSR");
+        let resp_bytes =
+            handle_start_pmsr(&msg, INIT_ID, |id| targets.get(&id).copied(), &stations)
+                .expect("PMSR");
         let (resp_msg, top, peers) = decode_peers(&resp_bytes);
         assert_eq!(resp_msg.hwsim_hdr.hwsim_cmd, HwsimCmd::ReportPmsr);
         assert_eq!(resp_msg.hwsim_hdr.hwsim_version, 1);
@@ -634,8 +640,8 @@ mod tests {
 
     #[test]
     fn test_handle_start_pmsr_multi_peer_mixed_success_and_failure() {
-        let chips =
-            chip_map(&[(1, pos_x(0.0), true), (2, pos_x(10.0), true), (3, pos_x(20.0), false)]);
+        let targets =
+            target_map(&[(1, pos_x(0.0), true), (2, pos_x(10.0), true), (3, pos_x(20.0), false)]);
         // Shared hwsim_addr RESP_MAC verifies fallback skips self and disabled stations.
         let stations = station_map(&[
             (1, INIT_MAC, RESP_MAC),
@@ -644,7 +650,13 @@ mod tests {
         ]);
         let reqs = [RESP_MAC, UNK_MAC, PEER2_MAC, INIT_MAC]
             .map(|addr| PmsrPeerRequest { addr, ftm: PmsrFtmRequest::default() });
-        let resp = handle_start_pmsr(&start_msg(&reqs), INIT_ID, &chips, &stations).expect("PMSR");
+        let resp = handle_start_pmsr(
+            &start_msg(&reqs),
+            INIT_ID,
+            |id| targets.get(&id).copied(),
+            &stations,
+        )
+        .expect("PMSR");
         let (_, _, peers) = decode_peers(&resp);
         assert_eq!(peers.len(), 4);
         let (_, p1_resp, p1_ftm) = decode_peer_ftm(&peers[0].1);
@@ -667,8 +679,8 @@ mod tests {
         let stations = station_map(&[(2, RESP_MAC, RESP_MAC)]);
         let msg = start_msg(&[PmsrPeerRequest { addr: RESP_MAC, ftm: PmsrFtmRequest::default() }]);
         for (label, init_enabled, responder_pos) in cases {
-            let chips = chip_map(&[(1, pos_x(0.0), init_enabled), (2, responder_pos, true)]);
-            let resp = handle_start_pmsr(&msg, INIT_ID, &chips, &stations)
+            let targets = target_map(&[(1, pos_x(0.0), init_enabled), (2, responder_pos, true)]);
+            let resp = handle_start_pmsr(&msg, INIT_ID, |id| targets.get(&id).copied(), &stations)
                 .unwrap_or_else(|| panic!("expected failure report for {label}"));
             let (_, _, peers) = decode_peers(&resp);
             assert_peer_no_response(&peers[0].1);
@@ -677,7 +689,7 @@ mod tests {
 
     #[test]
     fn test_handle_start_pmsr_rejects_malformed_and_unsupported_requests() {
-        let chips = chip_map(&[(1, Position::default(), true)]);
+        let targets = target_map(&[(1, Position::default(), true)]);
         let stations = HashMap::new();
         for (case, attrs) in [
             ("empty attributes", &[][..]),
@@ -686,7 +698,11 @@ mod tests {
         ] {
             let raw = encode_pmsr_frame(HwsimCmd::StartPmsr, attrs.to_vec());
             let msg = HwsimMsg::decode_full(&raw).unwrap();
-            assert!(handle_start_pmsr(&msg, INIT_ID, &chips, &stations).is_none(), "case: {case}");
+            assert!(
+                handle_start_pmsr(&msg, INIT_ID, |id| targets.get(&id).copied(), &stations)
+                    .is_none(),
+                "case: {case}"
+            );
         }
 
         // Valid AddrTransmitter with missing FTM or unsupported type returns empty REPORT_PMSR
@@ -706,7 +722,8 @@ mod tests {
                 })
             });
             let msg = HwsimMsg::decode_full(&raw).unwrap();
-            let resp = handle_start_pmsr(&msg, INIT_ID, &chips, &stations).expect("empty REPORT");
+            let resp = handle_start_pmsr(&msg, INIT_ID, |id| targets.get(&id).copied(), &stations)
+                .expect("empty REPORT");
             let (resp_msg, top, peers) = decode_peers(&resp);
             assert_eq!(resp_msg.hwsim_hdr.hwsim_cmd, HwsimCmd::ReportPmsr);
             assert_attr(&top, HwsimAttrEnum::AddrTransmitter as u16, &INIT_MAC);

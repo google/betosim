@@ -91,6 +91,7 @@ impl ActorLifecycle for WifiActor {
                 &mut self.medium,
                 &self.shared_keys,
                 &mut self.out_queue,
+                self.clock.now(),
             );
             self.flush_out_queue();
         } else {
@@ -138,7 +139,11 @@ impl ActorLifecycle for WifiActor {
         if id == AP_SUBSCRIPTION_ID {
             self.process_ap_packet(packet);
         } else if id == MDNS_SUBSCRIPTION_ID {
-            let res = self.medium.process_ieee8023_response(&packet, &mut self.out_queue);
+            let res = self.medium.process_ieee8023_response(
+                &packet,
+                &mut self.out_queue,
+                self.clock.now(),
+            );
             self.medium.wifi_stats.log_outcome(res, |_, ()| {});
             self.flush_out_queue();
         }
@@ -185,7 +190,7 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt;
 
     use super::*;
-    use crate::{MockClock, Station, err::Code, test_support::NoopContext};
+    use crate::{MockClock, Station, test_support::NoopContext};
 
     const MDNS_TEST_CHIP_ID: ChipId = ChipId(1);
     const MDNS_TEST_STA_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x10];
@@ -242,7 +247,10 @@ mod tests {
 
         let _ = wifi_client.get_global_stats_proto().await.unwrap();
 
-        assert_eq!(table.snapshot(), vec![(Code::LifecycleApClientRegisterFailed as u32, 1)]);
+        assert_eq!(
+            table.snapshot(),
+            vec![(crate::err::Code::LifecycleApClientRegisterFailed as u32, 1)]
+        );
     }
 
     #[tokio::test]
@@ -255,7 +263,7 @@ mod tests {
         actor.on_typed_stream(MDNS_SUBSCRIPTION_ID, bytes::Bytes::from(mdns_eth), &mut ctx).await;
 
         assert!(rx.try_recv().is_err(), "host mDNS must drop cleanly when no AP is active");
-        let stats = actor.medium.wifi_stats.to_proto().wifi_stats;
+        let stats = crate::actor_stats::to_proto(&actor.medium.wifi_stats).wifi_stats;
         assert_eq!(stats.hostapd_frames_rx(), 0);
         assert_eq!(stats.other_errors(), 0);
         assert_eq!(stats.mdns_count(), 0);
@@ -280,9 +288,9 @@ mod tests {
             .await;
 
         assert!(rx.try_recv().is_err(), "truncated mDNS packet must not deliver a frame");
-        let stats = actor.medium.wifi_stats.to_proto().wifi_stats;
+        let stats = crate::actor_stats::to_proto(&actor.medium.wifi_stats).wifi_stats;
         assert_eq!(stats.hostapd_frames_rx(), 0);
         assert_eq!(stats.other_errors(), 1);
-        assert_eq!(table.snapshot(), vec![(Code::StatsInternalError as u32, 1)]);
+        assert_eq!(table.snapshot(), vec![(crate::core_err::Code::StatsInternalError as u32, 1)]);
     }
 }

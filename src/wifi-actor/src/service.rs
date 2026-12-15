@@ -21,14 +21,14 @@ use tokio::sync::mpsc;
 
 use crate::{
     error::WifiError,
-    wifi_actor::{WifiActor, WifiReq, WifiResponse},
+    wifi_actor::{WifiActor, WifiReq, WifiResponse, to_wifi_position},
 };
 
 impl WifiActor {
     fn sync_chip_medium_state(&mut self, id: ChipId, chip: &Chip) {
-        self.medium.set_chip_position(id, chip.pose.position);
+        self.medium.set_chip_position(id.0, to_wifi_position(&chip.pose.position));
         if !chip.links.is_empty() {
-            self.medium.set_chip_links(id, &chip.links);
+            self.medium.set_chip_links(id.0, chip.links.iter().map(|&(rx, rssi)| (rx.0, rssi)));
         }
     }
 }
@@ -49,19 +49,17 @@ impl ActorService for WifiActor {
         mut params: Self::Create,
         ctx: &mut DynContext<Self>,
     ) -> Result<Self::Id, Self::Error> {
-        let id = id.ok_or_else(|| WifiError::Internal("missing chip id".into()))?;
+        let id = id.ok_or_else(|| WifiError::internal("missing chip id"))?;
         if self.active_chips.contains_key(&id) {
-            return Err(WifiError::Internal(Box::from(format!("Chip {id} already exists"))));
+            return Err(WifiError::internal(format!("Chip {id} already exists")));
         }
 
         let stream = params
             .packet_stream
             .take()
-            .ok_or(WifiError::Internal(Box::from("Missing PacketStream")))?;
-        let sink = params
-            .packet_sink
-            .take()
-            .ok_or(WifiError::Internal(Box::from("Missing PacketSink")))?;
+            .ok_or_else(|| WifiError::internal("Missing PacketStream"))?;
+        let sink =
+            params.packet_sink.take().ok_or_else(|| WifiError::internal("Missing PacketSink"))?;
 
         // Spawn sink task
         let (tx, mut rx) = mpsc::unbounded_channel::<bytes::Bytes>();
@@ -121,10 +119,10 @@ impl ActorService for WifiActor {
         update.apply(chip);
 
         if let Some(position) = update.pose.position {
-            self.medium.set_chip_position(id, position);
+            self.medium.set_chip_position(id.0, to_wifi_position(&position));
         }
         if let Some(links) = &update.links {
-            self.medium.set_chip_links(id, links);
+            self.medium.set_chip_links(id.0, links.iter().map(|&(rx, rssi)| (rx.0, rssi)));
         }
 
         // Enable medium if either radio state or chip enabled state is set to true in
@@ -185,7 +183,7 @@ impl ActorService for WifiActor {
                 Ok(WifiResponse::Statistics(stats.into_boxed_slice()))
             }
             WifiReq::GetGlobalStats => {
-                let stats = self.medium.wifi_stats.to_proto();
+                let stats = crate::actor_stats::to_proto(&self.medium.wifi_stats);
                 Ok(WifiResponse::GlobalStats(Box::new(stats)))
             }
             #[cfg(any(test, feature = "testing"))]
@@ -213,8 +211,9 @@ impl ActorService for WifiActor {
             }
             #[cfg(any(test, feature = "testing"))]
             WifiReq::SetPosition { mac, position } => {
-                if let Some(chip_id) = self.medium.set_position(mac, position)?
-                    && let Some(chip) = self.active_chips.get_mut(&chip_id)
+                if let Some(client_id) =
+                    self.medium.set_position(mac, to_wifi_position(&position))?
+                    && let Some(chip) = self.active_chips.get_mut(&ChipId(client_id))
                 {
                     chip.pose.position = position;
                 }

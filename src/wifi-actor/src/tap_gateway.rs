@@ -73,7 +73,7 @@ impl TapInterface {
             nix::fcntl::OFlag::O_RDWR,
             nix::sys::stat::Mode::empty(),
         )
-        .map_err(|e| WifiError::Internal(Box::from(format!("Failed to open /dev/net/tun: {e}"))))?;
+        .map_err(|e| WifiError::internal(format!("Failed to open /dev/net/tun: {e}")))?;
 
         // Prepare ifreq
         // SAFETY: `libc::ifreq` is a C struct that is safe to zero-initialize.
@@ -82,7 +82,7 @@ impl TapInterface {
         // Set name
         let bytes = if_name.as_bytes();
         if bytes.len() >= libc::IFNAMSIZ {
-            return Err(WifiError::Internal(Box::from("Interface name too long")));
+            return Err(WifiError::internal("Interface name too long"));
         }
         for (dest, &b) in if_req.ifr_name.iter_mut().zip(bytes) {
             // Reinterpret the u8 byte bits as c_char for the FFI boundary.
@@ -99,17 +99,16 @@ impl TapInterface {
         // SAFETY: `fd` is a valid open file descriptor for /dev/net/tun.
         // `if_req` is a valid libc::ifreq struct on the stack.
         unsafe { tunsetiff(fd.as_raw_fd(), std::ptr::from_ref(&if_req)) }
-            .map_err(|e| WifiError::Internal(Box::from(format!("Failed to TUNSETIFF: {e}"))))?;
+            .map_err(|e| WifiError::internal(format!("Failed to TUNSETIFF: {e}")))?;
 
         // Set non-blocking
         let flags = nix::fcntl::fcntl(&fd, nix::fcntl::FcntlArg::F_GETFL)
-            .map_err(|e| WifiError::Internal(Box::from(format!("Failed to get flags: {e}"))))?;
+            .map_err(|e| WifiError::internal(format!("Failed to get flags: {e}")))?;
 
         let oflag = nix::fcntl::OFlag::from_bits_truncate(flags) | nix::fcntl::OFlag::O_NONBLOCK;
 
-        nix::fcntl::fcntl(&fd, nix::fcntl::FcntlArg::F_SETFL(oflag)).map_err(|e| {
-            WifiError::Internal(Box::from(format!("Failed to set non-blocking: {e}")))
-        })?;
+        nix::fcntl::fcntl(&fd, nix::fcntl::FcntlArg::F_SETFL(oflag))
+            .map_err(|e| WifiError::internal(format!("Failed to set non-blocking: {e}")))?;
 
         // Create File from OwnedFd
         // AsyncFd takes ownership of the File
@@ -123,8 +122,7 @@ impl TapInterface {
     fn from_file(if_name: &str, file: std::fs::File) -> WifiResult<Self> {
         // Wrap in AsyncFd
         #[allow(deprecated)]
-        let poll_fd =
-            AsyncFd::new(file).map_err(|e| WifiError::Internal(Box::from(e.to_string())))?;
+        let poll_fd = AsyncFd::new(file).map_err(WifiError::internal)?;
 
         Ok(Self { name: if_name.to_string(), poll_fd })
     }
@@ -234,12 +232,14 @@ impl GatewayTrait for TapGateway {
         medium: &mut Medium,
         shared_keys: &SharedKeyStore,
         out_queue: &mut Vec<(u32, bytes::Bytes)>,
+        now: std::time::Duration,
     ) {
         let real_id = chip_id.0 & !TAP_FLAG;
         debug!("TAP_PKT: Chip {} len {}", real_id, packet.len());
         medium.wifi_stats.incr_network_packets_rx();
         medium.wifi_stats.record_download_bytes(
             packet.len().saturating_sub(crate::gateway::ETHERNET_HEADER_LEN),
+            now,
         );
 
         let Some(dest_mac_bytes) = packet.first_chunk::<6>() else {
@@ -257,7 +257,7 @@ impl GatewayTrait for TapGateway {
             for bssid in bssids {
                 let seq = self.seq.fetch_add(1, Ordering::Relaxed);
                 if let Some(bytes) = convert_8023_to_80211(packet.clone(), Some(bssid), seq) {
-                    let _ = medium.transmit_from_infra(&bytes, out_queue);
+                    let _ = medium.transmit_from_infra(&bytes, out_queue, now);
                 }
             }
             return;
@@ -270,14 +270,15 @@ impl GatewayTrait for TapGateway {
 
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let Some(bytes) = convert_8023_to_80211(packet.clone(), Some(bssid), seq) else {
-            medium.wifi_stats.log_and_incr_err_count(&crate::error::WifiError::Frame(Box::from(
-                "Failed to convert TAP packet to 802.11",
-            )));
+            crate::actor_stats::log_and_incr_err_count(
+                &mut medium.wifi_stats,
+                &crate::error::WifiError::frame("Failed to convert TAP packet to 802.11"),
+            );
             return;
         };
 
-        let res = medium.transmit_from_infra(&bytes, out_queue);
-        medium.wifi_stats.log_outcome(res, |_, _| {
+        let res = medium.transmit_from_infra(&bytes, out_queue, now);
+        medium.wifi_stats.log_outcome(res, |_, ()| {
             // Nothing to do for success of transmit_from_infra
         });
     }
@@ -449,7 +450,7 @@ If using a TAP pool (e.g. cvd-etap), ensure the interfaces are created.
         // Allocate TAP
         let (index, if_name) = self
             .allocate_next_tap()
-            .ok_or_else(|| WifiError::Internal(Box::from("No available TAP interfaces in pool")))?;
+            .ok_or_else(|| WifiError::internal("No available TAP interfaces in pool"))?;
 
         // Record usage if in pool mode
         if self.pool_range.is_some() {
@@ -504,10 +505,10 @@ If using a TAP pool (e.g. cvd-etap), ensure the interfaces are created.
         #[cfg(target_os = "linux")]
         {
             let Some(tap) = self.taps.get(&chip_id) else {
-                return Err(crate::error::WifiError::Network(Box::from(format!(
+                return Err(crate::error::WifiError::network(format!(
                     "No TAP interface configured for Chip {}",
                     chip_id.0
-                ))));
+                )));
             };
 
             // Drop QosNodata frames (keep-alives/null data) as they contain no payload
@@ -517,18 +518,19 @@ If using a TAP pool (e.g. cvd-etap), ensure the interfaces are created.
             }
 
             let eth = ieee80211.to_ieee8023().map_err(|e| {
-                crate::error::WifiError::Frame(Box::from(format!("TAP conversion failed: {e}")))
+                crate::error::WifiError::frame(format!("TAP conversion failed: {e}"))
             })?;
             let payload_len = eth.len().saturating_sub(crate::gateway::ETHERNET_HEADER_LEN);
-            let written = tap.write(&eth).await.map_err(|e| {
-                crate::error::WifiError::Network(Box::from(format!("TAP write failed: {e}")))
-            });
+            let written = tap
+                .write(&eth)
+                .await
+                .map_err(|e| crate::error::WifiError::network(format!("TAP write failed: {e}")));
             written.map(|_| payload_len)
         }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (chip_id, ieee80211);
-            Err(crate::error::WifiError::Network(Box::from("TAP not supported on non-Linux")))
+            Err(crate::error::WifiError::network("TAP not supported on non-Linux"))
         }
     }
 }
@@ -689,14 +691,13 @@ mod tests {
         use common::util::netsim_logger::{ErrorStatsLayer, ErrorStatsTable};
         use tracing_subscriber::layer::SubscriberExt;
 
-        use crate::{DebugArgs, MockClock, WifiStats, err::Code};
+        use crate::{DebugArgs, WifiStats, err::Code};
 
         let gw = TapGateway::new("test-tap".to_string());
         let key_store = Arc::new(SharedKeyStore::new());
-        let clock = Arc::new(MockClock::new());
-        let wifi_stats = WifiStats::new(Arc::clone(&clock) as Arc<dyn crate::Clock>);
+        let wifi_stats = WifiStats::new();
         let mut medium =
-            Medium::new(Arc::clone(&key_store), wifi_stats, clock, Arc::new(DebugArgs::default()));
+            Medium::new(Arc::clone(&key_store), wifi_stats, Arc::new(DebugArgs::default()));
         let mut out_queue = Vec::new();
 
         let _multi_dispatch_guard = tracing::Dispatch::new(tracing_subscriber::registry());
@@ -711,6 +712,7 @@ mod tests {
                 &mut medium,
                 &key_store,
                 &mut out_queue,
+                std::time::Duration::ZERO,
             );
         });
 
@@ -725,7 +727,14 @@ mod tests {
         let mut out_queue = Vec::new();
         let ((), warn_count, debug_count) =
             crate::test_support::count_unknown_station_drop_logs(|| {
-                gateway.handle_incoming(ChipId(1), packet, &mut medium, &key_store, &mut out_queue);
+                gateway.handle_incoming(
+                    ChipId(1),
+                    packet,
+                    &mut medium,
+                    &key_store,
+                    &mut out_queue,
+                    std::time::Duration::ZERO,
+                );
             });
 
         assert_eq!(warn_count, 0, "unknown station unicast drop should not log warn");

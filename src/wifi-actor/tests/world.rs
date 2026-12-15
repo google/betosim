@@ -2878,12 +2878,13 @@ impl World {
         hw_mac: [u8; 6],
         payload: &str,
     ) {
+        use wifi_actor::Clock as _;
+        let now = self.mock_clock.now();
         let chip_id = self.chips[chip_idx].id;
         let randomized_mac = self.chips[chip_idx].mac;
         let mut medium = wifi_actor::Medium::new(
             self.shared_keys.clone(),
-            wifi_actor::WifiStats::new(self.mock_clock.clone()),
-            self.mock_clock.clone(),
+            wifi_actor::WifiStats::new(),
             Arc::new(wifi_actor::DebugArgs::default()),
         );
         medium.add(chip_id);
@@ -2891,7 +2892,7 @@ impl World {
         let reg_hwsim = wrap_ethernet_in_hwsim(&reg_eth, &AP_BSSID, &AP_BSSID, &hw_mac, 2412)
             .expect("Failed to wrap station registration packet");
         let _ = medium
-            .resolve_tx_packet(chip_id, &Bytes::from(reg_hwsim))
+            .resolve_tx_packet(chip_id, &Bytes::from(reg_hwsim), now)
             .expect("Failed to resolve station registration packet");
 
         let gateway = wifi_actor::SlirpGateway::new(None);
@@ -2904,6 +2905,7 @@ impl World {
             &mut medium,
             &self.shared_keys,
             &mut out_queue,
+            now,
         );
         assert!(
             !out_queue.is_empty(),
@@ -3854,9 +3856,7 @@ impl wifi_actor::GatewayTrait for MockGateway {
         chip_id: ChipId,
         ieee80211: &Ieee80211,
     ) -> Result<usize, wifi_actor::WifiError> {
-        let bytes = ieee80211
-            .encode_to_vec()
-            .map_err(|e| wifi_actor::WifiError::Frame(Box::from(e.to_string())))?;
+        let bytes = ieee80211.encode_to_vec().map_err(wifi_actor::WifiError::frame)?;
         let len = bytes.len();
         self.outgoing_packets.lock().unwrap().push((chip_id, Bytes::from(bytes)));
         Ok(len)
@@ -3873,9 +3873,10 @@ impl wifi_actor::GatewayTrait for MockGateway {
         medium: &mut wifi_actor::Medium,
         _shared_keys: &ap_actor::SharedKeyStore,
         out_queue: &mut Vec<(u32, Bytes)>,
+        now: std::time::Duration,
     ) {
         medium
-            .process_ieee8023_response(&packet, out_queue)
+            .process_ieee8023_response(&packet, out_queue, now)
             .expect("MockGateway failed to process IEEE 802.3 downlink response");
     }
 
@@ -3960,8 +3961,9 @@ impl wifi_actor::GatewayTrait for TapDownlinkHarness {
         medium: &mut wifi_actor::Medium,
         shared_keys: &ap_actor::SharedKeyStore,
         out_queue: &mut Vec<(u32, Bytes)>,
+        now: std::time::Duration,
     ) {
-        self.inner.handle_incoming(chip_id, packet, medium, shared_keys, out_queue);
+        self.inner.handle_incoming(chip_id, packet, medium, shared_keys, out_queue, now);
     }
 
     async fn on_start(&mut self, _ctx: &mut actor_framework::DynContext<WifiActor>) {}

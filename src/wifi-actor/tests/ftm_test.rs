@@ -18,7 +18,7 @@ use netsim_packets::{
     MacHeader3Addr, SIFS_DURATION_PICOSECONDS, SequenceControl, category, decode_timestamp_48bit,
     public_action,
 };
-use wifi_actor::handle_ftm_request;
+use wifi_actor::{WifiPosition, handle_ftm_request};
 use zerocopy::IntoBytes;
 
 use crate::world::{WIFI_CHANNEL_6_FREQ_MHZ, World, decode_ftm_response};
@@ -47,8 +47,8 @@ fn build_ftm_frame(frame_control: FrameControl) -> Ieee80211 {
 fn test_handle_ftm_request() {
     // Given an initiator at the origin and a responder at (300.0, 0.0, 0.0)
     // c = 299,792,458 m/s -> 300m / c ~= 1.000692 us -> RTT ~= 2,001,384 ps.
-    let initiator_pos = Position::default();
-    let responder_pos = Position { x: DISTANCE_M, y: 0.0, z: 0.0 };
+    let initiator_pos = WifiPosition::default();
+    let responder_pos = WifiPosition { x: DISTANCE_M, y: 0.0, z: 0.0 };
 
     // And a valid Public Action FTM Request frame with trigger 1
     let packet = build_ftm_frame(FrameControl::new(FRAME_CONTROL_ACTION));
@@ -345,8 +345,8 @@ const FC_SUBTYPE_SHIFT: u16 = 4;
 #[test]
 fn test_handle_ftm_request_ignores_non_mgmt_frame_with_action_subtype() {
     // Given an initiator at the origin and a responder at (300.0, 0.0, 0.0)
-    let initiator_pos = Position::default();
-    let responder_pos = Position { x: DISTANCE_M, y: 0.0, z: 0.0 };
+    let initiator_pos = WifiPosition::default();
+    let responder_pos = WifiPosition { x: DISTANCE_M, y: 0.0, z: 0.0 };
 
     // And a station-to-station Data packet with Action subtype carrying FTM Request bytes
     let fc_val = ((FrameType::Data as u16) << FC_TYPE_SHIFT)

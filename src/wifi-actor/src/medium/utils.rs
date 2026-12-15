@@ -12,13 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use netsim_model::ChipId;
 use netsim_packets::{
     HwsimAttrSet, HwsimCmd, HwsimFrame, HwsimMsg, HwsimMsgHdr, Ieee80211, MacAddress, NlMsgHdr,
     TxRate, TxRateFlag,
 };
 
-use crate::{error::WifiError, medium::WifiResult};
+use crate::core_error::{WifiError, WifiResult};
 
 const RX_RATE: u32 = 1;
 const DEFAULT_SIGNAL_DBM: i32 = -50;
@@ -55,7 +54,7 @@ pub(super) fn create_hwsim_msg_with_attrs(
     Ok(hwsim_msg)
 }
 
-pub(crate) fn parse_hwsim_frame(packet: &bytes::Bytes, client_id: u32) -> WifiResult<HwsimFrame> {
+pub(super) fn parse_hwsim_frame(packet: &[u8], client_id: u32) -> WifiResult<HwsimFrame> {
     let hwsim_msg = HwsimMsg::decode_full(packet).map_err(|e| WifiError::Internal(Box::from(e)))?;
     match hwsim_msg.hwsim_hdr.hwsim_cmd {
         HwsimCmd::Frame => {
@@ -242,21 +241,21 @@ pub(crate) fn build_tx_info(hwsim_msg: &HwsimMsg, acked: bool) -> WifiResult<Hws
 pub(super) fn parse_mac_addr_attrs(
     cmd: HwsimCmd,
     raw_attrs: &[u8],
-    chip_id: ChipId,
+    client_id: u32,
 ) -> WifiResult<(MacAddress, MacAddress)> {
     let attrs = HwsimAttrSet::parse(raw_attrs).map_err(|e| {
         WifiError::Client(Box::from(format!(
-            "Invalid HwsimAttrSet in {cmd:?} for client {chip_id}: {e}"
+            "Invalid HwsimAttrSet in {cmd:?} for client {client_id}: {e}"
         )))
     })?;
     let transmitter = attrs.transmitter.ok_or_else(|| {
         WifiError::Client(Box::from(format!(
-            "Missing transmitter attribute in {cmd:?} for client {chip_id}"
+            "Missing transmitter attribute in {cmd:?} for client {client_id}"
         )))
     })?;
     let receiver = attrs.receiver.ok_or_else(|| {
         WifiError::Client(Box::from(format!(
-            "Missing receiver attribute in {cmd:?} for client {chip_id}"
+            "Missing receiver attribute in {cmd:?} for client {client_id}"
         )))
     })?;
     Ok((transmitter, receiver))

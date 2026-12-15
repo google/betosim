@@ -86,6 +86,7 @@ pub(crate) type SlirpPendingRequest = (
 pub struct WifiActor {
     pub(crate) ap_client: Option<Arc<ApClient>>,
     pub(crate) medium: Medium,
+    pub(super) clock: Arc<dyn crate::actor_stats::Clock>,
     pub(crate) active_chips: HashMap<ChipId, Chip>,
     pub(crate) initial_chips: HashMap<ChipId, Chip>,
     pub(crate) senders: HashMap<ChipId, UnboundedSender<bytes::Bytes>>,
@@ -109,7 +110,7 @@ impl WifiActor {
         device_client: device_actor::DeviceClient,
         wifi_tap: Option<String>,
         shared_keys: Arc<SharedKeyStore>,
-        clock: Arc<dyn crate::stats::Clock>,
+        clock: Arc<dyn crate::actor_stats::Clock>,
         forward_host_mdns: bool,
     ) -> Self {
         // Fixup pending channels if we just created a SlirpGateway
@@ -146,19 +147,19 @@ impl WifiActor {
         gateway: Box<dyn GatewayTrait>,
         device_client: device_actor::DeviceClient,
         shared_keys: Arc<SharedKeyStore>,
-        clock: Arc<dyn crate::stats::Clock>,
+        clock: Arc<dyn crate::actor_stats::Clock>,
         forward_host_mdns: bool,
     ) -> Self {
         let medium = Medium::new(
             shared_keys.clone(),
-            crate::stats::WifiStats::new(Arc::clone(&clock)),
-            clock,
+            crate::stats::WifiStats::new(),
             Arc::new(crate::DebugArgs::default()),
         );
 
         Self {
             ap_client,
             medium,
+            clock,
             active_chips: HashMap::new(),
             initial_chips: HashMap::new(),
             senders: HashMap::new(),
@@ -229,7 +230,8 @@ impl WifiActor {
         self.medium.wifi_stats.log_outcome(res, |_, ()| {});
         if acked {
             for resp in responses {
-                let res = self.medium.transmit_from_infra(&resp, &mut self.out_queue);
+                let res =
+                    self.medium.transmit_from_infra(&resp, &mut self.out_queue, self.clock.now());
                 self.medium.wifi_stats.log_outcome(res, |_, ()| {});
             }
         }
@@ -294,8 +296,8 @@ impl WifiActor {
 
         let Some(responses) = crate::ftm::handle_ftm_request(
             frame,
-            &initiator.pose.position,
-            &ap_state.config.position,
+            &to_wifi_position(&initiator.pose.position),
+            &to_wifi_position(&ap_state.config.position),
         ) else {
             debug!("Truncated FTM request for {:?}; sending ACK only", ap_state.config.bssid);
             self.ack_and_flush_ftm(chip_id, &tx_state.frame, true, Vec::new());
@@ -325,8 +327,15 @@ impl WifiActor {
                     if let Ok(hwsim_msg) = HwsimMsg::decode_full(&packet) {
                         if let Some(resp) = crate::pmsr::handle_start_pmsr(
                             &hwsim_msg,
-                            ChipId(chip_id),
-                            &self.active_chips,
+                            chip_id,
+                            |id| {
+                                self.active_chips.get(&ChipId(id)).map(|c| {
+                                    crate::pmsr::PmsrTarget {
+                                        position: to_wifi_position(&c.pose.position),
+                                        enabled: c.enabled,
+                                    }
+                                })
+                            },
                             &self.medium.stations,
                         ) {
                             self.out_queue.push((chip_id, resp));
@@ -337,13 +346,13 @@ impl WifiActor {
                 }
                 HwsimCmd::AbortPmsr => return,
                 HwsimCmd::AddMacAddr => {
-                    if let Err(e) = self.medium.add_mac_addr(ChipId(chip_id), attrs) {
+                    if let Err(e) = self.medium.add_mac_addr(chip_id, attrs) {
                         self.medium.wifi_stats.log_and_incr_err_count(&e);
                     }
                     return;
                 }
                 HwsimCmd::DelMacAddr => {
-                    if let Err(e) = self.medium.del_mac_addr(ChipId(chip_id), attrs) {
+                    if let Err(e) = self.medium.del_mac_addr(chip_id, attrs) {
                         self.medium.wifi_stats.log_and_incr_err_count(&e);
                     }
                     return;
@@ -352,7 +361,8 @@ impl WifiActor {
             }
         }
 
-        match self.medium.resolve_tx_packet(chip_id, &packet) {
+        let now = self.clock.now();
+        match self.medium.resolve_tx_packet(chip_id, &packet, now) {
             Ok(tx_state) => {
                 let ack_pos = self.out_queue.len();
                 let mut acked = self.medium.enabled(chip_id).unwrap_or(false)
@@ -367,11 +377,10 @@ impl WifiActor {
                         }
 
                         if let Some(to_ap) = &self.to_ap {
-                            self.medium.wifi_stats.log_outcome(
+                            crate::actor_stats::log_outcome(
+                                &mut self.medium.wifi_stats,
                                 to_ap.send(tx_state.get_ieee80211_bytes()).map_err(|e| {
-                                    WifiError::Hostapd(Box::from(format!(
-                                        "Failed to send to AP: {e}"
-                                    )))
+                                    WifiError::hostapd(format!("Failed to send to AP: {e}"))
                                 }),
                                 |stats, ()| stats.incr_hostapd_frames_tx(),
                             );
@@ -394,15 +403,16 @@ impl WifiActor {
                             let acked = self.medium.enabled(chip_id).unwrap_or(false)
                                 && self.medium.enabled(peer_id).unwrap_or(false)
                                 && self.medium.is_client_reachable_on_freq(
-                                    ChipId(peer_id),
+                                    peer_id,
                                     tx_state.frame.attrs.freq,
+                                    now,
                                 );
                             let responses = if acked {
                                 debug!("Simulated FTM Response from {peer_id} to {chip_id}");
                                 crate::ftm::handle_ftm_request(
                                     frame,
-                                    &initiator.pose.position,
-                                    &responder.pose.position,
+                                    &to_wifi_position(&initiator.pose.position),
+                                    &to_wifi_position(&responder.pose.position),
                                 )
                                 .unwrap_or_default()
                             } else {
@@ -422,6 +432,7 @@ impl WifiActor {
                         &tx_state.frame,
                         tx_state.get_ieee80211(),
                         &mut self.out_queue,
+                        self.clock.now(),
                     );
                     if let Ok(tx_acked) = &res {
                         acked = acked || *tx_acked;
@@ -450,7 +461,8 @@ impl WifiActor {
         trace!("AP_PKT: len {}", packet.len());
         self.medium.wifi_stats.incr_hostapd_frames_rx();
         if !packet.is_empty() {
-            let res = self.medium.transmit_from_infra(&packet, &mut self.out_queue);
+            let res =
+                self.medium.transmit_from_infra(&packet, &mut self.out_queue, self.clock.now());
             self.medium.wifi_stats.log_outcome(res, |_, ()| {});
         }
         self.flush_out_queue();
@@ -458,12 +470,15 @@ impl WifiActor {
 
     async fn route_to_infra(&mut self, chip_id: u32, ieee80211: &Ieee80211) {
         debug!("ROUTING: Guest -> Infra");
-        self.medium.wifi_stats.log_outcome(
-            self.gateway.send_80211(ChipId(chip_id), ieee80211).await,
-            |stats, payload_len| {
-                stats.incr_network_packets_tx();
-                stats.record_upload_bytes(payload_len);
-            },
-        );
+        let res = self.gateway.send_80211(ChipId(chip_id), ieee80211).await;
+        let clock = &self.clock;
+        crate::actor_stats::log_outcome(&mut self.medium.wifi_stats, res, |stats, payload_len| {
+            stats.incr_network_packets_tx();
+            stats.record_upload_bytes(payload_len, clock.now());
+        });
     }
+}
+
+pub fn to_wifi_position(pos: &netsim_model::Position) -> crate::types::Position {
+    crate::types::Position { x: pos.x, y: pos.y, z: pos.z }
 }

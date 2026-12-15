@@ -12,14 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Duration;
+
 use bytes::Bytes;
 use netsim_packets::{DataSubType, Ieee80211, MacAddress, management_subtype};
 use tracing::debug;
 
 use crate::{
-    error::WifiError,
+    core_error::{WifiError, WifiResult},
     medium::{
-        WifiResult,
         core::Medium,
         tx_packet_state::{InfraTarget, TxPacketState},
         utils,
@@ -50,7 +51,8 @@ impl Medium {
     pub fn resolve_tx_packet(
         &mut self,
         client_id: u32,
-        packet: &Bytes,
+        packet: &[u8],
+        now: Duration,
     ) -> WifiResult<TxPacketState> {
         // 1. Parse & Stats
         let frame = utils::parse_hwsim_frame(packet, client_id).map_err(|e| {
@@ -85,13 +87,12 @@ impl Medium {
             if let Some(activity) = self.classify_tx_activity(&frame.ieee80211)
                 && let Some(client) = self.clients.get_mut(&client_id)
             {
-                let now_ms = self.clock.now_millis();
                 client.record_tx_for(
                     frame.attrs.transmitter,
                     frame.ieee80211.get_addr2(),
                     activity,
                     freq,
-                    now_ms,
+                    now,
                 );
             }
         }
@@ -302,7 +303,7 @@ impl Medium {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     use ap_actor::SharedKeyStore;
     use bytes::Bytes;
@@ -313,7 +314,7 @@ mod tests {
     use crate::{
         DebugArgs,
         medium::{core::Medium, tx_packet_state::InfraTarget, utils::create_hwsim_msg_from_frame},
-        stats::{Clock, SystemClock, WifiStats},
+        stats::WifiStats,
     };
 
     const FREQ_2412: u32 = 2412;
@@ -352,16 +353,17 @@ mod tests {
         let eapol = EapolHeader::new(EAPOL_VERSION, EAPOL_TYPE_KEY, 0);
         let eth = [eth_hdr.as_bytes(), eapol.as_bytes()].concat();
         let ieee = Ieee80211::from_ieee8023(&eth, HOSTED_BSSID, FrameDirection::ToAp, 1).unwrap();
-        let state = medium.resolve_tx_packet(1, &hwsim_bytes(&ieee, &HOSTED_BSSID)).unwrap();
+        let state = medium
+            .resolve_tx_packet(1, &hwsim_bytes(&ieee, &HOSTED_BSSID), Duration::ZERO)
+            .unwrap();
         assert_eq!(state.infra_target, target);
         assert!(!state.stations);
     }
 
     fn test_medium_with_debug(debug: DebugArgs) -> (Medium, Arc<SharedKeyStore>) {
         let key_store = Arc::new(SharedKeyStore::new());
-        let clock = Arc::new(SystemClock);
-        let wifi_stats = WifiStats::new(Arc::clone(&clock) as Arc<dyn Clock>);
-        let medium = Medium::new(key_store.clone(), wifi_stats, clock, Arc::new(debug));
+        let wifi_stats = WifiStats::new();
+        let medium = Medium::new(key_store.clone(), wifi_stats, Arc::new(debug));
         (medium, key_store)
     }
 
@@ -405,7 +407,7 @@ mod tests {
         medium.add(1);
 
         let bytes = build_nodata_bytes(&sta_mac, &hosted_bssid, &hwsim_addr);
-        let state = medium.resolve_tx_packet(1, &bytes).unwrap();
+        let state = medium.resolve_tx_packet(1, &bytes, Duration::ZERO).unwrap();
 
         assert!(state.is_hosted_ap_nullfunc);
         assert_eq!(key_store.get_station_bssid(&sta_mac), Some(hosted_bssid));
@@ -424,7 +426,7 @@ mod tests {
         medium.add(1);
 
         let bytes = build_nodata_bytes(&sta_mac, &unhosted_bssid, &hwsim_addr);
-        let state = medium.resolve_tx_packet(1, &bytes).unwrap();
+        let state = medium.resolve_tx_packet(1, &bytes, Duration::ZERO).unwrap();
 
         assert!(!state.is_hosted_ap_nullfunc);
         assert_eq!(key_store.get_station_bssid(&sta_mac), None);
@@ -443,7 +445,7 @@ mod tests {
         medium.set_enabled(1, false);
 
         let bytes = build_nodata_bytes(&sta_mac, &hosted_bssid, &hwsim_addr);
-        medium.resolve_tx_packet(1, &bytes).unwrap();
+        medium.resolve_tx_packet(1, &bytes, Duration::ZERO).unwrap();
 
         assert_eq!(key_store.get_station_bssid(&sta_mac), None);
         assert_eq!(key_store.get_station_bssid(&hwsim_addr), None);
@@ -461,7 +463,7 @@ mod tests {
         medium.add(1);
 
         let bytes = build_nodata_bytes(&sta_mac, &hosted_bssid, &hwsim_addr);
-        medium.resolve_tx_packet(1, &bytes).unwrap();
+        medium.resolve_tx_packet(1, &bytes, Duration::ZERO).unwrap();
 
         assert_eq!(key_store.get_station_bssid(&sta_mac), None);
         assert_eq!(key_store.get_station_bssid(&hwsim_addr), None);
@@ -503,7 +505,7 @@ mod tests {
         let msg = create_hwsim_msg_from_frame(&ieee, &hosted_bssid, FREQ_2412, Some(&hwsim_addr))
             .unwrap();
         let bytes = Bytes::from(msg.encode_to_vec().unwrap());
-        medium.resolve_tx_packet(1, &bytes).unwrap();
+        medium.resolve_tx_packet(1, &bytes, Duration::ZERO).unwrap();
 
         assert_eq!(key_store.get_station_bssid(&sta_mac), None);
         assert_eq!(key_store.get_station_bssid(&hwsim_addr), None);
@@ -547,7 +549,7 @@ mod tests {
 
         key_store.add_session(sta_mac, vec![0x11; 16]);
         let initial_bytes = build_nodata_bytes(&sta_mac, &old_bssid, &hwsim_addr);
-        medium.resolve_tx_packet(1, &initial_bytes).unwrap();
+        medium.resolve_tx_packet(1, &initial_bytes, Duration::ZERO).unwrap();
 
         let auth_bytes = build_mgmt_bytes(
             FC_MGMT_AUTH,
@@ -556,7 +558,7 @@ mod tests {
             &hwsim_addr,
             &OPEN_AUTH_SEQ1_BODY,
         );
-        medium.resolve_tx_packet(1, &auth_bytes).unwrap();
+        medium.resolve_tx_packet(1, &auth_bytes, Duration::ZERO).unwrap();
 
         assert_eq!(key_store.get_station_bssid(&sta_mac), Some(old_bssid));
         assert_eq!(key_store.get_station_bssid(&hwsim_addr), Some(old_bssid));
@@ -577,7 +579,7 @@ mod tests {
 
         let assoc_bytes =
             build_mgmt_bytes(FC_MGMT_ASSOC_REQ, &sta_mac, &bssid, &hwsim_addr, &ASSOC_REQ_BODY);
-        let tx_state = medium.resolve_tx_packet(1, &assoc_bytes).unwrap();
+        let tx_state = medium.resolve_tx_packet(1, &assoc_bytes, Duration::ZERO).unwrap();
 
         assert_eq!(tx_state.infra_target, super::InfraTarget::Ap);
         assert_eq!(key_store.resolve_hwsim_alias(&hwsim_addr), None);
@@ -601,7 +603,13 @@ mod tests {
         // Establish active alias hwsim_addr -> sta_2 on bssid_2, while prior sta_1 remains managed
         // on bssid_1.
         key_store.add_session(sta_2, vec![0x22; 16]);
-        medium.resolve_tx_packet(1, &build_nodata_bytes(&sta_2, &bssid_2, &hwsim_addr)).unwrap();
+        medium
+            .resolve_tx_packet(
+                1,
+                &build_nodata_bytes(&sta_2, &bssid_2, &hwsim_addr),
+                Duration::ZERO,
+            )
+            .unwrap();
         key_store.add_session(sta_1, vec![0x11; 16]);
         key_store.set_station_bssid(sta_1, bssid_1);
 
@@ -613,7 +621,7 @@ mod tests {
             test_medium_with_roamed_hwsim_alias();
 
         let mgmt_bytes = build_mgmt_bytes(fc, &sta_1, &bssid_1, &hwsim_addr, body);
-        let tx_state = medium.resolve_tx_packet(1, &mgmt_bytes).unwrap();
+        let tx_state = medium.resolve_tx_packet(1, &mgmt_bytes, Duration::ZERO).unwrap();
 
         assert_eq!(tx_state.infra_target, super::InfraTarget::Ap);
         assert_eq!(key_store.resolve_hwsim_alias(&hwsim_addr), Some(sta_2));
@@ -653,7 +661,7 @@ mod tests {
             test_medium_with_roamed_hwsim_alias();
 
         let nodata_bytes = build_nodata_bytes(&sta_1, &bssid_1, &hwsim_addr);
-        medium.resolve_tx_packet(1, &nodata_bytes).unwrap();
+        medium.resolve_tx_packet(1, &nodata_bytes, Duration::ZERO).unwrap();
 
         assert_eq!(key_store.resolve_hwsim_alias(&hwsim_addr), Some(sta_2));
         assert_eq!(key_store.get_station_bssid(&hwsim_addr), Some(bssid_2));
@@ -690,7 +698,10 @@ mod tests {
     fn assert_non_data_preserves_alias(pkt: Bytes, expected: InfraTarget, bssid: MacAddress) {
         let (mut medium, key_store) = setup_active_alias_medium();
         key_store.add_session_for_bssid(STA_R2, bssid, vec![0x43; 16]);
-        assert_eq!(medium.resolve_tx_packet(1, &pkt).unwrap().infra_target, expected);
+        assert_eq!(
+            medium.resolve_tx_packet(1, &pkt, Duration::ZERO).unwrap().infra_target,
+            expected
+        );
         assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R1));
         // Re-associating STA_R2 confirms no pending alias was staged and promoted.
         key_store.add_session_for_bssid(STA_R2, bssid, vec![0x43; 16]);
@@ -699,7 +710,7 @@ mod tests {
 
     fn assert_dropped_preserves_state(pkt: Bytes) {
         let (mut medium, key_store) = setup_active_alias_medium();
-        let state = medium.resolve_tx_packet(1, &pkt).unwrap();
+        let state = medium.resolve_tx_packet(1, &pkt, Duration::ZERO).unwrap();
         assert_eq!(
             (state.infra_target, state.stations, state.is_hosted_ap_nullfunc),
             (InfraTarget::None, false, false),
@@ -728,7 +739,10 @@ mod tests {
 
     fn assert_hosted_mgmt_stages_alias(req: Bytes) {
         let (mut medium, key_store) = setup_active_alias_medium();
-        assert_eq!(medium.resolve_tx_packet(1, &req).unwrap().infra_target, InfraTarget::Ap);
+        assert_eq!(
+            medium.resolve_tx_packet(1, &req, Duration::ZERO).unwrap().infra_target,
+            InfraTarget::Ap
+        );
         assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R1));
         key_store.add_session_for_bssid(STA_R2, HOSTED_BSSID, vec![0x43; 16]);
         assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R2));
@@ -791,7 +805,9 @@ mod tests {
     fn test_resolve_tx_packet_drops_hosted_eapol_to_peer() {
         let (mut medium, _key_store) = setup_active_alias_medium();
         medium.add(2);
-        medium.resolve_tx_packet(2, &assoc_req_bytes(HOSTED_BSSID, HOSTED_BSSID)).unwrap();
+        medium
+            .resolve_tx_packet(2, &assoc_req_bytes(HOSTED_BSSID, HOSTED_BSSID), Duration::ZERO)
+            .unwrap();
         assert_tx_eapol(&mut medium, STA_R1, STA_R2, InfraTarget::None);
     }
 
@@ -807,7 +823,7 @@ mod tests {
         key_store.add_bssid(HOSTED_BSSID);
         medium.add(1);
         let pkt = hosted_pkt(fc_data(DataSubType::QosNodata, FC_TO_DS), &QOS_CTRL_EMPTY);
-        let state = medium.resolve_tx_packet(1, &pkt).unwrap();
+        let state = medium.resolve_tx_packet(1, &pkt, Duration::ZERO).unwrap();
         assert_eq!(
             (state.infra_target, state.stations, state.is_hosted_ap_nullfunc),
             (InfraTarget::None, false, true),
@@ -833,7 +849,8 @@ mod tests {
         let (mut medium, key_store) = setup_active_alias_medium();
         let fc = fc_data(DataSubType::Data, FC_TO_DS_PROTECTED);
         let ieee = raw_ieee(fc, OTHER_BSSID, OTHER_BSSID, &[0xAA; 16]);
-        let state = medium.resolve_tx_packet(1, &hwsim_bytes(&ieee, &OTHER_BSSID)).unwrap();
+        let state =
+            medium.resolve_tx_packet(1, &hwsim_bytes(&ieee, &OTHER_BSSID), Duration::ZERO).unwrap();
         assert_eq!((state.infra_target, state.stations), (InfraTarget::None, true));
         assert!(!key_store.has_station(&STA_R2));
         assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R1));
@@ -844,7 +861,9 @@ mod tests {
         key_store.add_session_for_bssid(STA_R2, HOSTED_BSSID, vec![0x43; 16]);
         let fc = fc_data(DataSubType::Data, flags);
         let ieee = raw_ieee_3addr(fc, [PAE_GROUP_ADDR, addr2, addr3], &LLC_SNAP_EAPOL_START);
-        let state = medium.resolve_tx_packet(1, &hwsim_bytes(&ieee, &PAE_GROUP_ADDR)).unwrap();
+        let state = medium
+            .resolve_tx_packet(1, &hwsim_bytes(&ieee, &PAE_GROUP_ADDR), Duration::ZERO)
+            .unwrap();
         assert_eq!((state.infra_target, state.stations), (InfraTarget::None, false));
         assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R1));
     }
@@ -864,7 +883,9 @@ mod tests {
         let (mut medium, _key_store) = setup_active_alias_medium();
         let fc = fc_data(DataSubType::Data, FC_TO_DS);
         let ieee = raw_ieee_3addr(fc, [BROADCAST_ADDR, STA_R1, OTHER_BSSID], &[0xAA, 0xAA, 0x03]);
-        let state = medium.resolve_tx_packet(1, &hwsim_bytes(&ieee, &BROADCAST_ADDR)).unwrap();
+        let state = medium
+            .resolve_tx_packet(1, &hwsim_bytes(&ieee, &BROADCAST_ADDR), Duration::ZERO)
+            .unwrap();
         assert_eq!((state.infra_target, state.stations), (InfraTarget::None, true));
     }
 
@@ -928,7 +949,8 @@ mod tests {
         let (mut medium, key_store) = setup_ap_alias_medium(Some("password123"), false).await;
         key_store.add_session_for_bssid(STA_R2, HOSTED_BSSID, TK_R2.to_vec());
         let enc = SharedKeyStore::encrypt_ccmp_for_testing(&to_ap_ipv4(STA_R2), &TK_R2);
-        let state = medium.resolve_tx_packet(1, &hwsim_bytes(&enc, &HOSTED_BSSID)).unwrap();
+        let state =
+            medium.resolve_tx_packet(1, &hwsim_bytes(&enc, &HOSTED_BSSID), Duration::ZERO).unwrap();
         assert_eq!(state.infra_target, InfraTarget::Slirp);
         assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R2));
     }
@@ -946,7 +968,9 @@ mod tests {
         let (mut medium, key_store) = setup_ap_alias_medium(None, true).await;
         key_store.add_session_for_bssid(STA_R2, HOSTED_BSSID, vec![0x43; 16]);
         let plain = to_ap_ipv4(STA_R2);
-        let state = medium.resolve_tx_packet(1, &hwsim_bytes(&plain, &HOSTED_BSSID)).unwrap();
+        let state = medium
+            .resolve_tx_packet(1, &hwsim_bytes(&plain, &HOSTED_BSSID), Duration::ZERO)
+            .unwrap();
         assert_eq!(state.infra_target, InfraTarget::Slirp);
         assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R2));
     }
@@ -956,7 +980,7 @@ mod tests {
         let (mut medium, key_store) = setup_ap_alias_medium(None, true).await;
         key_store.add_session_for_bssid(STA_R2, HOSTED_BSSID, vec![0x43; 16]);
         let pkt = hosted_pkt(fc_data(DataSubType::Nodata, FC_TO_DS), &[]);
-        medium.resolve_tx_packet(1, &pkt).unwrap();
+        medium.resolve_tx_packet(1, &pkt, Duration::ZERO).unwrap();
         assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R1));
     }
 
@@ -964,7 +988,7 @@ mod tests {
     async fn test_resolve_tx_packet_secure_ap_unassociated_plaintext_nodata_nacked() {
         let (mut medium, key_store) = setup_ap_alias_medium(Some("password123"), false).await;
         let pkt = hosted_pkt(fc_data(DataSubType::Nodata, FC_TO_DS), &[]);
-        let state = medium.resolve_tx_packet(1, &pkt).unwrap();
+        let state = medium.resolve_tx_packet(1, &pkt, Duration::ZERO).unwrap();
         assert!(!state.is_hosted_ap_nullfunc);
         assert_eq!(state.infra_target, InfraTarget::None);
         assert!(!key_store.has_station(&STA_R2));
@@ -975,7 +999,7 @@ mod tests {
     async fn test_resolve_tx_packet_enterprise_open_unassociated_nodata_nacked() {
         let (mut medium, key_store) = setup_ap_alias_medium(None, true).await;
         let pkt = hosted_pkt(fc_data(DataSubType::Nodata, FC_TO_DS), &[]);
-        let state = medium.resolve_tx_packet(1, &pkt).unwrap();
+        let state = medium.resolve_tx_packet(1, &pkt, Duration::ZERO).unwrap();
         assert!(!state.is_hosted_ap_nullfunc);
         assert_eq!(state.infra_target, InfraTarget::None);
         assert!(!key_store.has_station(&STA_R2));
@@ -987,7 +1011,7 @@ mod tests {
         let (mut medium, key_store) = setup_ap_alias_medium(Some("password123"), false).await;
         key_store.associate_station_for_bssid(STA_R2, HOSTED_BSSID);
         let pkt = hosted_pkt(fc_data(DataSubType::QosNodata, FC_TO_DS), &QOS_CTRL_EMPTY);
-        let state = medium.resolve_tx_packet(1, &pkt).unwrap();
+        let state = medium.resolve_tx_packet(1, &pkt, Duration::ZERO).unwrap();
         assert!(state.is_hosted_ap_nullfunc);
         assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R1));
     }
@@ -998,7 +1022,7 @@ mod tests {
         key_store.add_bssid(OTHER_BSSID);
         key_store.associate_station_for_bssid(STA_R2, OTHER_BSSID);
         let pkt = hosted_pkt(fc_data(DataSubType::Nodata, FC_TO_DS), &[]);
-        let state = medium.resolve_tx_packet(1, &pkt).unwrap();
+        let state = medium.resolve_tx_packet(1, &pkt, Duration::ZERO).unwrap();
         assert!(!state.is_hosted_ap_nullfunc);
         assert_eq!(state.infra_target, InfraTarget::None);
         assert_eq!(key_store.get_station_bssid(&STA_R2), Some(OTHER_BSSID));
@@ -1010,8 +1034,9 @@ mod tests {
         let (mut medium, key_store) = test_medium_with_debug(DebugArgs::default());
         key_store.add_bssid(HOSTED_BSSID);
         medium.add(1);
-        let state =
-            medium.resolve_tx_packet(1, &hwsim_bytes(&to_ap_ipv4(STA_R2), &HOSTED_BSSID)).unwrap();
+        let state = medium
+            .resolve_tx_packet(1, &hwsim_bytes(&to_ap_ipv4(STA_R2), &HOSTED_BSSID), Duration::ZERO)
+            .unwrap();
         assert_eq!(state.infra_target, InfraTarget::Slirp);
         assert_eq!(key_store.get_station_bssid(&STA_R2), Some(HOSTED_BSSID));
         assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), Some(STA_R2));
@@ -1025,7 +1050,11 @@ mod tests {
         key_store.set_hwsim_alias(HWSIM_ADDR, STA_R1, HOSTED_BSSID);
         medium.add(1);
         let tx_state = medium
-            .resolve_tx_packet(1, &hwsim_bytes(&to_ap_ipv4(HWSIM_ADDR), &HOSTED_BSSID))
+            .resolve_tx_packet(
+                1,
+                &hwsim_bytes(&to_ap_ipv4(HWSIM_ADDR), &HOSTED_BSSID),
+                Duration::ZERO,
+            )
             .unwrap();
         assert_eq!(tx_state.infra_target, InfraTarget::Slirp);
         assert_eq!(key_store.resolve_hwsim_alias(&HWSIM_ADDR), None);

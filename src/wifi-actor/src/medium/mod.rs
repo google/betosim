@@ -21,4 +21,3 @@ pub(crate) mod types;
 pub(crate) mod utils;
 
 pub use self::core::Medium;
-pub(crate) use self::types::WifiResult;

@@ -75,18 +75,15 @@ impl GatewayTrait for SlirpGateway {
                 let fc = ieee80211.get_fc();
                 let ftype = ieee80211.is_data();
                 let stype = ieee80211.stype();
-                crate::error::WifiError::Frame(Box::from(format!(
+                crate::error::WifiError::frame(format!(
                     "Slirp conversion failed: {}. Frame (Data: {}), Subtype: {}, FC: {:#06x}",
                     e, ftype, stype, fc
-                )))
+                ))
             })
             .and_then(|eth| {
                 let payload_len = eth.len().saturating_sub(crate::gateway::ETHERNET_HEADER_LEN);
                 self.sender.send(bytes::Bytes::from(eth)).map(|_| payload_len).map_err(|e| {
-                    crate::error::WifiError::Transmission(Box::from(format!(
-                        "Slirp send failed: {}",
-                        e
-                    )))
+                    crate::error::WifiError::transmission(format!("Slirp send failed: {}", e))
                 })
             })
     }
@@ -102,6 +99,7 @@ impl GatewayTrait for SlirpGateway {
         medium: &mut Medium,
         shared_keys: &SharedKeyStore,
         out_queue: &mut Vec<(u32, bytes::Bytes)>,
+        now: std::time::Duration,
     ) {
         debug!("SLIRP_PKT: len {}", packet.len());
         medium.wifi_stats.incr_network_packets_rx();
@@ -119,6 +117,7 @@ impl GatewayTrait for SlirpGateway {
 
         medium.wifi_stats.record_download_bytes(
             packet.len().saturating_sub(crate::gateway::ETHERNET_HEADER_LEN),
+            now,
         );
 
         if dest_mac.is_broadcast() || dest_mac.is_multicast() {
@@ -134,7 +133,7 @@ impl GatewayTrait for SlirpGateway {
                 )
                 .and_then(|ieee80211| ieee80211.encode_to_vec())
                 {
-                    let _ = medium.transmit_from_infra(&bytes::Bytes::from(bytes), out_queue);
+                    let _ = medium.transmit_from_infra(&bytes::Bytes::from(bytes), out_queue, now);
                 }
             }
             return;
@@ -155,24 +154,23 @@ impl GatewayTrait for SlirpGateway {
         ) {
             Ok(frame) => frame,
             Err(e) => {
-                medium
-                    .wifi_stats
-                    .log_and_incr_err_count(&crate::error::WifiError::Frame(Box::from(e)));
+                crate::actor_stats::log_and_incr_err_count(
+                    &mut medium.wifi_stats,
+                    &crate::error::WifiError::frame(e),
+                );
                 return;
             }
         };
 
-        let res = ieee80211.encode_to_vec().map_err(|_| {
-            crate::error::WifiError::Frame("Failed to encode Slirp packet to 802.11".into())
-        });
-        match res {
+        match ieee80211.encode_to_vec() {
             Ok(bytes) => {
-                let _ = medium.transmit_from_infra(&bytes::Bytes::from(bytes), out_queue);
+                let _ = medium.transmit_from_infra(&bytes::Bytes::from(bytes), out_queue, now);
             }
             Err(_) => {
-                medium.wifi_stats.log_and_incr_err_count(&crate::error::WifiError::Frame(
-                    Box::from("Failed to encode Slirp packet to 802.11"),
-                ));
+                crate::actor_stats::log_and_incr_err_count(
+                    &mut medium.wifi_stats,
+                    &crate::error::WifiError::frame("Failed to encode Slirp packet to 802.11"),
+                );
             }
         }
     }
@@ -227,7 +225,7 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt;
 
     use super::*;
-    use crate::{DebugArgs, MockClock, WifiStats};
+    use crate::{DebugArgs, WifiStats};
 
     #[test]
     fn test_handle_incoming_packet_too_short_records_error_stat() {
@@ -237,10 +235,9 @@ mod tests {
             tracing_subscriber::registry().with(ErrorStatsLayer::with_table(Arc::clone(&table)));
 
         let key_store = Arc::new(SharedKeyStore::new());
-        let clock = Arc::new(MockClock::new());
-        let wifi_stats = WifiStats::new(Arc::clone(&clock) as Arc<dyn crate::Clock>);
+        let wifi_stats = WifiStats::new();
         let debug = Arc::new(DebugArgs::default());
-        let mut medium = Medium::new(Arc::clone(&key_store), wifi_stats, clock, debug);
+        let mut medium = Medium::new(Arc::clone(&key_store), wifi_stats, debug);
         let gateway = SlirpGateway::new(None);
         let mut out_queue = Vec::new();
 
@@ -251,6 +248,7 @@ mod tests {
                 &mut medium,
                 &key_store,
                 &mut out_queue,
+                std::time::Duration::ZERO,
             );
         });
 
@@ -265,7 +263,14 @@ mod tests {
         let mut out_queue = Vec::new();
         let ((), warn_count, debug_count) =
             crate::test_support::count_unknown_station_drop_logs(|| {
-                gateway.handle_incoming(ChipId(1), packet, &mut medium, &key_store, &mut out_queue);
+                gateway.handle_incoming(
+                    ChipId(1),
+                    packet,
+                    &mut medium,
+                    &key_store,
+                    &mut out_queue,
+                    std::time::Duration::ZERO,
+                );
             });
 
         assert_eq!(warn_count, 0, "unknown station unicast drop should not log warn");

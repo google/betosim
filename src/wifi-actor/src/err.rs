@@ -12,7 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Typed error codes for the `wifi-actor` crate (`60000..=69999`).
+//! Typed error codes for the `wifi-actor` crate (`60_001..=69_999`).
+//!
+//! `wifi-actor` shares the `WIFI` subsystem block (`60_000` fallback in
+//! `common::util::netsim_logger::err_bases::WIFI`) with `wifi`: legacy codes
+//! (`+001..=+012`) are partitioned by variant without renumbering, and new
+//! codes use `code % 1000` sub-band `+000..=+499` (`+500..=+999` is reserved
+//! for `wifi`).
 //!
 //! Pass these as `code = crate::err::Code::Variant as u32` to `error!` /
 //! `warn!` so `ErrorStatsLayer` counts them in `NetsimStats.error_stats`.
@@ -22,7 +28,6 @@
 #[repr(u32)]
 pub enum Code {
     // +0001..+1999: Config, Input & Frame
-    StatsFrameError = 60001,
     SlirpPktTooShort = 60002,
     TapPktTooShort = 60003,
 
@@ -38,31 +43,82 @@ pub enum Code {
     LifecycleMdnsForwarderFailed = 62009,
 
     // +4000..+5999: Client, Transport & Stream
-    StatsNetworkError = 64001,
-    StatsClientError = 64002,
     SlirpRegisterFailed = 64003,
     LifecycleApClientRegisterFailed = 64004,
     LifecycleStreamClosedDeleteFailed = 64005,
     LifecycleTaskClosedDeleteFailed = 64006,
-    StatsHostapdError = 64007,
 
-    // +6000..+7999: Internal, State, Medium & FTM
-    StatsTransmissionError = 66001,
+    // +6000..+7999: Internal & State
     StatsChipError = 66002,
-    StatsOtherError = 66003,
-    StatsInternalError = 66004,
-    MediumClientMissing = 66005,
-    MediumP2pTxClientMissing = 66006,
-    MediumP2pRxClientMissing = 66007,
-    #[deprecated(note = "Demoted to debug log (b/582875796); produces no ErrorStats")]
-    #[allow(dead_code)]
-    MediumUnicastUnknownStation = 66008,
-    TxEncryptedFrameDecodeFailed = 66009,
-    FtmInvalidDistance = 66010,
     #[deprecated(note = "Demoted to debug log (b/582875796); produces no ErrorStats")]
     #[allow(dead_code)]
     SlirpUnicastUnknownStation = 66011,
     #[deprecated(note = "Demoted to debug log (b/582875796); produces no ErrorStats")]
     #[allow(dead_code)]
     TapUnicastUnknownStation = 66012,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[allow(deprecated)]
+    const ALL_CODES: &[Code] = &[
+        Code::SlirpPktTooShort,
+        Code::TapPktTooShort,
+        Code::TapNotSupportedFallback,
+        Code::TapReadFailed,
+        Code::TapDevTunOpenFailed,
+        Code::TapAttachFailed,
+        Code::TapAttachNotSupportedNonLinux,
+        Code::MdnsTxSendFailed,
+        Code::MdnsIpv6NotSupported,
+        Code::MdnsSocketRecvFailed,
+        Code::LifecycleMdnsForwarderFailed,
+        Code::SlirpRegisterFailed,
+        Code::LifecycleApClientRegisterFailed,
+        Code::LifecycleStreamClosedDeleteFailed,
+        Code::LifecycleTaskClosedDeleteFailed,
+        Code::StatsChipError,
+        Code::SlirpUnicastUnknownStation,
+        Code::TapUnicastUnknownStation,
+    ];
+
+    #[test]
+    #[allow(deprecated)]
+    fn test_codes_disjoint_from_core_and_in_band() {
+        let core_codes: HashSet<u32> =
+            crate::core_err::ALL_CODES.iter().map(|&c| c as u32).collect();
+        for &code in ALL_CODES {
+            match code {
+                Code::SlirpPktTooShort
+                | Code::TapPktTooShort
+                | Code::TapNotSupportedFallback
+                | Code::TapReadFailed
+                | Code::TapDevTunOpenFailed
+                | Code::TapAttachFailed
+                | Code::TapAttachNotSupportedNonLinux
+                | Code::MdnsTxSendFailed
+                | Code::MdnsIpv6NotSupported
+                | Code::MdnsSocketRecvFailed
+                | Code::LifecycleMdnsForwarderFailed
+                | Code::SlirpRegisterFailed
+                | Code::LifecycleApClientRegisterFailed
+                | Code::LifecycleStreamClosedDeleteFailed
+                | Code::LifecycleTaskClosedDeleteFailed
+                | Code::StatsChipError
+                | Code::SlirpUnicastUnknownStation
+                | Code::TapUnicastUnknownStation => {}
+            }
+            let val = code as u32;
+            assert!((60_001..=69_999).contains(&val), "{code:?} ({val}) out of WIFI band");
+            assert!(
+                (val % 1000) < 500,
+                "{code:?} ({val}) out of wifi-actor sub-band (+000..=+499)"
+            );
+            assert!(!core_codes.contains(&val), "{code:?} ({val}) collides with core_err::Code");
+        }
+    }
 }

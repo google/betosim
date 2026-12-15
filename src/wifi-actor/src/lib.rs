@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod actor_stats;
 pub(crate) mod client;
+pub mod core_err;
+mod core_error;
 pub mod err;
 pub(crate) mod error;
 pub(crate) mod ftm;
@@ -26,9 +29,11 @@ pub(crate) mod slirp_gateway;
 pub(crate) mod stats;
 #[cfg(target_os = "linux")]
 pub(crate) mod tap_gateway;
+mod types;
 pub(crate) mod wifi_actor;
 
 use actor_framework::ResourceActor;
+pub use actor_stats::{Clock, MockClock, SystemClock};
 pub use client::WifiClient;
 pub use error::WifiError;
 pub use ftm::handle_ftm_request;
@@ -37,19 +42,11 @@ pub use medium::{Medium, types::Station, utils::create_hwsim_msg_from_frame};
 #[cfg(feature = "testing")]
 pub use pmsr::testing as pmsr_testing;
 pub use slirp_gateway::SlirpGateway;
-pub use stats::{Clock, MockClock, SystemClock, WifiStats};
+pub use stats::WifiStats;
 #[cfg(target_os = "linux")]
 pub use tap_gateway::TapGateway;
+pub use types::{DebugArgs, Position as WifiPosition};
 pub use wifi_actor::{WifiActor, WifiReq, WifiResponse};
-
-#[derive(Default, Debug, Clone)]
-pub struct DebugArgs {
-    pub debug_no_traffic: bool,
-    pub debug_no_network: bool,
-    pub debug_no_wmedium: bool,
-    pub debug_no_mdns_wmedium: bool,
-    pub debug_no_guest_to_host_mdns: bool,
-}
 
 /// Creates a new WifiActor runner and client.
 pub fn new() -> (ResourceActor<WifiActor>, WifiClient) {
@@ -146,10 +143,9 @@ pub(crate) mod test_support {
     pub(crate) fn unknown_station_test_fixture()
     -> (Arc<ap_actor::SharedKeyStore>, crate::medium::Medium, bytes::Bytes) {
         let key_store = Arc::new(ap_actor::SharedKeyStore::new());
-        let clock = Arc::new(stats::SystemClock);
-        let wifi_stats = stats::WifiStats::new(Arc::clone(&clock) as Arc<dyn Clock>);
+        let wifi_stats = stats::WifiStats::new();
         let debug = Arc::new(DebugArgs::default());
-        let medium = crate::medium::Medium::new(key_store.clone(), wifi_stats, clock, debug);
+        let medium = crate::medium::Medium::new(key_store.clone(), wifi_stats, debug);
 
         (key_store, medium, bytes::Bytes::from_static(&UNKNOWN_STATION_ETHERNET_FRAME))
     }

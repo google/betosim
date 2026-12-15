@@ -345,7 +345,7 @@ async fn test_malformed_hwsim_add_mac_addr_records_client_error() {
     // Then no TxInfoFrame is emitted and client_errors plus StatsClientError increment by 1
     world.then_global_client_errors_increased_by(1).await;
     world.then_chip_has_no_pending_tx_info(0);
-    world.then_error_stats_equal(&[(wifi_actor::err::Code::StatsClientError as u32, 1)]);
+    world.then_error_stats_equal(&[(wifi_actor::core_err::Code::StatsClientError as u32, 1)]);
 }
 
 /// Scenario: Updating a non-existent Wi-Fi chip returns typed ChipNotFound

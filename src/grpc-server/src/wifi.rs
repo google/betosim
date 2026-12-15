@@ -366,7 +366,7 @@ mod tests {
 
         tokio::spawn(async move {
             if let Some(ResourceRequest::List { respond_to }) = wifi_rx.recv().await {
-                let _ = respond_to.send(Err(wifi_actor::WifiError::Internal("test error".into())));
+                let _ = respond_to.send(Err(wifi_actor::WifiError::internal("test error")));
             }
         });
 
@@ -388,7 +388,7 @@ mod tests {
 
         tokio::spawn(async move {
             if let Some(ResourceRequest::Get { id: _, respond_to }) = wifi_rx.recv().await {
-                let _ = respond_to.send(Err(wifi_actor::WifiError::Internal("test error".into())));
+                let _ = respond_to.send(Err(wifi_actor::WifiError::internal("test error")));
             }
         });
 
@@ -448,7 +448,7 @@ mod tests {
             if let Some(ResourceRequest::Update { id: _, update: _, respond_to }) =
                 wifi_rx.recv().await
             {
-                let _ = respond_to.send(Err(wifi_actor::WifiError::Internal("test error".into())));
+                let _ = respond_to.send(Err(wifi_actor::WifiError::internal("test error")));
             }
         });
 
@@ -470,7 +470,7 @@ mod tests {
 
         tokio::spawn(async move {
             if let Some(ResourceRequest::List { respond_to }) = wifi_rx.recv().await {
-                let _ = respond_to.send(Err(wifi_actor::WifiError::Internal("test error".into())));
+                let _ = respond_to.send(Err(wifi_actor::WifiError::internal("test error")));
             }
         });
 
@@ -497,7 +497,7 @@ mod tests {
             if let Some(ResourceRequest::Update { id: _, update: _, respond_to }) =
                 wifi_rx.recv().await
             {
-                let _ = respond_to.send(Err(wifi_actor::WifiError::Internal("test error".into())));
+                let _ = respond_to.send(Err(wifi_actor::WifiError::internal("test error")));
             }
         });
 

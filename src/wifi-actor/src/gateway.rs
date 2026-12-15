@@ -41,6 +41,7 @@ pub trait GatewayTrait: Send + Sync + std::fmt::Debug {
         medium: &mut Medium,
         shared_keys: &SharedKeyStore,
         out_queue: &mut Vec<(u32, bytes::Bytes)>,
+        now: std::time::Duration,
     );
     async fn on_start(&mut self, ctx: &mut DynContext<WifiActor>);
     async fn on_chip_create(&mut self, chip_id: ChipId, ctx: &mut DynContext<WifiActor>);

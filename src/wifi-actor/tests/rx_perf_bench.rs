@@ -25,13 +25,13 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use ap_actor::{ApActor, ApConfig, DownlinkPortAction, SharedKeyStore};
 use bytes::Bytes;
 use netsim_packets::{FrameDirection, Ieee80211, MacAddress};
-use wifi_actor::{DebugArgs, Medium, MockClock, WifiStats, create_hwsim_msg_from_frame};
+use wifi_actor::{DebugArgs, Medium, WifiStats, create_hwsim_msg_from_frame};
 
 const BSSID: [u8; 6] = [0x02, 0x15, 0xb2, 0x00, 0x01, 0x00];
 const STA_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x01, 0x01];
@@ -154,9 +154,8 @@ fn setup_medium(mode: SecurityMode) -> (Arc<SharedKeyStore>, Medium) {
     }
     assert_eq!(key_store.get_station_bssid(&hwsim), None);
 
-    let clock = Arc::new(MockClock::new());
-    let stats = WifiStats::new(clock.clone());
-    let mut medium = Medium::new(key_store.clone(), stats, clock, Arc::new(DebugArgs::default()));
+    let stats = WifiStats::new();
+    let mut medium = Medium::new(key_store.clone(), stats, Arc::new(DebugArgs::default()));
     medium.add(CHIP_ID);
     (key_store, medium)
 }
@@ -173,7 +172,11 @@ fn warmup_uplink_ring(
 
     for i in 0..WARMUP_ITERS {
         let pkt = &ring[i % RING_LEN];
-        black_box(medium.resolve_tx_packet(CHIP_ID, black_box(pkt)).expect("warmup resolve"));
+        black_box(
+            medium
+                .resolve_tx_packet(CHIP_ID, black_box(pkt), Duration::ZERO)
+                .expect("warmup resolve"),
+        );
     }
 
     let bssid = MacAddress::new(BSSID);
@@ -186,7 +189,11 @@ fn time_uplink_loop(medium: &mut Medium, ring: &[Bytes], iters: usize) -> f64 {
     let start = Instant::now();
     for i in 0..iters {
         let pkt = &ring[i % RING_LEN];
-        black_box(medium.resolve_tx_packet(CHIP_ID, black_box(pkt)).expect("timed resolve"));
+        black_box(
+            medium
+                .resolve_tx_packet(CHIP_ID, black_box(pkt), Duration::ZERO)
+                .expect("timed resolve"),
+        );
     }
     start.elapsed().as_secs_f64() * 1e9 / (iters as f64)
 }

@@ -13,13 +13,14 @@
 // limitations under the License.
 
 use bytes::Bytes;
-use netsim_model::Position;
 use netsim_packets::{
     ActionHeader, FRAME_CONTROL_ACTION, Ieee80211, MacHeader3Addr, build_ftm_response_frames,
     category, management_subtype, public_action,
 };
 use tracing::{debug, warn};
 use zerocopy::FromBytes;
+
+use crate::{core_err::Code, types::Position};
 
 pub(crate) const SPEED_OF_LIGHT: f64 = 299_792_458.0; // m/s
 pub(crate) const PICOSECONDS_PER_SECOND: f64 = 1_000_000_000_000.0;
@@ -122,7 +123,7 @@ pub(crate) fn calculate_distance(p1: &Position, p2: &Position) -> f64 {
 fn distance_to_tof_picoseconds(distance: f64) -> u64 {
     if !distance.is_finite() || distance < 0.0 {
         warn!(
-            code = crate::err::Code::FtmInvalidDistance as u32,
+            code = Code::FtmInvalidDistance as u32,
             distance, "FTM distance is non-finite or negative; clamping ToF to 0"
         );
         return 0;
@@ -147,7 +148,6 @@ mod tests {
     use zerocopy::IntoBytes;
 
     use super::*;
-    use crate::err::Code;
 
     const FTM_TRIGGER_START: u8 = 1;
     const FC_TYPE_SHIFT: u16 = 2;
