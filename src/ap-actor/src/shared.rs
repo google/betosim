@@ -1858,6 +1858,17 @@ mod tests {
     }
 
     #[test]
+    fn test_register_bssid_secure_reregister_retains_gtk() {
+        let store = SharedKeyStore::new();
+        let gtk = [0xAB; 16];
+        store.register_bssid(TEST_BSSID_2, true, false, None);
+        store.set_gtk(TEST_BSSID_2, gtk);
+        store.register_bssid(TEST_BSSID_2, true, false, None);
+        assert!(store.is_secure_bssid(&TEST_BSSID_2));
+        assert_eq!(store.get_gtk(&TEST_BSSID_2), Some(gtk));
+    }
+
+    #[test]
     fn test_add_bssid_on_secure_or_enterprise_bssid_clears_flags() {
         let store = bssid_store();
         for bssid in [TEST_BSSID_2, TEST_BSSID_3] {

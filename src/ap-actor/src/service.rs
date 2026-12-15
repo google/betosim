@@ -314,7 +314,80 @@ fn send_deauth(
 
 #[cfg(test)]
 mod tests {
-    use super::channel_to_freq;
+    use std::{sync::Arc, time::Duration};
+
+    use netsim_packets::{Ieee80211, MacAddr, MacHeader3Addr, management_subtype};
+    use tokio::sync::mpsc;
+    use zerocopy::FromBytes;
+
+    use super::*;
+    use crate::shared::{CCMP_TK_LEN, SharedKeyStore};
+
+    const SHARED_BSSID: MacAddr = MacAddr::new([0x02, 0xAA, 0x00, 0x00, 0x00, 0x03]);
+    const TEST_STA: MacAddr = MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x11]);
+    const OTHER_STA: MacAddr = MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x22]);
+    const SURVIVOR_AP_ID: ApId = ApId(1);
+    const DELETED_AP_ID: ApId = ApId(2);
+
+    #[derive(Debug)]
+    struct DeauthFrame {
+        da: MacAddr,
+        sa: MacAddr,
+        bssid: MacAddr,
+        reason: u16,
+    }
+
+    async fn delete_duplicate_bssid_ap(
+        bssid: MacAddr,
+        survivor_stas: &[MacAddr],
+        deleted_stas: &[MacAddr],
+    ) -> (Arc<SharedKeyStore>, Vec<DeauthFrame>) {
+        let shared_keys = Arc::new(SharedKeyStore::new());
+        let mut actor = ApActor::new(Arc::clone(&shared_keys));
+        let config = ApConfig {
+            bssid,
+            wpa_passphrase: Some("password123".to_string()),
+            ..ApConfig::default()
+        };
+        // Seed associations directly because unicast dispatch in lifecycle.rs stops at the first
+        // matching AP in randomized HashMap iteration order.
+        for (id, stas) in [(SURVIVOR_AP_ID, survivor_stas), (DELETED_AP_ID, deleted_stas)] {
+            let mut ap = ApState::new(id, config.clone());
+            ap.associations.extend(stas.iter().copied());
+            actor.aps.insert(id, ap);
+        }
+
+        let (runner, client) = crate::new();
+        let handle = tokio::spawn(runner.run(actor));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        client
+            .register(
+                Box::pin(tokio_stream::pending()),
+                tx,
+                Arc::clone(&shared_keys),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        for &sta in survivor_stas.iter().chain(deleted_stas) {
+            shared_keys.add_session_for_bssid(sta, bssid, vec![0x42; CCMP_TK_LEN]);
+        }
+        client.destroy_ap(DELETED_AP_ID.0).await.unwrap();
+        handle.abort();
+        let _ = handle.await;
+
+        let mut deauths = Vec::new();
+        while let Ok(raw) = rx.try_recv() {
+            let frame = Ieee80211::decode(&raw).expect("valid 802.11 frame");
+            if !frame.is_mgmt() || frame.stype() != management_subtype::DEAUTHENTICATION {
+                continue;
+            }
+            let (hdr, rest) = MacHeader3Addr::read_from_prefix(&raw).expect("deauth MAC header");
+            let reason = u16::from_le_bytes(rest.try_into().expect("2-byte deauth reason code"));
+            deauths.push(DeauthFrame { da: hdr.addr1, sa: hdr.addr2, bssid: hdr.addr3, reason });
+        }
+        (shared_keys, deauths)
+    }
 
     #[test]
     fn test_channel_to_freq_converts_24ghz_5ghz_and_rejects_invalid() {
@@ -335,5 +408,31 @@ mod tests {
         for ch in [0, 15, 31, 178, 255] {
             assert_eq!(channel_to_freq(ch), None, "channel {ch}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_handle_delete_duplicate_bssid_keeps_shared_station() {
+        let (shared_keys, deauths) =
+            delete_duplicate_bssid_ap(SHARED_BSSID, &[TEST_STA], &[TEST_STA]).await;
+
+        assert!(deauths.is_empty(), "unexpected deauth frames: {deauths:?}");
+        assert_eq!(shared_keys.get_station_bssid(&TEST_STA), Some(SHARED_BSSID));
+        assert!(!shared_keys.is_uplink_port_blocked(&TEST_STA, &SHARED_BSSID));
+    }
+
+    #[tokio::test]
+    async fn test_handle_delete_duplicate_bssid_removes_unshared_station() {
+        let (shared_keys, deauths) =
+            delete_duplicate_bssid_ap(SHARED_BSSID, &[OTHER_STA], &[TEST_STA]).await;
+
+        let [deauth] = deauths.as_slice() else {
+            panic!("expected 1 deauth frame, got {deauths:?}");
+        };
+        assert_eq!(deauth.da, TEST_STA);
+        assert_eq!(deauth.sa, SHARED_BSSID);
+        assert_eq!(deauth.bssid, SHARED_BSSID);
+        assert_eq!(deauth.reason, DEAUTH_REASON_STA_LEAVING);
+        assert!(!shared_keys.has_station(&TEST_STA));
+        assert_eq!(shared_keys.get_station_bssid(&OTHER_STA), Some(SHARED_BSSID));
     }
 }
