@@ -26,8 +26,8 @@ use bytes::Bytes;
 use libslirp_rs::{LibSlirp, SlirpConfig};
 use netsim_packets::{
     ArpPacket, EthernetPacket, IP_P_ICMPV6, IP_P_UDP, IcmpType, Icmpv6Header, Icmpv6Type, IpPacket,
-    Ipv6Header, MacAddr, NDP_HOP_LIMIT, PacketBuilder, TransportPacket, arp_op, ether_type,
-    na_flags, ndp_option, parse,
+    Ipv6Header, MacAddr, NDP_HOP_LIMIT, PacketBuilder, PrefixInformationOption, RdnssOption,
+    RouterAdvertisement, TransportPacket, arp_op, ether_type, na_flags, ndp_option, parse,
 };
 
 /// RFC 4443 §2.1 reserves ICMPv6 types 0..=127 for error messages and 128..=255
@@ -160,12 +160,91 @@ impl UdpReply {
     }
 }
 
+const NDP_OPTION_LEN_UNIT_BYTES: usize = 8;
+
+/// Parsed ICMPv6 RDNSS option (RFC 8106) carried in a Router Advertisement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RdnssOptionRecord {
+    lifetime: u32,
+    dns_servers: Vec<Ipv6Addr>,
+}
+
+/// Parsed ICMPv6 Router Advertisement packet observed from LibSlirp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RouterAdvertisementPacket {
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    router_lifetime: u16,
+    prefixes: Vec<(u8, Ipv6Addr)>,
+    rdnss: Option<RdnssOptionRecord>,
+}
+
+/// Parses an ICMPv6 Router Advertisement body and its NDP options.
+fn parse_router_advertisement(
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    icmpv6_header: &Icmpv6Header,
+    icmpv6_payload: &[u8],
+) -> Option<RouterAdvertisementPacket> {
+    let ra_len = std::mem::size_of::<RouterAdvertisement>();
+    let _ra = RouterAdvertisement::parse(icmpv6_payload.get(..ra_len)?)?;
+    let (_, _, router_lifetime) = icmpv6_header.ra_fields();
+
+    let mut prefixes = Vec::new();
+    let mut rdnss = None;
+    let mut rest = icmpv6_payload.get(ra_len..)?;
+    while !rest.is_empty() {
+        let opt_type = *rest.first()?;
+        let opt_len_units = *rest.get(1)?;
+        let opt_len = usize::from(opt_len_units).checked_mul(NDP_OPTION_LEN_UNIT_BYTES)?;
+        if opt_len < NDP_OPTION_LEN_UNIT_BYTES || rest.len() < opt_len {
+            return None;
+        }
+        let opt_bytes = rest.get(..opt_len)?;
+        match opt_type {
+            ndp_option::PREFIX_INFORMATION => {
+                if opt_len_units != PrefixInformationOption::LENGTH_UNITS {
+                    return None;
+                }
+                let pio = PrefixInformationOption::parse(opt_bytes)?;
+                prefixes.push((pio.prefix_length, Ipv6Addr::from(pio.prefix)));
+            }
+            ndp_option::RDNSS => {
+                if opt_len_units < RdnssOption::LENGTH_UNITS
+                    || !(opt_len_units - RdnssOption::LENGTH_UNITS).is_multiple_of(2)
+                {
+                    return None;
+                }
+                let rdnss_opt = RdnssOption::parse(opt_bytes)?;
+                let (extra_addrs, remainder) =
+                    opt_bytes.get(std::mem::size_of::<RdnssOption>()..)?.as_chunks::<16>();
+                if !remainder.is_empty() {
+                    return None;
+                }
+                let dns_servers = rdnss_opt
+                    .dns_servers
+                    .iter()
+                    .chain(extra_addrs)
+                    .copied()
+                    .map(Ipv6Addr::from)
+                    .collect();
+                rdnss = Some(RdnssOptionRecord { lifetime: rdnss_opt.lifetime.get(), dns_servers });
+            }
+            _ => {}
+        }
+        rest = rest.get(opt_len..)?;
+    }
+
+    Some(RouterAdvertisementPacket { src_ip, dst_ip, router_lifetime, prefixes, rdnss })
+}
+
 /// BDD World managing test state, MockServers, LibSlirp, and step assertions.
 pub struct World {
     pub slirp: Option<LibSlirp>,
     pub rx: Option<mpsc::Receiver<Bytes>>,
     pub servers: Vec<MockServer>,
     pub replies: Vec<UdpReply>,
+    ra_packets: Vec<RouterAdvertisementPacket>,
     icmpv4_unreach_codes: Vec<u8>,
     icmpv6_error_count: usize,
     icmpv6_ns_targets: Vec<Ipv6Addr>,
@@ -178,12 +257,18 @@ impl World {
     pub const GUEST_IPV6: Ipv6Addr = Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0x15);
     pub const VHOST_IPV4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
     pub const VHOST_IPV6: Ipv6Addr = Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0x2);
+    const VHOST_LINK_LOCAL: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x2);
     pub const VNAMESERVER_IPV4_1: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
     pub const VNAMESERVER_IPV4_2: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 4);
     pub const VNAMESERVER_IPV6_1: Ipv6Addr = Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0x3);
     pub const VNAMESERVER_IPV6_2: Ipv6Addr = Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0x4);
     pub const VNAMESERVER_IPV6: Ipv6Addr = Self::VNAMESERVER_IPV6_1;
 
+    const ALL_NODES_MULTICAST: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
+    const ALL_ROUTERS_MULTICAST: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 2);
+    const ALL_ROUTERS_MAC: [u8; 6] = [0x33, 0x33, 0x00, 0x00, 0x00, 0x02];
+    const SLAAC_PREFIX: Ipv6Addr = Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0);
+    const SLAAC_PREFIX_LEN: u8 = 64;
     pub const GUEST_MAC: [u8; 6] = [1, 2, 3, 4, 5, 6];
     pub const VHOST_MAC: [u8; 6] = [7, 8, 9, 10, 11, 12];
     pub const DNS_PORT: u16 = 53;
@@ -197,6 +282,7 @@ impl World {
             rx: None,
             servers: Vec::new(),
             replies: Vec::new(),
+            ra_packets: Vec::new(),
             icmpv4_unreach_codes: Vec::new(),
             icmpv6_error_count: 0,
             icmpv6_ns_targets: Vec::new(),
@@ -308,6 +394,22 @@ impl World {
         self.send_packet(pkt);
     }
 
+    /// When the guest sends an ICMPv6 Router Solicitation to trigger an
+    /// immediate Router Advertisement.
+    pub fn when_send_router_solicitation(&self) {
+        let pkt = PacketBuilder::new(Self::ALL_ROUTERS_MAC, Self::GUEST_MAC, ether_type::IPV6)
+            .ipv6(Self::GUEST_IPV6.octets(), Self::ALL_ROUTERS_MULTICAST.octets(), IP_P_ICMPV6)
+            .hop_limit(NDP_HOP_LIMIT)
+            .icmpv6(Icmpv6Type::RouterSolicitation as u8, 0, [0; 4])
+            .payload(&[]);
+        self.send_packet(pkt);
+    }
+
+    /// When waiting for at least `expected_count` Router Advertisements within `timeout`.
+    pub fn when_collect_ras(&mut self, expected_count: usize, timeout: Duration) {
+        self.when_collect_until(timeout, |w| w.ra_packets.len() >= expected_count);
+    }
+
     fn send_packet(&self, pkt: Vec<u8>) {
         if let Some(slirp) = &self.slirp {
             slirp.input(Bytes::from(pkt));
@@ -403,6 +505,16 @@ impl World {
                                     {
                                         if icmpv6_header.icmpv6_type < ICMPV6_INFO_TYPE_MIN {
                                             self.icmpv6_error_count += 1;
+                                        } else if icmpv6_header.icmpv6_type
+                                            == Icmpv6Type::RouterAdvertisement as u8
+                                            && let Some(ra) = parse_router_advertisement(
+                                                Ipv6Addr::from(ipv6_header.source_addr),
+                                                Ipv6Addr::from(ipv6_header.dest_addr),
+                                                icmpv6_header,
+                                                icmpv6_payload,
+                                            )
+                                        {
+                                            self.ra_packets.push(ra);
                                         } else if icmpv6_header.icmpv6_type
                                             == Icmpv6Type::NeighborSolicitation as u8
                                             && let Some(target) = icmpv6_payload
@@ -584,13 +696,70 @@ impl World {
         );
     }
 
-    /// Then the packet receiver channel is disconnected upon shutdown.
+    /// Then exactly `expected_count` Router Advertisements were received.
+    pub fn then_received_ra_count(&self, expected_count: usize) {
+        assert_eq!(
+            self.ra_packets.len(),
+            expected_count,
+            "Expected {expected_count} Router Advertisement(s), got {}",
+            self.ra_packets.len()
+        );
+    }
+
+    /// Then the last Router Advertisement carries link-local source,
+    /// all-nodes destination, expected router lifetime, and fec0::/64 prefix.
+    pub fn then_last_ra_has_slaac_prefix(&self, expected_router_lifetime: u16) {
+        let ra = self.ra_packets.last().expect("Expected a Router Advertisement");
+        assert_eq!(ra.src_ip, Self::VHOST_LINK_LOCAL, "RA source IP mismatch");
+        assert_eq!(ra.dst_ip, Self::ALL_NODES_MULTICAST, "RA dest IP mismatch");
+        assert_eq!(ra.router_lifetime, expected_router_lifetime, "RA router lifetime mismatch");
+        assert!(
+            ra.prefixes.contains(&(Self::SLAAC_PREFIX_LEN, Self::SLAAC_PREFIX)),
+            "RA missing fec0::/64 prefix option: {:?}",
+            ra.prefixes
+        );
+    }
+
+    /// Then the last Router Advertisement carries RDNSS with expected lifetime and server.
+    pub fn then_last_ra_has_rdnss(
+        &self,
+        expected_rdnss_lifetime: u32,
+        expected_dns_server: Ipv6Addr,
+    ) {
+        let ra = self.ra_packets.last().expect("Expected a Router Advertisement");
+        let rdnss = ra.rdnss.as_ref().expect("Expected RDNSS option in Router Advertisement");
+        assert_eq!(rdnss.lifetime, expected_rdnss_lifetime);
+        assert_eq!(rdnss.dns_servers, vec![expected_dns_server]);
+    }
+
+    /// Then the last Router Advertisement omits RDNSS.
+    pub fn then_last_ra_omits_rdnss(&self) {
+        let ra = self.ra_packets.last().expect("Expected a Router Advertisement");
+        assert!(ra.rdnss.is_none(), "Expected no RDNSS option: {:?}", ra.rdnss);
+    }
+
+    /// Then the packet receiver channel disconnects once buffered packets drain.
     pub fn then_receiver_disconnected(&self) {
         if let Some(rx) = &self.rx {
-            assert_eq!(
-                rx.recv_timeout(Duration::from_millis(50)),
-                Err(mpsc::RecvTimeoutError::Disconnected)
-            );
+            let deadline = Instant::now() + Duration::from_millis(200);
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    assert_eq!(
+                        rx.try_recv(),
+                        Err(mpsc::TryRecvError::Disconnected),
+                        "Expected receiver channel to disconnect"
+                    );
+                    break;
+                }
+                match rx.recv_timeout(remaining) {
+                    Ok(_) => {}
+                    Err(err) => {
+                        assert_eq!(err, mpsc::RecvTimeoutError::Disconnected);
+                        break;
+                    }
+                }
+            }
         }
     }
 }

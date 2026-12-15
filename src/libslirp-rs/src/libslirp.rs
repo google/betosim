@@ -95,6 +95,19 @@ enum SlirpCmd {
     Notify,
 }
 
+impl SlirpCmd {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Input(_) => "Input",
+            Self::PollResult(_, _) => "PollResult",
+            Self::TimerModified => "TimerModified",
+            Self::Shutdown => "Shutdown",
+            Self::ProxyConnect(_, _, _, _) => "ProxyConnect",
+            Self::Notify => "Notify",
+        }
+    }
+}
+
 /// Trait to allow abstracting the mechanism of sending packets out of Slirp.
 pub trait PacketSender: Send {
     /// Sends a packet.
@@ -140,6 +153,14 @@ pub struct LibSlirp {
 }
 
 impl TimerManager {
+    fn new() -> Self {
+        Self {
+            clock: RefCell::new(Instant::now()),
+            map: RefCell::new(HashMap::new()),
+            timers: AtomicUsize::new(1),
+        }
+    }
+
     fn next_timer(&self) -> TimerOpaque {
         self.timers.fetch_add(1, Ordering::SeqCst) as TimerOpaque
     }
@@ -147,10 +168,14 @@ impl TimerManager {
     /// Finds expired Timers, clears then clones them
     fn collect_expired(&self) -> Vec<Timer> {
         let now_ms = self.get_elapsed().as_millis() as u64;
+        self.collect_expired_at(now_ms)
+    }
+
+    fn collect_expired_at(&self, now_ms: u64) -> Vec<Timer> {
         self.map
             .borrow_mut()
             .iter_mut()
-            .filter(|(_, timer)| timer.expire_time < now_ms)
+            .filter(|(_, timer)| timer.expire_time <= now_ms)
             .map(|(_, &mut ref mut timer)| {
                 timer.expire_time = u64::MAX;
                 timer.clone()
@@ -448,11 +473,7 @@ fn slirp_thread(
     // Data structures wrapped in an RC are referenced through the
     // libslirp callbacks and this code (both in the same thread).
 
-    let timer_manager = Rc::new(TimerManager {
-        clock: RefCell::new(Instant::now()),
-        map: RefCell::new(HashMap::new()),
-        timers: AtomicUsize::new(1),
-    });
+    let timer_manager = Rc::new(TimerManager::new());
 
     let poll_fds = Rc::new(RefCell::new(Vec::new()));
 
@@ -469,38 +490,34 @@ fn slirp_thread(
 
     slirp.pollfds_fill_and_send(&poll_fds, &tx_poll);
 
-    let min_duration = timer_manager.min_duration();
-    loop {
-        let command = rx.recv_timeout(min_duration);
-        let start = Instant::now();
-
-        let cmd_str = format!("{command:?}");
-        match command {
+    run_slirp_loop(
+        &rx,
+        &timer_manager,
+        |command| match command {
             // The dance to tell libslirp which FDs have IO ready
             // starts with a response from a worker thread sending a
             // PollResult, followed by pollfds_poll forwarding the FDs
             // to libslirp, followed by giving the worker thread
             // another set of fds to poll (and block).
-            Ok(SlirpCmd::PollResult(poll_fds_result, select_error)) => {
+            SlirpCmd::PollResult(poll_fds_result, select_error) => {
                 poll_fds.borrow_mut().clone_from_slice(&poll_fds_result);
                 slirp.pollfds_poll(select_error);
                 slirp.pollfds_fill_and_send(&poll_fds, &tx_poll);
+                LoopAction::PollTimers
             }
-            Ok(SlirpCmd::Input(bytes)) => slirp.input(&bytes),
-
-            Ok(SlirpCmd::TimerModified) | Err(mpsc::RecvTimeoutError::Timeout) => continue,
-
+            SlirpCmd::Input(bytes) => {
+                slirp.input(&bytes);
+                LoopAction::PollTimers
+            }
             // A notification to wake up the poll thread
-            Ok(SlirpCmd::Notify) => {
+            SlirpCmd::Notify => {
                 if let Err(error) = signal_tx.write(&[0]) {
                     warn!(%error, "Failed to signal poll thread");
                 }
-                continue;
+                LoopAction::SkipTimers
             }
-
-            Ok(SlirpCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-
-            Ok(SlirpCmd::ProxyConnect(func, connect_id, fd, af)) => {
+            SlirpCmd::Shutdown => LoopAction::Break,
+            SlirpCmd::ProxyConnect(func, connect_id, fd, af) => {
                 if let Some(func) = func {
                     // Safety: we ensure that func (`SlirpProxyConnectFunc`)
                     // and `connect_opaque` are valid because they originated
@@ -513,20 +530,12 @@ fn slirp_thread(
                 } else {
                     warn!("Proxy connect function not found");
                 }
+                LoopAction::PollTimers
             }
-        }
-
-        // Explicitly store expired timers to release lock
-        let timers = timer_manager.collect_expired();
-        // Handle any expired timers' callback in the slirp thread
-        for timer in timers {
-            slirp.handle_timer(timer);
-        }
-        let duration = start.elapsed().as_secs();
-        if duration > TIMEOUT_SECS {
-            warn!("libslirp command '{cmd_str}' took too long to complete: {duration:?}");
-        }
-    }
+            SlirpCmd::TimerModified => LoopAction::PollTimers,
+        },
+        |timer| slirp.handle_timer(timer),
+    );
     // Shuts down the instance of a slirp stack and release slirp storage. No
     // callbacks occur after this since it calls slirp_cleanup.
     drop(slirp);
@@ -534,6 +543,57 @@ fn slirp_thread(
     // Shutdown slirp_poll_thread -- worst case it sends a PollResult that is
     // ignored since this thread is no longer processing Slirp commands.
     drop(tx_poll);
+}
+
+enum LoopAction {
+    PollTimers,
+    SkipTimers,
+    Break,
+}
+
+fn run_slirp_loop<F, T>(
+    rx: &mpsc::Receiver<SlirpCmd>,
+    timer_manager: &TimerManager,
+    mut on_command: F,
+    mut on_timer: T,
+) where
+    F: FnMut(SlirpCmd) -> LoopAction,
+    T: FnMut(Timer),
+{
+    loop {
+        let min_duration = timer_manager.min_duration();
+        let command = rx.recv_timeout(min_duration);
+        let start = Instant::now();
+
+        let cmd_kind = match &command {
+            Ok(cmd) => cmd.kind(),
+            Err(mpsc::RecvTimeoutError::Timeout) => "Timeout",
+            Err(mpsc::RecvTimeoutError::Disconnected) => "Disconnected",
+        };
+        let action = match command {
+            Ok(SlirpCmd::TimerModified) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                LoopAction::PollTimers
+            }
+            Ok(SlirpCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => LoopAction::Break,
+            Ok(cmd) => on_command(cmd),
+        };
+        match action {
+            LoopAction::PollTimers => {}
+            LoopAction::SkipTimers => continue,
+            LoopAction::Break => break,
+        }
+
+        // Explicitly store expired timers to release lock
+        let timers = timer_manager.collect_expired();
+        // Handle any expired timers' callback in the slirp thread
+        for timer in timers {
+            on_timer(timer);
+        }
+        let duration = start.elapsed();
+        if duration.as_secs() > TIMEOUT_SECS {
+            warn!(cmd_kind, ?duration, "libslirp command took too long to complete");
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1521,11 +1581,7 @@ mod tests {
             let (tx_bytes, rx_bytes) = mpsc::channel::<Bytes>();
             let (tx_proxy_bytes, rx_proxy_bytes) = mpsc::channel::<Bytes>();
             let (tx_cmds, rx_cmds) = mpsc::channel::<SlirpCmd>();
-            let timer_manager = Rc::new(TimerManager {
-                clock: RefCell::new(Instant::now()),
-                map: RefCell::new(HashMap::new()),
-                timers: AtomicUsize::new(1),
-            });
+            let timer_manager = Rc::new(TimerManager::new());
             let ctx = Rc::new(CallbackContext {
                 tx_bytes: Box::new(tx_bytes),
                 tx_cmds,
@@ -1763,6 +1819,195 @@ mod tests {
 
         // SAFETY: `opaque` may be null per `remove_cb`'s `# Safety` contract.
         unsafe { remove_cb(connect_opaque, std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn test_timer_manager_collect_expired_at_boundary() {
+        let tm = TimerManager::new();
+        let key_exact = tm.next_timer();
+        let key_future = tm.next_timer();
+        tm.insert(
+            key_exact,
+            Timer {
+                id: crate::libslirp_sys::SlirpTimerId_SLIRP_TIMER_RA,
+                cb_opaque: 11,
+                expire_time: 100,
+            },
+        );
+        tm.insert(
+            key_future,
+            Timer {
+                id: crate::libslirp_sys::SlirpTimerId_SLIRP_TIMER_RA,
+                cb_opaque: 22,
+                expire_time: 101,
+            },
+        );
+
+        let expired = tm.collect_expired_at(100);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].cb_opaque, 11);
+        assert_eq!(tm.map.borrow().get(&key_exact).unwrap().expire_time, u64::MAX);
+        assert_eq!(tm.map.borrow().get(&key_future).unwrap().expire_time, 101);
+    }
+
+    #[test]
+    fn test_run_slirp_loop_recomputes_min_duration_after_command_arms_timer() {
+        let tm = TimerManager::new();
+        let (tx, rx) = mpsc::channel();
+        tx.send(SlirpCmd::Input(Bytes::new())).unwrap();
+
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let watchdog_tx = tx.clone();
+        let watchdog = thread::spawn(move || {
+            if let Err(mpsc::RecvTimeoutError::Timeout) =
+                done_rx.recv_timeout(Duration::from_secs(5))
+            {
+                let _ = watchdog_tx.send(SlirpCmd::Shutdown);
+            }
+        });
+
+        let mut fired = 0usize;
+        run_slirp_loop(
+            &rx,
+            &tm,
+            |cmd| match cmd {
+                SlirpCmd::Input(_) => {
+                    let key = tm.next_timer();
+                    let now_ms = tm.get_elapsed().as_millis() as u64;
+                    tm.insert(
+                        key,
+                        Timer {
+                            id: crate::libslirp_sys::SlirpTimerId_SLIRP_TIMER_RA,
+                            cb_opaque: 7,
+                            expire_time: now_ms + 25,
+                        },
+                    );
+                    LoopAction::SkipTimers
+                }
+                other => panic!("unexpected command passed to on_command: {other:?}"),
+            },
+            |timer| {
+                if timer.cb_opaque == 7 {
+                    fired += 1;
+                    let _ = tx.send(SlirpCmd::Shutdown);
+                }
+            },
+        );
+        drop(done_tx);
+        watchdog.join().unwrap();
+        assert_eq!(fired, 1);
+    }
+
+    #[test]
+    fn test_run_slirp_loop_fires_zero_delay_timer_on_timer_modified() {
+        let tm = TimerManager::new();
+        let key = tm.next_timer();
+        let now_ms = tm.get_elapsed().as_millis() as u64;
+        tm.insert(
+            key,
+            Timer {
+                id: crate::libslirp_sys::SlirpTimerId_SLIRP_TIMER_RA,
+                cb_opaque: 13,
+                expire_time: now_ms,
+            },
+        );
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(SlirpCmd::TimerModified).unwrap();
+        tx.send(SlirpCmd::Shutdown).unwrap();
+
+        let mut fired = 0usize;
+        run_slirp_loop(
+            &rx,
+            &tm,
+            |cmd| panic!("expected run_slirp_loop to handle {cmd:?} directly"),
+            |timer| {
+                if timer.cb_opaque == 13 {
+                    fired += 1;
+                }
+            },
+        );
+        assert_eq!(fired, 1);
+    }
+
+    #[test]
+    fn test_ra_timer_schedule_initial_burst_and_periodic_interval() {
+        const INITIAL_DELAY_MS: u64 = 3_000;
+
+        let timer_manager = Rc::new(TimerManager::new());
+        let (tx_bytes, rx_bytes) = mpsc::channel();
+        let (tx_cmds, _rx_cmds) = mpsc::channel();
+        let callback_context = CallbackContext {
+            tx_bytes: Box::new(tx_bytes),
+            tx_cmds,
+            poll_fds: Rc::new(RefCell::new(Vec::new())),
+            proxy_manager: None,
+            tx_proxy_bytes: None,
+            timer_manager: timer_manager.clone(),
+        };
+
+        let ra_expire_time = || {
+            timer_manager
+                .map
+                .borrow()
+                .values()
+                .find(|t| t.id == crate::libslirp_sys::SlirpTimerId_SLIRP_TIMER_RA)
+                .map(|t| t.expire_time)
+                .expect("missing SLIRP_TIMER_RA entry")
+        };
+
+        let before_ms = timer_manager.get_elapsed().as_millis() as u64;
+        let slirp = Slirp::new(
+            libslirp_config::SlirpConfig { in6_enabled: true, ..Default::default() },
+            callback_context,
+        );
+        let after_ms = timer_manager.get_elapsed().as_millis() as u64;
+        let init_expire = ra_expire_time();
+        assert!(
+            (before_ms + INITIAL_DELAY_MS..=after_ms + INITIAL_DELAY_MS).contains(&init_expire),
+            "initial RA expire_time {init_expire} outside [{}, {}]",
+            before_ms + INITIAL_DELAY_MS,
+            after_ms + INITIAL_DELAY_MS,
+        );
+        assert_eq!(rx_bytes.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        for (idx, (lo_ms, hi_ms)) in
+            [(3_000_u64, 3_000_u64), (3_000, 3_000), (10_000, 29_999), (10_000, 29_999)]
+                .into_iter()
+                .enumerate()
+        {
+            let tick = idx + 1;
+            let expire_time = ra_expire_time();
+            let ra_timer = timer_manager
+                .collect_expired_at(expire_time)
+                .into_iter()
+                .find(|t| t.id == crate::libslirp_sys::SlirpTimerId_SLIRP_TIMER_RA)
+                .expect("expected SLIRP_TIMER_RA to expire at deadline");
+
+            let before_ms = timer_manager.get_elapsed().as_millis() as u64;
+            slirp.handle_timer(ra_timer);
+            let after_ms = timer_manager.get_elapsed().as_millis() as u64;
+            let next_expire = ra_expire_time();
+
+            let frame = rx_bytes.try_recv().expect("expected RA packet from handle_timer");
+            let packet = netsim_packets::parse(&frame).expect("failed to parse RA frame");
+            let Some(netsim_packets::TransportPacket::Icmpv6(hdr, _)) = packet.transport else {
+                panic!("tick {tick} emitted non-ICMPv6 packet");
+            };
+            assert_eq!(
+                hdr.icmpv6_type,
+                netsim_packets::Icmpv6Type::RouterAdvertisement as u8,
+                "tick {tick} emitted unexpected ICMPv6 type",
+            );
+            assert_eq!(rx_bytes.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+            assert!(
+                (before_ms + lo_ms..=after_ms + hi_ms).contains(&next_expire),
+                "tick {tick} RA expire_time {next_expire} outside [{}, {}]",
+                before_ms + lo_ms,
+                after_ms + hi_ms,
+            );
+        }
     }
 
     // TODO: Add testing for POLLNVAL case

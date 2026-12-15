@@ -15,6 +15,7 @@
 #[cfg(not(windows))]
 mod dns_test;
 mod lifecycle_test;
+mod ra_test;
 #[cfg(not(windows))]
 mod udp_test;
 mod world;
