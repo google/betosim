@@ -54,3 +54,6 @@ device-api = { path = "../device-api", features = ["testing"] }
 netsim-testing = { path = "../testing", features = ["testing"] }
 tracing-subscriber = "0.3"
 uwb-actor = { path = ".", features = ["testing"] }
+
+[lints]
+workspace = true

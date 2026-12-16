@@ -40,3 +40,6 @@ zerocopy = { version = "0.8", features = ["derive"] }
 
 [build-dependencies]
 pdl-compiler = "0.4.2"
+
+[lints]
+workspace = true

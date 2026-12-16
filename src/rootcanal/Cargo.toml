@@ -47,3 +47,6 @@ tokio = { version = "1.32.0", features = [
   "time",
 ] }
 tracing-subscriber = "0.3"
+
+[lints]
+workspace = true

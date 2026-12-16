@@ -98,3 +98,6 @@ cuttlefish = [
   "uwb-actor/cuttlefish",
 ]
 testing = ["wifi-actor/testing"]
+
+[lints]
+workspace = true

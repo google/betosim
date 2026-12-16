@@ -36,3 +36,6 @@ tracing = "0.1"
 actor-framework = { path = "../actor-framework", features = ["testing"] }
 common = { package = "netsim-common", path = "../common", features = ["testing"] }
 daemon = { path = "../daemon" }
+
+[lints]
+workspace = true

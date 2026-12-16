@@ -40,3 +40,6 @@ mockall = "0.14.0"
 
 [features]
 testing = ["dep:mockall"]
+
+[lints]
+workspace = true

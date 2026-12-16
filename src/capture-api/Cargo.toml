@@ -27,3 +27,6 @@ tokio = { version = "1.32.0", features = ["sync"] }
 
 [features]
 testing = ["netsim-model/testing"]
+
+[lints]
+workspace = true

@@ -62,3 +62,6 @@ netsim-model = { path = "../model", features = ["testing"] }
 netsim-testing = { path = "../testing", features = ["testing"] }
 rand = "0.8.5"
 tracing-subscriber = "0.3"
+
+[lints]
+workspace = true

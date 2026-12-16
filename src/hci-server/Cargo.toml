@@ -42,3 +42,6 @@ tracing-subscriber = "0.3"
 
 [features]
 testing = ["device-actor/testing", "device-api/testing", "netsim-model/testing"]
+
+[lints]
+workspace = true

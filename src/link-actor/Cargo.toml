@@ -44,3 +44,6 @@ testing = [
   "link-api/testing",
   "netsim-model/testing",
 ]
+
+[lints]
+workspace = true

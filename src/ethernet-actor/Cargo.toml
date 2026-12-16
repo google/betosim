@@ -51,3 +51,6 @@ testing = [
   "netsim-model/testing",
   "slirp-actor/testing",
 ]
+
+[lints]
+workspace = true

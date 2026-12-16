@@ -37,3 +37,6 @@ tokio-stream = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 verify-macros = { path = "../macros" }
+
+# TODO(b/586546199): Switch to `workspace = true` once standalone lint_config wiring lands.
+[lints]

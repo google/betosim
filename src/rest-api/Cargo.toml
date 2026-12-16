@@ -68,3 +68,6 @@ device-actor = { path = "../device-actor", features = ["testing"] }
 device-api = { path = "../device-api", features = ["testing"] }
 link-api = { path = "../link-api", features = ["testing"] }
 netsim-model = { path = "../model", features = ["testing"] }
+
+[lints]
+workspace = true

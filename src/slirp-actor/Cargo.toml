@@ -51,3 +51,6 @@ zerocopy = "0.8"
 default = ["cuttlefish", "http-proxy"]
 cuttlefish = []
 testing = ["actor-framework/testing", "netsim-model/testing"]
+
+[lints]
+workspace = true

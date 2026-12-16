@@ -63,3 +63,6 @@ testing = [
   "slirp-actor/testing",
   "wifi/testing",
 ]
+
+[lints]
+workspace = true

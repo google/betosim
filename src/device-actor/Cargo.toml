@@ -57,3 +57,6 @@ netsim-model = { path = "../model", features = ["testing"] }
 netsim-testing = { path = "../testing", features = ["testing"] }
 tempfile = "3"
 tokio-stream = "0.1"
+
+[lints]
+workspace = true

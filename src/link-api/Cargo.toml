@@ -30,3 +30,6 @@ mockall = "0.14.0"
 
 [features]
 testing = ["actor-framework/testing", "dep:mockall", "netsim-model/testing"]
+
+[lints]
+workspace = true

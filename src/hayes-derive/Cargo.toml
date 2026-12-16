@@ -30,3 +30,6 @@ syn = { version = "2.0", features = ["full"] }
 [dev-dependencies]
 hayes = { path = "../hayes", features = ["test-utils"] }
 nom = "7"
+
+# TODO(b/586546199): Switch to `workspace = true` once standalone lint_config wiring lands.
+[lints]

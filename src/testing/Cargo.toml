@@ -26,3 +26,6 @@ tokio-stream = "0.1"
 
 [features]
 testing = []
+
+[lints]
+workspace = true

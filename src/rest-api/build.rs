@@ -15,6 +15,10 @@
 use std::{env, fs, path::PathBuf};
 
 #[allow(dead_code, unused_imports)]
+#[allow(
+    clippy::indexing_slicing,
+    reason = "serde_json::Value indexing returns Null instead of panicking"
+)]
 #[path = "src/openapi.rs"]
 mod openapi;
 
@@ -39,9 +43,7 @@ fn main() {
 
     openapi::expand(&mut doc);
     let errors = openapi::validate(&doc);
-    if !errors.is_empty() {
-        panic!("OpenAPI validation errors: {errors:?}");
-    }
+    assert!(errors.is_empty(), "OpenAPI validation errors: {errors:?}");
 
     let rust_code = openapi::generate_rust(&doc);
     fs::write(out_dir.join("openapi_generated.rs"), rust_code)
