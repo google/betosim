@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(not(feature = "cuttlefish"))]
 use crate::world::World;
 
 // Scenario: Global Reset Isolation
@@ -61,4 +60,53 @@ async fn test_global_reset_isolation() {
     // configuration
     world.then_access_point_exists(0, "AndroidWifi").await;
     world.then_access_point_exists_by_ssid("AndroidWifi").await;
+}
+
+// Scenario: Repeated CRUD and global reset cycles restore daemon baseline counts
+//   Given a running Netsim Daemon with baseline device and AP counts
+//   When dynamic devices and APs are created, mutated, optionally deleted, and reset across 5 cycles
+//   Then each reset restores the device list to baseline and retains only the default AP
+#[tokio::test]
+async fn test_crud_and_global_reset_soak_restores_baseline() {
+    let mut world = World::new().await;
+    world.when_spawn_daemon().await;
+
+    let mut baseline_device_ids: Vec<u32> =
+        world.when_list_devices().await.into_iter().map(|d| d.id).collect();
+    baseline_device_ids.sort_unstable();
+    let baseline_aps = world.when_list_access_points().await;
+    assert_eq!(baseline_aps.len(), 1, "Expected only Default AP at baseline");
+
+    for cycle in 0..5 {
+        let ap_id = world.when_create_access_point(&format!("SoakAp-{cycle}"), 36, "a").await;
+        world.when_update_access_point(0, Some("MutatedSoak"), Some(11)).await;
+        let device_id = world.when_create_device(&format!("soak-device-{cycle}"), "beacon").await;
+
+        if cycle % 2 == 0 {
+            world.when_delete_device(device_id).await;
+            world.then_device_list_does_not_contain(device_id).await;
+            world.when_delete_access_point(ap_id).await;
+            world.then_access_point_not_in_list(ap_id).await;
+        }
+
+        world.when_reset_is_called().await;
+
+        let mut after_device_ids: Vec<u32> =
+            world.when_list_devices().await.into_iter().map(|d| d.id).collect();
+        after_device_ids.sort_unstable();
+        assert_eq!(
+            after_device_ids, baseline_device_ids,
+            "Cycle {cycle}: expected baseline device IDs {baseline_device_ids:?} after reset, got {after_device_ids:?}"
+        );
+        let aps_after = world.when_list_access_points().await;
+        let baseline_ap_len = baseline_aps.len();
+        let aps_after_len = aps_after.len();
+        assert_eq!(
+            aps_after_len, baseline_ap_len,
+            "Cycle {cycle}: expected AP count {baseline_ap_len} after reset, got {aps_after_len}"
+        );
+        assert_eq!(aps_after[0].id, 0);
+        assert_eq!(aps_after[0].ssid, "AndroidWifi");
+        assert_eq!(aps_after[0].channel, baseline_aps[0].channel);
+    }
 }
