@@ -114,7 +114,6 @@ NETSIM_TEST_CLIPPY_ALLOWS = {
     "float_cmp": "allow",
     "fn_params_excessive_bools": "allow",
     "ignore_without_reason": "allow",
-    "option_option": "allow",
     "pub_underscore_fields": "allow",
     "range_plus_one": "allow",
     "stable_sort_primitive": "allow",

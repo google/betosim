@@ -84,6 +84,13 @@ impl Guest {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum GlobalStats {
+    Unset,
+    Empty,
+    Present(Vec<u8>),
+}
+
 pub(crate) struct World {
     client: EthernetClient,
     slirp_client: SlirpClient,
@@ -94,7 +101,7 @@ pub(crate) struct World {
     last_reset_chip: Option<Chip>,
     last_listed_chips: Option<Vec<Chip>>,
     last_stats: Option<Box<[NetsimRadioStats]>>,
-    last_global_stats: Option<Option<Vec<u8>>>,
+    last_global_stats: GlobalStats,
 }
 
 impl Drop for World {
@@ -132,7 +139,7 @@ impl World {
             last_reset_chip: None,
             last_listed_chips: None,
             last_stats: None,
-            last_global_stats: None,
+            last_global_stats: GlobalStats::Unset,
         }
     }
 
@@ -287,11 +294,11 @@ impl World {
     pub(crate) async fn when_get_global_stats(&mut self) -> &mut Self {
         match self.client.get_global_stats().await {
             Ok(stats) => {
-                self.last_global_stats = Some(stats);
+                self.last_global_stats = stats.map_or(GlobalStats::Empty, GlobalStats::Present);
                 self.last_error = None;
             }
             Err(err) => {
-                self.last_global_stats = None;
+                self.last_global_stats = GlobalStats::Unset;
                 self.last_error = Some(err);
             }
         }
@@ -502,7 +509,7 @@ impl World {
     }
 
     pub(crate) fn then_global_stats_reported(&self) -> &Self {
-        assert_eq!(self.last_global_stats, Some(None), "expected empty global stats");
+        assert_eq!(self.last_global_stats, GlobalStats::Empty, "expected empty global stats");
         self
     }
 }
