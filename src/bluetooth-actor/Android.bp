@@ -148,6 +148,7 @@ rust_test_host {
         "libprotobuf",
         "librand",
         "libserde",
+        "libtempfile",
         "libthiserror",
         "libtokio",
         "libtokio_stream",

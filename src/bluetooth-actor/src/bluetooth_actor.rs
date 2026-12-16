@@ -14,6 +14,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    path::PathBuf,
     sync::Arc,
 };
 
@@ -125,6 +126,10 @@ pub struct BluetoothActor {
     pub(crate) invalid_packets: HashMap<ChipId, Arc<Mutex<VecDeque<netsim_model::InvalidPacket>>>>,
     pub(crate) mac_allocator: BluetoothMacAllocator,
     pub(crate) disable_address_reuse: bool,
+    /// Unbounded FIFO channel (at most one write per chip create) drained on shutdown.
+    pub(crate) mac_persist_tx: Option<mpsc::UnboundedSender<(PathBuf, String)>>,
+    pub(crate) mac_persist_rx: Option<mpsc::UnboundedReceiver<(PathBuf, String)>>,
+    pub(crate) mac_persist_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl BluetoothActor {
@@ -134,6 +139,7 @@ impl BluetoothActor {
         let initial_chips = HashMap::new();
         let beacon_timeouts = HashMap::new();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (mac_persist_tx, mac_persist_rx) = mpsc::unbounded_channel();
         let rootcanal = Rootcanal::new(
             Box::new(RootcanalCallbacksImpl { chips: chips.clone() }),
             disable_address_reuse,
@@ -156,6 +162,17 @@ impl BluetoothActor {
             invalid_packets: HashMap::new(),
             mac_allocator: BluetoothMacAllocator::default(),
             disable_address_reuse,
+            mac_persist_tx: Some(mac_persist_tx),
+            mac_persist_rx: Some(mac_persist_rx),
+            mac_persist_task: None,
+        }
+    }
+}
+
+impl Drop for BluetoothActor {
+    fn drop(&mut self) {
+        if let Some(handle) = self.mac_persist_task.take() {
+            handle.abort();
         }
     }
 }

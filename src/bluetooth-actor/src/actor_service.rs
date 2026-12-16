@@ -18,7 +18,7 @@ use std::{
 };
 
 use actor_framework::{ActorService, DynContext};
-use common::util::bluetooth_mac::{is_valid_mac_address, normalize_mac_address};
+use common::util::bluetooth_mac::{AvdMacContext, is_valid_mac_address, normalize_mac_address};
 use device_actor::DeviceClient;
 use netsim_model::{
     BluetoothMode, Chip, ChipCreate, ChipId, ChipUpdate, ChipVariant, DeviceId, InvalidPacket,
@@ -113,16 +113,32 @@ impl ActorService for BluetoothActor {
             })
             .collect();
         let mut staged_allocator = None;
+        let mut pending_persist = None;
         let raw_address = match &bluetooth.mode {
             BluetoothMode::Device(_) if has_packet_stream => {
                 if !input_address.is_empty() {
                     validate_mac_address(input_address)?;
                 }
+                let avd_ctx = params.avd_mac.map(|s| AvdMacContext {
+                    avd_dir: s.avd_dir,
+                    persisted_mac: s.persisted_mac,
+                    sibling_macs: s.sibling_macs,
+                });
                 let mut next_allocator = self.mac_allocator.clone();
-                let allocated = next_allocator.allocate(device_key, input_address, &active_macs);
+                let allocated = next_allocator.allocate(
+                    device_key,
+                    input_address,
+                    &active_macs,
+                    avd_ctx.as_ref(),
+                );
                 staged_allocator = Some(next_allocator);
-                allocated
-                    .unwrap_or_else(|| crate::beacon_utils::generate_legacy_address(chip_id.into()))
+                match allocated {
+                    Some(allocation) => {
+                        pending_persist = allocation.persist;
+                        allocation.address
+                    }
+                    None => crate::beacon_utils::generate_legacy_address(chip_id.into()),
+                }
             }
             BluetoothMode::Beacon(bp)
                 if input_address.is_empty() && !bp.ble_beacon.address.is_empty() =>
@@ -248,6 +264,16 @@ impl ActorService for BluetoothActor {
         self.chips.write().insert(chip_id, chip.clone());
         self.initial_chips.insert(chip_id, chip);
         self.invalid_packets.insert(chip_id, invalid_packets);
+        if let Some(avd_dir) = pending_persist
+            && let Some(tx) = &self.mac_persist_tx
+            && let Err(error) = tx.send((avd_dir, assigned_address.clone()))
+        {
+            warn!(
+                code = crate::err::Code::MacPersistFailed as u32,
+                %error,
+                "Dropped off-actor Bluetooth MAC persistence write because worker closed"
+            );
+        }
         if is_device && address_changed && device_id.0 != 0 {
             let dc = self.device_client.clone();
             tokio::spawn(
@@ -596,6 +622,7 @@ mod tests {
             packet_sink: None,
             chip: bt_chip(id, &format!("bt-{}", id.0), bt),
             device_name: None,
+            avd_mac: None,
         };
         let created = actor.handle_create(Some(id), params, ctx).await.expect("create chip");
         assert_eq!(created, id);
@@ -644,7 +671,13 @@ mod tests {
             })),
             ..Default::default()
         })));
-        let params = ChipCreate { packet_stream: None, packet_sink: None, chip, device_name: None };
+        let params = ChipCreate {
+            packet_stream: None,
+            packet_sink: None,
+            chip,
+            device_name: None,
+            avd_mac: None,
+        };
 
         let created = client.0.create_with_id(id, params).await.expect("create beacon");
         assert_eq!(created, id);
@@ -819,6 +852,7 @@ mod tests {
                 packet_sink: Some(sink),
                 chip,
                 device_name: device_name.map(str::to_string),
+                avd_mac: None,
             },
             (tx, rx),
         )
@@ -914,6 +948,7 @@ mod tests {
                 packet_sink: Some(sink),
                 chip: bt_chip(ChipId(1), "rx-chip", Bluetooth { mode, ..Default::default() }),
                 device_name: None,
+                avd_mac: None,
             };
             assert_invalid_create_arg(&mut actor, &mut ctx, params, expected).await;
         }
@@ -938,6 +973,7 @@ mod tests {
                 packet_sink: None,
                 chip: bt_chip(ChipId(1), "rx-chip", Bluetooth { mode, ..Default::default() }),
                 device_name: None,
+                avd_mac: None,
             };
             assert_invalid_create_arg(&mut actor, &mut ctx, params, expected).await;
         }
@@ -1069,6 +1105,7 @@ mod tests {
             packet_sink: None,
             chip: bt_chip(id, "bt-stats", Bluetooth::default()),
             device_name: None,
+            avd_mac: None,
         };
         actor.handle_create(Some(id), params, &mut ctx).await.unwrap();
         let pkt = InvalidPacket {

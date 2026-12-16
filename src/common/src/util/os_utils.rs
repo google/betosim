@@ -50,24 +50,39 @@ pub fn get_discovery_directory() -> PathBuf {
     get_discovery_directory_with_env(|k| env::var(k))
 }
 
-pub(crate) fn get_discovery_directory_with_env<F>(get_env: F) -> PathBuf
+/// Returns the discovery directory path without logging `DiscoveryEnvMissing`.
+pub(crate) fn discovery_directory_path() -> PathBuf {
+    discovery_directory_path_with_env(|k| env::var(k)).0
+}
+
+fn discovery_directory_path_with_env<F>(get_env: F) -> (PathBuf, bool)
 where
     F: Fn(&str) -> Result<String, env::VarError>,
 {
     // $TMPDIR is the temp directory on buildbots
     if let Ok(test_env_p) = get_env("TMPDIR") {
-        return PathBuf::from(test_env_p);
+        return (PathBuf::from(test_env_p), false);
     }
-    let mut path = if let Ok(env_p) = get_env(DISCOVERY.root_env) {
-        PathBuf::from(env_p)
+    let (mut path, missing) = if let Ok(env_p) = get_env(DISCOVERY.root_env) {
+        (PathBuf::from(env_p), false)
     } else {
+        (PathBuf::from("/tmp"), true)
+    };
+    path.push(DISCOVERY.subdir);
+    (path, missing)
+}
+
+pub(crate) fn get_discovery_directory_with_env<F>(get_env: F) -> PathBuf
+where
+    F: Fn(&str) -> Result<String, env::VarError>,
+{
+    let (path, missing) = discovery_directory_path_with_env(get_env);
+    if missing {
         warn!(
             code = crate::err::Code::DiscoveryEnvMissing as u32,
             "No discovery env for {}, using /tmp", DISCOVERY.root_env
         );
-        PathBuf::from("/tmp")
-    };
-    path.push(DISCOVERY.subdir);
+    }
     path
 }
 
@@ -293,6 +308,19 @@ mod tests {
         expected.push(DISCOVERY.subdir);
         assert_eq!(actual, expected);
         assert_eq!(table.snapshot(), vec![(crate::err::Code::DiscoveryEnvMissing as u32, 1)]);
+    }
+
+    #[test]
+    fn test_discovery_directory_path_missing_env_skips_error_code() {
+        let (table, _guard) = crate::util::netsim_logger::isolated_error_stats();
+        let (actual, missing) =
+            discovery_directory_path_with_env(|_key| Err(env::VarError::NotPresent));
+
+        let mut expected = PathBuf::from("/tmp");
+        expected.push(DISCOVERY.subdir);
+        assert_eq!(actual, expected);
+        assert!(missing);
+        assert!(table.snapshot().is_empty());
     }
 
     #[test]

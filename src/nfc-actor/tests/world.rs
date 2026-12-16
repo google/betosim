@@ -313,6 +313,7 @@ impl NfcWorld {
             packet_sink: Some(Box::pin(packet_sink)),
             chip: netsim_model::Chip { device_id, ..Default::default() },
             device_name: None,
+            avd_mac: None,
         };
 
         let create_res = self.actor.handle_create(Some(chip_id), params, &mut self.ctx).await;
@@ -477,6 +478,7 @@ impl NfcClientWorld {
             packet_sink: Some(packet_sink),
             chip,
             device_name: None,
+            avd_mac: None,
         };
 
         self.client.create(chip_id, params).await.expect("create NFC chip via NfcClient");

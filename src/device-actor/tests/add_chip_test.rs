@@ -495,6 +495,7 @@ async fn test_cellular_data_and_ethernet_first_chip_preserve_kind_and_allow_unna
                 chip: netsim_model::Chip { kind: first_kind, variant: None, ..Default::default() },
                 packet_stream: None,
                 packet_sink: None,
+                avd_mac: None,
             })
             .await
             .unwrap();
@@ -523,6 +524,7 @@ async fn test_cellular_data_and_ethernet_first_chip_preserve_kind_and_allow_unna
                 },
                 packet_stream: None,
                 packet_sink: None,
+                avd_mac: None,
             })
             .await
             .unwrap();
@@ -570,6 +572,7 @@ async fn test_unspecified_first_chip_with_none_variant_returns_unsupported() {
             },
             packet_stream: None,
             packet_sink: None,
+            avd_mac: None,
         })
         .await
         .unwrap_err();

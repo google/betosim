@@ -82,6 +82,7 @@ rust_test(
         "@rand",
         "@rootcanal//:lib_rootcanal_ffi",
         "@serde",
+        "@tempfile",
         "@thiserror",
         "@tokio",
         "@tokio-stream",

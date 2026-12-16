@@ -1207,6 +1207,7 @@ impl World {
                 ))),
                 ..Default::default()
             },
+            avd_mac: None,
         }
     }
 

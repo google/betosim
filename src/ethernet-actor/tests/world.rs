@@ -142,6 +142,7 @@ impl World {
             packet_sink: None,
             chip: chip(kind),
             device_name: None,
+            avd_mac: None,
         };
         self.client.create(ChipId(id), params).await.expect("given_chip create");
         self
@@ -187,6 +188,7 @@ impl World {
             packet_sink: Some(packet_sink),
             chip,
             device_name: None,
+            avd_mac: None,
         };
         self.client.create(id, params).await.expect("given_guest_chip create");
         self.guests.insert(id, Guest { mac, ip, uplink, downlink });
@@ -199,6 +201,7 @@ impl World {
             packet_sink: None,
             chip: chip(kind),
             device_name: None,
+            avd_mac: None,
         };
         self.last_error = self.client.create(ChipId(id), params).await.err();
         self

@@ -362,5 +362,6 @@ fn create_add_chip_params(guid: &str, chip_name: &str) -> device_api::DeviceAddC
             ))),
             ..Default::default()
         },
+        avd_mac: None,
     }
 }

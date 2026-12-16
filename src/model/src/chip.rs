@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use crate::{
+    bluetooth::AvdMacSnapshot,
     chip_error::ChipError,
     client_error::ClientError,
     device::{DeviceId, Pose, api::PoseUpdate},
@@ -158,6 +159,8 @@ pub struct ChipCreate {
     pub chip: Chip,
     /// Optional parent device name for create-time resource allocation.
     pub device_name: Option<String>,
+    /// Optional pre-loaded AVD Bluetooth MAC state for create-time allocation.
+    pub avd_mac: Option<AvdMacSnapshot>,
 }
 
 impl fmt::Debug for ChipCreate {
@@ -165,6 +168,7 @@ impl fmt::Debug for ChipCreate {
         f.debug_struct("ChipCreate")
             .field("chip", &self.chip)
             .field("device_name", &self.device_name)
+            .field("avd_mac", &self.avd_mac)
             .finish_non_exhaustive()
     }
 }

@@ -1981,6 +1981,7 @@ impl World {
         kind: ChipKind,
         device_name: &str,
         adb_serial: &str,
+        avd_path: &str,
     ) -> IsolatedPacketStream {
         let ch = ChannelBuilder::new(Arc::clone(&self.env))
             .use_local_subchannel_pool(true)
@@ -1996,6 +1997,7 @@ impl World {
         device_info.name = device_name.to_string();
         device_info.kind = "EMULATOR".to_string();
         device_info.adb_serial = adb_serial.to_string();
+        device_info.avd_path = avd_path.to_string();
 
         let mut chip_info = ChipInfo::new();
         chip_info.chip = MessageField::some(chip);
@@ -2016,7 +2018,7 @@ impl World {
         device_name: &str,
         adb_serial: &str,
     ) {
-        let s = self.connect_emulator_stream(ChipKind::WIFI, device_name, adb_serial).await;
+        let s = self.connect_emulator_stream(ChipKind::WIFI, device_name, adb_serial, "").await;
         self.packet_streams.push(s);
     }
 
@@ -2126,7 +2128,15 @@ impl World {
     }
 
     pub async fn when_connect_bt_emu(&mut self, name: &str) -> IsolatedPacketStream {
-        self.connect_emulator_stream(ChipKind::BLUETOOTH, name, "").await
+        self.when_connect_bt_emu_with_avd_path(name, "").await
+    }
+
+    pub async fn when_connect_bt_emu_with_avd_path(
+        &mut self,
+        name: &str,
+        avd_path: &str,
+    ) -> IsolatedPacketStream {
+        self.connect_emulator_stream(ChipKind::BLUETOOTH, name, "", avd_path).await
     }
 
     pub async fn then_grpc_bt_addresses_for(&mut self, name: &str, count: usize) -> Vec<String> {

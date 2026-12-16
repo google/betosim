@@ -29,7 +29,8 @@ use device_api::{
 };
 use link_api::LinkClient;
 use netsim_model::{
-    Chip, ChipClient, ChipCreate, ChipId, ChipKind, ChipUpdate, PacketSink, PacketStream,
+    AvdMacSnapshot, Chip, ChipClient, ChipCreate, ChipId, ChipKind, ChipUpdate, PacketSink,
+    PacketStream,
 };
 use netsim_proto::protobuf::Message;
 use serde::{Deserialize, Serialize};
@@ -824,6 +825,7 @@ impl DeviceActor {
         mut chip: netsim_model::Chip,
         packet_stream: Option<PacketStream>,
         packet_sink: Option<PacketSink>,
+        avd_mac: Option<AvdMacSnapshot>,
     ) -> Result<ChipId, DeviceError> {
         if let Some(netsim_model::ChipVariant::Bluetooth(ref bt)) = chip.variant
             && let netsim_model::BluetoothMode::Beacon(ref beacon_params) = bt.mode
@@ -949,6 +951,7 @@ impl DeviceActor {
             packet_sink,
             chip: chip.clone(),
             device_name: (!entity.device.name.is_empty()).then(|| entity.device.name.clone()),
+            avd_mac,
         };
 
         chip_client.create(chip_id, chip_create_params).await?;
@@ -985,6 +988,7 @@ impl DeviceActor {
         params: DeviceCreate,
         packet_stream: Option<PacketStream>,
         packet_sink: Option<PacketSink>,
+        avd_mac: Option<AvdMacSnapshot>,
         ctx: &mut DynContext<Self>,
     ) -> Result<DeviceId, DeviceError> {
         info!("DeviceActor: Create device {}", params.device_config.name);
@@ -1005,6 +1009,7 @@ impl DeviceActor {
             chip,
             packet_stream,
             packet_sink,
+            avd_mac,
         )
         .await?;
 
@@ -1075,6 +1080,7 @@ impl DeviceActor {
                 params.chip,
                 params.packet_stream,
                 params.packet_sink,
+                params.avd_mac,
             )
             .await
             {
@@ -1110,6 +1116,7 @@ impl DeviceActor {
                     create_params,
                     params.packet_stream,
                     params.packet_sink,
+                    params.avd_mac,
                     ctx,
                 )
                 .await?;
@@ -1491,7 +1498,7 @@ impl ActorService for DeviceActor {
         {
             return Err(DeviceError::AlreadyExists(effective_name.clone()));
         }
-        self.perform_create_device(id, params, None, None, ctx).await
+        self.perform_create_device(id, params, None, None, None, ctx).await
     }
 
     async fn handle_get(
@@ -1688,6 +1695,7 @@ impl ActorService for DeviceActor {
                     chip,
                     packet_stream,
                     packet_sink,
+                    None,
                 )
                 .await;
                 match chip_id_res {

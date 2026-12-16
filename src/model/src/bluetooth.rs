@@ -13,7 +13,10 @@
 // limitations under the License.
 
 // Rust definitions for Bluetooth related structures
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
 use netsim_types::BtControllerProperties;
 use serde::{Deserialize, Serialize};
@@ -115,6 +118,14 @@ pub enum BluetoothMode {
     Scanner(ScannerParams),
     /// A raw link-layer sniffer for baseband capture.
     Sniffer(SnifferParams),
+}
+
+/// Pre-loaded disk state for an AVD's Bluetooth MAC configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AvdMacSnapshot {
+    pub avd_dir: PathBuf,
+    pub persisted_mac: Option<String>,
+    pub sibling_macs: HashSet<String>,
 }
 
 /// Parameters for creating a virtual Bluetooth device.

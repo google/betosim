@@ -1082,6 +1082,17 @@ fn test_default_startup_without_tcp_port_preserves_platform_tcp_policy() {
     );
 }
 
+const IDLE_SHUTDOWN_TIMEOUT_MS: u64 = 10_000;
+
+fn assert_distinct_valid_mac_pair(pair: &[String], expected: &str) {
+    let [first, second] = pair else {
+        panic!("expected 2 emulators, got {pair:?}");
+    };
+    assert_ne!(first, second);
+    assert!(pair.iter().any(|m| m == expected), "missing {expected} in {pair:?}");
+    assert!(pair.iter().all(|m| daemon::is_valid_mac_address(m)), "invalid MAC in {pair:?}");
+}
+
 // Scenario: Concurrent duplicate emulators get distinct MACs and reclaim on reboot
 #[tokio::test]
 async fn test_concurrent_duplicate_bt_emulators_get_distinct_macs_and_reclaim_on_reboot() {
@@ -1094,12 +1105,7 @@ async fn test_concurrent_duplicate_bt_emulators_get_distinct_macs_and_reclaim_on
     let _e2 = w.when_connect_bt_emu("Pixel_9_dup_mac").await;
     let pair = w.then_grpc_bt_addresses_for("Pixel_9_dup_mac", 2).await;
     // Then both emulators stay connected with valid, distinct Bluetooth MACs
-    let [first, second] = pair.as_slice() else {
-        panic!("expected 2 emulators, got {pair:?}");
-    };
-    assert_ne!(first, second);
-    assert!(pair.iter().any(|m| m == &mac1), "missing {mac1} in {pair:?}");
-    assert!(pair.iter().all(|m| daemon::is_valid_mac_address(m)), "invalid MAC in {pair:?}");
+    assert_distinct_valid_mac_pair(&pair, &mac1);
     let mac2 = pair.iter().find(|m| m.as_str() != mac1).unwrap().clone();
     // When the first emulator disconnects and a replacement connects
     drop(e1);
@@ -1107,4 +1113,115 @@ async fn test_concurrent_duplicate_bt_emulators_get_distinct_macs_and_reclaim_on
     let _e3 = w.when_connect_bt_emu("Pixel_9_dup_mac").await;
     // Then the reconnecting emulator reclaims the released primary MAC
     assert_eq!(w.then_grpc_bt_addresses_for("Pixel_9_dup_mac", 2).await, pair);
+}
+
+// Scenario: AVD MACs persist across graceful idle shutdown and reverse-order restart
+#[tokio::test]
+async fn test_bt_mac_persists_across_daemon_restart_in_reverse_order() {
+    // Given an AVD root with Phone (.avd directory) and Watch (.ini pointer) plus a daemon
+    let root = tempfile::tempdir().unwrap();
+    let avd_a = root.path().join("Phone.avd");
+    let avd_b = root.path().join("Watch.avd");
+    let ini_b = root.path().join("Watch.ini");
+    std::fs::create_dir_all(&avd_a).unwrap();
+    std::fs::create_dir_all(&avd_b).unwrap();
+    std::fs::write(&ini_b, format!("path={}\n", avd_b.display())).unwrap();
+    let (path_a, path_b) = (avd_a.to_str().unwrap(), ini_b.to_str().unwrap());
+
+    let mut w1 = World::new_with_cli_args(&["--disable-address-reuse"]).await;
+    w1.when_spawn_daemon().await;
+
+    // When Phone then Watch connect, disconnect, and the daemon shuts down on idle
+    let a1 = w1.when_connect_bt_emu_with_avd_path("Phone", path_a).await;
+    let mac_a = w1.then_grpc_bt_addresses_for("Phone", 1).await.pop().unwrap();
+    let b1 = w1.when_connect_bt_emu_with_avd_path("Watch", path_b).await;
+    let mac_b = w1.then_grpc_bt_addresses_for("Watch", 1).await.pop().unwrap();
+    assert!(daemon::is_valid_mac_address(&mac_a) && daemon::is_valid_mac_address(&mac_b));
+    assert_ne!(mac_a, mac_b);
+    drop((a1, b1));
+    w1.then_daemon_shutdown(IDLE_SHUTDOWN_TIMEOUT_MS).await;
+
+    // Then both distinct MACs are flushed to their respective netsim.ini files
+    assert_eq!(
+        std::fs::read_to_string(avd_a.join("netsim.ini")).unwrap(),
+        format!("bluetooth.address = {mac_a}\n")
+    );
+    assert_eq!(
+        std::fs::read_to_string(avd_b.join("netsim.ini")).unwrap(),
+        format!("bluetooth.address = {mac_b}\n")
+    );
+
+    // When a fresh daemon starts and Watch reconnects before Phone
+    let mut w2 = World::new_with_cli_args(&["--disable-address-reuse"]).await;
+    w2.when_spawn_daemon().await;
+    let b2 = w2.when_connect_bt_emu_with_avd_path("Watch", path_b).await;
+
+    // Then Watch and Phone each reclaim their original persisted MACs
+    assert_eq!(w2.then_grpc_bt_addresses_for("Watch", 1).await, vec![mac_b]);
+    let a2 = w2.when_connect_bt_emu_with_avd_path("Phone", path_a).await;
+    assert_eq!(w2.then_grpc_bt_addresses_for("Phone", 1).await, vec![mac_a]);
+    drop((b2, a2));
+    w2.then_daemon_shutdown(IDLE_SHUTDOWN_TIMEOUT_MS).await;
+}
+
+// Scenario: Wiped AVD skips offline sibling AVD MAC across daemon restart
+#[tokio::test]
+async fn test_wiped_avd_skips_offline_sibling_mac_across_restart() {
+    // Given an AVD root with Phone and a wiped Tablet AVD, where Phone persists a MAC and exits
+    let root = tempfile::tempdir().unwrap();
+    let avd_a = root.path().join("Phone.avd");
+    let avd_c = root.path().join("Tablet.avd");
+    std::fs::create_dir_all(&avd_a).unwrap();
+    std::fs::create_dir_all(&avd_c).unwrap();
+
+    let mut w1 = World::new_with_cli_args(&["--disable-address-reuse"]).await;
+    w1.when_spawn_daemon().await;
+    let a1 = w1.when_connect_bt_emu_with_avd_path("Phone", avd_a.to_str().unwrap()).await;
+    let mac_a = w1.then_grpc_bt_addresses_for("Phone", 1).await.pop().unwrap();
+    drop(a1);
+    w1.then_daemon_shutdown(IDLE_SHUTDOWN_TIMEOUT_MS).await;
+
+    // When Tablet connects to a fresh daemon while Phone is offline, then Phone reconnects
+    let mut w2 = World::new_with_cli_args(&["--disable-address-reuse"]).await;
+    w2.when_spawn_daemon().await;
+    let c2 = w2.when_connect_bt_emu_with_avd_path("Tablet", avd_c.to_str().unwrap()).await;
+    let mac_c = w2.then_grpc_bt_addresses_for("Tablet", 1).await.pop().unwrap();
+
+    // Then Tablet gets a distinct MAC while Phone keeps its persisted MAC and Tablet persists
+    assert!(daemon::is_valid_mac_address(&mac_c));
+    assert_ne!(mac_c, mac_a);
+    let a2 = w2.when_connect_bt_emu_with_avd_path("Phone", avd_a.to_str().unwrap()).await;
+    assert_eq!(w2.then_grpc_bt_addresses_for("Phone", 1).await, vec![mac_a]);
+    drop((c2, a2));
+    w2.then_daemon_shutdown(IDLE_SHUTDOWN_TIMEOUT_MS).await;
+    assert_eq!(
+        std::fs::read_to_string(avd_c.join("netsim.ini")).unwrap(),
+        format!("bluetooth.address = {mac_c}\n")
+    );
+}
+
+// Scenario: Concurrent shared-AVD emulators get distinct MACs without overwriting netsim.ini
+#[tokio::test]
+async fn test_concurrent_shared_avd_bt_emulators_preserve_netsim_ini() {
+    // Given an AVD with a persisted MAC in netsim.ini and a running daemon
+    let (dir, persisted) = (tempfile::tempdir().unwrap(), "BB:BB:BB:00:30:01");
+    let avd = dir.path().join("Pixel_8_shared.avd");
+    let ini = format!("bluetooth.address = {persisted}\n");
+    std::fs::create_dir_all(&avd).unwrap();
+    std::fs::write(avd.join("netsim.ini"), &ini).unwrap();
+    let mut w = World::new_with_cli_args(&["--disable-address-reuse"]).await;
+    w.when_spawn_daemon().await;
+
+    // When two emulators connect concurrently using the same AVD path
+    let path = avd.to_str().unwrap();
+    let e1 = w.when_connect_bt_emu_with_avd_path("Pixel_8_shared", path).await;
+    assert_eq!(w.then_grpc_bt_addresses_for("Pixel_8_shared", 1).await, vec![persisted]);
+    let e2 = w.when_connect_bt_emu_with_avd_path("Pixel_8_shared", path).await;
+    let pair = w.then_grpc_bt_addresses_for("Pixel_8_shared", 2).await;
+
+    // Then both stay connected with distinct valid MACs and netsim.ini is unchanged after shutdown
+    assert_distinct_valid_mac_pair(&pair, persisted);
+    drop((e1, e2));
+    w.then_daemon_shutdown(IDLE_SHUTDOWN_TIMEOUT_MS).await;
+    assert_eq!(std::fs::read_to_string(avd.join("netsim.ini")).unwrap(), ini);
 }

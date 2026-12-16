@@ -18,7 +18,7 @@ use actor_framework::{ActorLifecycle, FrameworkError};
 use bluetooth_actor::BluetoothError;
 use bytes::Bytes;
 use common::util::{bluetooth_mac::is_valid_mac_address, netsim_logger::isolated_error_stats};
-use netsim_model::{ChipClient, ChipError, ChipId, DeviceId};
+use netsim_model::{AvdMacSnapshot, ChipClient, ChipError, ChipId, DeviceId};
 use netsim_packets::Reset;
 use tokio::time::Duration;
 
@@ -392,4 +392,53 @@ async fn test_malformed_explicit_mac_returns_invalid_address() {
         ),
         "expected InvalidAddress, got {err:?}"
     );
+}
+
+// Scenario: AVD MAC persists on shutdown and colliding or duplicate creates skip writes
+#[tokio::test]
+async fn test_avd_mac_persists_on_shutdown_and_skips_colliding_or_duplicate_writes() {
+    // Given two temporary AVD directories and a BluetoothActor with address reuse disabled
+    let dir = tempfile::tempdir().unwrap();
+    let avd = dir.path().join("Pixel_9.avd");
+    let dup_avd = dir.path().join("Dup.avd");
+    std::fs::create_dir_all(&avd).unwrap();
+    std::fs::create_dir_all(&dup_avd).unwrap();
+    let mut world = World::new_with_device_actions(false);
+    let snap = AvdMacSnapshot { avd_dir: avd.clone(), ..Default::default() };
+
+    // When two stream-backed chips share the same AVD snapshot concurrently
+    let (c1, m1) = world
+        .when_create_stream_device_chip_with_avd(None, "", Some("Pixel_9"), Some(snap.clone()))
+        .await
+        .unwrap();
+    let (_, m2) = world
+        .when_create_stream_device_chip_with_avd(None, "", Some("Pixel_9"), Some(snap))
+        .await
+        .unwrap();
+
+    // Then the concurrent chips receive distinct MACs
+    assert_ne!(m1, m2);
+
+    // When a third create collides on an existing ChipId with another AVD snapshot
+    let dup_snap = AvdMacSnapshot { avd_dir: dup_avd.clone(), ..Default::default() };
+    let err = world
+        .when_create_stream_device_chip_with_avd(Some(c1), "", Some("Dup"), Some(dup_snap))
+        .await
+        .unwrap_err();
+
+    // Then creation fails with ChipExists
+    assert!(matches!(
+        err,
+        FrameworkError::ServiceError(BluetoothError::Chip(ChipError::ChipExists(_)))
+    ));
+
+    // When the actor shuts down gracefully
+    world.when_shutdown_actor().await;
+
+    // Then only the first AVD MAC is persisted and the rejected duplicate leaves no netsim.ini
+    assert_eq!(
+        std::fs::read_to_string(avd.join("netsim.ini")).unwrap(),
+        format!("bluetooth.address = {m1}\n")
+    );
+    assert!(!dup_avd.join("netsim.ini").exists());
 }

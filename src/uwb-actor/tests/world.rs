@@ -304,6 +304,7 @@ impl World {
             packet_sink: Some(sink),
             chip,
             device_name: None,
+            avd_mac: None,
         };
 
         self.client.create(id, params).await?;
@@ -632,7 +633,13 @@ impl World {
         chip.device_id = DeviceId(1);
         chip.pose.position = pos;
 
-        let params = ChipCreate { packet_stream: None, packet_sink: None, chip, device_name: None };
+        let params = ChipCreate {
+            packet_stream: None,
+            packet_sink: None,
+            chip,
+            device_name: None,
+            avd_mac: None,
+        };
         self.client.create(id, params).await
     }
 

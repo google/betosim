@@ -16,12 +16,14 @@ use std::time::Duration;
 
 use actor_framework::{ActorLifecycle, ActorService, DynContext};
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tracing::{error, info};
+use tracing::{error, info, instrument::WithSubscriber, warn};
 
 use crate::{BluetoothEvent, bluetooth_actor::BluetoothActor};
 
 const ROOTCANAL_TICK_INTERVAL: Duration = Duration::from_millis(10);
 const INTERNAL_EVENT_STREAM_ID: usize = 0;
+// Bound shutdown drain below NetsimDaemon's 5s ACTOR_TEARDOWN_TIMEOUT.
+const MAC_PERSIST_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl ActorLifecycle for BluetoothActor {
     async fn on_start(&mut self, runtime: &mut DynContext<Self>) {
@@ -34,6 +36,43 @@ impl ActorLifecycle for BluetoothActor {
                 INTERNAL_EVENT_STREAM_ID,
                 Box::pin(UnboundedReceiverStream::new(rx)),
             );
+        }
+
+        if let Some(mut persist_rx) = self.mac_persist_rx.take() {
+            self.mac_persist_task = Some(tokio::spawn(
+                async move {
+                    while let Some((avd_dir, address)) = persist_rx.recv().await {
+                        let _ =
+                            common::util::bluetooth_mac::persist_netsim_mac(avd_dir, address).await;
+                    }
+                }
+                .with_current_subscriber(),
+            ));
+        }
+    }
+
+    async fn on_shutdown(&mut self) {
+        self.mac_persist_tx.take();
+        let Some(handle) = self.mac_persist_task.as_mut() else { return };
+        match tokio::time::timeout(MAC_PERSIST_SHUTDOWN_TIMEOUT, handle).await {
+            Ok(Ok(())) => self.mac_persist_task = None,
+            Ok(Err(error)) => {
+                self.mac_persist_task = None;
+                warn!(
+                    %error,
+                    code = crate::err::Code::MacPersistFailed as u32,
+                    "Background Bluetooth MAC persistence worker failed on shutdown"
+                );
+            }
+            Err(_) => {
+                if let Some(handle) = self.mac_persist_task.take() {
+                    handle.abort();
+                }
+                warn!(
+                    code = crate::err::Code::MacPersistFailed as u32,
+                    "Timed out draining background Bluetooth MAC persistence writes on shutdown"
+                );
+            }
         }
     }
 

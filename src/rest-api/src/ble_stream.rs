@@ -121,6 +121,7 @@ pub(super) async fn upgrade(
             }))),
             ..Default::default()
         },
+        avd_mac: None,
     };
 
     let device_id = match device_client.add_chip(add_chip).await {

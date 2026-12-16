@@ -464,6 +464,7 @@ async fn handle_add(
             ))),
             ..Default::default()
         },
+        avd_mac: None,
     };
 
     let device_id =

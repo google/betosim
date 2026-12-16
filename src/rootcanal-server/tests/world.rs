@@ -197,6 +197,7 @@ impl World {
                 enabled: true,
                 ..Default::default()
             },
+            avd_mac: None,
         };
 
         let device_id =

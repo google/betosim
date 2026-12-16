@@ -78,6 +78,7 @@ fn build_device_add_chip_request(
         packet_sink: Some(packet_sink),
         device_config: DeviceConfig { name, visible: true, ..Default::default() },
         chip,
+        avd_mac: None,
     }
 }
 

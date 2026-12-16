@@ -439,6 +439,7 @@ mod tests {
                 ..Default::default()
             },
             device_name: None,
+            avd_mac: None,
         };
         (params, stream_tx)
     }

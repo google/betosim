@@ -103,6 +103,7 @@ pub(crate) async fn setup_virtual_chip(
             device_info,
         },
         chip,
+        avd_mac: None,
     };
 
     device_client.add_chip_with_id(request).await.map_err(ServerError::DeviceActor)

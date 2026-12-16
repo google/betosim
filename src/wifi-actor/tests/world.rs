@@ -740,6 +740,7 @@ impl World {
             packet_sink: Some(packet_sink),
             chip,
             device_name: None,
+            avd_mac: None,
         };
 
         self.wifi_client.create(ChipId(chip_id), params).await.expect("Failed to create chip");

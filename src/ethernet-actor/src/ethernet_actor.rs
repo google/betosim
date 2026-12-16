@@ -304,6 +304,7 @@ mod tests {
             packet_sink: None,
             chip: Chip { kind: ChipKind::ETHERNET, ..Default::default() },
             device_name: None,
+            avd_mac: None,
         };
         let err = raw_client.create(params).await.expect_err("expected missing chip id error");
         assert!(

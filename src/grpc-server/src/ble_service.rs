@@ -80,6 +80,7 @@ fn build_ble_chip(
         packet_sink: Some(app_sink),
         device_config,
         chip,
+        avd_mac: None,
     };
 
     (add_chip, packet_rx)

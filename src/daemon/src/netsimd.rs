@@ -129,6 +129,10 @@ fn cellular_chip_variant(
     })
 }
 
+fn has_legacy_bt_mac_id(chip: &packet_stream::Chip) -> bool {
+    chip.kind == ChipKind::BLUETOOTH && chip.address.is_empty() && is_valid_mac_address(&chip.id)
+}
+
 async fn build_chip_variant(
     chip: &mut packet_stream::Chip,
     device_name: &str,
@@ -138,11 +142,8 @@ async fn build_chip_variant(
     match chip.kind {
         ChipKind::BLUETOOTH => {
             // Legacy clients pass the MAC as chip.id when chip.address is unset.
-            let address = if chip.address.is_empty() && is_valid_mac_address(&chip.id) {
-                chip.id.clone()
-            } else {
-                chip.address.clone()
-            };
+            let address =
+                if has_legacy_bt_mac_id(chip) { chip.id.clone() } else { chip.address.clone() };
             let bt_properties =
                 chip.bt_properties.take().map(netsim_model::Controller::from).unwrap_or_default();
             let preset = bt_properties.config.preset.clone();
@@ -246,12 +247,17 @@ async fn handle_new_connection(
 
     let api_sink: ApiPacketSink = Box::pin(sink.sink_map_err(io::Error::other));
 
+    let avd_path = chip_info.device_info.as_ref().map_or("", |d| d.avd_path.as_str());
+    let avd_mac =
+        device_actor::load_avd_mac_snapshot(chip.kind, has_legacy_bt_mac_id(&chip), avd_path).await;
+
     let request = DeviceAddChip {
         device_guid,
         packet_stream: Some(api_stream),
         packet_sink: Some(api_sink),
         device_config,
         chip: chip_instance,
+        avd_mac,
     };
 
     if let Err(error) = device_client.add_chip(request).await {
@@ -460,6 +466,8 @@ pub struct NetsimDaemon {
     platform_tasks: platform::PlatformTasks,
     /// The DeviceActor task handle.
     device_task: tokio::task::JoinHandle<()>,
+    /// The BluetoothActor task handle, drained on shutdown to flush `netsim.ini` writes.
+    bt_task: tokio::task::JoinHandle<()>,
     /// The CaptureActor task handle.
     capture_task: tokio::task::JoinHandle<()>,
     /// Directory for session artifacts (pcaps, stats, zip archives).
@@ -491,6 +499,7 @@ impl Drop for NetsimDaemon {
         }
         self.platform_tasks.abort();
         self.device_task.abort();
+        self.bt_task.abort();
         self.capture_task.abort();
     }
 }
@@ -936,7 +945,6 @@ impl NetsimDaemon {
 
         // Spawn server tasks
         let mut join_set = JoinSet::new();
-        join_set.spawn(bt_runner.run(bt_actor_state));
         join_set.spawn(wifi_runner.run(wifi_actor_state));
         join_set.spawn(eth_runner.run(eth_actor_state));
         join_set.spawn(ap_runner.run(ap_actor_state));
@@ -945,6 +953,9 @@ impl NetsimDaemon {
         join_set.spawn(link_runner.run(link_actor_state));
         join_set.spawn(uwb_runner.run(uwb_actor));
         join_set.spawn(nfc_runner.run(nfc_actor_state));
+
+        // Spawn BluetoothActor separately so shutdown deterministically drains netsim.ini writes
+        let bt_task = tokio::spawn(bt_runner.run(bt_actor_state));
 
         // Spawn CaptureActor separately so shutdown can deterministically await flush
         let capture_dir =
@@ -1030,6 +1041,7 @@ impl NetsimDaemon {
             ws_task,
             platform_tasks,
             device_task,
+            bt_task,
             capture_task,
             artifact_dir,
             ini_path,
@@ -1096,6 +1108,14 @@ impl NetsimDaemon {
             if let Err(error) = res {
                 warn!(%error, "ChipActor shutdown error");
             }
+        }
+        // Only drain bt_task if shutdown was dispatched via chip_clients;
+        // otherwise awaiting it would stall until ACTOR_TEARDOWN_TIMEOUT.
+        if self.chip_clients.contains_key(&ChipKind::BLUETOOTH)
+            && !self.bt_task.is_finished()
+            && let Err(error) = (&mut self.bt_task).await
+        {
+            warn!(%error, "BluetoothActor task exited with error on shutdown");
         }
         // Shut down CaptureActor after packet producers have stopped, and await
         // task completion so all buffered PCAP data is flushed and file handles
@@ -1189,6 +1209,9 @@ impl NetsimDaemon {
                             "Secondary server task set is unexpectedly empty".to_string(),
                         )
                     };
+                }
+                bt_result = &mut self.bt_task => {
+                    break Self::handle_secondary_task_completion("BluetoothActor", bt_result);
                 }
                 capture_result = &mut self.capture_task => {
                     break Self::handle_secondary_task_completion("CaptureActor", capture_result);
@@ -1623,6 +1646,8 @@ mod tests {
         JoinSetPanics,
         JoinSetExitsEarly,
         JoinSetEmpty,
+        BtPanics,
+        BtExitsEarly,
         CapturePanics,
         CaptureExitsEarly,
         HttpPanics,
@@ -1699,6 +1724,7 @@ mod tests {
             ws_task: None,
             platform_tasks,
             device_task,
+            bt_task: tokio::spawn(std::future::pending()),
             capture_task,
             artifact_dir: temp_dir.path().to_path_buf(),
             link_client: Box::new(link_client),
@@ -1729,6 +1755,13 @@ mod tests {
             }
             MonitoredTaskFailure::JoinSetEmpty => {
                 daemon.join_set = JoinSet::new();
+            }
+            MonitoredTaskFailure::BtPanics => {
+                std::mem::replace(&mut daemon.bt_task, tokio::spawn(async { panic!("boom") }))
+                    .abort();
+            }
+            MonitoredTaskFailure::BtExitsEarly => {
+                std::mem::replace(&mut daemon.bt_task, tokio::spawn(async {})).abort();
             }
             MonitoredTaskFailure::CapturePanics => {
                 std::mem::replace(&mut daemon.capture_task, tokio::spawn(async { panic!("boom") }))
@@ -1762,6 +1795,8 @@ mod tests {
             (MonitoredTaskFailure::JoinSetPanics, "Secondary server task"),
             (MonitoredTaskFailure::JoinSetExitsEarly, "Secondary server task"),
             (MonitoredTaskFailure::JoinSetEmpty, "Secondary server task"),
+            (MonitoredTaskFailure::BtPanics, "BluetoothActor"),
+            (MonitoredTaskFailure::BtExitsEarly, "BluetoothActor"),
             (MonitoredTaskFailure::CapturePanics, "CaptureActor"),
             (MonitoredTaskFailure::CaptureExitsEarly, "CaptureActor"),
             (MonitoredTaskFailure::HttpPanics, "HTTP server"),

@@ -16,7 +16,10 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::chip::{PacketSink, PacketStream};
+use crate::{
+    bluetooth::AvdMacSnapshot,
+    chip::{PacketSink, PacketStream},
+};
 
 // DEVICE SERVICE
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -452,6 +455,7 @@ pub struct DeviceAddChip {
     pub packet_sink: Option<PacketSink>,
     pub device_config: DeviceConfig,
     pub chip: crate::chip::Chip,
+    pub avd_mac: Option<AvdMacSnapshot>,
 }
 impl fmt::Debug for DeviceAddChip {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -459,6 +463,7 @@ impl fmt::Debug for DeviceAddChip {
             .field("device_guid", &self.device_guid)
             .field("device_config", &self.device_config)
             .field("chip", &self.chip)
+            .field("avd_mac", &self.avd_mac)
             .finish_non_exhaustive()
     }
 }

@@ -107,8 +107,8 @@ pub use crate::stats::{
 pub use crate::{
     ap::{Ap, ApCreate, ApUpdate, DEFAULT_WIFI_BSSID, DEFAULT_WIFI_SSID, WifiMode},
     bluetooth::{
-        BeaconParams, Bluetooth, BluetoothCreate, BluetoothMode, BluetoothUpdate, Controller,
-        DeviceParams, PacketType, ScannerParams, SnifferParams,
+        AvdMacSnapshot, BeaconParams, Bluetooth, BluetoothCreate, BluetoothMode, BluetoothUpdate,
+        Controller, DeviceParams, PacketType, ScannerParams, SnifferParams,
         beacon::{
             AdvertiseData, AdvertiseDataUpdate, AdvertiseMode, AdvertiseSettings,
             AdvertiseSettingsUpdate, AdvertiseTxPower, BleBeacon, BleBeaconUpdate, Interval,

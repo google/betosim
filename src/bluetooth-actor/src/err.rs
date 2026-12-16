@@ -49,6 +49,8 @@ pub(crate) enum Code {
     StreamClosedChipDeleteFailed = 56002,
     /// Failed to delete a chip after its outbound sink task closed.
     SinkClosedChipDeleteFailed = 56003,
+    /// Failed to enqueue or drain an off-actor Bluetooth MAC persistence write.
+    MacPersistFailed = 56004,
 }
 
 #[cfg(test)]
@@ -66,6 +68,7 @@ mod tests {
         Code::ReceiveHciError,
         Code::StreamClosedChipDeleteFailed,
         Code::SinkClosedChipDeleteFailed,
+        Code::MacPersistFailed,
     ];
 
     #[test]
@@ -84,7 +87,8 @@ mod tests {
                 | Code::SyncChipAddressFailed
                 | Code::ReceiveHciError
                 | Code::StreamClosedChipDeleteFailed
-                | Code::SinkClosedChipDeleteFailed => {}
+                | Code::SinkClosedChipDeleteFailed
+                | Code::MacPersistFailed => {}
             }
             let val = code as u32;
             assert!((50_001..=59_999).contains(&val), "{code:?} ({val}) out of BLUETOOTH band");
