@@ -41,5 +41,9 @@ fn main() {
             eprintln!("Netsim daemon failed to start: {e}");
             process::exit(1);
         }
+        RunResult::RuntimeError(e) => {
+            eprintln!("Netsim daemon exited abnormally: {e}");
+            process::exit(1);
+        }
     }
 }

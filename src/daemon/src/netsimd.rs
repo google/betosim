@@ -81,6 +81,7 @@ const TEARDOWN_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(15);
 pub enum RunResult {
     ExitedNormally,
     InitializationError(String),
+    RuntimeError(String),
 }
 
 pub(crate) fn init_error<E: std::fmt::Display>(e: E) -> RunResult {
@@ -1110,29 +1111,31 @@ impl NetsimDaemon {
         }
     }
 
-    fn handle_device_actor_completion(&self, result: Result<(), tokio::task::JoinError>) {
-        info!("DeviceActor exited. Shutting down daemon.");
-        if let Err(error) = result {
-            error!(%error, "DeviceActor panicked");
+    fn handle_device_actor_completion(result: Result<(), tokio::task::JoinError>) -> RunResult {
+        match result {
+            Ok(()) => {
+                info!("DeviceActor exited. Shutting down daemon.");
+                RunResult::ExitedNormally
+            }
+            Err(error) => {
+                error!(%error, "DeviceActor exited abnormally");
+                RunResult::RuntimeError(format!("DeviceActor exited abnormally: {error}"))
+            }
         }
     }
 
     fn handle_secondary_task_completion(
-        &mut self,
-        result: Option<Result<(), tokio::task::JoinError>>,
-    ) -> bool {
+        task_name: &str,
+        result: Result<(), tokio::task::JoinError>,
+    ) -> RunResult {
         match result {
-            Some(Ok(())) => {
-                info!("A secondary server task completed. Shutting down.");
-                true
+            Ok(()) => {
+                error!(task = task_name, "Monitored task exited unexpectedly. Shutting down.");
+                RunResult::RuntimeError(format!("{task_name} exited unexpectedly"))
             }
-            Some(Err(error)) => {
-                error!(%error, "A secondary server task panicked");
-                true
-            }
-            None => {
-                // Should not happen as we have multiple tasks
-                true
+            Err(error) => {
+                error!(task = task_name, %error, "Monitored task exited abnormally");
+                RunResult::RuntimeError(format!("{task_name} exited abnormally: {error}"))
             }
         }
     }
@@ -1146,7 +1149,7 @@ impl NetsimDaemon {
         let shutdown_signal = shutdown_signal();
         pin_mut!(shutdown_signal);
 
-        loop {
+        let run_result = loop {
             tokio::select! {
                 // Branch 1: Handle incoming gRPC/UDS streams (New Clients)
                 accept_result = self.streams.accept_any() => {
@@ -1173,34 +1176,34 @@ impl NetsimDaemon {
 
                 // Branch 2: Wait for DeviceActor to complete (primary shutdown signal)
                 device_result = &mut self.device_task => {
-                    self.handle_device_actor_completion(device_result);
-                    break;
+                    break Self::handle_device_actor_completion(device_result);
                 }
 
-                // Branch 3: Wait for a task in the JoinSet or CaptureActor to complete (abnormal shutdown)
+                // Branch 3: Wait for a monitored secondary task to complete (abnormal shutdown)
                 join_result = self.join_set.join_next() => {
-                    if self.handle_secondary_task_completion(join_result) {
-                        break;
-                    }
+                    break if let Some(result) = join_result {
+                        Self::handle_secondary_task_completion("Secondary server task", result)
+                    } else {
+                        error!("Secondary server task set is unexpectedly empty");
+                        RunResult::RuntimeError(
+                            "Secondary server task set is unexpectedly empty".to_string(),
+                        )
+                    };
                 }
                 capture_result = &mut self.capture_task => {
-                    if self.handle_secondary_task_completion(Some(capture_result)) {
-                        break;
-                    }
+                    break Self::handle_secondary_task_completion("CaptureActor", capture_result);
                 }
                 http_result = &mut self.http_task => {
-                    if self.handle_secondary_task_completion(Some(http_result)) {
-                        break;
-                    }
+                    break Self::handle_secondary_task_completion("HTTP server", http_result);
                 }
 
                 // Branch 4: Graceful shutdown
                 () = &mut shutdown_signal => {
                     info!("Shutting down gracefully...");
-                    break;
+                    break RunResult::ExitedNormally;
                 }
             }
-        }
+        };
         // Hard watchdog armed with a disarm channel: if actor teardown,
         // zipping, or a C++ FFI destructor (`Drop` of `NetsimDaemon`) hangs
         // past `TEARDOWN_WATCHDOG_TIMEOUT` while `netsim.ini.lock` is still
@@ -1255,7 +1258,7 @@ impl NetsimDaemon {
         // armed, then disarm it.
         drop(self);
         drop(watchdog_tx);
-        RunResult::ExitedNormally
+        run_result
     }
 }
 
@@ -1611,5 +1614,171 @@ mod tests {
         assert_eq!(cell.sim_profile.as_deref(), Some("<p/>"));
         assert_eq!(cell.phone_number.as_deref(), Some("15551234567"));
         assert_eq!(cell.timezone_override.as_deref(), Some("UTC"));
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum MonitoredTaskFailure {
+        DevicePanics,
+        DeviceCancelled,
+        JoinSetPanics,
+        JoinSetExitsEarly,
+        JoinSetEmpty,
+        CapturePanics,
+        CaptureExitsEarly,
+        HttpPanics,
+        HttpExitsEarly,
+    }
+
+    struct TestDaemon {
+        daemon: NetsimDaemon,
+        device_client: DeviceClient,
+        // Dropped last so `_ini_guard` releases the lock before removal.
+        _temp_dir: tempfile::TempDir,
+    }
+
+    fn make_test_daemon() -> TestDaemon {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let ini_file = IniFile::new_for_dir(temp_dir.path().to_path_buf(), 1).unwrap();
+        let IniFileAccess::Writer(uninit) = ini_file.try_acquire().unwrap() else {
+            panic!("expected IniFileAccess::Writer");
+        };
+        let ini_guard = uninit.write(&HashMap::new()).unwrap();
+        let ini_path = ini_guard.path().clone();
+        let ini_lock_inode = ini_guard.lock_inode();
+
+        let (link_runner, link_client) = link_actor::new();
+        drop(link_runner);
+        let (slirp_runner, slirp_client) = slirp_actor::new();
+        drop(slirp_runner);
+        let (_wifi_runner, wifi_client) = wifi_actor::new();
+
+        let next_chip_id = Arc::new(AtomicU32::new(0));
+        let (device_runner, device_client) = device_actor::new();
+        let device_actor = device_actor::DeviceActor::new(
+            HashMap::new(),
+            next_chip_id.clone(),
+            None,
+            Box::new(link_client.clone()),
+            None,
+            None,
+            String::new(),
+            Some(temp_dir.path().join("netsim_session_stats.json")),
+            None,
+            Arc::new(netsim_model::FrontendStats::default()),
+        );
+        let device_task = tokio::spawn(device_runner.run(device_actor));
+
+        let (capture_runner, capture_client) = capture_actor::new();
+        let capture_task =
+            tokio::spawn(capture_runner.run(capture_actor::CaptureActor::new(false, None)));
+
+        let mut join_set = JoinSet::new();
+        join_set.spawn(std::future::pending());
+
+        #[cfg(feature = "cuttlefish")]
+        let platform_tasks = platform::PlatformTasks::default();
+        #[cfg(not(feature = "cuttlefish"))]
+        let platform_tasks = platform::PlatformTasks;
+
+        let daemon = NetsimDaemon {
+            join_set,
+            streams: Streams::new(),
+            ini_path,
+            ini_lock_inode,
+            device_client: device_client.clone(),
+            capture_client,
+            next_chip_id,
+            listener_addresses: HashMap::new(),
+            args: Args::default(),
+            grpc_server: None,
+            http_port: None,
+            http_task: tokio::spawn(std::future::pending()),
+            hci_port: None,
+            hci_task: None,
+            ws_port: None,
+            ws_task: None,
+            platform_tasks,
+            device_task,
+            capture_task,
+            artifact_dir: temp_dir.path().to_path_buf(),
+            link_client: Box::new(link_client),
+            slirp_client,
+            wifi_client,
+            chip_clients: HashMap::new(),
+            _ini_guard: ini_guard,
+        };
+        TestDaemon { daemon, device_client, _temp_dir: temp_dir }
+    }
+
+    fn apply_monitored_task_failure(daemon: &mut NetsimDaemon, failure: MonitoredTaskFailure) {
+        match failure {
+            MonitoredTaskFailure::DevicePanics => {
+                std::mem::replace(&mut daemon.device_task, tokio::spawn(async { panic!("boom") }))
+                    .abort();
+            }
+            MonitoredTaskFailure::DeviceCancelled => {
+                let handle = tokio::spawn(std::future::pending());
+                handle.abort();
+                std::mem::replace(&mut daemon.device_task, handle).abort();
+            }
+            MonitoredTaskFailure::JoinSetPanics => {
+                daemon.join_set.spawn(async { panic!("boom") });
+            }
+            MonitoredTaskFailure::JoinSetExitsEarly => {
+                daemon.join_set.spawn(async {});
+            }
+            MonitoredTaskFailure::JoinSetEmpty => {
+                daemon.join_set = JoinSet::new();
+            }
+            MonitoredTaskFailure::CapturePanics => {
+                std::mem::replace(&mut daemon.capture_task, tokio::spawn(async { panic!("boom") }))
+                    .abort();
+            }
+            MonitoredTaskFailure::CaptureExitsEarly => {
+                std::mem::replace(&mut daemon.capture_task, tokio::spawn(async {})).abort();
+            }
+            MonitoredTaskFailure::HttpPanics => {
+                std::mem::replace(&mut daemon.http_task, tokio::spawn(async { panic!("boom") }))
+                    .abort();
+            }
+            MonitoredTaskFailure::HttpExitsEarly => {
+                std::mem::replace(&mut daemon.http_task, tokio::spawn(async {})).abort();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_run_daemon_exits_normally_on_device_actor_shutdown() {
+        let harness = make_test_daemon();
+        harness.device_client.shutdown().await.unwrap();
+        assert_eq!(harness.daemon.run_daemon().await, RunResult::ExitedNormally);
+    }
+
+    #[tokio::test]
+    async fn test_run_daemon_returns_error_on_abnormal_monitored_task_exit() {
+        for (failure, expected_task) in [
+            (MonitoredTaskFailure::DevicePanics, "DeviceActor"),
+            (MonitoredTaskFailure::DeviceCancelled, "DeviceActor"),
+            (MonitoredTaskFailure::JoinSetPanics, "Secondary server task"),
+            (MonitoredTaskFailure::JoinSetExitsEarly, "Secondary server task"),
+            (MonitoredTaskFailure::JoinSetEmpty, "Secondary server task"),
+            (MonitoredTaskFailure::CapturePanics, "CaptureActor"),
+            (MonitoredTaskFailure::CaptureExitsEarly, "CaptureActor"),
+            (MonitoredTaskFailure::HttpPanics, "HTTP server"),
+            (MonitoredTaskFailure::HttpExitsEarly, "HTTP server"),
+        ] {
+            let mut harness = make_test_daemon();
+            let ini_path = harness.daemon.ini_path.clone();
+            apply_monitored_task_failure(&mut harness.daemon, failure);
+            let result = harness.daemon.run_daemon().await;
+            let RunResult::RuntimeError(message) = result else {
+                panic!("case {failure:?}: expected RuntimeError, got {result:?}");
+            };
+            assert!(
+                message.contains(expected_task),
+                "case {failure:?}: expected {expected_task:?} in {message:?}"
+            );
+            assert!(!ini_path.exists(), "case {failure:?}: expected teardown to unlink netsim.ini");
+        }
     }
 }
