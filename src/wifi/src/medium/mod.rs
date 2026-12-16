@@ -16,8 +16,13 @@ mod core;
 mod path_loss;
 mod rx;
 mod tx;
-pub mod tx_packet_state;
+mod tx_packet_state;
 mod types;
 mod utils;
 
-pub use self::{core::Medium, types::Station, utils::create_hwsim_msg_from_frame};
+pub use self::{
+    core::Medium,
+    tx_packet_state::{GuestPacketOutcome, PendingApFtm},
+    types::Station,
+    utils::{create_hwsim_msg_from_frame, ieee80211_to_ethernet},
+};

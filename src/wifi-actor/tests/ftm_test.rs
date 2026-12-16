@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use netsim_model::Position;
+use netsim_model::{ChipId, Position};
 
 use crate::world::{WIFI_CHANNEL_6_FREQ_MHZ, World};
 
@@ -456,4 +456,30 @@ async fn assert_ftm_rtt_zero_for_initiator(initiator_pos: Position) {
 
     // And the responder receives nothing
     world.then_chip_receives_nothing(1).await;
+}
+
+// Scenario: Resetting a chip restores its non-default initial position in Medium for FTM
+#[tokio::test]
+async fn test_reset_restores_initial_position_for_ftm() {
+    // Given a chip positioned 300m from a default-origin responder and moved to
+    // the origin before resetting
+    let mut world = World::new().await;
+    world.given_a_chip_at_position(ChipId(1), Position { x: DISTANCE_M, y: 0.0, z: 0.0 }).await;
+    world.given_a_chip(2).await;
+    world.then_chip_receives_tx_nack(0).await;
+    world.then_chip_receives_tx_nack(1).await;
+
+    world.given_chip_position(0, Position::default()).await;
+    world.when_chip_rx_is_drained(0).await;
+    world.when_chip_rx_is_drained(1).await;
+
+    // When the chip is reset and transmits an FTM request to chip 2
+    world.when_chip_is_reset(world.chips[0].id).await;
+    world.when_chip_transmits_ftm_request(0, 1).await;
+
+    // Then the initial non-default position is restored for RTT measurement
+    world.then_chip_receives_tx_info_ack(0).await;
+    world
+        .then_chip_receives_ftm_measurement_rtt_ps(0, EXPECTED_300M_RTT_PS, RTT_TOLERANCE_PS)
+        .await;
 }

@@ -17,19 +17,13 @@ use std::{
     time::Duration,
 };
 
-use bytes::Bytes;
-use netsim_packets::{FrameDirection, HwsimFrame, HwsimMsg, Ieee80211, management_subtype};
-use tracing::debug;
-
-const MAC_MDNS_IPV4: [u8; 6] = [0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB];
-const MAC_MDNS_IPV6: [u8; 6] = [0x33, 0x33, 0x00, 0x00, 0x00, 0xFB];
-
-fn is_m2u_candidate(dest_mac: &netsim_packets::MacAddress) -> bool {
-    dest_mac.bytes == MAC_MDNS_IPV4 || dest_mac.bytes == MAC_MDNS_IPV6
-}
+use netsim_packets::{
+    FrameDirection, HwsimFrame, HwsimMsg, Ieee80211, MacAddress, management_subtype,
+};
+use tracing::{debug, trace};
 
 use crate::{
-    KeyStore,
+    DownlinkEthernetOutcome, ETHERNET_HEADER_LEN, KeyStore,
     err::Code,
     error::{WifiError, WifiResult},
     medium::{
@@ -44,11 +38,17 @@ use crate::{
     stats::WifiApi,
 };
 
+const MAC_MDNS_IPV4: [u8; 6] = [0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB];
+const MAC_MDNS_IPV6: [u8; 6] = [0x33, 0x33, 0x00, 0x00, 0x00, 0xFB];
 const MGMT_FIXED_PARAMS_LEN: usize = size_of::<netsim_packets::BeaconFixedFields>();
 const P2P_ATTR_CAPABILITY: u8 = 2;
 const P2P_GROUP_CAP_GROUP_OWNER: u8 = 0x01;
 // P2P_ATTR_LISTEN_CHANNEL (ID 6): Country(3) + RegClass(1) + Channel(1)
 const P2P_ATTR_LISTEN_CHANNEL: u8 = 6;
+
+fn is_m2u_candidate(dest_mac: &MacAddress) -> bool {
+    dest_mac.bytes == MAC_MDNS_IPV4 || dest_mac.bytes == MAC_MDNS_IPV6
+}
 
 fn p2p_ie_bodies(ies: &[u8]) -> impl Iterator<Item = &[u8]> {
     use netsim_packets::{IeIterator, p2p, tags};
@@ -74,18 +74,10 @@ fn p2p_attrs(ies: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
 
 // Packets flowing from Medium to Guest (Destination)
 impl<K: KeyStore> Medium<K> {
-    /// Encodes a HwsimMsg and pushes it to the output queue.
-    ///
-    /// This helper simplifies the error handling and queue management for
-    /// outgoing packets.
-    fn push_packet(
-        &mut self,
-        client_id: u32,
-        msg: &HwsimMsg,
-        out_queue: &mut Vec<(u32, Bytes)>,
-    ) -> WifiResult<()> {
+    /// Encodes a HwsimMsg and pushes it to the guest outbound queue.
+    fn push_packet(&mut self, client_id: u32, msg: &HwsimMsg) -> WifiResult<()> {
         let packet = msg.encode_to_vec().map_err(|e| WifiError::Internal(Box::from(e)))?.into();
-        out_queue.push((client_id, packet));
+        self.guest_tx_queue.push((client_id, packet));
         Ok(())
     }
 
@@ -160,12 +152,11 @@ impl<K: KeyStore> Medium<K> {
         targets
     }
 
-    pub fn ack_frame(
+    pub(super) fn ack_frame(
         &mut self,
         client_id: u32,
         frame: &HwsimFrame,
         acked: bool,
-        out_queue: &mut Vec<(u32, Bytes)>,
     ) -> WifiResult<()> {
         let tx_mac = frame.ieee80211.get_addr2();
         if !acked
@@ -177,81 +168,105 @@ impl<K: KeyStore> Medium<K> {
             client.on_tx_nack(tx_mac);
         }
         let tx_info = build_tx_info(&frame.hwsim_msg, acked)?;
-        self.push_packet(client_id, &tx_info, out_queue)?;
+        self.push_packet(client_id, &tx_info)?;
         self.incr_tx(client_id)
     }
 
-    /// Processes an IEEE 802.3 packet (Ethernet frame), typically from Slirp or
-    /// a Tun interface.
-    ///
-    /// Converts the Ethernet frame to an IEEE 802.11 frame and routes it.
-    pub fn process_ieee8023_response(
+    fn route_ieee8023_packet(
         &mut self,
         packet: &[u8],
-        out_queue: &mut Vec<(u32, Bytes)>,
+        dest_mac: MacAddress,
         now: Duration,
+        conversion_err: fn(String) -> WifiError,
     ) -> WifiResult<()> {
-        if self.debug.debug_no_traffic || self.debug.debug_no_network {
-            return Ok(());
-        }
-        // Try to determine the destination MacAddress from the Ethernet header
-        let Some(dest_mac_bytes) = packet.first_chunk::<6>() else {
-            return Err(WifiError::Internal(Box::from(
-                "Failed to parse Ethernet Destination MAC: packet too short",
-            )));
-        };
-        let dest_mac = netsim_packets::MacAddress::new(*dest_mac_bytes);
-
         if dest_mac.is_broadcast() || dest_mac.is_multicast() {
             for bssid in self.key_store.bssids() {
-                let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if let Ok(ieee80211) = netsim_packets::Ieee80211::from_ieee8023_qos(
-                    packet,
-                    bssid,
-                    FrameDirection::FromAp,
-                    true,
-                    seq,
-                ) {
-                    let _ = self.route_infra_packet(ieee80211, out_queue, now);
+                let seq = self.next_seq();
+                if let Ok(ieee80211) =
+                    Ieee80211::from_ieee8023_qos(packet, bssid, FrameDirection::FromAp, true, seq)
+                {
+                    let _ = self.route_infra_packet(ieee80211, now);
                 }
             }
             return Ok(());
         }
 
         let Some(bssid) = self.key_store.get_station_bssid(&dest_mac) else {
-            debug!("Dropping unicast packet to unknown station {}", dest_mac);
+            debug!("Dropping unicast packet to unknown station {dest_mac}");
             return Ok(());
         };
 
-        let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let ieee80211 = netsim_packets::Ieee80211::from_ieee8023_qos(
-            packet,
-            bssid,
-            FrameDirection::FromAp,
-            true,
-            seq,
-        )
-        .map_err(|e| WifiError::Internal(Box::from(e)))?;
-        self.route_infra_packet(ieee80211, out_queue, now)
+        let seq = self.next_seq();
+        let ieee80211 =
+            Ieee80211::from_ieee8023_qos(packet, bssid, FrameDirection::FromAp, true, seq)
+                .map_err(conversion_err)?;
+        self.route_infra_packet(ieee80211, now)
+    }
+
+    /// Processes a downlink Ethernet frame from an infra gateway (Slirp or TAP),
+    /// recording RX packet and throughput metrics and queuing resulting 802.11
+    /// HWSIM frames for delivery via [`Self::drain_guest_packets`].
+    pub fn handle_downlink_ethernet(
+        &mut self,
+        packet: &[u8],
+        now: Duration,
+    ) -> DownlinkEthernetOutcome {
+        self.wifi_stats.incr_network_packets_rx();
+        let Some(dest_mac_bytes) = packet.first_chunk::<6>() else {
+            return DownlinkEthernetOutcome::PacketTooShort;
+        };
+        let dest_mac = MacAddress::new(*dest_mac_bytes);
+        self.wifi_stats
+            .record_download_bytes(packet.len().saturating_sub(ETHERNET_HEADER_LEN), now);
+        if self.debug.debug_no_traffic {
+            return DownlinkEthernetOutcome::Handled;
+        }
+        if let Err(err) =
+            self.route_ieee8023_packet(packet, dest_mac, now, |e| WifiError::Frame(Box::from(e)))
+        {
+            self.wifi_stats.log_and_incr_err_count(&err);
+        }
+        DownlinkEthernetOutcome::Handled
+    }
+
+    /// Processes an IEEE 802.3 packet (Ethernet frame) injected on the medium
+    /// control/host-mDNS path, converting it to 802.11 and queuing delivery.
+    pub fn process_ieee8023_response(&mut self, packet: &[u8], now: Duration) -> WifiResult<()> {
+        if self.debug.debug_no_traffic || self.debug.debug_no_network {
+            return Ok(());
+        }
+        let Some(dest_mac_bytes) = packet.first_chunk::<6>() else {
+            return Err(WifiError::Internal(Box::from(
+                "Failed to parse Ethernet Destination MAC: packet too short",
+            )));
+        };
+        let dest_mac = MacAddress::new(*dest_mac_bytes);
+        self.route_ieee8023_packet(packet, dest_mac, now, |e| WifiError::Internal(Box::from(e)))
+    }
+
+    /// Processes a raw IEEE 802.11 frame received from the hosted AP backend and
+    /// queues resulting HWSIM deliveries in [`Self::drain_guest_packets`].
+    pub fn handle_ap_frame(&mut self, frame: &[u8], now: Duration) {
+        trace!("AP_PKT: len {}", frame.len());
+        self.wifi_stats.incr_hostapd_frames_rx();
+        if !frame.is_empty() {
+            let res = self.transmit_from_infra(frame, now);
+            self.wifi_stats.log_outcome(res, |_, ()| {});
+        }
     }
 
     /// Entry point for transmitting raw IEEE 802.11 bytes from the
     /// infrastructure.
     ///
     /// Decodes the packet and delegates to `route_infra_packet`.
-    pub fn transmit_from_infra(
-        &mut self,
-        packet: &[u8],
-        out_queue: &mut Vec<(u32, Bytes)>,
-        now: Duration,
-    ) -> WifiResult<()> {
+    pub(super) fn transmit_from_infra(&mut self, packet: &[u8], now: Duration) -> WifiResult<()> {
         if self.debug.debug_no_traffic {
             return Ok(());
         }
         let ieee80211 = Ieee80211::decode_full(packet).map_err(|e| {
             WifiError::Internal(Box::from(format!("Failed to process IEEE 802.11 response: {e}")))
         })?;
-        self.route_infra_packet(ieee80211, out_queue, now)
+        self.route_infra_packet(ieee80211, now)
     }
 
     /// Returns whether `client_id` can receive a non-Beacon hosted-AP frame on `freq`.
@@ -283,7 +298,6 @@ impl<K: KeyStore> Medium<K> {
     pub(super) fn route_infra_packet(
         &mut self,
         ieee80211: Ieee80211,
-        out_queue: &mut Vec<(u32, Bytes)>,
         now: Duration,
     ) -> WifiResult<()> {
         self.sync_ap_stations();
@@ -339,7 +353,7 @@ impl<K: KeyStore> Medium<K> {
                 }
                 let mut target_frame = ieee80211.clone();
                 if is_m2u_conversion {
-                    let target_mac = netsim_packets::MacAddress::new(dest.addr.into());
+                    let target_mac = MacAddress::new(dest.addr.into());
                     target_frame.set_destination(&target_mac);
                 }
 
@@ -365,7 +379,7 @@ impl<K: KeyStore> Medium<K> {
                     signal_dbm,
                 )?;
                 self.wifi_stats.incr_hwsim_frames_tx();
-                self.push_packet(dest.client_id, &msg, out_queue)?;
+                self.push_packet(dest.client_id, &msg)?;
                 self.incr_rx(dest.client_id)?;
             }
         }
@@ -405,11 +419,10 @@ impl<K: KeyStore> Medium<K> {
         }
     }
 
-    pub fn transmit(
+    pub(super) fn transmit(
         &mut self,
         frame: &HwsimFrame,
         ieee80211: &Ieee80211,
-        out_queue: &mut Vec<(u32, Bytes)>,
         now: Duration,
     ) -> WifiResult<bool> {
         self.parse_action_frame(ieee80211);
@@ -547,7 +560,7 @@ impl<K: KeyStore> Medium<K> {
                     Ok(msg) => {
                         self.wifi_stats.incr_wmedium_frames_tx();
                         self.wifi_stats.incr_hwsim_frames_tx();
-                        self.push_packet(dest.client_id, &msg, out_queue)?;
+                        self.push_packet(dest.client_id, &msg)?;
                         self.incr_rx(dest.client_id)?;
                         if (!flooded || targets_len == 1)
                             && self
@@ -863,8 +876,8 @@ mod tests {
         P2P_ATTR_LISTEN_CHANNEL, P2P_GROUP_CAP_GROUP_OWNER,
     };
     use crate::{
-        DebugArgs,
-        key_store::testing::TestKeyStore,
+        DebugArgs, DownlinkEthernetOutcome, ETHERNET_HEADER_LEN,
+        key_store::{KeyStore, testing::TestKeyStore},
         medium::{
             core::Medium,
             types::{MulticastTargetPreference, Station, TxActivity},
@@ -1141,29 +1154,136 @@ mod tests {
         .unwrap();
         let frame = HwsimFrame::parse(&msg).unwrap();
 
-        let mut out_queue = Vec::new();
-        let acked = medium.transmit(&frame, &ieee80211, &mut out_queue, Duration::ZERO).unwrap();
+        let acked = medium.transmit(&frame, &ieee80211, Duration::ZERO).unwrap();
         assert!(!acked);
+        let out_queue: Vec<_> = medium.drain_guest_packets().collect();
         let dest_clients: HashSet<u32> = out_queue.iter().map(|(c, _)| *c).collect();
         assert_eq!(out_queue.len(), 2);
         assert_eq!(dest_clients, HashSet::from([2, 3]));
     }
 
     #[test]
-    fn test_process_ieee8023_response_unknown_station_logs_at_debug() {
+    fn test_handle_downlink_ethernet_unknown_station_logs_at_debug() {
         let (mut medium, _) = test_medium();
-        let mut out_queue = Vec::new();
-        let (res, warn_count, debug_count) = count_unknown_station_drop_logs(|| {
-            medium.process_ieee8023_response(
-                &UNKNOWN_STATION_ETHERNET_FRAME,
-                &mut out_queue,
-                Duration::ZERO,
-            )
+        let (outcome, warn_count, debug_count) = count_unknown_station_drop_logs(|| {
+            medium.handle_downlink_ethernet(&UNKNOWN_STATION_ETHERNET_FRAME, TX_TEST_CLOCK_BASE)
         });
 
-        assert!(res.is_ok());
+        assert_eq!(outcome, DownlinkEthernetOutcome::Handled);
+        assert_eq!(medium.wifi_stats.counts.network_packets_rx, 1);
+        assert_eq!(medium.wifi_stats.counts.frame_error, 0);
         assert_eq!(warn_count, 0, "unknown station unicast drop should not log warn");
         assert_eq!(debug_count, 1, "unknown station unicast drop should log debug");
+    }
+
+    #[test]
+    fn test_handle_downlink_ethernet_multicast_fans_out_to_bssid() {
+        let (mut medium, key_store) = test_medium();
+        let bssid = MacAddress::new(HOSTED_BSSID);
+        let sta = MacAddress::new(SRC_MAC);
+        key_store.add_bssid(bssid);
+        medium.insert_station_for_test(1, sta);
+
+        let mut bcast_eth = UNKNOWN_STATION_ETHERNET_FRAME.to_vec();
+        bcast_eth[..6].copy_from_slice(&BROADCAST_MAC);
+        assert_eq!(
+            medium.handle_downlink_ethernet(&bcast_eth, TX_TEST_CLOCK_BASE),
+            DownlinkEthernetOutcome::Handled
+        );
+        assert_eq!(medium.drain_guest_packets().len(), 1);
+        assert_eq!(medium.wifi_stats.counts.network_packets_rx, 1);
+    }
+
+    #[test]
+    fn test_handle_downlink_ethernet_short_packet_returns_packet_too_short() {
+        let (mut medium, _) = test_medium();
+        assert_eq!(
+            medium.handle_downlink_ethernet(&[0x01, 0x02, 0x03], TX_TEST_CLOCK_BASE),
+            DownlinkEthernetOutcome::PacketTooShort
+        );
+        assert_eq!(medium.wifi_stats.counts.network_packets_rx, 1);
+        assert_eq!(medium.wifi_stats.counts.frame_error, 0);
+        assert!(medium.drain_guest_packets().next().is_none());
+    }
+
+    #[test]
+    fn test_handle_downlink_ethernet_conversion_error_records_frame_error() {
+        let (mut medium, key_store) = test_medium();
+        let bssid = MacAddress::new(HOSTED_BSSID);
+        let sta = MacAddress::new(SRC_MAC);
+        key_store.add_bssid(bssid);
+        key_store.set_station_bssid(sta, bssid);
+
+        let truncated_unicast = [SRC_MAC.as_slice(), &[0x02, 0x00, 0x00, 0x01]].concat();
+        assert_eq!(
+            medium.handle_downlink_ethernet(&truncated_unicast, TX_TEST_CLOCK_BASE),
+            DownlinkEthernetOutcome::Handled
+        );
+        assert_eq!(medium.wifi_stats.counts.network_packets_rx, 1);
+        assert_eq!(medium.wifi_stats.counts.frame_error, 1);
+        assert_eq!(medium.wifi_stats.counts.other_error, 0);
+        assert!(medium.drain_guest_packets().next().is_none());
+    }
+
+    #[test]
+    fn test_handle_downlink_ethernet_debug_no_traffic_skips_conversion_error() {
+        let key_store = TestKeyStore::new();
+        let bssid = MacAddress::new(HOSTED_BSSID);
+        let sta = MacAddress::new(SRC_MAC);
+        key_store.add_bssid(bssid);
+        key_store.set_station_bssid(sta, bssid);
+        let debug = Arc::new(DebugArgs { debug_no_traffic: true, ..Default::default() });
+        let mut medium = Medium::new(key_store, WifiStats::new(), debug);
+
+        let truncated_unicast = [SRC_MAC.as_slice(), &[0x02, 0x00, 0x00, 0x01]].concat();
+        assert_eq!(
+            medium.handle_downlink_ethernet(&truncated_unicast, TX_TEST_CLOCK_BASE),
+            DownlinkEthernetOutcome::Handled
+        );
+        assert_eq!(medium.wifi_stats.counts.network_packets_rx, 1);
+        assert_eq!(medium.wifi_stats.counts.frame_error, 0);
+        assert_eq!(medium.wifi_stats.counts.other_error, 0);
+        assert!(medium.drain_guest_packets().next().is_none());
+    }
+
+    #[test]
+    fn test_handle_downlink_ethernet_debug_no_traffic_records_stats_without_delivery() {
+        let key_store = TestKeyStore::new();
+        let bssid = MacAddress::new(HOSTED_BSSID);
+        key_store.add_bssid(bssid);
+        let debug = Arc::new(DebugArgs { debug_no_traffic: true, ..Default::default() });
+        let mut medium = Medium::new(key_store, WifiStats::new(), debug);
+        medium.insert_station_for_test(1, MacAddress::new(SRC_MAC));
+
+        let mut bcast_eth = vec![0xAAu8; ETHERNET_HEADER_LEN + 200_000];
+        bcast_eth[..6].copy_from_slice(&BROADCAST_MAC);
+        assert_eq!(
+            medium.handle_downlink_ethernet(&bcast_eth, Duration::from_secs(1)),
+            DownlinkEthernetOutcome::Handled
+        );
+        assert_eq!(
+            medium.handle_downlink_ethernet(&bcast_eth, Duration::from_secs(7)),
+            DownlinkEthernetOutcome::Handled
+        );
+        assert_eq!(medium.wifi_stats.counts.network_packets_rx, 2);
+        assert!(medium.wifi_stats.max_download_mbps() > 0.0);
+        assert!(medium.drain_guest_packets().next().is_none());
+    }
+
+    #[test]
+    fn test_handle_ap_frame_delivers_beacon_and_counts_rx() {
+        let (mut medium, key_store) = test_medium();
+        let bssid = MacAddress::new(HOSTED_BSSID);
+        let sta = MacAddress::new(SRC_MAC);
+        key_store.add_bssid(bssid);
+        medium.insert_station_for_test(1, sta);
+
+        let ieee =
+            mgmt_frame_with_addrs(management_subtype::BEACON, 0, BROADCAST_MAC, bssid.bytes, &[]);
+        let raw_beacon = ieee.encode_to_vec().unwrap();
+        medium.handle_ap_frame(&raw_beacon, Duration::ZERO);
+        assert_eq!(medium.wifi_stats.counts.hostapd_frames_rx, 1);
+        assert_eq!(medium.drain_guest_packets().len(), 1);
     }
 
     #[test]
@@ -1507,8 +1627,7 @@ mod tests {
         let mut medium = setup_medium_with_p2p_action(Some(hosted_bssid));
 
         let frame = public_action_hwsim_frame(FC_TO_DS_BIT, hosted_bssid, peer_dst, src, FREQ_2412);
-        let mut out_queue = Vec::new();
-        medium.ack_frame(1, &frame, false, &mut out_queue).unwrap();
+        medium.ack_frame(1, &frame, false).unwrap();
 
         assert!(medium.clients[&1].is_reachable_on_freq(Some(FREQ_2462), TX_TEST_CLOCK_BASE));
         assert!(!medium.clients[&1].is_reachable_on_freq(Some(FREQ_2412), TX_TEST_CLOCK_BASE));
@@ -1522,14 +1641,13 @@ mod tests {
 
         let mut frame = public_action_hwsim_frame(0, peer_dst, peer_dst, src, FREQ_2412);
         frame.attrs.freq = None;
-        let mut out_queue = Vec::new();
-        medium.ack_frame(1, &frame, false, &mut out_queue).unwrap();
+        medium.ack_frame(1, &frame, false).unwrap();
 
         assert!(medium.clients[&1].is_reachable_on_freq(Some(FREQ_2462), TX_TEST_CLOCK_BASE));
         assert!(!medium.clients[&1].is_reachable_on_freq(Some(FREQ_2412), TX_TEST_CLOCK_BASE));
 
         frame.attrs.freq = Some(0);
-        medium.ack_frame(1, &frame, false, &mut out_queue).unwrap();
+        medium.ack_frame(1, &frame, false).unwrap();
         assert!(medium.clients[&1].is_reachable_on_freq(Some(FREQ_2462), TX_TEST_CLOCK_BASE));
         assert!(!medium.clients[&1].is_reachable_on_freq(Some(FREQ_2412), TX_TEST_CLOCK_BASE));
     }
@@ -1622,15 +1740,10 @@ mod tests {
         bssid: [u8; 6],
     ) -> Vec<(u32, Bytes)> {
         let fc = u16::from(stype) << FC_SUBTYPE_SHIFT;
-        let mut out = Vec::new();
         medium
-            .route_infra_packet(
-                make_hdr(fc, BROADCAST_MAC, bssid, bssid),
-                &mut out,
-                TX_TEST_CLOCK_BASE,
-            )
+            .route_infra_packet(make_hdr(fc, BROADCAST_MAC, bssid, bssid), TX_TEST_CLOCK_BASE)
             .unwrap();
-        out
+        medium.drain_guest_packets().collect()
     }
 
     fn route_beacon(medium: &mut Medium<TestKeyStore>, bssid: [u8; 6]) -> Vec<(u32, Bytes)> {
@@ -1651,8 +1764,8 @@ mod tests {
         let ieee = make_hdr(fc, a1.bytes, src.bytes, a3.bytes);
         let msg = create_hwsim_msg_from_frame(&ieee, &a1, freq, Some(&src)).unwrap();
         let frame = HwsimFrame::parse(&msg).unwrap();
-        let mut out = Vec::new();
-        (m.transmit(&frame, &ieee, &mut out, TX_TEST_CLOCK_BASE).unwrap(), out)
+        let acked = m.transmit(&frame, &ieee, TX_TEST_CLOCK_BASE).unwrap();
+        (acked, m.drain_guest_packets().collect())
     }
 
     fn tx_peer(
@@ -1753,8 +1866,8 @@ mod tests {
 
         let fc = u16::from(management_subtype::AUTHENTICATION) << FC_SUBTYPE_SHIFT;
         let auth_resp = make_hdr(fc, STA_A_MAC, HOSTED_BSSID, HOSTED_BSSID);
-        let mut out = Vec::new();
-        medium.route_infra_packet(auth_resp, &mut out, TX_TEST_CLOCK_BASE).unwrap();
+        medium.route_infra_packet(auth_resp, TX_TEST_CLOCK_BASE).unwrap();
+        let out: Vec<_> = medium.drain_guest_packets().collect();
         assert_single_rx(&out, 1, FREQ_5180);
         assert!(
             route_mgmt(&mut medium, management_subtype::PROBE_RESPONSE, HOSTED_BSSID).is_empty()
@@ -1925,8 +2038,8 @@ mod tests {
             SequenceControl::new(0),
         );
         let ieee80211 = Ieee80211::decode(header.as_bytes()).unwrap();
-        let mut out_queue = Vec::new();
-        medium.route_infra_packet(ieee80211, &mut out_queue, TX_TEST_CLOCK_BASE).unwrap();
+        medium.route_infra_packet(ieee80211, TX_TEST_CLOCK_BASE).unwrap();
+        let out_queue: Vec<_> = medium.drain_guest_packets().collect();
 
         assert_eq!(out_queue.len(), 1);
         assert_eq!(out_queue[0].0, 1);
@@ -1956,8 +2069,8 @@ mod tests {
         .unwrap();
         let frame = HwsimFrame::parse(&hwsim_msg).unwrap();
 
-        let mut out_queue = Vec::new();
-        medium.transmit(&frame, ieee80211, &mut out_queue, TX_TEST_CLOCK_BASE).unwrap();
+        medium.transmit(&frame, ieee80211, TX_TEST_CLOCK_BASE).unwrap();
+        let out_queue: Vec<_> = medium.drain_guest_packets().collect();
 
         let client1_frames: Vec<_> = out_queue.iter().filter(|(cid, _)| *cid == 1).collect();
         assert_eq!(client1_frames.len(), 1);

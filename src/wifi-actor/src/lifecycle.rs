@@ -85,15 +85,9 @@ impl ActorLifecycle for WifiActor {
         _ctx: &mut DynContext<Self>,
     ) {
         if self.gateway.should_handle(chip_id) {
-            self.gateway.handle_incoming(
-                chip_id,
-                packet,
-                &mut self.medium,
-                &self.shared_keys,
-                &mut self.out_queue,
-                self.clock.now(),
-            );
-            self.flush_out_queue();
+            let now = self.clock.now();
+            self.gateway.handle_incoming(chip_id, packet, &mut self.medium, now);
+            self.flush_medium_queues().await;
         } else {
             self.process_guest_packet(chip_id.0, packet).await;
         }
@@ -137,15 +131,12 @@ impl ActorLifecycle for WifiActor {
         _ctx: &mut DynContext<Self>,
     ) {
         if id == AP_SUBSCRIPTION_ID {
-            self.process_ap_packet(packet);
+            self.medium.handle_ap_frame(&packet, self.clock.now());
+            self.flush_medium_queues().await;
         } else if id == MDNS_SUBSCRIPTION_ID {
-            let res = self.medium.process_ieee8023_response(
-                &packet,
-                &mut self.out_queue,
-                self.clock.now(),
-            );
+            let res = self.medium.process_ieee8023_response(&packet, self.clock.now());
             self.medium.wifi_stats.log_outcome(res, |_, ()| {});
-            self.flush_out_queue();
+            self.flush_medium_queues().await;
         }
     }
 }
@@ -188,7 +179,6 @@ mod tests {
     use netsim_packets::MacAddress;
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::layer::SubscriberExt;
-    use wifi::Station;
 
     use super::*;
     use crate::{MockClock, test_support::NoopContext};
@@ -210,8 +200,7 @@ mod tests {
             false,
         );
         let sta_mac = MacAddress::new(MDNS_TEST_STA_MAC);
-        actor.medium.add(MDNS_TEST_CHIP_ID.0);
-        actor.medium.stations.insert(sta_mac, Station::new(MDNS_TEST_CHIP_ID.0, sta_mac, sta_mac));
+        actor.medium.insert_station_for_test(MDNS_TEST_CHIP_ID.0, sta_mac);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         actor.senders.insert(MDNS_TEST_CHIP_ID, tx);
         (actor, rx)

@@ -14,20 +14,13 @@
 
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicU16, Ordering},
-    },
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use ap_actor::SharedKeyStore;
 use netsim_model::ChipId;
-#[cfg(unix)]
 #[cfg(target_os = "linux")]
 use tokio::io::unix::AsyncFd;
 use tracing::{debug, error, info};
+use wifi::{DownlinkEthernetOutcome, ETHERNET_HEADER_LEN};
 
 use crate::{WifiMedium, error::WifiError, gateway::GatewayTrait, wifi_actor::WifiActor};
 type WifiResult<T> = Result<T, WifiError>;
@@ -206,7 +199,6 @@ pub struct TapGateway {
     // Pool management
     pool_range: Option<std::ops::RangeInclusive<u32>>,
     used_indices: HashMap<ChipId, u32>,
-    seq: AtomicU16,
 }
 
 #[async_trait::async_trait]
@@ -228,57 +220,18 @@ impl GatewayTrait for TapGateway {
         chip_id: ChipId,
         packet: bytes::Bytes,
         medium: &mut WifiMedium,
-        shared_keys: &SharedKeyStore,
-        out_queue: &mut Vec<(u32, bytes::Bytes)>,
-        now: std::time::Duration,
+        now: Duration,
     ) {
         let real_id = chip_id.0 & !TAP_FLAG;
         debug!("TAP_PKT: Chip {} len {}", real_id, packet.len());
-        medium.wifi_stats.incr_network_packets_rx();
-        medium.wifi_stats.record_download_bytes(
-            packet.len().saturating_sub(crate::gateway::ETHERNET_HEADER_LEN),
-            now,
-        );
-
-        let Some(dest_mac_bytes) = packet.first_chunk::<6>() else {
+        if medium.handle_downlink_ethernet(&packet, now) == DownlinkEthernetOutcome::PacketTooShort
+        {
             tracing::warn!(
                 code = crate::err::Code::TapPktTooShort as u32,
                 "TAP_PKT: packet too short ({} bytes)",
                 packet.len()
             );
-            return;
-        };
-        let dest_mac = netsim_packets::MacAddress::new(*dest_mac_bytes);
-
-        if dest_mac.is_broadcast() || dest_mac.is_multicast() {
-            let bssids = shared_keys.bssids.read().clone();
-            for bssid in bssids {
-                let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-                if let Some(bytes) = convert_8023_to_80211(packet.clone(), Some(bssid), seq) {
-                    let _ = medium.transmit_from_infra(&bytes, out_queue, now);
-                }
-            }
-            return;
         }
-
-        let Some(bssid) = shared_keys.get_station_bssid(&dest_mac) else {
-            debug!("Dropping unicast packet to unknown station {}", dest_mac);
-            return;
-        };
-
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let Some(bytes) = convert_8023_to_80211(packet.clone(), Some(bssid), seq) else {
-            crate::stats::log_and_incr_err_count(
-                &mut medium.wifi_stats,
-                &crate::error::WifiError::frame("Failed to convert TAP packet to 802.11"),
-            );
-            return;
-        };
-
-        let res = medium.transmit_from_infra(&bytes, out_queue, now);
-        medium.wifi_stats.log_outcome(res, |_, ()| {
-            // Nothing to do for success of transmit_from_infra
-        });
     }
 
     async fn on_start(&mut self, _ctx: &mut actor_framework::DynContext<WifiActor>) {}
@@ -346,7 +299,6 @@ impl TapGateway {
             if_name_or_pattern,
             pool_range,
             used_indices: HashMap::new(),
-            seq: AtomicU16::new(100),
         }
     }
 
@@ -509,16 +461,10 @@ If using a TAP pool (e.g. cvd-etap), ensure the interfaces are created.
                 )));
             };
 
-            // Drop QosNodata frames (keep-alives/null data) as they contain no payload
-            // and cannot be converted to Ethernet.
-            if ieee80211.is_qos_nodata() {
+            let Some(eth) = wifi::ieee80211_to_ethernet(ieee80211)? else {
                 return Ok(0);
-            }
-
-            let eth = ieee80211.to_ieee8023().map_err(|e| {
-                crate::error::WifiError::frame(format!("TAP conversion failed: {e}"))
-            })?;
-            let payload_len = eth.len().saturating_sub(crate::gateway::ETHERNET_HEADER_LEN);
+            };
+            let payload_len = eth.len().saturating_sub(ETHERNET_HEADER_LEN);
             let written = tap
                 .write(&eth)
                 .await
@@ -531,26 +477,6 @@ If using a TAP pool (e.g. cvd-etap), ensure the interfaces are created.
             Err(crate::error::WifiError::network("TAP not supported on non-Linux"))
         }
     }
-}
-
-/// Converts an 802.3 packet (from TAP) to 802.11 for the Medium.
-#[allow(clippy::collapsible_if)]
-fn convert_8023_to_80211(
-    packet: bytes::Bytes,
-    bssid: Option<netsim_packets::MacAddress>,
-    seq: u16,
-) -> Option<bytes::Bytes> {
-    use netsim_packets::{FrameDirection, Ieee80211};
-    if let Some(bssid) = bssid {
-        if let Ok(ieee80211) =
-            Ieee80211::from_ieee8023_qos(&packet, bssid, FrameDirection::FromAp, true, seq)
-        {
-            if let Ok(bytes) = ieee80211.encode_to_vec() {
-                return Some(bytes::Bytes::from(bytes));
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -686,6 +612,7 @@ mod tests {
 
     #[test]
     fn test_handle_incoming_packet_too_short_records_error_stat() {
+        use ap_actor::SharedKeyStore;
         use common::util::netsim_logger::{ErrorStatsLayer, ErrorStatsTable};
         use tracing_subscriber::layer::SubscriberExt;
         use wifi::{DebugArgs, Medium, WifiStats};
@@ -700,7 +627,6 @@ mod tests {
             wifi_stats,
             Arc::new(DebugArgs::default()),
         );
-        let mut out_queue = Vec::new();
 
         let _multi_dispatch_guard = tracing::Dispatch::new(tracing_subscriber::registry());
         let table = Arc::new(ErrorStatsTable::new());
@@ -712,40 +638,17 @@ mod tests {
                 ChipId(1 | TAP_FLAG),
                 bytes::Bytes::from_static(&[0x01, 0x02, 0x03]),
                 &mut medium,
-                &key_store,
-                &mut out_queue,
-                std::time::Duration::ZERO,
+                Duration::ZERO,
             );
         });
 
         assert_eq!(table.snapshot(), vec![(Code::TapPktTooShort as u32, 1)]);
     }
 
-    #[test]
-    fn test_handle_incoming_unknown_station_logs_at_debug() {
-        let (key_store, mut medium, packet) = crate::test_support::unknown_station_test_fixture();
-
-        let gateway = TapGateway::new("cvd-etap".to_string());
-        let mut out_queue = Vec::new();
-        let ((), warn_count, debug_count) =
-            crate::test_support::count_unknown_station_drop_logs(|| {
-                gateway.handle_incoming(
-                    ChipId(1),
-                    packet,
-                    &mut medium,
-                    &key_store,
-                    &mut out_queue,
-                    std::time::Duration::ZERO,
-                );
-            });
-
-        assert_eq!(warn_count, 0, "unknown station unicast drop should not log warn");
-        assert_eq!(debug_count, 1, "unknown station unicast drop should log debug");
-    }
-
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn test_attach_exhausted_pool_records_error_stat() {
+        use ap_actor::SharedKeyStore;
         use common::util::netsim_logger::{ErrorStatsLayer, ErrorStatsTable};
         use netsim_model::{ChipClient, ChipCreate};
         use tokio_stream::wrappers::ReceiverStream;

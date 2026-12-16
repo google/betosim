@@ -20,14 +20,18 @@ pub mod err;
 mod error;
 mod ftm;
 mod key_store;
-pub mod medium;
-pub mod pmsr;
+mod medium;
+mod pmsr;
 mod stats;
 mod types;
 
 pub use error::{WifiError, WifiResult};
-pub use ftm::{handle_ftm_request, is_ftm_action_frame, parse_ftm_request};
 pub use key_store::{ApStationInfo, HostedRxPolicy, KeyStore};
-pub use medium::{Medium, Station, create_hwsim_msg_from_frame};
+pub use medium::{
+    GuestPacketOutcome, Medium, PendingApFtm, Station, create_hwsim_msg_from_frame,
+    ieee80211_to_ethernet,
+};
+#[cfg(any(test, feature = "testing"))]
+pub use pmsr::testing as pmsr_testing;
 pub use stats::{WifiApi, WifiApiArray, WifiCounts, WifiStats};
-pub use types::{DebugArgs, Position};
+pub use types::{ApFtmTarget, DebugArgs, DownlinkEthernetOutcome, ETHERNET_HEADER_LEN, Position};

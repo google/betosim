@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
-
 use bytes::Bytes;
 use netsim_packets::{
     HwsimAttrEnum, HwsimCmd, HwsimMsg, HwsimMsgHdr, MacAddress, NLA_F_NESTED, NLA_TYPE_MASK,
@@ -23,7 +21,7 @@ use tracing::debug;
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::{
-    Position, Station,
+    Position,
     ftm::{PICOSECONDS_PER_SECOND, SPEED_OF_LIGHT, calculate_distance},
 };
 
@@ -74,13 +72,6 @@ const NL80211_PMSR_FTM_RESP_ATTR_DIST_VARIANCE: u16 = 17;
 const NL80211_PMSR_FTM_RESP_ATTR_DIST_SPREAD: u16 = 18;
 const NL80211_PMSR_FTM_RESP_ATTR_LCI: u16 = 19;
 const NL80211_PMSR_FTM_RESP_ATTR_CIVICLOC: u16 = 20;
-
-/// Position and radio-enable state for a peer participating in PMSR.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct PmsrTarget {
-    pub position: Position,
-    pub enabled: bool,
-}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct PmsrFtmRequest {
@@ -339,8 +330,8 @@ fn build_pmsr_report<'a>(
 pub fn handle_start_pmsr(
     msg: &HwsimMsg,
     initiator_id: u32,
-    lookup_target: impl Fn(u32) -> Option<PmsrTarget>,
-    stations: &HashMap<MacAddress, Station>,
+    initiator_pos: Option<Position>,
+    lookup_peer_pos: impl Fn(MacAddress) -> Option<Position>,
 ) -> Option<Bytes> {
     debug!("Received HWSIM_CMD_START_PMSR from client {initiator_id}");
 
@@ -358,30 +349,9 @@ pub fn handle_start_pmsr(
         return empty_report();
     };
 
-    let initiator_pos = lookup_target(initiator_id).filter(|t| t.enabled).map(|t| t.position);
-
-    let enabled_peer = |s: &Station| {
-        if s.client_id == initiator_id {
-            None
-        } else {
-            lookup_target(s.client_id).filter(|t| t.enabled)
-        }
-    };
-
     build_pmsr_report(msg, initiator_pos.as_ref(), transmitter, &peers, |peer_mac| {
-        let peer_mac = MacAddress::from(peer_mac);
-        let responder = match stations.get(&peer_mac) {
-            Some(station) => enabled_peer(station)?,
-            None => {
-                stations
-                    .values()
-                    .filter(|s| s.hwsim_addr == peer_mac)
-                    .filter_map(|s| enabled_peer(s).map(|target| (s.client_id, target)))
-                    .min_by_key(|(id, _)| *id)?
-                    .1
-            }
-        };
-        Some(PmsrPeer { position: responder.position, lci: None, civicloc: None })
+        let position = lookup_peer_pos(MacAddress::from(peer_mac))?;
+        Some(PmsrPeer { position, lci: None, civicloc: None })
     })
     .or_else(|| {
         debug!("Oversized PMSR report for client {initiator_id}; sending empty report");
@@ -394,6 +364,7 @@ pub mod testing {
     use super::*;
 
     pub const STATUS_SUCCESS: u32 = NL80211_PMSR_STATUS_SUCCESS;
+    pub const STATUS_FAILURE: u32 = NL80211_PMSR_STATUS_FAILURE;
 
     pub(super) type AttrList = Vec<(u16, Vec<u8>)>;
 
@@ -404,6 +375,30 @@ pub mod testing {
         pub is_final: bool,
         pub dist_mm: Option<u64>,
         pub rtt_ps: Option<u64>,
+    }
+
+    pub const FAILURE_NO_RESPONSE: u32 = NL80211_PMSR_FTM_FAILURE_NO_RESPONSE;
+
+    fn decode_peer_record(peer_payload: &[u8]) -> (DecodedPmsrPeer, Option<u32>) {
+        let (peer, resp, ftm) = decode_peer_ftm(peer_payload);
+        fn req(a: &AttrList, ty: u16) -> &[u8] {
+            find_attr(a, ty).unwrap()
+        }
+        let u64_of = |ty| find_attr(&ftm, ty).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+        let fail_reason = find_attr(&ftm, NL80211_PMSR_FTM_RESP_ATTR_FAIL_REASON)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+        (
+            DecodedPmsrPeer {
+                addr: req(&peer, NL80211_PMSR_PEER_ATTR_ADDR).try_into().unwrap(),
+                status: u32::from_le_bytes(
+                    req(&resp, NL80211_PMSR_RESP_ATTR_STATUS).try_into().unwrap(),
+                ),
+                is_final: find_attr(&resp, NL80211_PMSR_RESP_ATTR_FINAL) == Some(&[][..]),
+                dist_mm: u64_of(NL80211_PMSR_FTM_RESP_ATTR_DIST_AVG),
+                rtt_ps: u64_of(NL80211_PMSR_FTM_RESP_ATTR_RTT_AVG),
+            },
+            fail_reason,
+        )
     }
 
     pub(super) fn collect_attrs(buf: &[u8]) -> AttrList {
@@ -488,53 +483,44 @@ pub mod testing {
     }
 
     pub fn build_start_pmsr_bytes(tx: [u8; 6], addr: [u8; 6]) -> Bytes {
-        build_start_pmsr_peers(tx, &[PmsrPeerRequest { addr, ftm: PmsrFtmRequest::default() }])
+        build_start_pmsr_multi_bytes(tx, &[addr])
+    }
+
+    pub fn build_start_pmsr_multi_bytes(tx: [u8; 6], addrs: &[[u8; 6]]) -> Bytes {
+        let peers: Vec<_> = addrs
+            .iter()
+            .map(|&addr| PmsrPeerRequest { addr, ftm: PmsrFtmRequest::default() })
+            .collect();
+        build_start_pmsr_peers(tx, &peers)
+    }
+
+    pub fn decode_report_pmsr_peers(
+        msg: &HwsimMsg,
+    ) -> ([u8; 6], Vec<(DecodedPmsrPeer, Option<u32>)>) {
+        let (top, peers) = decode_report_attrs(msg);
+        let tx =
+            find_attr(&top, HwsimAttrEnum::AddrTransmitter as u16).unwrap().try_into().unwrap();
+        (tx, peers.iter().map(|(_, payload)| decode_peer_record(payload)).collect())
     }
 
     pub fn decode_report_pmsr_single_peer(msg: &HwsimMsg) -> ([u8; 6], DecodedPmsrPeer) {
-        let (top, peers) = decode_report_attrs(msg);
+        let (tx, mut peers) = decode_report_pmsr_peers(msg);
         assert_eq!(peers.len(), 1);
-        let (peer, resp, ftm) = decode_peer_ftm(&peers[0].1);
-        fn req(a: &AttrList, ty: u16) -> &[u8] {
-            find_attr(a, ty).unwrap()
-        }
-        let u64_of = |ty| find_attr(&ftm, ty).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
-        (
-            req(&top, HwsimAttrEnum::AddrTransmitter as u16).try_into().unwrap(),
-            DecodedPmsrPeer {
-                addr: req(&peer, NL80211_PMSR_PEER_ATTR_ADDR).try_into().unwrap(),
-                status: u32::from_le_bytes(
-                    req(&resp, NL80211_PMSR_RESP_ATTR_STATUS).try_into().unwrap(),
-                ),
-                is_final: find_attr(&resp, NL80211_PMSR_RESP_ATTR_FINAL) == Some(&[][..]),
-                dist_mm: u64_of(NL80211_PMSR_FTM_RESP_ATTR_DIST_AVG),
-                rtt_ps: u64_of(NL80211_PMSR_FTM_RESP_ATTR_RTT_AVG),
-            },
-        )
+        (tx, peers.pop().unwrap().0)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::{testing::*, *};
 
     const INIT_ID: u32 = 1;
     const INIT_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
     const RESP_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
-    const RAND_MAC: [u8; 6] = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02];
     const PEER2_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x03];
     const UNK_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x99];
-
-    fn target_map(entries: &[(u32, Position, bool)]) -> HashMap<u32, PmsrTarget> {
-        entries
-            .iter()
-            .map(|&(id, position, enabled)| (id, PmsrTarget { position, enabled }))
-            .collect()
-    }
-
-    fn station_map(entries: &[(u32, [u8; 6], [u8; 6])]) -> HashMap<MacAddress, Station> {
-        entries.iter().map(|&(id, a, h)| (a.into(), Station::new(id, a.into(), h.into()))).collect()
-    }
 
     fn pos_x(x: f32) -> Position {
         Position { x, y: 0.0, z: 0.0 }
@@ -570,15 +556,15 @@ mod tests {
     fn test_handle_start_pmsr_kernel_layout_and_3d_distance() {
         // 3D Pythagorean quadruple: sqrt(3^2 + 4^2 + 12^2) = 13.0 m.
         let p2 = Position { x: 3.0, y: 4.0, z: 12.0 };
-        let targets = target_map(&[(1, Position::default(), true), (2, p2, true)]);
-        let stations = station_map(&[(2, RESP_MAC, RESP_MAC)]);
+        let peers_map = HashMap::from([(MacAddress::from(RESP_MAC), p2)]);
         let mut ftm =
             PmsrFtmRequest { num_bursts_exp: 1, burst_duration: 15, ..Default::default() };
         ftm.ftms_per_burst = 8;
         let msg = start_msg(&[PmsrPeerRequest { addr: RESP_MAC, ftm }]);
-        let resp_bytes =
-            handle_start_pmsr(&msg, INIT_ID, |id| targets.get(&id).copied(), &stations)
-                .expect("PMSR");
+        let resp_bytes = handle_start_pmsr(&msg, INIT_ID, Some(Position::default()), |mac| {
+            peers_map.get(&mac).copied()
+        })
+        .expect("PMSR");
         let (resp_msg, top, peers) = decode_peers(&resp_bytes);
         assert_eq!(resp_msg.hwsim_hdr.hwsim_cmd, HwsimCmd::ReportPmsr);
         assert_eq!(resp_msg.hwsim_hdr.hwsim_version, 1);
@@ -639,22 +625,12 @@ mod tests {
 
     #[test]
     fn test_handle_start_pmsr_multi_peer_mixed_success_and_failure() {
-        let targets =
-            target_map(&[(1, pos_x(0.0), true), (2, pos_x(10.0), true), (3, pos_x(20.0), false)]);
-        // Shared hwsim_addr RESP_MAC verifies fallback skips self and disabled stations.
-        let stations = station_map(&[
-            (1, INIT_MAC, RESP_MAC),
-            (2, RAND_MAC, RESP_MAC),
-            (3, PEER2_MAC, RESP_MAC),
-        ]);
+        let peers_map = HashMap::from([(MacAddress::from(RESP_MAC), pos_x(10.0))]);
         let reqs = [RESP_MAC, UNK_MAC, PEER2_MAC, INIT_MAC]
             .map(|addr| PmsrPeerRequest { addr, ftm: PmsrFtmRequest::default() });
-        let resp = handle_start_pmsr(
-            &start_msg(&reqs),
-            INIT_ID,
-            |id| targets.get(&id).copied(),
-            &stations,
-        )
+        let resp = handle_start_pmsr(&start_msg(&reqs), INIT_ID, Some(pos_x(0.0)), |mac| {
+            peers_map.get(&mac).copied()
+        })
         .expect("PMSR");
         let (_, _, peers) = decode_peers(&resp);
         assert_eq!(peers.len(), 4);
@@ -669,17 +645,15 @@ mod tests {
     #[test]
     fn test_handle_start_pmsr_disabled_non_finite_and_overflow_report_failure() {
         let cases = [
-            ("disabled initiator", false, pos_x(10.0)),
-            ("NaN", true, pos_x(f32::NAN)),
-            ("INFINITY", true, pos_x(f32::INFINITY)),
+            ("disabled initiator", None, Some(pos_x(10.0))),
+            ("NaN", Some(pos_x(0.0)), Some(pos_x(f32::NAN))),
+            ("INFINITY", Some(pos_x(0.0)), Some(pos_x(f32::INFINITY))),
             // ~1.5e15 m yields RTT ~1.0e19 ps >= i64::MAX (9.22e18).
-            ("s64 overflow", true, pos_x(1.5e15_f32)),
+            ("s64 overflow", Some(pos_x(0.0)), Some(pos_x(1.5e15_f32))),
         ];
-        let stations = station_map(&[(2, RESP_MAC, RESP_MAC)]);
         let msg = start_msg(&[PmsrPeerRequest { addr: RESP_MAC, ftm: PmsrFtmRequest::default() }]);
-        for (label, init_enabled, responder_pos) in cases {
-            let targets = target_map(&[(1, pos_x(0.0), init_enabled), (2, responder_pos, true)]);
-            let resp = handle_start_pmsr(&msg, INIT_ID, |id| targets.get(&id).copied(), &stations)
+        for (label, init_pos, responder_pos) in cases {
+            let resp = handle_start_pmsr(&msg, INIT_ID, init_pos, |_| responder_pos)
                 .unwrap_or_else(|| panic!("expected failure report for {label}"));
             let (_, _, peers) = decode_peers(&resp);
             assert_peer_no_response(&peers[0].1);
@@ -688,8 +662,6 @@ mod tests {
 
     #[test]
     fn test_handle_start_pmsr_rejects_malformed_and_unsupported_requests() {
-        let targets = target_map(&[(1, Position::default(), true)]);
-        let stations = HashMap::new();
         for (case, attrs) in [
             ("empty attributes", &[][..]),
             ("nla_len shorter than header", &[0x02, 0x00, 0x02, 0x00]),
@@ -698,8 +670,7 @@ mod tests {
             let raw = encode_pmsr_frame(HwsimCmd::StartPmsr, attrs.to_vec());
             let msg = HwsimMsg::decode_full(&raw).unwrap();
             assert!(
-                handle_start_pmsr(&msg, INIT_ID, |id| targets.get(&id).copied(), &stations)
-                    .is_none(),
+                handle_start_pmsr(&msg, INIT_ID, Some(Position::default()), |_| None).is_none(),
                 "case: {case}"
             );
         }
@@ -721,7 +692,7 @@ mod tests {
                 })
             });
             let msg = HwsimMsg::decode_full(&raw).unwrap();
-            let resp = handle_start_pmsr(&msg, INIT_ID, |id| targets.get(&id).copied(), &stations)
+            let resp = handle_start_pmsr(&msg, INIT_ID, Some(Position::default()), |_| None)
                 .expect("empty REPORT");
             let (resp_msg, top, peers) = decode_peers(&resp);
             assert_eq!(resp_msg.hwsim_hdr.hwsim_cmd, HwsimCmd::ReportPmsr);

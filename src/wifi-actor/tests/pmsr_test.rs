@@ -14,7 +14,7 @@
 
 use netsim_model::Position;
 use netsim_packets::{HwsimCmd, HwsimMsg};
-use wifi::pmsr::testing::{
+use wifi::pmsr_testing::{
     STATUS_SUCCESS, build_abort_pmsr_bytes, build_start_pmsr_bytes, decode_report_pmsr_single_peer,
 };
 

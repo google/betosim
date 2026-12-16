@@ -15,17 +15,22 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use netsim_packets::{DataSubType, Ieee80211, MacAddress, management_subtype};
+use netsim_packets::{
+    DataSubType, HwsimCmd, HwsimFrame, HwsimMsg, HwsimMsgHdr, Ieee80211, MacAddress, NlMsgHdr,
+    management_subtype,
+};
 use tracing::debug;
 
 use crate::{
-    KeyStore,
+    ApFtmTarget, KeyStore,
     error::{WifiError, WifiResult},
+    ftm,
     medium::{
         core::Medium,
-        tx_packet_state::{InfraTarget, TxPacketState},
+        tx_packet_state::{GuestPacketOutcome, InfraTarget, PendingApFtm, TxPacketState},
         utils,
     },
+    pmsr,
 };
 
 const PAE_GROUP_ADDR: MacAddress = MacAddress::new([0x01, 0x80, 0xc2, 0x00, 0x00, 0x03]);
@@ -49,7 +54,7 @@ impl<K: KeyStore> Medium<K> {
     ///    exists.
     /// 4. **Routing**: Determines where the packet should go (`ap`, `slirp`,
     ///    `stations`).
-    pub fn resolve_tx_packet(
+    fn resolve_tx_packet(
         &mut self,
         client_id: u32,
         packet: &[u8],
@@ -300,6 +305,280 @@ impl<K: KeyStore> Medium<K> {
     pub(super) fn is_hosted_ap_frame(&self, ieee80211: &Ieee80211) -> bool {
         ieee80211.get_bssid().is_some_and(|b| self.key_store.has_bssid(&b))
     }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn resolve_tx_packet_for_testing(
+        &mut self,
+        client_id: u32,
+        packet: &[u8],
+        now: Duration,
+    ) -> WifiResult<()> {
+        std::hint::black_box(self.resolve_tx_packet(client_id, packet, now)?);
+        Ok(())
+    }
+
+    /// Processes an inbound packet from a guest Wi-Fi radio synchronously.
+    ///
+    /// Populates the guest, AP, and infra outbound queues, returning
+    /// [`GuestPacketOutcome::PendingApFtm`] when an unencrypted unicast FTM
+    /// Request targets an AP BSSID whose live position/state must be queried
+    /// asynchronously via [`Self::complete_ap_ftm`].
+    pub fn handle_guest_packet(
+        &mut self,
+        client_id: u32,
+        packet: &[u8],
+        now: Duration,
+    ) -> GuestPacketOutcome {
+        if self.try_handle_hwsim_control(client_id, packet) {
+            return GuestPacketOutcome::Done;
+        }
+
+        let tx_state = match self.resolve_tx_packet(client_id, packet, now) {
+            Ok(state) => state,
+            Err(e) => {
+                self.wifi_stats.log_and_incr_err_count(&e);
+                return GuestPacketOutcome::Done;
+            }
+        };
+
+        let ack_pos = self.guest_tx_queue.len();
+        let acked = self.enabled(client_id).unwrap_or(false)
+            && (!matches!(tx_state.infra_target, InfraTarget::None)
+                || tx_state.is_hosted_ap_nullfunc);
+
+        let mut queue_infra = false;
+        match tx_state.infra_target {
+            InfraTarget::Ap => {
+                let frame = tx_state.ieee80211();
+                if ftm::is_ftm_action_frame(frame) {
+                    if frame.get_destination().is_multicast() {
+                        debug!("Ignoring multicast FTM request from chip {client_id}");
+                        self.ack_and_deliver_ftm(
+                            client_id,
+                            &tx_state.frame,
+                            acked,
+                            Vec::new(),
+                            now,
+                        );
+                        return GuestPacketOutcome::Done;
+                    }
+                    return GuestPacketOutcome::PendingApFtm(Box::new(PendingApFtm {
+                        client_id,
+                        tx_state,
+                        acked,
+                        now,
+                    }));
+                }
+                debug!("ROUTING: Guest -> AP");
+                self.ap_tx_queue.push_back(tx_state.ieee80211_bytes());
+            }
+            InfraTarget::Slirp => {
+                debug!("ROUTING: Guest -> Infra");
+                queue_infra = true;
+            }
+            InfraTarget::None => {
+                if self.try_intercept_p2p_ftm(client_id, &tx_state, now) {
+                    return GuestPacketOutcome::Done;
+                }
+            }
+        }
+
+        self.finish_tx_after_infra(client_id, &tx_state, acked, ack_pos, now);
+        if queue_infra {
+            self.infra_tx_queue.push_back((client_id, tx_state.into_ieee80211()));
+        }
+        GuestPacketOutcome::Done
+    }
+
+    /// Completes TX processing for a [`PendingApFtm`] once the async caller has
+    /// resolved the destination AP state (or `None` if no hosted AP matched).
+    pub fn complete_ap_ftm(&mut self, pending: Box<PendingApFtm>, ap: Option<ApFtmTarget>) {
+        if let Some(ap) = ap {
+            let (acked, responses) = self.resolve_ap_ftm_responses(
+                pending.client_id,
+                pending.tx_state.ieee80211(),
+                &ap,
+                pending.acked,
+            );
+            self.ack_and_deliver_ftm(
+                pending.client_id,
+                &pending.tx_state.frame,
+                acked,
+                responses,
+                pending.now,
+            );
+            return;
+        }
+
+        debug!("ROUTING: Guest -> AP");
+        let ack_pos = self.guest_tx_queue.len();
+        self.ap_tx_queue.push_back(pending.tx_state.ieee80211_bytes());
+        self.finish_tx_after_infra(
+            pending.client_id,
+            &pending.tx_state,
+            pending.acked,
+            ack_pos,
+            pending.now,
+        );
+    }
+
+    fn try_handle_hwsim_control(&mut self, client_id: u32, packet: &[u8]) -> bool {
+        // Fast path: inspect HwsimMsgHdr to handle control commands without
+        // decoding attributes for standard frames.
+        let Some((hwsim_hdr, attrs)) = packet
+            .get(NlMsgHdr::SIZE..)
+            .and_then(|rest| HwsimMsgHdr::parse(rest).zip(rest.get(HwsimMsgHdr::SIZE..)))
+        else {
+            return false;
+        };
+
+        match hwsim_hdr.hwsim_cmd {
+            HwsimCmd::StartPmsr => {
+                if let Ok(hwsim_msg) = HwsimMsg::decode_full(packet) {
+                    let initiator_pos = self
+                        .clients
+                        .get(&client_id)
+                        .filter(|c| c.enabled)
+                        .map(|c| c.ranging_position);
+                    if let Some(resp) =
+                        pmsr::handle_start_pmsr(&hwsim_msg, client_id, initiator_pos, |peer_mac| {
+                            self.pmsr_peer_position(client_id, peer_mac)
+                        })
+                    {
+                        self.guest_tx_queue.push((client_id, resp));
+                    }
+                    return true;
+                }
+                false
+            }
+            HwsimCmd::AbortPmsr => true,
+            HwsimCmd::AddMacAddr => {
+                if let Err(e) = self.add_mac_addr(client_id, attrs) {
+                    self.wifi_stats.log_and_incr_err_count(&e);
+                }
+                true
+            }
+            HwsimCmd::DelMacAddr => {
+                if let Err(e) = self.del_mac_addr(client_id, attrs) {
+                    self.wifi_stats.log_and_incr_err_count(&e);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn try_intercept_p2p_ftm(
+        &mut self,
+        client_id: u32,
+        tx_state: &TxPacketState,
+        now: Duration,
+    ) -> bool {
+        let frame = tx_state.ieee80211();
+        if !tx_state.stations || ftm::parse_ftm_request(frame).is_none() {
+            return false;
+        }
+        let Some(peer_id) = self.get_station_chip_id(&frame.get_destination()) else {
+            return false;
+        };
+        let (Some(initiator), Some(responder)) =
+            (self.clients.get(&client_id), self.clients.get(&peer_id))
+        else {
+            return false;
+        };
+        let acked = initiator.enabled
+            && responder.enabled
+            && responder.is_reachable_on_freq(tx_state.frame.attrs.freq, now);
+        let responses = if acked {
+            debug!("Simulated FTM Response from {peer_id} to {client_id}");
+            ftm::handle_ftm_request(frame, &initiator.ranging_position, &responder.ranging_position)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        self.ack_and_deliver_ftm(client_id, &tx_state.frame, acked, responses, now);
+        true
+    }
+
+    fn resolve_ap_ftm_responses(
+        &self,
+        client_id: u32,
+        frame: &Ieee80211,
+        ap: &ApFtmTarget,
+        acked: bool,
+    ) -> (bool, Vec<Bytes>) {
+        if !acked || !ap.enabled {
+            return (false, Vec::new());
+        }
+        let src = frame.get_source();
+        if self.get_station_chip_id(&src) != Some(client_id) {
+            debug!(
+                "FTM request source {src} is not owned by chip {client_id}; suppressing AP FTM response"
+            );
+            return (false, Vec::new());
+        }
+        if !ap.ftm_responder_enabled {
+            return (true, Vec::new());
+        }
+        let Some(initiator) = self.clients.get(&client_id) else {
+            debug!("Unknown initiator chip {client_id} for FTM; sending ACK only");
+            return (true, Vec::new());
+        };
+        let Some(responses) =
+            ftm::handle_ftm_request(frame, &initiator.ranging_position, &ap.position)
+        else {
+            debug!("Truncated FTM request for {:?}; sending ACK only", ap.bssid);
+            return (true, Vec::new());
+        };
+        debug!(
+            "Simulated {} AP FTM Response(s) from {:?} to {client_id}",
+            responses.len(),
+            ap.bssid
+        );
+        (true, responses)
+    }
+
+    fn ack_and_deliver_ftm(
+        &mut self,
+        client_id: u32,
+        frame: &HwsimFrame,
+        acked: bool,
+        responses: Vec<Bytes>,
+        now: Duration,
+    ) {
+        let res = self.ack_frame(client_id, frame, acked);
+        self.wifi_stats.log_outcome(res, |_, ()| {});
+        if acked {
+            for resp in responses {
+                let res = self.transmit_from_infra(&resp, now);
+                self.wifi_stats.log_outcome(res, |_, ()| {});
+            }
+        }
+    }
+
+    fn finish_tx_after_infra(
+        &mut self,
+        client_id: u32,
+        tx_state: &TxPacketState,
+        mut acked: bool,
+        ack_pos: usize,
+        now: Duration,
+    ) {
+        if tx_state.stations {
+            let res = self.transmit(&tx_state.frame, tx_state.ieee80211(), now);
+            if let Ok(tx_acked) = &res {
+                acked = acked || *tx_acked;
+            }
+            self.wifi_stats.log_outcome(res, |_, _| {});
+        }
+        let res = self.ack_frame(client_id, &tx_state.frame, acked);
+        if res.is_ok()
+            && let Some(slice) = self.guest_tx_queue.get_mut(ack_pos..)
+        {
+            slice.rotate_right(1);
+        }
+        self.wifi_stats.log_outcome(res, |_, ()| {});
+    }
 }
 
 #[cfg(test)]
@@ -319,6 +598,7 @@ mod tests {
     };
 
     const FREQ_2412: u32 = 2412;
+    const T0: Duration = Duration::from_secs(1);
     const REASSOC_REQ_FIXED_FIELDS_LEN: usize = 10;
     const FC_TO_DS: u16 = 0x0100;
     const FC_FROM_DS: u16 = 0x0200;
@@ -1144,5 +1424,292 @@ mod tests {
                 },
             ]
         );
+    }
+
+    const HWSIM_TX_STAT_ACK: u32 = 1 << 2;
+
+    fn measurement_rtt_ps(hwsim_bytes: &[u8]) -> u64 {
+        use netsim_packets::{
+            ActionHeader, FineTimingMeasurement, HwsimFrame, HwsimMsg, MacHeader3Addr,
+            SIFS_DURATION_PICOSECONDS, decode_timestamp_48bit,
+        };
+        use zerocopy::FromBytes;
+
+        let msg = HwsimMsg::decode_full(hwsim_bytes).unwrap();
+        let frame = HwsimFrame::parse(&msg).unwrap();
+        let (_, action_payload) = MacHeader3Addr::ref_from_prefix(&frame.data).unwrap();
+        let (_, ftm_bytes) = ActionHeader::ref_from_prefix(action_payload).unwrap();
+        let (ftm, _) = FineTimingMeasurement::ref_from_prefix(ftm_bytes).unwrap();
+        (decode_timestamp_48bit(&ftm.toa) - decode_timestamp_48bit(&ftm.tod))
+            - SIFS_DURATION_PICOSECONDS
+    }
+
+    fn build_hosted_ap_ftm_medium() -> (Medium<TestKeyStore>, MacAddress, Bytes) {
+        use netsim_packets::{category, management_subtype, public_action};
+
+        let bssid = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        let sta_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x01, 0x00]);
+        let (mut medium, key_store) = test_medium_with_debug(DebugArgs::default());
+        key_store.add_bssid(bssid);
+        medium.add(1);
+        medium.insert_station_for_test(1, sta_mac);
+        medium.set_chip_position(1, crate::Position { x: 300.0, y: 0.0, z: 0.0 });
+
+        let fc = u16::from(management_subtype::ACTION) << 4;
+        let ftm_req = build_mgmt_bytes(
+            fc,
+            &sta_mac,
+            &bssid,
+            &sta_mac,
+            &[category::PUBLIC, public_action::FTM_REQUEST, 1],
+        );
+        (medium, bssid, ftm_req)
+    }
+
+    #[test]
+    fn test_handle_guest_packet_ap_ftm_interception() {
+        use netsim_packets::{HwsimAttrSet, HwsimCmd, HwsimMsg};
+
+        use crate::{ApFtmTarget, GuestPacketOutcome};
+
+        let (mut medium, bssid, ftm_req) = build_hosted_ap_ftm_medium();
+        let pending = match medium.handle_guest_packet(1, &ftm_req, T0) {
+            GuestPacketOutcome::PendingApFtm(pending) => pending,
+            GuestPacketOutcome::Done => panic!("expected PendingApFtm for unicast FTM to AP"),
+        };
+        assert_eq!(pending.destination(), bssid);
+
+        medium.complete_ap_ftm(
+            pending,
+            Some(ApFtmTarget {
+                bssid,
+                position: crate::Position::default(),
+                enabled: true,
+                ftm_responder_enabled: true,
+            }),
+        );
+        let packets: Vec<_> = medium.drain_guest_packets().collect();
+        assert_eq!(packets.len(), 3, "expected ACK followed by Initial and Measurement FTM frames");
+        let ack_msg = HwsimMsg::decode_full(&packets[0].1).unwrap();
+        assert_eq!(ack_msg.hwsim_hdr.hwsim_cmd, HwsimCmd::TxInfoFrame);
+        assert_ne!(
+            HwsimAttrSet::parse(&ack_msg.attributes).unwrap().flags.unwrap() & HWSIM_TX_STAT_ACK,
+            0
+        );
+        assert!(measurement_rtt_ps(&packets[2].1).abs_diff(2_001_384) < 100);
+        assert!(medium.pop_ap_frame().is_none());
+    }
+
+    #[test]
+    fn test_handle_guest_packet_ap_ftm_fallback_forwards_to_ap() {
+        use crate::GuestPacketOutcome;
+
+        let (mut medium, _, ftm_req) = build_hosted_ap_ftm_medium();
+        let pending = match medium.handle_guest_packet(1, &ftm_req, T0) {
+            GuestPacketOutcome::PendingApFtm(pending) => pending,
+            GuestPacketOutcome::Done => panic!("expected PendingApFtm"),
+        };
+        medium.complete_ap_ftm(pending, None);
+        assert!(medium.pop_ap_frame().is_some());
+        assert!(medium.pop_ap_frame().is_none());
+        assert_eq!(medium.drain_guest_packets().len(), 1);
+    }
+
+    #[test]
+    fn test_handle_guest_packet_p2p_ftm_interception() {
+        use netsim_packets::{category, management_subtype, public_action};
+
+        use crate::GuestPacketOutcome;
+
+        let init_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x01, 0x01]);
+        let peer_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x02, 0x02]);
+        let (mut medium, _) = test_medium_with_debug(DebugArgs::default());
+        medium.insert_station_for_test(1, init_mac);
+        medium.insert_station_for_test(2, peer_mac);
+        medium.set_chip_position(2, crate::Position { x: 3.0, y: 4.0, z: 12.0 });
+
+        let fc = u16::from(management_subtype::ACTION) << 4;
+        let p2p_ftm = build_mgmt_bytes(
+            fc,
+            &init_mac,
+            &peer_mac,
+            &init_mac,
+            &[category::PUBLIC, public_action::FTM_REQUEST, 1],
+        );
+        assert!(matches!(medium.handle_guest_packet(1, &p2p_ftm, T0), GuestPacketOutcome::Done));
+        let packets: Vec<_> = medium.drain_guest_packets().collect();
+        assert_eq!(packets.len(), 3);
+        assert!(packets.iter().all(|(id, _)| *id == 1));
+        assert!(measurement_rtt_ps(&packets[2].1).abs_diff(86_727) < 10);
+    }
+
+    #[test]
+    fn test_handle_guest_packet_start_pmsr_hwsim_fallback_and_disabled_skip() {
+        use netsim_packets::{HwsimCmd, HwsimMsg};
+
+        use crate::GuestPacketOutcome;
+
+        let init_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x01, 0x01]);
+        let hwsim_target = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x02, 0x00]);
+        let rand_disabled = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x02, 0x01]);
+        let rand_enabled = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x02, 0x02]);
+        let (mut medium, _) = test_medium_with_debug(DebugArgs::default());
+        medium.add(1);
+        medium.add(2);
+        medium.add(3);
+        medium.set_enabled(2, false);
+        medium.set_chip_position(2, crate::Position { x: 99.0, y: 0.0, z: 0.0 });
+        medium.set_chip_position(3, crate::Position { x: 3.0, y: 4.0, z: 12.0 });
+        medium
+            .stations
+            .insert(init_mac, crate::medium::types::Station::new(1, init_mac, hwsim_target));
+        medium.stations.insert(
+            rand_disabled,
+            crate::medium::types::Station::new(2, rand_disabled, hwsim_target),
+        );
+        medium.stations.insert(
+            rand_enabled,
+            crate::medium::types::Station::new(3, rand_enabled, hwsim_target),
+        );
+
+        let pmsr_req =
+            crate::pmsr::testing::build_start_pmsr_bytes(init_mac.bytes, hwsim_target.bytes);
+        assert!(matches!(medium.handle_guest_packet(1, &pmsr_req, T0), GuestPacketOutcome::Done));
+        let packets: Vec<_> = medium.drain_guest_packets().collect();
+        assert_eq!(packets.len(), 1);
+        let report = HwsimMsg::decode_full(&packets[0].1).unwrap();
+        assert_eq!(report.hwsim_hdr.hwsim_cmd, HwsimCmd::ReportPmsr);
+        let (_, result) = crate::pmsr::testing::decode_report_pmsr_single_peer(&report);
+        assert_eq!(result.dist_mm, Some(13_000));
+    }
+
+    fn build_direct_lookup_pmsr_medium() -> (Medium<TestKeyStore>, Bytes) {
+        use crate::{medium::types::Station, pmsr::testing::build_start_pmsr_multi_bytes};
+
+        let init_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x01, 0x01]);
+        let direct_enabled = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x03, 0x01]);
+        let direct_disabled = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x02, 0x00]);
+        let other_hwsim = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x09, 0x00]);
+        let alias_sta = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x04, 0x01]);
+        let self_alias_sta = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x04, 0x02]);
+
+        let (mut medium, _) = test_medium_with_debug(DebugArgs::default());
+        for id in 1..=4 {
+            medium.add(id);
+        }
+        medium.set_enabled(2, false);
+        medium.set_chip_position(2, crate::Position { x: 99.0, y: 0.0, z: 0.0 });
+        medium.set_chip_position(3, crate::Position { x: 3.0, y: 4.0, z: 12.0 });
+        medium.set_chip_position(4, crate::Position { x: 3.0, y: 4.0, z: 12.0 });
+
+        medium.stations.insert(init_mac, Station::new(1, init_mac, init_mac));
+        medium.stations.insert(direct_enabled, Station::new(3, direct_enabled, other_hwsim));
+        // Direct keys whose MACs match client 4's hwsim_addr must not fall through.
+        medium.stations.insert(direct_disabled, Station::new(2, direct_disabled, other_hwsim));
+        medium.stations.insert(alias_sta, Station::new(4, alias_sta, direct_disabled));
+        medium.stations.insert(self_alias_sta, Station::new(4, self_alias_sta, init_mac));
+
+        let req = build_start_pmsr_multi_bytes(
+            init_mac.bytes,
+            &[direct_enabled.bytes, direct_disabled.bytes, init_mac.bytes],
+        );
+        (medium, req)
+    }
+
+    #[test]
+    fn test_handle_guest_packet_start_pmsr_direct_peer_lookup_skips_hwsim_fallthrough() {
+        use netsim_packets::{HwsimCmd, HwsimMsg};
+
+        use crate::{
+            GuestPacketOutcome,
+            pmsr::testing::{
+                FAILURE_NO_RESPONSE, STATUS_FAILURE, STATUS_SUCCESS, decode_report_pmsr_peers,
+            },
+        };
+
+        let (mut medium, req) = build_direct_lookup_pmsr_medium();
+        assert!(matches!(medium.handle_guest_packet(1, &req, T0), GuestPacketOutcome::Done));
+        let packets: Vec<_> = medium.drain_guest_packets().collect();
+        assert_eq!(packets.len(), 1);
+        let report = HwsimMsg::decode_full(&packets[0].1).unwrap();
+        assert_eq!(report.hwsim_hdr.hwsim_cmd, HwsimCmd::ReportPmsr);
+        let (_, peers) = decode_report_pmsr_peers(&report);
+        assert_eq!(peers.len(), 3);
+        assert_eq!(peers[0].0.status, STATUS_SUCCESS);
+        assert_eq!(peers[0].0.dist_mm, Some(13_000));
+        assert_eq!((peers[1].0.status, peers[1].1), (STATUS_FAILURE, Some(FAILURE_NO_RESPONSE)));
+        assert_eq!((peers[2].0.status, peers[2].1), (STATUS_FAILURE, Some(FAILURE_NO_RESPONSE)));
+    }
+
+    #[test]
+    fn test_handle_guest_packet_start_pmsr_disabled_initiator_reports_no_response() {
+        use netsim_packets::{HwsimCmd, HwsimMsg};
+
+        use crate::{
+            GuestPacketOutcome,
+            pmsr::testing::{FAILURE_NO_RESPONSE, STATUS_FAILURE, decode_report_pmsr_peers},
+        };
+
+        let (mut medium, req) = build_direct_lookup_pmsr_medium();
+        medium.set_enabled(1, false);
+        assert!(matches!(medium.handle_guest_packet(1, &req, T0), GuestPacketOutcome::Done));
+        let packets: Vec<_> = medium.drain_guest_packets().collect();
+        assert_eq!(packets.len(), 1);
+        let report = HwsimMsg::decode_full(&packets[0].1).unwrap();
+        assert_eq!(report.hwsim_hdr.hwsim_cmd, HwsimCmd::ReportPmsr);
+        let (_, peers) = decode_report_pmsr_peers(&report);
+        assert_eq!(peers.len(), 3);
+        assert!(
+            peers
+                .iter()
+                .all(|(p, reason)| p.status == STATUS_FAILURE
+                    && *reason == Some(FAILURE_NO_RESPONSE))
+        );
+    }
+
+    #[test]
+    fn test_non_finite_chip_position_keeps_fspl_and_clamps_ftm_rtt() {
+        use crate::{ApFtmTarget, GuestPacketOutcome, Position};
+
+        let (mut medium, bssid, ftm_req) = build_hosted_ap_ftm_medium();
+        let initial_pos = Position { x: 300.0, y: 0.0, z: 0.0 };
+        medium.set_chip_position(1, Position { x: f32::NAN, y: 0.0, z: 0.0 });
+        assert_eq!(medium.list_stations()[0].position, initial_pos);
+        let pending = match medium.handle_guest_packet(1, &ftm_req, T0) {
+            GuestPacketOutcome::PendingApFtm(pending) => pending,
+            GuestPacketOutcome::Done => panic!("expected PendingApFtm for unicast FTM to AP"),
+        };
+        medium.complete_ap_ftm(
+            pending,
+            Some(ApFtmTarget {
+                bssid,
+                position: Position::default(),
+                enabled: true,
+                ftm_responder_enabled: true,
+            }),
+        );
+        let packets: Vec<_> = medium.drain_guest_packets().collect();
+        assert_eq!(packets.len(), 3);
+        assert_eq!(measurement_rtt_ps(&packets[2].1), 0);
+    }
+
+    #[test]
+    fn test_non_finite_peer_chip_position_fails_pmsr() {
+        use netsim_packets::{HwsimCmd, HwsimMsg};
+
+        use crate::{
+            GuestPacketOutcome, Position,
+            pmsr::testing::{FAILURE_NO_RESPONSE, STATUS_FAILURE, decode_report_pmsr_peers},
+        };
+
+        let (mut pmsr_medium, req) = build_direct_lookup_pmsr_medium();
+        pmsr_medium.set_chip_position(3, Position { x: f32::INFINITY, y: 0.0, z: 0.0 });
+        assert!(matches!(pmsr_medium.handle_guest_packet(1, &req, T0), GuestPacketOutcome::Done));
+        let packets: Vec<_> = pmsr_medium.drain_guest_packets().collect();
+        assert_eq!(packets.len(), 1);
+        let report = HwsimMsg::decode_full(&packets[0].1).unwrap();
+        assert_eq!(report.hwsim_hdr.hwsim_cmd, HwsimCmd::ReportPmsr);
+        let (_, peers) = decode_report_pmsr_peers(&report);
+        assert_eq!((peers[0].0.status, peers[0].1), (STATUS_FAILURE, Some(FAILURE_NO_RESPONSE)));
     }
 }

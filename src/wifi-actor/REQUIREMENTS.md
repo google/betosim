@@ -289,7 +289,7 @@ WiFi-Actor sits at the center of the Wi-Fi simulation subsystem inside `netsim`:
   (`01:80:C2:00:00:03`) route to `ap-actor` (`InfraTarget::Ap`); other hosted
   EAPOL frames drop.
   Downlink frames emitted by `ap-actor` on `AP_SUBSCRIPTION_ID` shall be
-  delivered via `transmit_from_infra` / `route_infra_packet` to enabled
+  delivered via `Medium::handle_ap_frame` / `route_infra_packet` to enabled
   stations: periodic Beacons are delivered to all enabled stations stamped with
   `ap_freq` (so `mac80211_hwsim` passive-only scans on 5 GHz / NO-IR / DFS
   channels discover APs while the guest kernel drops off-channel beacons by
@@ -326,11 +326,11 @@ WiFi-Actor sits at the center of the Wi-Fi simulation subsystem inside `netsim`:
   (`is_qos_nodata`) shall be silently dropped without error.
 - **RQ-GW-02 (`SlirpGateway` Uplink & Downlink Bridging)**: `SlirpGateway`
   shall register a single L2 port (`SLIRP_ID`) with `SlirpActor` on startup,
-  convert uplink 802.11 data frames to IEEE 802.3 Ethernet frames
-  (`to_ieee8023`), and convert downlink Ethernet frames back into `FromAp` QoS
-  802.11 data frames (`from_ieee8023_qos`) using the destination station's
-  associated BSSID from `SharedKeyStore` (or all active BSSIDs for
-  broadcast/multicast).
+  convert uplink 802.11 data frames to IEEE 802.3 Ethernet frames via
+  `wifi::ieee80211_to_ethernet`, and route downlink Ethernet frames into `FromAp`
+  QoS 802.11 data frames via `Medium::handle_downlink_ethernet` using the
+  destination station's associated BSSID from `KeyStore` (or all active BSSIDs
+  for broadcast/multicast).
 - **RQ-GW-03 (`TapGateway` Single & Pool Allocation)**: On Linux, `TapGateway`
   shall parse `--wifi-tap` configuration via `TapGateway::parse_config` as
   either the `"cvd-etap"` shortcut (expanding to pattern `"cvd-etap-%02d"` over
@@ -365,59 +365,57 @@ WiFi-Actor sits at the center of the Wi-Fi simulation subsystem inside `netsim`:
 - **RQ-RNG-01 (IEEE 802.11mc FTM Action Frame Ranging)**: When a station
   transmits an unencrypted Public Action `FTM_REQUEST` frame (`category::PUBLIC`,
   `public_action::FTM_REQUEST`, with `ToDS=0` and `FromDS=0`) to a hosted AP
-  BSSID (`InfraTarget::Ap`, intercepted via `try_intercept_ap_ftm` before
-  `ApActor` forwarding) or a valid non-truncated `FtmRequest` to a known peer
-  station MAC (`InfraTarget::None`):
+  BSSID (`InfraTarget::Ap`, intercepted via `Medium::handle_guest_packet` /
+  `Medium::complete_ap_ftm` before `ApActor` forwarding) or a valid non-truncated
+  `FtmRequest` to a known peer station MAC (`InfraTarget::None`):
   - For station-to-AP FTM action frames (`is_ftm_action_frame`):
     - If an AP-targeted (`InfraTarget::Ap`) FTM request has a
-      multicast/broadcast destination (`da.is_multicast()`), `WifiActor`
+      multicast/broadcast destination (`da.is_multicast()`), `Medium`
       acknowledges according to `acked` and suppresses responses, `ApActor`
       forwarding, and peer forwarding.
     - If the initiator chip is disabled (`!acked`), the target AP is disabled
       (`!ap_state.is_enabled()`), or the request source MAC is owned by another
-      chip (`Medium::get_station_chip_id(&src) != Some(chip_id)`), `WifiActor`
-      returns an unacknowledged `TxInfoFrame` (NACK) and suppresses `ApActor`
+      chip (`Medium::get_station_chip_id(&src) != Some(chip_id)`), `Medium`
+      enqueues an unacknowledged `TxInfoFrame` (NACK) and suppresses `ApActor`
       forwarding and responses.
-    - If the target AP has `ftm_responder_enabled == false`, the initiator chip
-      is missing from `active_chips`, the FTM request is truncated (missing
-      `trigger`), or `trigger == 0`, `WifiActor` acknowledges the request
+    - If the target AP has `ftm_responder_enabled == false`, the initiator
+      client is missing from `Medium`, the FTM request is truncated (missing
+      `trigger`), or `trigger == 0`, `Medium` acknowledges the request
       (`TxInfoFrame` ACK) and emits no FTM responses without forwarding to
       `ApActor`.
     - If the target AP is enabled with `ftm_responder_enabled == true` and
-      `trigger != 0`, `WifiActor` acknowledges the request, computes the 3D
+      `trigger != 0`, `Medium` acknowledges the request, computes the 3D
       Euclidean distance (`f64`) and one-way time of flight (`distance / c`)
-      between `initiator.pose.position` and `ap_state.config.position`, builds
-      the initial + measurement `FINE_TIMING_MEASUREMENT` Action frames via
-      `netsim_packets::build_ftm_response_frames`, and delivers them as
-      `HwsimMsg` frames (`Medium::transmit_from_infra`) without forwarding to
-      `ApActor`.
+      between the `Medium` client position and `ap_state.config.position`,
+      builds the initial + measurement `FINE_TIMING_MEASUREMENT` Action frames
+      via `netsim_packets::build_ftm_response_frames`, and queues them as
+      `HwsimMsg` frames (`transmit_from_infra`) without forwarding to `ApActor`.
   - For station-to-station FTM requests:
-    - If either the initiator or responder chip is disabled, or the responder is
-      not reachable on the request's `HWSIM_ATTR_FREQ`
-      (`Medium::is_client_reachable_on_freq`), `WifiActor` returns an
-      unacknowledged `TxInfoFrame` (NACK) and emits no FTM response frames.
-    - If both chips are enabled, the responder is reachable on
-      `HWSIM_ATTR_FREQ`, and `trigger == 0`, `WifiActor` acknowledges the
-      request (`TxInfoFrame` ACK) and terminates the burst with no response
-      frames.
-    - If both chips are enabled, the responder is reachable on
-      `HWSIM_ATTR_FREQ`, and `trigger != 0`, `WifiActor` acknowledges the
-      request, computes the 3D Euclidean distance (`f64`) and one-way time of
-      flight (`distance / c`) between the chip positions (`pose.position`),
-      builds two `FINE_TIMING_MEASUREMENT` Action frames via
+    - If either the initiator or responder client is disabled, or the responder
+      is not reachable on the request's `HWSIM_ATTR_FREQ`
+      (`Client::is_reachable_on_freq`), `Medium` enqueues an unacknowledged
+      `TxInfoFrame` (NACK) and emits no FTM response frames.
+    - If both clients are enabled, the responder is reachable on
+      `HWSIM_ATTR_FREQ`, and `trigger == 0`, `Medium` acknowledges the request
+      (`TxInfoFrame` ACK) and terminates the burst with no response frames.
+    - If both clients are enabled, the responder is reachable on
+      `HWSIM_ATTR_FREQ`, and `trigger != 0`, `Medium` acknowledges the request,
+      computes the 3D Euclidean distance (`f64`) and one-way time of flight
+      (`distance / c`) between the `Medium` client positions, builds two
+      `FINE_TIMING_MEASUREMENT` Action frames via
       `netsim_packets::build_ftm_response_frames` (an initial frame with
       `dialog_token = 1`, `follow_up = 0`, zero timestamps, followed by a
       measurement frame with `dialog_token = 0`, `follow_up = 1`, and 48-bit
       `TOD`/`TOA` in 1 ps units encoding `TOA - TOD = 2 * ToF + SIFS`), and
-      delivers them to the initiator as `HwsimMsg` frames
-      (`Medium::transmit_from_infra`).
+      queues them to the initiator as `HwsimMsg` frames (`transmit_from_infra`).
 - **RQ-RNG-02 (`mac80211_hwsim` PMSR Command Ranging)**: When a guest sends
-  `HwsimCmd::StartPmsr`, `WifiActor` shall intercept it on the fast path, resolve
-  each peer via `Medium::stations` (with `hwsim_addr` fallback) and `active_chips`,
-  compute 3D distance/RTT, and return `HwsimCmd::ReportPmsr` (`HWSIM_ATTR_PMSR_RESULT`,
-  NUL-terminated `LCI`/`CIVICLOC` when requested and present, `NO_RESPONSE` on invalid
-  or disabled peers, or empty `PEERS` on rejected requests). `HwsimCmd::AbortPmsr`
-  shall be ignored as a silent no-op without recording client errors.
+  `HwsimCmd::StartPmsr`, `Medium` intercepts it on the fast path, resolves each
+  enabled peer via `Medium` stations (with `hwsim_addr` fallback) and `Medium`
+  client state, computes 3D distance/RTT, and queues `HwsimCmd::ReportPmsr`
+  (`HWSIM_ATTR_PMSR_RESULT`, NUL-terminated `LCI`/`CIVICLOC` when requested and
+  present, `NO_RESPONSE` on invalid or disabled peers, or empty `PEERS` on
+  rejected requests). `HwsimCmd::AbortPmsr` is ignored as a silent no-op without
+  recording client errors.
 
 ### 4.7 Observability & Telemetry
 
@@ -448,8 +446,8 @@ WiFi-Actor sits at the center of the Wi-Fi simulation subsystem inside `netsim`:
 
 - **RQ-NFR-PERF (Fast-Path Packet Processing)**: Standard data frames shall
   avoid unnecessary full Netlink PDL decoding on the PMSR fast path by checking
-  the `hwsim_cmd` byte at offset 16 first, and reuse `WifiActor.out_queue` to
-  minimize heap allocations per packet.
+  the `hwsim_cmd` byte at offset 16 first, and pop/drain `Medium` outbound
+  queues without intermediate per-packet `Vec` allocations.
 - **RQ-NFR-ISOLATION (Non-Blocking Per-Chip Sinks)**: Each chip's `PacketSink`
   shall be driven by an isolated spawned task fed by an unbounded channel so a
   slow or stalled guest cannot block packet routing for other chips.
@@ -480,7 +478,7 @@ Unit and integration tests are located in `src/wifi-actor/src/` and
   - `slirp_dual_mapping_test.rs`: Dual MAC registration (`Addr2` and
     `hwsim_addr`) ensuring Slirp downlink frames addressed to `hwsim_addr` are
     not dropped (`test_slirp_does_not_drop_with_dual_mapping`).
-  - `ftm_test.rs`: Station-to-AP FTM interception (`try_intercept_ap_ftm`,
+  - `ftm_test.rs`: Station-to-AP FTM interception (`Medium::complete_ap_ftm`,
     Euclidean RTT delivery, disabled initiator/AP NACK, disabled responder /
     `Trigger = 0` / truncated 26-byte request ACK without `ApActor` forwarding,
     undecrypted Protected Action and `FromDS=1` passthrough without FTM
@@ -509,8 +507,9 @@ Unit and integration tests are located in `src/wifi-actor/src/` and
     `f64` Euclidean distance and ToF calculation, zero/non-finite distance clamping,
     and `FtmInvalidDistance` error telemetry.
   - `src/wifi/src/pmsr.rs`: Kernel-layout `handle_start_pmsr` parsing/encoding, 3D
-    distance/RTT, `hwsim_addr` fallback, NUL-terminated LCI/Civic, failure
-    reporting, and malformed/unsupported request handling.
+    distance/RTT, NUL-terminated LCI/Civic, failure reporting, and
+    malformed/unsupported request handling (`hwsim_addr` fallback tested in
+    `src/wifi/src/medium/rx.rs`).
   - `src/wifi-actor/src/tap_gateway.rs` (Linux): Single vs. range-pool config parsing,
     zero-padded interface name formatting, pool allocation/release, and pool
     exhaustion error handling.
@@ -522,7 +521,7 @@ Unit and integration tests are located in `src/wifi-actor/src/` and
 | **RQ-LIFE-01** | Chip Creation & Stream Registration | `lifecycle_test.rs::test_create_chip`, `mod.rs::test_full_lifecycle_and_messaging` | `bdd/wifi/WifiManager/wifi_state.feature` | **Full** |
 | **RQ-LIFE-02** | Chip Read & List | `lifecycle_test.rs::test_create_chip`, `lifecycle_test.rs::test_wifi_client_implements_chip_client` | `bdd/core/observables.feature` | **Partial** (Read tested; List untested) |
 | **RQ-LIFE-03** | Chip Update & Radio State Sync | `lifecycle_test.rs::test_update_chip_state`, `mod.rs::test_full_lifecycle_and_messaging` | `bdd/wifi/WifiManager/wifi_state.feature` (`REQ-WIFI-01`) | **Full** |
-| **RQ-LIFE-04** | Chip Reset | `src/wifi/src/medium/core.rs::test_p2p_telemetry_counters` (`Medium::reset`) | `bdd/wifi/WifiManager/wifi_state.feature` | **Partial** (`Medium::reset` tested; `WifiClient::reset` actor path untested) |
+| **RQ-LIFE-04** | Chip Reset | `src/wifi/src/medium/core.rs::test_p2p_telemetry_counters`, `ftm_test.rs::test_reset_restores_initial_position_for_ftm` | `bdd/wifi/WifiManager/wifi_state.feature` | **Full** |
 | **RQ-LIFE-05** | Chip Deletion & Disconnect Notification | `lifecycle_test.rs::test_delete_chip`, `lifecycle_test.rs::test_sink_closure_notification`, `lifecycle_test.rs::test_broken_sink_map_err_disconnect_removes_chip_without_panic`, `mod.rs::test_full_lifecycle_and_messaging` | `bdd/wifi/WifiManager/wifi_state.feature` | **Full** |
 | **RQ-HWSIM-01** | `HwsimMsg` Validation & Parsing | `stats_test.rs::test_client_error_stat`, `packet_routing_test.rs::test_p2p_wifi_direct_flow` | `epics/wifi.md` | **Full** |
 | **RQ-HWSIM-02** | Conditional `TxInfoFrame` Ack | `packet_routing_test.rs::test_hwsim_tx_stat_ack_conditional`, `packet_routing_test.rs::test_p2p_action_survives_hosted_ap_traffic_within_ttl`, `packet_routing_test.rs::test_hosted_ap_tods_reflection_acks_during_peer_p2p_listen`, `packet_routing_test.rs::test_non_tods_hosted_bssid_frame_nacks_for_off_channel_peer`, `packet_routing_test.rs::test_non_p2p_hw_scan_clears_listen_and_expires_to_radio_freq`, `packet_routing_test.rs::test_non_go_p2p_probe_response_listen_expires_after_1000ms`, `packet_routing_test.rs::test_nacked_p2p_action_restores_unexpired_listen_then_expires`, `packet_routing_test.rs::test_p2p_go_probe_response_clears_listen`, `multiclient_nullfunc_test.rs::test_to_ds_qos_nullfunc_acks_and_learns_bssid_for_unicast_downlink`, `multiclient_nullfunc_test.rs::test_undecrypted_protected_to_ds_nullfunc_is_nacked`, `src/wifi/src/medium/rx.rs::test_resolve_tx_packet_hosted_to_ds_qos_nodata_registers_bssid_and_acks`, `src/wifi/src/medium/rx.rs::test_resolve_tx_packet_secure_ap_unassociated_plaintext_nodata_nacked`, `src/wifi/src/medium/rx.rs::test_resolve_tx_packet_enterprise_open_unassociated_nodata_nacked`, `src/wifi/src/medium/rx.rs::test_resolve_tx_packet_secure_ap_associated_qos_nodata_acks_without_hijack`, `src/wifi/src/medium/rx.rs::test_resolve_tx_packet_open_ap_cross_bssid_nodata_nacked`, `src/wifi/src/medium/tx.rs::test_classify_tx_activity_branches`, `src/wifi/src/medium/tx.rs::test_classify_tx_activity_hosted_ap_branches`, `src/wifi/src/medium/tx.rs::test_transmit_nacks_off_channel_unicast_while_preserving_sender_freq`, `src/wifi/src/medium/tx.rs::test_transmit_acks_p2p_social_channel_2462_listen`, `src/wifi/src/medium/tx.rs::test_transmit_acks_hosted_ap_tods_to_off_channel_peer_with_ap_freq`, `src/wifi/src/medium/tx.rs::test_transmit_acks_and_drops_hosted_ap_tods_to_disabled_peer`, `src/wifi/src/medium/tx.rs::test_transmit_hosted_ap_tods_self_unicast_and_empty_targets_ack`, `src/wifi/src/medium/tx.rs::test_transmit_acks_and_delivers_zero_freq_unicast`, `src/wifi/src/medium/types.rs::test_unassociated_client_is_unreachable_after_timed_window_expires`, `src/wifi/src/medium/types.rs::test_record_tx_hosted_ap_updates_radio_freq_without_clearing_p2p_windows`, `src/wifi/src/medium/types.rs::test_record_tx_hosted_ap_clears_scan_window`, `src/wifi/src/medium/tx.rs::test_ack_frame_hosted_ap_tods_nack_preserves_p2p_action`, `src/wifi/src/medium/tx.rs::test_ack_frame_nack_without_freq_preserves_p2p_action`, `packet_routing_test.rs::test_p2p_wifi_direct_flow`, `stats_test.rs::test_tx_error_stat` | `epics/wifi.md` | **Full** |
@@ -540,8 +539,8 @@ Unit and integration tests are located in `src/wifi-actor/src/` and
 | **RQ-GW-04** | `TapGateway` `/dev/net/tun` Data Plane | `tests/veth_test.rs::test_udp_guest_to_host` (currently disabled in `tests/mod.rs`) | `bdd/performance/gateway_performance.feature` | **Gap** (Requires `CAP_NET_ADMIN` / root privileges) |
 | **RQ-MDNS-01** | Host Multicast Socket Subscription | `N/A` (Live UDP multicast socket loop in `run_mdns_forwarder`) | `bdd/network_services/forward_host_mdns.feature` | **Partial** (Covered by E2E BDD scenario) |
 | **RQ-MDNS-02** | Host mDNS Frame Synthesis & 802.11 Injection | `src/mdns_forwarder.rs::test_create_mdns_frame`, `test_mdns_forwarder_isolates_container_source_ip_to_slirp_gateway`, `src/lifecycle.rs::test_on_typed_stream_mdns_without_ap_drops_cleanly`, `test_on_typed_stream_mdns_malformed_packet_records_error_stat`, `packet_routing_test.rs::test_host_mdns_forwarded_to_open_ap_station`, `test_host_mdns_forwarded_to_wpa2_station_encrypted_with_ptk` | `bdd/network_services/forward_host_mdns.feature`, `bdd/wifi/NsdManager/wifi_service_discovery.feature` | **Full** |
-| **RQ-RNG-01** | IEEE 802.11mc FTM Action Frame Ranging | `src/wifi/src/ftm.rs` unit tests, `ftm_test.rs` (`test_station_ranging_to_ap_responder_enabled`, `test_station_ranging_to_ap_responder_disabled`, `test_station_ranging_to_ap_trigger_zero`, `test_station_ranging_to_disabled_ap`, `test_station_truncated_ftm_request_to_ap_does_not_fall_through`, `test_station_ranging_to_ap_initiator_chip_disabled`, `test_station_protected_action_frame_to_ap_emits_no_ftm_responses`, `test_station_broadcast_ftm_request_emits_no_responses`, `test_station_from_ds_ftm_request_emits_no_responses_or_flooding`, `test_station_spoofed_source_mac_ftm_request_to_ap_emits_no_responses`, `test_wifi_actor_ftm_request_interception`, `test_ftm_request_peer_chip_disabled_nacks_and_drops_responses`, `test_ftm_request_initiator_chip_disabled_nacks_and_drops_responses`, `test_ftm_request_off_channel_peer_nacks_and_drops_responses`, `test_ftm_request_trigger_zero_acks_without_responses`, `test_ftm_request_rtt_scales_with_distance`) | `bdd/wifi/WifiRttManager/wifi_ranging.feature` | **Full** |
-| **RQ-RNG-02** | `mac80211_hwsim` PMSR Command Ranging | `pmsr_test.rs::test_pmsr_interception`, `pmsr_test.rs::test_abort_pmsr_is_silent_noop`, `src/wifi/src/pmsr.rs` unit tests | `bdd/wifi/WifiRttManager/wifi_ranging.feature` | **Partial** (LCI/Civicloc station wiring & built-in AP lookup follow behind b/574219862) |
+| **RQ-RNG-01** | IEEE 802.11mc FTM Action Frame Ranging | `src/wifi/src/ftm.rs` unit tests, `src/wifi/src/medium/rx.rs::test_handle_guest_packet_*_ftm*`, `ftm_test.rs` (`test_station_ranging_to_ap_responder_enabled`, `test_station_ranging_to_ap_responder_disabled`, `test_station_ranging_to_ap_trigger_zero`, `test_station_ranging_to_disabled_ap`, `test_station_truncated_ftm_request_to_ap_does_not_fall_through`, `test_station_ranging_to_ap_initiator_chip_disabled`, `test_station_protected_action_frame_to_ap_emits_no_ftm_responses`, `test_station_broadcast_ftm_request_emits_no_responses`, `test_station_from_ds_ftm_request_emits_no_responses_or_flooding`, `test_station_spoofed_source_mac_ftm_request_to_ap_emits_no_responses`, `test_wifi_actor_ftm_request_interception`, `test_ftm_request_peer_chip_disabled_nacks_and_drops_responses`, `test_ftm_request_initiator_chip_disabled_nacks_and_drops_responses`, `test_ftm_request_off_channel_peer_nacks_and_drops_responses`, `test_ftm_request_trigger_zero_acks_without_responses`, `test_ftm_request_rtt_scales_with_distance`, `test_reset_restores_initial_position_for_ftm`) | `bdd/wifi/WifiRttManager/wifi_ranging.feature` | **Full** |
+| **RQ-RNG-02** | `mac80211_hwsim` PMSR Command Ranging | `pmsr_test.rs::test_pmsr_interception`, `pmsr_test.rs::test_abort_pmsr_is_silent_noop`, `src/wifi/src/pmsr.rs` unit tests, `src/wifi/src/medium/rx.rs::test_handle_guest_packet_start_pmsr_hwsim_fallback_and_disabled_skip` | `bdd/wifi/WifiRttManager/wifi_ranging.feature` | **Partial** (LCI/Civicloc station wiring & built-in AP lookup follow behind b/574219862) |
 | **RQ-OBS-01** | Per-Chip Radio Statistics (`GetStatistics`) | `stats_test.rs::test_p2p_telemetry_in_routing`, `src/wifi/src/medium/core.rs::test_p2p_telemetry_counters` | `bdd/core/netsim_observables.feature`, `bdd/core/observables.feature` | **Full** |
 | **RQ-OBS-02** | Global IPC, Error & Frame Counters | `stats_test.rs::test_client_error_stat`, `test_tx_error_stat`, `test_hostapd_and_network_tx_stats` | `bdd/core/netsim_observables.feature` | **Full** |
 | **RQ-OBS-03** | Upload & Download Throughput Windowing | `stats_test.rs::test_throughput_stats` | `bdd/core/netsim_observables.feature` | **Full** |
@@ -555,10 +554,8 @@ Unit and integration tests are located in `src/wifi-actor/src/` and
   requires `CAP_NET_ADMIN` privileges unavailable in unprivileged hermetic test
   sandboxes. Only the pure configuration and pool-allocation logic in
   `tap_gateway.rs` runs in standard unit tests.
-- **RQ-LIFE-02 & RQ-LIFE-04 (`WifiClient::reset` and `handle_list` Actor Round-Trip)**:
-  While `Medium::reset` is unit-tested in `src/wifi/src/medium/core.rs`, there is no
-  integration test in `lifecycle_test.rs` exercising `WifiClient::reset`
-  (verifying restoration of `initial_chips` metadata after a `ChipUpdate`) or
+- **RQ-LIFE-02 (`handle_list` Actor Round-Trip)**:
+  There is no integration test in `lifecycle_test.rs` exercising
   `read_count_for_testing` (`handle_list`) end-to-end.
 - **RQ-RNG-02 (Station LCI/Civicloc & Built-in AP PMSR Wiring)**: Live station
   `lci`/`civicloc` and built-in AP lookup in `src/wifi/src/pmsr.rs` follow behind

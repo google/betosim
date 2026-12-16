@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use netsim_packets::MacAddress;
 
-use crate::types::Position;
+use crate::Position;
 
 pub(super) const DEFAULT_TX_POWER_DBM: i32 = 10;
 #[derive(Clone, Debug)]
@@ -172,6 +172,7 @@ struct TrackedMac {
 #[derive(Clone, Debug)]
 pub struct Client {
     pub enabled: bool,
+    pub ranging_position: Position,
     pub tx_count: u32,
     pub rx_count: u32,
     pub p2p_tx_count: u64,
@@ -194,6 +195,7 @@ impl Client {
     pub fn new() -> Self {
         Self {
             enabled: true,
+            ranging_position: Position::default(),
             tx_count: 0,
             rx_count: 0,
             p2p_tx_count: 0,

@@ -258,3 +258,72 @@ pub(super) fn parse_mac_addr_attrs(
     })?;
     Ok((transmitter, receiver))
 }
+
+/// Converts an uplink 802.11 data frame into an 802.3 Ethernet frame, returning
+/// `Ok(None)` for QoS Null Data keep-alives that carry no payload.
+pub fn ieee80211_to_ethernet(ieee80211: &Ieee80211) -> WifiResult<Option<Vec<u8>>> {
+    if ieee80211.is_qos_nodata() {
+        return Ok(None);
+    }
+    ieee80211.to_ieee8023().map(Some).map_err(|e| {
+        let fc = ieee80211.get_fc();
+        let ftype = ieee80211.is_data();
+        let stype = ieee80211.stype();
+        WifiError::Frame(Box::from(format!(
+            "802.11-to-Ethernet conversion failed: {e}. Frame (Data: {ftype}), Subtype: {stype}, FC: {fc:#06x}"
+        )))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use netsim_packets::{DataSubType, FrameDirection, FrameType, Ieee80211ToAp};
+
+    use super::*;
+
+    const STA_MAC: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x01, 0x01]);
+    const DST_MAC: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x01, 0x02]);
+    const BSSID: MacAddress = MacAddress::new([0x00, 0x13, 0x10, 0x85, 0xfe, 0x01]);
+
+    #[test]
+    fn test_ieee80211_to_ethernet_data_frame_returns_ethernet() {
+        let eth = [&DST_MAC.bytes[..], &STA_MAC.bytes[..], &[0x08, 0x00, 0xaa, 0xbb]].concat();
+        let data =
+            Ieee80211::from_ieee8023_qos(&eth, BSSID, FrameDirection::ToAp, true, 1).unwrap();
+        assert_eq!(ieee80211_to_ethernet(&data).unwrap(), Some(eth));
+    }
+
+    #[test]
+    fn test_ieee80211_to_ethernet_qos_null_returns_none() {
+        let qos_null: Ieee80211 = Ieee80211ToAp {
+            version: 0,
+            ftype: FrameType::Data,
+            stype: u8::from(DataSubType::QosNodata),
+            destination: BSSID,
+            source: STA_MAC,
+            bssid: BSSID,
+            duration_id: 0,
+            seq_ctrl: 0,
+            qos_ctrl: Some([0, 0]),
+            protected: 0,
+            order: 0,
+            more_frags: 0,
+            retry: 0,
+            pm: 0,
+            more_data: 0,
+            payload: vec![],
+        }
+        .try_into()
+        .unwrap();
+        assert_eq!(ieee80211_to_ethernet(&qos_null).unwrap(), None);
+    }
+
+    #[test]
+    fn test_ieee80211_to_ethernet_management_frame_returns_frame_error() {
+        // Management beacon header (FC=0x0080): cannot convert to Ethernet.
+        let mut mgmt_raw = [0u8; 24];
+        mgmt_raw[0] = 0x80;
+        let mgmt = Ieee80211::decode(&mgmt_raw).unwrap();
+        assert!(matches!(ieee80211_to_ethernet(&mgmt), Err(WifiError::Frame(_))));
+    }
+}

@@ -13,16 +13,16 @@
 // limitations under the License.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
-    time::Duration,
 };
 
-use netsim_packets::{HwsimCmd, HwsimFrame, MacAddress};
+use bytes::Bytes;
+use netsim_packets::{HwsimCmd, HwsimFrame, Ieee80211, MacAddress};
 use tracing::{info, warn};
 
 use crate::{
-    DebugArgs, KeyStore,
+    DebugArgs, KeyStore, Position,
     err::Code,
     error::{WifiError, WifiResult},
     medium::{
@@ -31,7 +31,6 @@ use crate::{
         utils,
     },
     stats::WifiStats,
-    types::Position,
 };
 
 const AP_PERM_MAC_OUI0: u8 = 0x42;
@@ -69,28 +68,29 @@ fn canonical_target_pair(a: StationTarget, b: StationTarget) -> (StationTarget, 
 
 #[derive(Debug)]
 pub struct Medium<K: KeyStore> {
-    pub stations: HashMap<MacAddress, Station>,
+    pub(super) stations: HashMap<MacAddress, Station>,
     eager_stations: HashMap<(u32, MacAddress), Station>,
     ap_stations: HashMap<MacAddress, Station>,
     pub(super) clients: HashMap<u32, Client>,
     /// If true, the Medium reflects `ToDS` frames as `FromDS` frames when
-    /// deliverying to other stations. This allows peer-to-peer
+    /// delivering to other stations. This allows peer-to-peer
     /// communication via the AP without passing through a full AP stack.
     pub(super) simulate_ap_reflection: bool,
     pub(super) key_store: K,
     pub wifi_stats: WifiStats,
     pub(super) debug: Arc<DebugArgs>,
-    pub(super) seq: std::sync::atomic::AtomicU16,
+    seq: u16,
     pub(super) active_p2p_groups: HashSet<MacAddress>,
     ap_stations_version: u64,
     snr_overrides: HashMap<(StationTarget, StationTarget), i32>,
     link_rssi_overrides: HashMap<(u32, u32), i32>,
     chip_positions: HashMap<u32, Position>,
+    pub(super) guest_tx_queue: Vec<(u32, Bytes)>,
+    pub(super) ap_tx_queue: VecDeque<Bytes>,
+    pub(super) infra_tx_queue: VecDeque<(u32, Ieee80211)>,
 }
 
 impl<K: KeyStore> Medium<K> {
-    // Data Flow Documentation:
-    // ...
     pub fn new(key_store: K, wifi_stats: WifiStats, debug: Arc<DebugArgs>) -> Self {
         Self {
             stations: HashMap::new(),
@@ -101,12 +101,15 @@ impl<K: KeyStore> Medium<K> {
             key_store,
             wifi_stats,
             debug,
-            seq: std::sync::atomic::AtomicU16::new(100),
+            seq: 100,
             active_p2p_groups: HashSet::new(),
             ap_stations_version: 0,
             snr_overrides: HashMap::new(),
             link_rssi_overrides: HashMap::new(),
             chip_positions: HashMap::new(),
+            guest_tx_queue: Vec::new(),
+            ap_tx_queue: VecDeque::new(),
+            infra_tx_queue: VecDeque::new(),
         }
     }
 
@@ -115,6 +118,33 @@ impl<K: KeyStore> Medium<K> {
             info!("Insert client {client_id}");
             Client::new()
         });
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn insert_station_for_test(&mut self, client_id: u32, mac: MacAddress) {
+        self.add(client_id);
+        self.stations.insert(mac, Station::new(client_id, mac, mac));
+    }
+
+    /// Returns an iterator draining all pending `(client_id, hwsim_bytes)` packets for guest radios.
+    pub fn drain_guest_packets(&mut self) -> impl ExactSizeIterator<Item = (u32, Bytes)> + '_ {
+        self.guest_tx_queue.drain(..)
+    }
+
+    /// Pops the next queued 802.11 frame targeting the AP backend, if any.
+    pub fn pop_ap_frame(&mut self) -> Option<Bytes> {
+        self.ap_tx_queue.pop_front()
+    }
+
+    /// Pops the next queued `(client_id, ieee80211)` frame targeting the infra gateway, if any.
+    pub fn pop_infra_frame(&mut self) -> Option<(u32, Ieee80211)> {
+        self.infra_tx_queue.pop_front()
+    }
+
+    pub(super) fn next_seq(&mut self) -> u16 {
+        let seq = self.seq;
+        self.seq = self.seq.wrapping_add(1);
+        seq
     }
 
     fn prune_client_stations(&mut self, client_id: u32) {
@@ -215,7 +245,7 @@ impl<K: KeyStore> Medium<K> {
         }
     }
 
-    pub fn add_mac_addr(&mut self, client_id: u32, raw_attrs: &[u8]) -> WifiResult<()> {
+    pub(super) fn add_mac_addr(&mut self, client_id: u32, raw_attrs: &[u8]) -> WifiResult<()> {
         let (tx, rx) = utils::parse_mac_addr_attrs(HwsimCmd::AddMacAddr, raw_attrs, client_id)?;
         let live_match = self.has_live_station(client_id, tx, &rx);
         let client = self.require_client_mut(client_id, HwsimCmd::AddMacAddr)?;
@@ -230,7 +260,7 @@ impl<K: KeyStore> Medium<K> {
         Ok(())
     }
 
-    pub fn del_mac_addr(&mut self, client_id: u32, raw_attrs: &[u8]) -> WifiResult<()> {
+    pub(super) fn del_mac_addr(&mut self, client_id: u32, raw_attrs: &[u8]) -> WifiResult<()> {
         let (tx, rx) = utils::parse_mac_addr_attrs(HwsimCmd::DelMacAddr, raw_attrs, client_id)?;
         let peer_owns =
             self.stations.get(&rx).is_some_and(|s| s.client_id == client_id && s.hwsim_addr != tx);
@@ -283,6 +313,9 @@ impl<K: KeyStore> Medium<K> {
     }
 
     fn set_guest_positions(&mut self, cid: u32, pos: Position) {
+        if let Some(client) = self.clients.get_mut(&cid) {
+            client.ranging_position = pos;
+        }
         self.chip_positions.insert(cid, pos);
         self.stations
             .values_mut()
@@ -293,6 +326,9 @@ impl<K: KeyStore> Medium<K> {
     }
 
     pub fn set_chip_position(&mut self, client_id: u32, pos: Position) {
+        if let Some(client) = self.clients.get_mut(&client_id) {
+            client.ranging_position = pos;
+        }
         if is_finite_position(pos) && self.chip_positions.get(&client_id) != Some(&pos) {
             self.set_guest_positions(client_id, pos);
         }
@@ -340,16 +376,42 @@ impl<K: KeyStore> Medium<K> {
         stations
     }
 
-    pub fn contains_client(&self, client_id: u32) -> bool {
+    pub(super) fn contains_client(&self, client_id: u32) -> bool {
         self.clients.contains_key(&client_id)
     }
 
-    pub fn contains_station(&self, addr: &MacAddress) -> bool {
+    pub(super) fn contains_station(&self, addr: &MacAddress) -> bool {
         self.stations.contains_key(addr)
     }
 
-    pub fn get_station_chip_id(&self, addr: &MacAddress) -> Option<u32> {
+    pub(super) fn get_station_chip_id(&self, addr: &MacAddress) -> Option<u32> {
         self.stations.get(addr).map(|s| s.client_id)
+    }
+
+    pub(super) fn pmsr_peer_position(
+        &self,
+        initiator_id: u32,
+        peer_mac: MacAddress,
+    ) -> Option<Position> {
+        let enabled_peer = |station: &Station| {
+            if station.client_id == initiator_id {
+                None
+            } else {
+                self.clients
+                    .get(&station.client_id)
+                    .filter(|c| c.enabled)
+                    .map(|c| c.ranging_position)
+            }
+        };
+        if let Some(station) = self.stations.get(&peer_mac) {
+            return enabled_peer(station);
+        }
+        self.stations
+            .values()
+            .filter(|s| s.hwsim_addr == peer_mac)
+            .filter_map(|s| enabled_peer(s).map(|pos| (s.client_id, pos)))
+            .min_by_key(|(id, _)| *id)
+            .map(|(_, pos)| pos)
     }
 
     pub(super) fn get_station(&self, addr: &MacAddress) -> WifiResult<&Station> {
@@ -417,15 +479,6 @@ impl<K: KeyStore> Medium<K> {
             .get(&client_id)
             .map(|c| c.enabled)
             .ok_or_else(|| WifiError::Internal(Box::from(format!("client {client_id} is missing"))))
-    }
-
-    pub fn is_client_reachable_on_freq(
-        &self,
-        client_id: u32,
-        tx_freq: Option<u32>,
-        now: Duration,
-    ) -> bool {
-        self.clients.get(&client_id).is_some_and(|c| c.is_reachable_on_freq(tx_freq, now))
     }
 
     pub(super) fn incr_tx(&mut self, client_id: u32) -> WifiResult<()> {
@@ -590,15 +643,13 @@ impl<K: KeyStore> Medium<K> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::{key_store::testing::TestKeyStore, stats::WifiApi};
 
     #[test]
     fn test_p2p_telemetry_counters() {
-        use std::sync::Arc;
-
-        use crate::{DebugArgs, stats::WifiStats};
-
         let key_store = TestKeyStore::new();
         let wifi_stats = WifiStats::new();
         let debug = Arc::new(DebugArgs::default());
@@ -625,16 +676,9 @@ mod tests {
 
     #[test]
     fn test_transmit_unknown_unicast_single_station_returns_ok_false() {
-        use std::sync::Arc;
-
-        use bytes::Bytes;
         use netsim_packets::{FrameType, HwsimFrame, Ieee80211, Ieee80211ToAp, MacAddress};
 
-        use crate::{
-            DebugArgs,
-            medium::{types::Station, utils::create_hwsim_msg_from_frame},
-            stats::WifiStats,
-        };
+        use crate::medium::{types::Station, utils::create_hwsim_msg_from_frame};
 
         let key_store = TestKeyStore::new();
         let wifi_stats = WifiStats::new();
@@ -671,24 +715,19 @@ mod tests {
         let msg = create_hwsim_msg_from_frame(&ieee80211, &bssid, 2412, Some(&src_mac)).unwrap();
         let frame = HwsimFrame::parse(&msg).unwrap();
 
-        let mut out_queue: Vec<(u32, Bytes)> = Vec::new();
-        let res = medium.transmit(&frame, &ieee80211, &mut out_queue, Duration::ZERO);
+        let res = medium.transmit(&frame, &ieee80211, Duration::from_secs(1));
 
         assert!(!res.unwrap());
-        assert!(out_queue.is_empty());
+        assert!(medium.drain_guest_packets().next().is_none());
     }
 
     #[test]
     fn test_parse_action_frame() {
-        use std::sync::Arc;
-
         use netsim_packets::{
             FrameControl, Ieee80211, MacAddr, MacHeader3Addr, SequenceControl, category,
             public_action,
         };
         use zerocopy::IntoBytes;
-
-        use crate::{DebugArgs, stats::WifiStats};
 
         let key_store = TestKeyStore::new();
         let wifi_stats = WifiStats::new();
@@ -1037,7 +1076,12 @@ mod tests {
 
     fn add_vif_tx(m: &mut Medium<TestKeyStore>, tx: [u8; 6], rx: [u8; 6]) {
         add_mac(m, tx, rx);
-        m.resolve_tx_packet(1, &tx_hwsim_bytes(rx, MacAddress::new(tx)), Duration::ZERO).unwrap();
+        m.resolve_tx_packet_for_testing(
+            1,
+            &tx_hwsim_bytes(rx, MacAddress::new(tx)),
+            Duration::ZERO,
+        )
+        .unwrap();
     }
 
     fn assert_vif_live(m: &Medium<TestKeyStore>, vif: [u8; 6]) {
@@ -1130,7 +1174,7 @@ mod tests {
         m.add_mac_addr(1, &mac_addr_attrs(raw, [0x02, 0, 0, 0, 0, 1])).unwrap();
         m.add_mac_addr(2, &mac_addr_attrs(raw, [0x02, 0, 0, 0, 0, 2])).unwrap();
         assert_eq!(m.list_stations().iter().filter(|s| s.addr == addr).count(), 2);
-        m.resolve_tx_packet(2, &tx_hwsim_bytes(raw, addr), Duration::ZERO).unwrap();
+        m.resolve_tx_packet_for_testing(2, &tx_hwsim_bytes(raw, addr), Duration::ZERO).unwrap();
         assert_eq!((m.get_station_chip_id(&addr), m.list_stations().len()), (Some(2), 2));
     }
 
@@ -1167,11 +1211,11 @@ mod tests {
     }
 
     fn route_freqs(medium: &mut Medium<TestKeyStore>, dst: [u8; 6]) -> Vec<Option<u32>> {
-        let mut out = Vec::new();
         let frame = from_ap_or_to_ap(FrameDirection::FromAp, dst, BSSID_MAC);
-        medium.route_infra_packet(frame, &mut out, Duration::ZERO).unwrap();
-        out.iter()
-            .map(|(_, b)| netsim_packets::HwsimMsg::decode_full(b).unwrap().attributes)
+        medium.route_infra_packet(frame, Duration::ZERO).unwrap();
+        medium
+            .drain_guest_packets()
+            .map(|(_, b)| netsim_packets::HwsimMsg::decode_full(&b).unwrap().attributes)
             .map(|a| netsim_packets::HwsimAttrSet::parse(&a).unwrap().freq)
             .collect()
     }
@@ -1273,8 +1317,12 @@ mod tests {
         let (vif_addr, attrs) = (MacAddress::new(vif), mac_addr_attrs(perm, vif));
         m.add_mac_addr(1, &attrs).unwrap();
         m.reset(1);
-        m.resolve_tx_packet(1, &tx_hwsim_bytes(vif, MacAddress::new(perm)), Duration::ZERO)
-            .unwrap();
+        m.resolve_tx_packet_for_testing(
+            1,
+            &tx_hwsim_bytes(vif, MacAddress::new(perm)),
+            Duration::ZERO,
+        )
+        .unwrap();
         m.add_mac_addr(1, &attrs).unwrap();
         m.del_mac_addr(1, &attrs).unwrap();
         assert!(m.contains_station(&vif_addr));
@@ -1324,7 +1372,12 @@ mod tests {
         let mut m = medium_with_clients(&[1]);
         let (p1, p2) = ([0x02, 0x15, 0xb2, 0, 15, 0], [0x02, 0x15, 0xb2, 0, 15, 1]);
         let vif = [0xda, 0xa1, 0x19, 0, 15, 2];
-        m.resolve_tx_packet(1, &tx_hwsim_bytes(vif, MacAddress::new(p1)), Duration::ZERO).unwrap();
+        m.resolve_tx_packet_for_testing(
+            1,
+            &tx_hwsim_bytes(vif, MacAddress::new(p1)),
+            Duration::ZERO,
+        )
+        .unwrap();
         add_mac(&mut m, p2, vif);
         del_mac(&mut m, p2, vif);
         assert_vif_live(&m, vif);
@@ -1337,8 +1390,12 @@ mod tests {
         let vif_addr = MacAddress::new(vif);
         add_mac(&mut m, perm, vif);
         m.reset(1);
-        m.resolve_tx_packet(1, &tx_hwsim_bytes(vif, MacAddress::new(perm)), Duration::ZERO)
-            .unwrap();
+        m.resolve_tx_packet_for_testing(
+            1,
+            &tx_hwsim_bytes(vif, MacAddress::new(perm)),
+            Duration::ZERO,
+        )
+        .unwrap();
         m.parse_action_frame(&p2p_go_beacon_hwsim_frame(vif).ieee80211);
         assert!(m.active_p2p_groups.contains(&vif_addr));
         del_mac(&mut m, perm, vif);
@@ -1354,7 +1411,12 @@ mod tests {
         let mut m = medium_with_clients(&[1]);
         let (p1, p2) = ([0x02, 0x15, 0xb2, 0, 14, 0], [0x02, 0x15, 0xb2, 0, 14, 1]);
         let vif = [0xda, 0xa1, 0x19, 0, 14, 2];
-        m.resolve_tx_packet(1, &tx_hwsim_bytes(vif, MacAddress::new(p1)), Duration::ZERO).unwrap();
+        m.resolve_tx_packet_for_testing(
+            1,
+            &tx_hwsim_bytes(vif, MacAddress::new(p1)),
+            Duration::ZERO,
+        )
+        .unwrap();
         add_mac(&mut m, p2, vif);
         del_mac(&mut m, p1, vif);
         assert_vif_live(&m, vif);
@@ -1513,8 +1575,8 @@ mod tests {
             SequenceControl::new(0),
         );
         let ibss = Ieee80211::decode(header.as_bytes()).unwrap();
-        let mut out = Vec::new();
-        medium.route_infra_packet(ibss, &mut out, Duration::ZERO).unwrap();
+        medium.route_infra_packet(ibss, Duration::ZERO).unwrap();
+        let out: Vec<_> = medium.drain_guest_packets().collect();
         assert_eq!(out_signal(&out), Some((-63_i32).cast_unsigned()));
     }
 
@@ -1524,8 +1586,8 @@ mod tests {
         let (mut medium, m1, m2) = two_guest_medium((a, a), (b, b));
         medium.set_chip_links(2, [(1, -63)]);
         let from_ds = from_ap_or_to_ap(netsim_packets::FrameDirection::FromAp, m1.bytes, m2.bytes);
-        let mut out = Vec::new();
-        medium.route_infra_packet(from_ds, &mut out, Duration::ZERO).unwrap();
+        medium.route_infra_packet(from_ds, Duration::ZERO).unwrap();
+        let out: Vec<_> = medium.drain_guest_packets().collect();
         assert_eq!(out_signal(&out), Some((-30_i32).cast_unsigned()));
     }
 
@@ -1535,8 +1597,8 @@ mod tests {
         let (mut medium, m1, m2) = two_guest_medium((a, a), (b, b));
         medium.key_store.add_bssid_with_freq(MacAddress::new(BSSID_MAC), 5180);
         let from_ds = from_ap_or_to_ap(netsim_packets::FrameDirection::FromAp, m1.bytes, m2.bytes);
-        let mut out = Vec::new();
-        medium.route_infra_packet(from_ds, &mut out, Duration::ZERO).unwrap();
+        medium.route_infra_packet(from_ds, Duration::ZERO).unwrap();
+        let out: Vec<_> = medium.drain_guest_packets().collect();
         assert_eq!(out_signal(&out), Some((-37_i32).cast_unsigned()));
     }
 
@@ -1548,8 +1610,8 @@ mod tests {
         medium.key_store.add_ap_station(ap_info(1, bssid, 2412));
         medium.key_store.add_bssid_with_freq(bssid, 5180);
         let from_ds = from_ap_or_to_ap(netsim_packets::FrameDirection::FromAp, m1.bytes, m2.bytes);
-        let mut out = Vec::new();
-        medium.route_infra_packet(from_ds, &mut out, Duration::ZERO).unwrap();
+        medium.route_infra_packet(from_ds, Duration::ZERO).unwrap();
+        let out: Vec<_> = medium.drain_guest_packets().collect();
         assert_eq!(out_signal(&out), Some((-37_i32).cast_unsigned()));
     }
 
@@ -1571,9 +1633,9 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let mut out = Vec::new();
         let ibss = from_ap_or_to_ap(FrameDirection::ToAp, dst, s2.bytes);
-        m.transmit(&frame, &ibss, &mut out, Duration::ZERO).unwrap();
+        m.transmit(&frame, &ibss, Duration::ZERO).unwrap();
+        let out: Vec<_> = m.drain_guest_packets().collect();
         assert_eq!(out_signal(&out), Some((-66_i32).cast_unsigned()));
 
         // FromDS=1, ToDS=0: Addr2=s2 (client 2), Addr3=s1 (client 1) -> must use Addr2 (client 2: -66).
@@ -1582,8 +1644,8 @@ mod tests {
             Ieee80211::from_ieee8023(&eth_from_ds, s2, FrameDirection::FromAp, 1).unwrap();
         let mut from_ds_frame = frame;
         from_ds_frame.transmitter = None;
-        out.clear();
-        m.transmit(&from_ds_frame, &from_ds, &mut out, Duration::ZERO).unwrap();
+        m.transmit(&from_ds_frame, &from_ds, Duration::ZERO).unwrap();
+        let out: Vec<_> = m.drain_guest_packets().collect();
         assert_eq!(out_signal(&out), Some((-66_i32).cast_unsigned()));
     }
 
@@ -1616,8 +1678,8 @@ mod tests {
         let ieee = Ieee80211::from_ieee8023(&eth, ap_bssid, FrameDirection::ToAp, 1).unwrap();
         let raw = utils::create_hwsim_msg_from_frame(&ieee, &s1, 5180, Some(&s1)).unwrap();
         let frame = HwsimFrame::parse(&raw).unwrap();
-        let mut out = Vec::new();
-        m.transmit(&frame, &ieee, &mut out, Duration::ZERO).unwrap();
+        m.transmit(&frame, &ieee, Duration::ZERO).unwrap();
+        let out: Vec<_> = m.drain_guest_packets().collect();
         assert_eq!(out_signal(&out), Some((-20_i32).cast_unsigned()));
     }
 

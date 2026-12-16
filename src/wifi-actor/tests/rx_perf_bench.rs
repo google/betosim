@@ -177,11 +177,9 @@ fn warmup_uplink_ring(
 
     for i in 0..WARMUP_ITERS {
         let pkt = &ring[i % RING_LEN];
-        black_box(
-            medium
-                .resolve_tx_packet(CHIP_ID, black_box(pkt), Duration::ZERO)
-                .expect("warmup resolve"),
-        );
+        medium
+            .resolve_tx_packet_for_testing(CHIP_ID, black_box(pkt), Duration::ZERO)
+            .expect("warmup resolve");
     }
 
     let bssid = MacAddress::new(BSSID);
@@ -194,11 +192,9 @@ fn time_uplink_loop(medium: &mut WifiMedium, ring: &[Bytes], iters: usize) -> f6
     let start = Instant::now();
     for i in 0..iters {
         let pkt = &ring[i % RING_LEN];
-        black_box(
-            medium
-                .resolve_tx_packet(CHIP_ID, black_box(pkt), Duration::ZERO)
-                .expect("timed resolve"),
-        );
+        medium
+            .resolve_tx_packet_for_testing(CHIP_ID, black_box(pkt), Duration::ZERO)
+            .expect("timed resolve");
     }
     start.elapsed().as_secs_f64() * 1e9 / (iters as f64)
 }

@@ -715,6 +715,7 @@ impl World {
         chip_id: u32,
         device_id: u32,
         mac: [u8; 6],
+        position: Position,
         packet_sink: netsim_model::PacketSink,
         stream_rx: mpsc::Receiver<Bytes>,
     ) -> ChipChannels {
@@ -727,6 +728,7 @@ impl World {
             product_name: "test".to_string(),
             kind: netsim_model::ChipKind::WIFI,
             device_id: DeviceId(device_id),
+            pose: netsim_model::Pose { position, ..Default::default() },
             variant: Some(netsim_model::ChipVariant::Wifi(netsim_model::Wifi {
                 radio: Default::default(),
             })),
@@ -751,13 +753,23 @@ impl World {
         device_id: u32,
         mac: [u8; 6],
     ) -> ChipChannels {
+        self.create_chip_channels_at(chip_id, device_id, mac, Position::default()).await
+    }
+
+    async fn create_chip_channels_at(
+        &mut self,
+        chip_id: u32,
+        device_id: u32,
+        mac: [u8; 6],
+        position: Position,
+    ) -> ChipChannels {
         let (stream_tx, stream_rx) = mpsc::channel(128);
         let packet_sink =
             Box::pin(futures::sink::unfold(stream_tx, |tx, item: Bytes| async move {
                 let _ = tx.send(item).await;
                 Ok::<_, std::io::Error>(tx)
             }));
-        self.create_chip_with_sink(chip_id, device_id, mac, packet_sink, stream_rx).await
+        self.create_chip_with_sink(chip_id, device_id, mac, position, packet_sink, stream_rx).await
     }
 
     pub async fn given_a_chip_with_broken_sink(&mut self, id_val: u32) -> u32 {
@@ -768,6 +780,7 @@ impl World {
                 id_val,
                 1,
                 src_mac,
+                Position::default(),
                 netsim_testing::mock_broken_sink(),
                 stream_rx,
             )
@@ -776,13 +789,26 @@ impl World {
         id_val
     }
 
-    pub async fn given_a_chip(&mut self, id_val: u32) -> u32 {
-        let src_mac = [0x00, 0x00, 0x00, 0x00, 0x00, id_val as u8];
-        self.given_a_chip_with_mac(ChipId(id_val), src_mac).await.0
+    pub async fn given_a_chip_at_position(
+        &mut self,
+        chip_id: ChipId,
+        position: Position,
+    ) -> ChipId {
+        let src_mac = [0x00, 0x00, 0x00, 0x00, 0x00, chip_id.0 as u8];
+        self.given_a_chip_with_mac_and_position(chip_id, src_mac, position).await
     }
 
     pub async fn given_a_chip_with_mac(&mut self, chip_id: ChipId, src_mac: [u8; 6]) -> ChipId {
-        let chip = self.create_chip_channels(chip_id.0, 1, src_mac).await;
+        self.given_a_chip_with_mac_and_position(chip_id, src_mac, Position::default()).await
+    }
+
+    async fn given_a_chip_with_mac_and_position(
+        &mut self,
+        chip_id: ChipId,
+        src_mac: [u8; 6],
+        position: Position,
+    ) -> ChipId {
+        let chip = self.create_chip_channels_at(chip_id.0, 1, src_mac, position).await;
 
         // Register chip by sending dummy packet
 
@@ -795,6 +821,10 @@ impl World {
 
         self.chips.push(chip);
         chip_id
+    }
+
+    pub async fn given_a_chip(&mut self, id_val: u32) -> u32 {
+        self.given_a_chip_at_position(ChipId(id_val), Position::default()).await.0
     }
 
     #[cfg(target_os = "linux")]
@@ -2891,22 +2921,20 @@ impl World {
         let reg_eth = Self::create_ethernet_frame(&randomized_mac, &AP_BSSID, b"Reg");
         let reg_hwsim = wrap_ethernet_in_hwsim(&reg_eth, &AP_BSSID, &AP_BSSID, &hw_mac, 2412)
             .expect("Failed to wrap station registration packet");
-        let _ = medium
-            .resolve_tx_packet(chip_id, &Bytes::from(reg_hwsim), now)
+        medium
+            .resolve_tx_packet_for_testing(chip_id, &Bytes::from(reg_hwsim), now)
             .expect("Failed to resolve station registration packet");
 
         let gateway = wifi_actor::SlirpGateway::new(None);
         let incoming_eth = Self::create_ethernet_frame(&AP_BSSID, &hw_mac, payload.as_bytes());
-        let mut out_queue = Vec::new();
         wifi_actor::GatewayTrait::handle_incoming(
             &gateway,
             ChipId(0),
             Bytes::from(incoming_eth),
             &mut medium,
-            &self.shared_keys,
-            &mut out_queue,
             now,
         );
+        let out_queue: Vec<_> = medium.drain_guest_packets().collect();
         assert!(
             !out_queue.is_empty(),
             "SlirpGateway::handle_incoming dropped downlink packet addressed to hw_mac {hw_mac:02X?}"
@@ -3871,12 +3899,10 @@ impl wifi_actor::GatewayTrait for MockGateway {
         _chip_id: ChipId,
         packet: Bytes,
         medium: &mut wifi_actor::WifiMedium,
-        _shared_keys: &ap_actor::SharedKeyStore,
-        out_queue: &mut Vec<(u32, Bytes)>,
         now: std::time::Duration,
     ) {
         medium
-            .process_ieee8023_response(&packet, out_queue, now)
+            .process_ieee8023_response(&packet, now)
             .expect("MockGateway failed to process IEEE 802.3 downlink response");
     }
 
@@ -3959,11 +3985,9 @@ impl wifi_actor::GatewayTrait for TapDownlinkHarness {
         chip_id: netsim_model::ChipId,
         packet: Bytes,
         medium: &mut wifi_actor::WifiMedium,
-        shared_keys: &ap_actor::SharedKeyStore,
-        out_queue: &mut Vec<(u32, Bytes)>,
         now: std::time::Duration,
     ) {
-        self.inner.handle_incoming(chip_id, packet, medium, shared_keys, out_queue, now);
+        self.inner.handle_incoming(chip_id, packet, medium, now);
     }
 
     async fn on_start(&mut self, _ctx: &mut actor_framework::DynContext<WifiActor>) {}

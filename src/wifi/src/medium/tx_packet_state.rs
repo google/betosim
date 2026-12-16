@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Duration;
+
 use bytes::Bytes;
-use netsim_packets::{HwsimFrame, Ieee80211};
+use netsim_packets::{HwsimFrame, Ieee80211, MacAddress};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum InfraTarget {
@@ -22,31 +24,61 @@ pub enum InfraTarget {
     Slirp,
 }
 
+#[derive(Debug)]
 pub struct TxPacketState {
-    pub infra_target: InfraTarget,
+    pub(super) infra_target: InfraTarget,
     /// delivery to other stations (peers) in the simulated medium.
     /// This covers: unicast to another station, multicast, and broadcast.
-    pub stations: bool,
+    pub(super) stations: bool,
     /// Whether this frame is a valid empty ToDS Null or QoS Null frame for a hosted AP from a
     /// station whose uplink port is unblocked or that is associated with that BSSID.
-    pub is_hosted_ap_nullfunc: bool,
-    pub frame: HwsimFrame,
-    pub plaintext_ieee80211: Option<Ieee80211>,
-    pub plaintext_bytes: Option<Bytes>,
+    pub(super) is_hosted_ap_nullfunc: bool,
+    pub(super) frame: HwsimFrame,
+    pub(super) plaintext_ieee80211: Option<Ieee80211>,
+    pub(super) plaintext_bytes: Option<Bytes>,
 }
 
 impl TxPacketState {
-    pub fn ieee80211(&self) -> &Ieee80211 {
+    pub(super) fn ieee80211(&self) -> &Ieee80211 {
         self.plaintext_ieee80211.as_ref().unwrap_or(&self.frame.ieee80211)
     }
 
-    pub fn ieee80211_bytes(&self) -> Bytes {
+    pub(super) fn ieee80211_bytes(&self) -> Bytes {
         if let Some(bytes) = &self.plaintext_bytes {
             bytes.clone()
         } else if let Some(ieee80211) = &self.plaintext_ieee80211 {
-            bytes::Bytes::copy_from_slice(ieee80211.as_bytes())
+            Bytes::copy_from_slice(ieee80211.as_bytes())
         } else {
             self.frame.data.clone().into()
         }
     }
+
+    pub(super) fn into_ieee80211(self) -> Ieee80211 {
+        self.plaintext_ieee80211.unwrap_or(self.frame.ieee80211)
+    }
+}
+
+/// Unresolved unicast FTM Action frame targeting an AP BSSID that requires an
+/// asynchronous AP lookup before completing TX processing.
+#[derive(Debug)]
+pub struct PendingApFtm {
+    pub(super) client_id: u32,
+    pub(super) tx_state: TxPacketState,
+    pub(super) acked: bool,
+    pub(super) now: Duration,
+}
+
+impl PendingApFtm {
+    /// Returns the destination BSSID/DA for the pending AP FTM request.
+    pub fn destination(&self) -> MacAddress {
+        self.tx_state.ieee80211().get_destination()
+    }
+}
+
+/// Synchronous outcome of [`crate::Medium::handle_guest_packet`].
+#[must_use]
+#[derive(Debug)]
+pub enum GuestPacketOutcome {
+    Done,
+    PendingApFtm(Box<PendingApFtm>),
 }

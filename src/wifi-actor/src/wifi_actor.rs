@@ -17,23 +17,21 @@ use std::{collections::HashMap, sync::Arc};
 use actor_framework::DynContext;
 use ap_actor::{ApClient, SharedKeyStore};
 use netsim_model::{Chip, ChipError, ChipId, NetsimRadioStats};
-use netsim_packets::{HwsimCmd, HwsimFrame, HwsimMsg, HwsimMsgHdr, Ieee80211, NlMsgHdr};
+use netsim_packets::MacAddress;
 use netsim_proto::stats::WifiIpcStats as ProtoWifiIpcStats;
 use slirp_actor::SlirpClient;
 use tokio::sync::mpsc::UnboundedSender;
 #[cfg(not(target_os = "linux"))]
 use tracing::warn;
 use tracing::{debug, trace};
-use wifi::{
-    DebugArgs, Medium, Position, WifiStats, handle_ftm_request, is_ftm_action_frame,
-    medium::tx_packet_state::{InfraTarget, TxPacketState},
-    parse_ftm_request,
-    pmsr::{PmsrTarget, handle_start_pmsr},
-};
+use wifi::{ApFtmTarget, DebugArgs, GuestPacketOutcome, Medium, Position, WifiStats};
 
 #[cfg(target_os = "linux")]
 use crate::tap_gateway::TapGateway;
-use crate::{error::WifiError, gateway::GatewayTrait, slirp_gateway::SlirpGateway};
+use crate::{
+    error::WifiError, gateway::GatewayTrait, key_store::SharedKeyStoreAdapter,
+    slirp_gateway::SlirpGateway,
+};
 
 #[derive(Debug)]
 pub enum WifiReq {
@@ -92,8 +90,6 @@ pub struct WifiActor {
     pub(crate) initial_chips: HashMap<ChipId, Chip>,
     pub(crate) senders: HashMap<ChipId, UnboundedSender<bytes::Bytes>>,
     pub(crate) shared_keys: Arc<SharedKeyStore>,
-    // Output buffer for Medium to avoid allocations
-    pub(crate) out_queue: Vec<(u32, bytes::Bytes)>,
     pub(crate) device_client: device_actor::DeviceClient,
     // Channel to send frames TO the AP Actor (registered via ApClient)
     pub(crate) to_ap: Option<tokio::sync::mpsc::UnboundedSender<bytes::Bytes>>,
@@ -152,7 +148,7 @@ impl WifiActor {
         forward_host_mdns: bool,
     ) -> Self {
         let medium = Medium::new(
-            crate::SharedKeyStoreAdapter(shared_keys.clone()),
+            SharedKeyStoreAdapter(shared_keys.clone()),
             WifiStats::new(),
             Arc::new(DebugArgs::default()),
         );
@@ -165,7 +161,6 @@ impl WifiActor {
             initial_chips: HashMap::new(),
             senders: HashMap::new(),
             shared_keys,
-            out_queue: Vec::new(),
             device_client,
             to_ap: None,
             gateway,
@@ -212,269 +207,62 @@ impl WifiActor {
         }
     }
 
-    pub(crate) fn flush_out_queue(&mut self) {
-        for (chip_id, packet) in self.out_queue.drain(..) {
+    pub(super) async fn flush_medium_queues(&mut self) {
+        while let Some(frame) = self.medium.pop_ap_frame() {
+            if let Some(to_ap) = &self.to_ap {
+                crate::stats::log_outcome(
+                    &mut self.medium.wifi_stats,
+                    to_ap
+                        .send(frame)
+                        .map_err(|e| WifiError::hostapd(format!("Failed to send to AP: {e}"))),
+                    |stats, ()| stats.incr_hostapd_frames_tx(),
+                );
+            }
+        }
+
+        while let Some((chip_id, ieee80211)) = self.medium.pop_infra_frame() {
+            let result = self.gateway.send_80211(ChipId(chip_id), &ieee80211).await;
+            let clock = &self.clock;
+            crate::stats::log_outcome(&mut self.medium.wifi_stats, result, |stats, payload_len| {
+                stats.incr_network_packets_tx();
+                stats.record_upload_bytes(payload_len, clock.now());
+            });
+        }
+
+        for (chip_id, packet) in self.medium.drain_guest_packets() {
             if let Some(sender) = self.senders.get(&ChipId(chip_id)) {
                 let _ = sender.send(packet);
             }
         }
     }
 
-    fn ack_and_flush_ftm(
-        &mut self,
-        chip_id: u32,
-        frame: &HwsimFrame,
-        acked: bool,
-        responses: Vec<bytes::Bytes>,
-    ) {
-        let res = self.medium.ack_frame(chip_id, frame, acked, &mut self.out_queue);
-        self.medium.wifi_stats.log_outcome(res, |_, ()| {});
-        if acked {
-            for resp in responses {
-                let res =
-                    self.medium.transmit_from_infra(&resp, &mut self.out_queue, self.clock.now());
-                self.medium.wifi_stats.log_outcome(res, |_, ()| {});
-            }
-        }
-        self.flush_out_queue();
-    }
-
-    async fn try_intercept_ap_ftm(
-        &mut self,
-        chip_id: u32,
-        tx_state: &TxPacketState,
-        acked: bool,
-    ) -> bool {
-        let frame = tx_state.ieee80211();
-        if !is_ftm_action_frame(frame) {
-            return false;
-        }
-
-        let da = frame.get_destination();
-        if da.is_multicast() {
-            debug!("Ignoring multicast FTM request from chip {chip_id}");
-            self.ack_and_flush_ftm(chip_id, &tx_state.frame, acked, Vec::new());
-            return true;
-        }
-        let Some(ap_client) = &self.ap_client else {
-            return false;
-        };
+    async fn lookup_ap_ftm_target(&self, da: MacAddress) -> Option<ApFtmTarget> {
+        let ap_client = self.ap_client.as_ref()?;
         let aps = match ap_client.list_aps().await {
             Ok(aps) => aps,
             Err(error) => {
                 debug!(%error, "Failed to list APs for FTM interception");
-                return false;
+                return None;
             }
         };
-        let Some((_, ap_state)) = aps.into_iter().find(|(_, ap)| ap.config.bssid == da) else {
-            return false;
-        };
-
-        if !acked || !ap_state.is_enabled() {
-            self.ack_and_flush_ftm(chip_id, &tx_state.frame, false, Vec::new());
-            return true;
-        }
-
-        let src = frame.get_source();
-        if self.medium.get_station_chip_id(&src) != Some(chip_id) {
-            debug!(
-                "FTM request source {src} is not owned by chip {chip_id}; suppressing AP FTM response"
-            );
-            self.ack_and_flush_ftm(chip_id, &tx_state.frame, false, Vec::new());
-            return true;
-        }
-
-        if !ap_state.config.ftm_responder_enabled {
-            self.ack_and_flush_ftm(chip_id, &tx_state.frame, true, Vec::new());
-            return true;
-        }
-
-        let Some(initiator) = self.active_chips.get(&ChipId(chip_id)) else {
-            debug!("Unknown initiator chip {chip_id} for FTM; sending ACK only");
-            self.ack_and_flush_ftm(chip_id, &tx_state.frame, true, Vec::new());
-            return true;
-        };
-
-        let Some(responses) = handle_ftm_request(
-            frame,
-            &to_wifi_position(&initiator.pose.position),
-            &to_wifi_position(&ap_state.config.position),
-        ) else {
-            debug!("Truncated FTM request for {:?}; sending ACK only", ap_state.config.bssid);
-            self.ack_and_flush_ftm(chip_id, &tx_state.frame, true, Vec::new());
-            return true;
-        };
-
-        debug!(
-            "Simulated {} AP FTM Response(s) from {:?} to {chip_id}",
-            responses.len(),
-            ap_state.config.bssid,
-        );
-        self.ack_and_flush_ftm(chip_id, &tx_state.frame, true, responses);
-        true
+        aps.into_iter().find(|(_, ap)| ap.config.bssid == da).map(|(_, ap_state)| ApFtmTarget {
+            bssid: ap_state.config.bssid,
+            position: to_wifi_position(&ap_state.config.position),
+            enabled: ap_state.is_enabled(),
+            ftm_responder_enabled: ap_state.config.ftm_responder_enabled,
+        })
     }
 
     pub(crate) async fn process_guest_packet(&mut self, chip_id: u32, packet: bytes::Bytes) {
         trace!("WifiActor: Packet from Guest (Chip {}) len {}", chip_id, packet.len());
-
-        // Fast path: parse only HwsimMsgHdr to dispatch control commands without
-        // copying attributes on standard data frames.
-        if let Some((hwsim_hdr, attrs)) = packet
-            .get(NlMsgHdr::SIZE..)
-            .and_then(|rest| HwsimMsgHdr::parse(rest).zip(rest.get(HwsimMsgHdr::SIZE..)))
-        {
-            match hwsim_hdr.hwsim_cmd {
-                HwsimCmd::StartPmsr => {
-                    if let Ok(hwsim_msg) = HwsimMsg::decode_full(&packet) {
-                        if let Some(resp) = handle_start_pmsr(
-                            &hwsim_msg,
-                            chip_id,
-                            |id| {
-                                self.active_chips.get(&ChipId(id)).map(|c| PmsrTarget {
-                                    position: to_wifi_position(&c.pose.position),
-                                    enabled: c.enabled,
-                                })
-                            },
-                            &self.medium.stations,
-                        ) {
-                            self.out_queue.push((chip_id, resp));
-                        }
-                        self.flush_out_queue();
-                        return;
-                    }
-                }
-                HwsimCmd::AbortPmsr => return,
-                HwsimCmd::AddMacAddr => {
-                    if let Err(e) = self.medium.add_mac_addr(chip_id, attrs) {
-                        self.medium.wifi_stats.log_and_incr_err_count(&e);
-                    }
-                    return;
-                }
-                HwsimCmd::DelMacAddr => {
-                    if let Err(e) = self.medium.del_mac_addr(chip_id, attrs) {
-                        self.medium.wifi_stats.log_and_incr_err_count(&e);
-                    }
-                    return;
-                }
-                _ => {}
-            }
-        }
-
         let now = self.clock.now();
-        match self.medium.resolve_tx_packet(chip_id, &packet, now) {
-            Ok(tx_state) => {
-                let ack_pos = self.out_queue.len();
-                let mut acked = self.medium.enabled(chip_id).unwrap_or(false)
-                    && (!matches!(tx_state.infra_target, InfraTarget::None)
-                        || tx_state.is_hosted_ap_nullfunc);
-                // 1. Infra (AP/Slirp) routing
-                match tx_state.infra_target {
-                    InfraTarget::Ap => {
-                        debug!("ROUTING: Guest -> AP");
-                        if self.try_intercept_ap_ftm(chip_id, &tx_state, acked).await {
-                            return;
-                        }
-
-                        if let Some(to_ap) = &self.to_ap {
-                            crate::stats::log_outcome(
-                                &mut self.medium.wifi_stats,
-                                to_ap.send(tx_state.ieee80211_bytes()).map_err(|e| {
-                                    WifiError::hostapd(format!("Failed to send to AP: {e}"))
-                                }),
-                                |stats, ()| stats.incr_hostapd_frames_tx(),
-                            );
-                        }
-                    }
-                    InfraTarget::Slirp => {
-                        self.route_to_infra(chip_id, tx_state.ieee80211()).await;
-                    }
-                    InfraTarget::None => {
-                        let frame = tx_state.ieee80211();
-                        if tx_state.stations
-                            && parse_ftm_request(frame).is_some()
-                            && let Some(peer_id) =
-                                self.medium.get_station_chip_id(&frame.get_destination())
-                            && let (Some(initiator), Some(responder)) = (
-                                self.active_chips.get(&ChipId(chip_id)),
-                                self.active_chips.get(&ChipId(peer_id)),
-                            )
-                        {
-                            let acked = self.medium.enabled(chip_id).unwrap_or(false)
-                                && self.medium.enabled(peer_id).unwrap_or(false)
-                                && self.medium.is_client_reachable_on_freq(
-                                    peer_id,
-                                    tx_state.frame.attrs.freq,
-                                    now,
-                                );
-                            let responses = if acked {
-                                debug!("Simulated FTM Response from {peer_id} to {chip_id}");
-                                handle_ftm_request(
-                                    frame,
-                                    &to_wifi_position(&initiator.pose.position),
-                                    &to_wifi_position(&responder.pose.position),
-                                )
-                                .unwrap_or_default()
-                            } else {
-                                Vec::new()
-                            };
-                            self.ack_and_flush_ftm(chip_id, &tx_state.frame, acked, responses);
-                            // Early return suppresses generic medium forwarding of
-                            // intercepted FTM request.
-                            return;
-                        }
-                    }
-                }
-
-                // 2. Stations (Loopback/Peers)
-                if tx_state.stations {
-                    let res = self.medium.transmit(
-                        &tx_state.frame,
-                        tx_state.ieee80211(),
-                        &mut self.out_queue,
-                        self.clock.now(),
-                    );
-                    if let Ok(tx_acked) = &res {
-                        acked = acked || *tx_acked;
-                    }
-                    self.medium.wifi_stats.log_outcome(res, |_, _| {});
-                }
-
-                // 3. Ack
-                let res =
-                    self.medium.ack_frame(chip_id, &tx_state.frame, acked, &mut self.out_queue);
-                if res.is_ok()
-                    && let Some(slice) = self.out_queue.get_mut(ack_pos..)
-                {
-                    slice.rotate_right(1);
-                }
-                self.medium.wifi_stats.log_outcome(res, |_, ()| {});
-            }
-            Err(e) => {
-                self.medium.wifi_stats.log_and_incr_err_count(&e);
-            }
+        if let GuestPacketOutcome::PendingApFtm(pending) =
+            self.medium.handle_guest_packet(chip_id, &packet, now)
+        {
+            let ap = self.lookup_ap_ftm_target(pending.destination()).await;
+            self.medium.complete_ap_ftm(pending, ap);
         }
-        self.flush_out_queue();
-    }
-
-    pub(crate) fn process_ap_packet(&mut self, packet: bytes::Bytes) {
-        trace!("AP_PKT: len {}", packet.len());
-        self.medium.wifi_stats.incr_hostapd_frames_rx();
-        if !packet.is_empty() {
-            let res =
-                self.medium.transmit_from_infra(&packet, &mut self.out_queue, self.clock.now());
-            self.medium.wifi_stats.log_outcome(res, |_, ()| {});
-        }
-        self.flush_out_queue();
-    }
-
-    async fn route_to_infra(&mut self, chip_id: u32, ieee80211: &Ieee80211) {
-        debug!("ROUTING: Guest -> Infra");
-        let res = self.gateway.send_80211(ChipId(chip_id), ieee80211).await;
-        let clock = &self.clock;
-        crate::stats::log_outcome(&mut self.medium.wifi_stats, res, |stats, payload_len| {
-            stats.incr_network_packets_tx();
-            stats.record_upload_bytes(payload_len, clock.now());
-        });
+        self.flush_medium_queues().await;
     }
 }
 

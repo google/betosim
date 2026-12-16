@@ -12,12 +12,35 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use netsim_packets::MacAddress;
+
+/// Standard Ethernet II header length in bytes: 6B dst MAC + 6B src MAC + 2B EtherType.
+pub const ETHERNET_HEADER_LEN: usize = 6 + 6 + 2;
+
+/// Synchronous outcome of [`crate::Medium::handle_downlink_ethernet`].
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownlinkEthernetOutcome {
+    Handled,
+    PacketTooShort,
+}
+
 /// 3D coordinates in meters for Wi-Fi stations, path loss, RTT/FTM, and PMSR.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Position {
     pub x: f32,
     pub y: f32,
     pub z: f32,
+}
+
+/// Hosted AP state supplied by an async caller to resolve an intercepted
+/// unicast FTM Request frame targeting that AP's BSSID.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ApFtmTarget {
+    pub bssid: MacAddress,
+    pub position: Position,
+    pub enabled: bool,
+    pub ftm_responder_enabled: bool,
 }
 
 #[derive(Default, Debug, Clone)]

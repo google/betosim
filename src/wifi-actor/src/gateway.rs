@@ -12,14 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Duration;
+
 use actor_framework::DynContext;
-use ap_actor::SharedKeyStore;
 use netsim_model::ChipId;
 use netsim_packets::Ieee80211;
 
 use crate::{WifiMedium, error::WifiError, wifi_actor::WifiActor};
-
-pub(crate) const ETHERNET_HEADER_LEN: usize = 14;
 
 /// Abstract interface for different network backends (e.g. TAP vs Slirp).
 ///
@@ -39,9 +38,7 @@ pub trait GatewayTrait: Send + Sync + std::fmt::Debug {
         chip_id: ChipId,
         packet: bytes::Bytes,
         medium: &mut WifiMedium,
-        shared_keys: &SharedKeyStore,
-        out_queue: &mut Vec<(u32, bytes::Bytes)>,
-        now: std::time::Duration,
+        now: Duration,
     );
     async fn on_start(&mut self, ctx: &mut DynContext<WifiActor>);
     async fn on_chip_create(&mut self, chip_id: ChipId, ctx: &mut DynContext<WifiActor>);

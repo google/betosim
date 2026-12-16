@@ -12,15 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::time::Duration;
 
 use actor_framework::DynContext;
-use ap_actor::SharedKeyStore;
 use netsim_model::ChipId;
-use netsim_packets::{FrameDirection, Ieee80211};
+use netsim_packets::Ieee80211;
 use slirp_actor::SlirpClient;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, warn};
+use wifi::{DownlinkEthernetOutcome, ETHERNET_HEADER_LEN};
 
 use crate::{
     WifiMedium,
@@ -40,7 +40,6 @@ pub struct SlirpGateway {
     sender: UnboundedSender<bytes::Bytes>,
     pending_channels: Option<SlirpPendingRequest>,
     client: Option<SlirpClient>,
-    seq: AtomicU16,
 }
 
 impl SlirpGateway {
@@ -51,7 +50,6 @@ impl SlirpGateway {
             sender: uplink_tx,
             pending_channels: Some((uplink_rx, downlink_tx, downlink_rx)),
             client,
-            seq: AtomicU16::new(100),
         }
     }
 }
@@ -63,29 +61,14 @@ impl GatewayTrait for SlirpGateway {
         _chip_id: ChipId,
         ieee80211: &Ieee80211,
     ) -> Result<usize, crate::error::WifiError> {
-        // Drop QosNodata frames (keep-alives/null data) as they contain no payload
-        // and cannot be converted to Ethernet.
-        if ieee80211.is_qos_nodata() {
+        let Some(eth) = wifi::ieee80211_to_ethernet(ieee80211)? else {
             return Ok(0);
-        }
-
-        ieee80211
-            .to_ieee8023()
-            .map_err(|e| {
-                let fc = ieee80211.get_fc();
-                let ftype = ieee80211.is_data();
-                let stype = ieee80211.stype();
-                crate::error::WifiError::frame(format!(
-                    "Slirp conversion failed: {}. Frame (Data: {}), Subtype: {}, FC: {:#06x}",
-                    e, ftype, stype, fc
-                ))
-            })
-            .and_then(|eth| {
-                let payload_len = eth.len().saturating_sub(crate::gateway::ETHERNET_HEADER_LEN);
-                self.sender.send(bytes::Bytes::from(eth)).map(|_| payload_len).map_err(|e| {
-                    crate::error::WifiError::transmission(format!("Slirp send failed: {}", e))
-                })
-            })
+        };
+        let payload_len = eth.len().saturating_sub(ETHERNET_HEADER_LEN);
+        self.sender
+            .send(bytes::Bytes::from(eth))
+            .map(|()| payload_len)
+            .map_err(|e| crate::error::WifiError::transmission(format!("Slirp send failed: {e}")))
     }
 
     fn should_handle(&self, chip_id: ChipId) -> bool {
@@ -97,81 +80,16 @@ impl GatewayTrait for SlirpGateway {
         _chip_id: ChipId,
         packet: bytes::Bytes,
         medium: &mut WifiMedium,
-        shared_keys: &SharedKeyStore,
-        out_queue: &mut Vec<(u32, bytes::Bytes)>,
-        now: std::time::Duration,
+        now: Duration,
     ) {
         debug!("SLIRP_PKT: len {}", packet.len());
-        medium.wifi_stats.incr_network_packets_rx();
-
-        // Extract the original destination MAC (which is the station)
-        let Some(dest_mac_bytes) = packet.first_chunk::<6>() else {
+        if medium.handle_downlink_ethernet(&packet, now) == DownlinkEthernetOutcome::PacketTooShort
+        {
             warn!(
                 code = crate::err::Code::SlirpPktTooShort as u32,
                 "SLIRP_PKT: packet too short ({} bytes)",
                 packet.len()
             );
-            return;
-        };
-        let dest_mac = netsim_packets::MacAddress::new(*dest_mac_bytes);
-
-        medium.wifi_stats.record_download_bytes(
-            packet.len().saturating_sub(crate::gateway::ETHERNET_HEADER_LEN),
-            now,
-        );
-
-        if dest_mac.is_broadcast() || dest_mac.is_multicast() {
-            let bssids = shared_keys.bssids.read().clone();
-            for bssid in bssids {
-                let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-                if let Ok(bytes) = netsim_packets::Ieee80211::from_ieee8023_qos(
-                    &packet,
-                    bssid,
-                    FrameDirection::FromAp,
-                    true,
-                    seq,
-                )
-                .and_then(|ieee80211| ieee80211.encode_to_vec())
-                {
-                    let _ = medium.transmit_from_infra(&bytes::Bytes::from(bytes), out_queue, now);
-                }
-            }
-            return;
-        }
-
-        let Some(bssid) = shared_keys.get_station_bssid(&dest_mac) else {
-            debug!("Dropping unicast packet to unknown station {}", dest_mac);
-            return;
-        };
-
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let ieee80211 = match netsim_packets::Ieee80211::from_ieee8023_qos(
-            &packet,
-            bssid,
-            FrameDirection::FromAp,
-            true,
-            seq,
-        ) {
-            Ok(frame) => frame,
-            Err(e) => {
-                crate::stats::log_and_incr_err_count(
-                    &mut medium.wifi_stats,
-                    &crate::error::WifiError::frame(e),
-                );
-                return;
-            }
-        };
-
-        match ieee80211.encode_to_vec() {
-            Ok(bytes) => {
-                let _ = medium.transmit_from_infra(&bytes::Bytes::from(bytes), out_queue, now);
-            }
-            Err(_) => {
-                crate::stats::log_and_incr_err_count(
-                    &mut medium.wifi_stats,
-                    &crate::error::WifiError::frame("Failed to encode Slirp packet to 802.11"),
-                );
-            }
         }
     }
 
@@ -221,6 +139,7 @@ impl GatewayTrait for SlirpGateway {
 mod tests {
     use std::sync::Arc;
 
+    use ap_actor::SharedKeyStore;
     use common::util::netsim_logger::{ErrorStatsLayer, ErrorStatsTable};
     use tracing_subscriber::layer::SubscriberExt;
     use wifi::{DebugArgs, Medium, WifiStats};
@@ -241,42 +160,17 @@ mod tests {
         let mut medium =
             Medium::new(SharedKeyStoreAdapter(Arc::clone(&key_store)), wifi_stats, debug);
         let gateway = SlirpGateway::new(None);
-        let mut out_queue = Vec::new();
 
         tracing::subscriber::with_default(subscriber, || {
             gateway.handle_incoming(
                 SLIRP_ID,
                 bytes::Bytes::from_static(&[0x01, 0x02, 0x03]),
                 &mut medium,
-                &key_store,
-                &mut out_queue,
-                std::time::Duration::ZERO,
+                Duration::ZERO,
             );
         });
 
         assert_eq!(table.snapshot(), vec![(crate::err::Code::SlirpPktTooShort as u32, 1)]);
-    }
-
-    #[test]
-    fn test_handle_incoming_unknown_station_logs_at_debug() {
-        let (key_store, mut medium, packet) = crate::test_support::unknown_station_test_fixture();
-
-        let gateway = SlirpGateway::new(None);
-        let mut out_queue = Vec::new();
-        let ((), warn_count, debug_count) =
-            crate::test_support::count_unknown_station_drop_logs(|| {
-                gateway.handle_incoming(
-                    ChipId(1),
-                    packet,
-                    &mut medium,
-                    &key_store,
-                    &mut out_queue,
-                    std::time::Duration::ZERO,
-                );
-            });
-
-        assert_eq!(warn_count, 0, "unknown station unicast drop should not log warn");
-        assert_eq!(debug_count, 1, "unknown station unicast drop should log debug");
     }
 
     #[tokio::test]
