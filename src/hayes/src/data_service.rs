@@ -16,7 +16,6 @@
 
 use std::{collections::BTreeMap, net::IpAddr};
 
-use hayes_derive::CommandParser;
 use netsim_model::{CellNetworkConfig, Quirks};
 use nom::IResult;
 
@@ -29,54 +28,37 @@ use crate::{
     },
 };
 
-/// Data service AT commands.
-#[derive(Debug, PartialEq, Clone, Copy, CommandParser)]
-pub enum DataCommand<'a> {
-    #[command(tag = "AT+CGDCONT=")]
-    DefinePdpContext(
-        u8,
-        PdpType,
-        QuotedString<'a>,
-        Option<QuotedString<'a>>,
-        Option<u8>,
-        Option<u8>,
-    ),
-    #[command(tag = "AT+CGDCONT?")]
-    QueryPdpContext,
-    #[command(tag = "AT+CGEQMIN=")]
-    SetQualityOfServiceMinimum(u8, Qos),
-    #[command(tag = "AT+CGEQMIN?")]
-    QueryQualityOfServiceMinimum,
-    #[command(tag = "AT+CGEQREQ=")]
-    SetQualityOfServiceRequested(u8, Qos),
-    #[command(tag = "AT+CGEQREQ?")]
-    QueryQualityOfServiceRequested,
-    #[command(tag = "AT+CGQMIN=")]
-    SetQualityOfServiceMinimumGprs(u8, Qos),
-    #[command(tag = "AT+CGQMIN?")]
-    QueryQualityOfServiceMinimumGprs,
-    #[command(tag = "AT+CGQREQ=")]
-    SetQualityOfServiceRequestedGprs(u8, Qos),
-    #[command(tag = "AT+CGQREQ?")]
-    QueryQualityOfServiceRequestedGprs,
-    #[command(tag = "AT+CGACT=")]
-    SetPdpContextActivate(PdpContextActivateArgs),
-    #[command(tag = "AT+CGACT?")]
-    QueryPdpContextActivate,
-    #[command(tag = "AT+CGATT=")]
-    SetPsAttach(bool),
-    #[command(tag = "AT+CGATT?")]
-    QueryPsAttach,
-    #[command(tag = "AT+CGCMOD=")]
-    SetPdpContextModify(u8),
-    #[command(tag = "AT+CGDATA=")]
-    EnterDataState(Option<QuotedString<'a>>, Option<u8>),
-    #[command(tag = "AT+CGEREP=")]
-    SetPacketEventReporting(PacketEventReportingMode, Option<bool>),
-    #[command(tag = "AT+CGPADDR=")]
-    ShowPdpAddress(u8),
-    #[command(tag = "AT+CGCONTRDP=")]
-    ReadDynamicParam(u8),
+at_commands! {
+    /// Data service AT commands.
+    #[derive(Debug, PartialEq, Clone, Copy)]
+    pub enum DataCommand<'a> {
+        DefinePdpContext(
+            u8,
+            PdpType,
+            QuotedString<'a>,
+            Option<QuotedString<'a>>,
+            Option<u8>,
+            Option<u8>,
+        ) => "AT+CGDCONT=",
+        QueryPdpContext => "AT+CGDCONT?",
+        SetQualityOfServiceMinimum(u8, Qos) => "AT+CGEQMIN=",
+        QueryQualityOfServiceMinimum => "AT+CGEQMIN?",
+        SetQualityOfServiceRequested(u8, Qos) => "AT+CGEQREQ=",
+        QueryQualityOfServiceRequested => "AT+CGEQREQ?",
+        SetQualityOfServiceMinimumGprs(u8, Qos) => "AT+CGQMIN=",
+        QueryQualityOfServiceMinimumGprs => "AT+CGQMIN?",
+        SetQualityOfServiceRequestedGprs(u8, Qos) => "AT+CGQREQ=",
+        QueryQualityOfServiceRequestedGprs => "AT+CGQREQ?",
+        SetPdpContextActivate(PdpContextActivateArgs) => "AT+CGACT=",
+        QueryPdpContextActivate => "AT+CGACT?",
+        SetPsAttach(bool) => "AT+CGATT=",
+        QueryPsAttach => "AT+CGATT?",
+        SetPdpContextModify(u8) => "AT+CGCMOD=",
+        EnterDataState(Option<QuotedString<'a>>, Option<u8>) => "AT+CGDATA=",
+        SetPacketEventReporting(PacketEventReportingMode, Option<bool>) => "AT+CGEREP=",
+        ShowPdpAddress(u8) => "AT+CGPADDR=",
+        ReadDynamicParam(u8) => "AT+CGCONTRDP=",
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

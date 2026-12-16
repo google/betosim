@@ -18,7 +18,6 @@ mod physical_channel;
 
 use std::iter::once;
 
-use hayes_derive::CommandParser;
 use netsim_model::{Quirks, RegistrationStatus};
 pub(crate) use physical_channel::PhysicalChannelToken;
 use physical_channel::{CellConnectionStatus, PhysicalChannelConfig, PhysicalChannelTimer};
@@ -31,51 +30,37 @@ use crate::{
     parser::QuotedString,
     types::{
         AccessTechnology, AidlSignalStrength, CmeError, CopsFormat, CopsMode, CtecPreferredMask,
-        CtecTechnology, ExecutionResult, OperatorStatus, Parsable, Plmn, RadioPowerLevel,
+        CtecTechnology, ExecutionResult, OperatorStatus, Plmn, RadioPowerLevel,
         RegistrationUnsolicitedMode, Response, SignalQuality,
     },
 };
 
-/// Network service AT commands.
-#[derive(Debug, PartialEq, Clone, Copy, CommandParser)]
-pub enum NetworkCommand<'a> {
-    #[command(tag = "AT+COPS?")]
-    QueryOperator,
-    #[command(tag = "AT+COPS=?")]
-    QueryAvailableOperators,
-    #[command(tag = "AT+COPS=")]
-    SetOperator {
-        mode: CopsMode,
-        format: Option<CopsFormat>,
-        oper: Option<QuotedString<'a>>,
-        act: Option<u8>,
-    },
-    #[command(tag = "AT+CREG?")]
-    QueryVoiceNetworkRegistration,
-    #[command(tag = "AT+CREG=")]
-    SetVoiceNetworkRegistration(RegistrationUnsolicitedMode),
-    #[command(tag = "AT+CGREG?")]
-    QueryDataNetworkRegistration,
-    #[command(tag = "AT+CGREG=")]
-    SetDataNetworkRegistration(RegistrationUnsolicitedMode),
-    #[command(tag = "AT+CEREG?")]
-    QueryLteNetworkRegistration,
-    #[command(tag = "AT+CEREG=")]
-    SetLteNetworkRegistration(RegistrationUnsolicitedMode),
-    #[command(tag = "AT+CFUN?")]
-    QueryRadioPower,
-    #[command(tag = "AT+CFUN=")]
-    SetRadioPower(RadioPowerLevel, Option<bool>),
-    #[command(tag = "AT+CSQ")]
-    QuerySignalQuality,
-    #[command(tag = "AT+CESQ")]
-    QueryExtendedSignalQuality,
-    #[command(tag = "AT+CTEC?")]
-    QueryCurrentNetworkTechnology,
-    #[command(tag = "AT+CTEC=?")]
-    QuerySupportedNetworkTechnology,
-    #[command(tag = "AT+CTEC=")]
-    SetNetworkTechnology(u8, Option<CtecPreferredMask>),
+at_commands! {
+    /// Network service AT commands.
+    #[derive(Debug, PartialEq, Clone, Copy)]
+    pub enum NetworkCommand<'a> {
+        QueryOperator => "AT+COPS?",
+        QueryAvailableOperators => "AT+COPS=?",
+        SetOperator {
+            mode: CopsMode,
+            format: Option<CopsFormat>,
+            oper: Option<QuotedString<'a>>,
+            act: Option<u8>,
+        } => "AT+COPS=",
+        QueryVoiceNetworkRegistration => "AT+CREG?",
+        SetVoiceNetworkRegistration(RegistrationUnsolicitedMode) => "AT+CREG=",
+        QueryDataNetworkRegistration => "AT+CGREG?",
+        SetDataNetworkRegistration(RegistrationUnsolicitedMode) => "AT+CGREG=",
+        QueryLteNetworkRegistration => "AT+CEREG?",
+        SetLteNetworkRegistration(RegistrationUnsolicitedMode) => "AT+CEREG=",
+        QueryRadioPower => "AT+CFUN?",
+        SetRadioPower(RadioPowerLevel, Option<bool>) => "AT+CFUN=",
+        QuerySignalQuality => "AT+CSQ",
+        QueryExtendedSignalQuality => "AT+CESQ",
+        QueryCurrentNetworkTechnology => "AT+CTEC?",
+        QuerySupportedNetworkTechnology => "AT+CTEC=?",
+        SetNetworkTechnology(u8, Option<CtecPreferredMask>) => "AT+CTEC=",
+    }
 }
 
 const DUMMY_LAC: &str = "2142";

@@ -28,7 +28,6 @@ doctest = false
 
 [dependencies]
 bytes = "1"
-hayes-derive = { path = "../hayes-derive" }
 hex = "0.4.3"
 jiff = { version = "0.2", default-features = false, features = [
   "std",

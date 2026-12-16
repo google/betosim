@@ -14,7 +14,6 @@
 
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
-use hayes_derive::CommandParser;
 use netsim_model::Quirks;
 use nom::IResult;
 
@@ -30,47 +29,44 @@ use crate::{
     },
 };
 
-#[derive(Debug, PartialEq, Clone, Copy, CommandParser)]
-pub enum SmsCommand<'a> {
-    /// 3GPP TS 27.005: Send message
-    #[command(tag = "AT+CMGS=")]
-    SendSms(SendSmsArgs<'a>),
-    /// 3GPP TS 27.005: Write message to memory
-    #[command(tag = "AT+CMGW=")]
-    StoreSms(u16, Option<MessageStatus>),
-    /// 3GPP TS 27.005: Read message
-    #[command(tag = "AT+CMGR=")]
-    ReadSms(usize),
-    /// 3GPP TS 27.005: Delete SMS Message
-    #[command(tag = "AT+CMGD=")]
-    DeleteSms(usize),
-    /// 3GPP TS 27.005: New message acknowledgement with value (e.g. AT+CNMA=1)
-    #[command(tag = "AT+CNMA=")]
-    SendSmsAckWithVal(SmsAck),
-    /// 3GPP TS 27.005: New message acknowledgement
-    #[command(tag = "AT+CNMA")]
-    SendSmsAck,
-    /// 3GPP TS 27.005: Set SMS message format
-    #[command(tag = "AT+CMGF=")]
-    SetSmsMessageFormat(MessageFormat),
-    /// 3GPP TS 27.005: Set preferred message storage
-    #[command(tag = "AT+CPMS=")]
-    SetPreferredMessageStorage(MessageStorage, Option<MessageStorage>, Option<MessageStorage>),
-    /// 3GPP TS 27.005: Query preferred message storage
-    #[command(tag = "AT+CPMS?")]
-    QueryPreferredMessageStorage,
-    /// 3GPP TS 27.005: Set broadcast config
-    #[command(tag = "AT+CSCB=")]
-    BroadcastConfig(SmsBroadcastMode, Option<QuotedString<'a>>, Option<QuotedString<'a>>),
-    /// 3GPP TS 27.005: Query broadcast config
-    #[command(tag = "AT+CSCB?")]
-    QueryBroadcastConfig,
-    /// 3GPP TS 27.005: Set SMSC address
-    #[command(tag = "AT+CSCA=")]
-    SetSmscAddress(QuotedString<'a>, Option<TypeOfAddress>),
-    /// 3GPP TS 27.005: Get SMSC address
-    #[command(tag = "AT+CSCA?")]
-    GetSmscAddress,
+at_commands! {
+    #[derive(Debug, PartialEq, Clone, Copy)]
+    pub enum SmsCommand<'a> {
+        /// 3GPP TS 27.005: Send message
+        SendSms(SendSmsArgs<'a>) => "AT+CMGS=",
+        /// 3GPP TS 27.005: Write message to memory
+        StoreSms(u16, Option<MessageStatus>) => "AT+CMGW=",
+        /// 3GPP TS 27.005: Read message
+        ReadSms(usize) => "AT+CMGR=",
+        /// 3GPP TS 27.005: Delete SMS Message
+        DeleteSms(usize) => "AT+CMGD=",
+        /// 3GPP TS 27.005: New message acknowledgement with value (e.g. AT+CNMA=1)
+        SendSmsAckWithVal(SmsAck) => "AT+CNMA=",
+        /// 3GPP TS 27.005: New message acknowledgement
+        SendSmsAck => "AT+CNMA",
+        /// 3GPP TS 27.005: Set SMS message format
+        SetSmsMessageFormat(MessageFormat) => "AT+CMGF=",
+        /// 3GPP TS 27.005: Set preferred message storage
+        SetPreferredMessageStorage(
+            MessageStorage,
+            Option<MessageStorage>,
+            Option<MessageStorage>,
+        ) => "AT+CPMS=",
+        /// 3GPP TS 27.005: Query preferred message storage
+        QueryPreferredMessageStorage => "AT+CPMS?",
+        /// 3GPP TS 27.005: Set broadcast config
+        BroadcastConfig(
+            SmsBroadcastMode,
+            Option<QuotedString<'a>>,
+            Option<QuotedString<'a>>,
+        ) => "AT+CSCB=",
+        /// 3GPP TS 27.005: Query broadcast config
+        QueryBroadcastConfig => "AT+CSCB?",
+        /// 3GPP TS 27.005: Set SMSC address
+        SetSmscAddress(QuotedString<'a>, Option<TypeOfAddress>) => "AT+CSCA=",
+        /// 3GPP TS 27.005: Get SMSC address
+        GetSmscAddress => "AT+CSCA?",
+    }
 }
 
 pub use crate::types::MessageStatus;

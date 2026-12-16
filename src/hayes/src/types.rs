@@ -14,7 +14,6 @@
 
 use std::{str, time::Duration};
 
-pub use hayes_derive::ParsableEnum;
 use netsim_model::{Call, CellNetworkConfig, Quirks, RegistrationStatus};
 use nom::{
     IResult,
@@ -113,6 +112,41 @@ impl<'a> Parsable<'a> for ApduData<'a> {
 
 pub trait Parsable<'a>: Sized {
     fn parse(input: &'a [u8]) -> IResult<&'a [u8], Self>;
+}
+
+/// Defines a fieldless enum with explicit `u8` discriminants and a [`Parsable`] impl that reads a
+/// decimal `u8` and maps it to the variant with that discriminant.
+macro_rules! parsable_enum {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident {
+            $(
+                $(#[$variant_meta:meta])*
+                $variant:ident = $value:literal
+            ),+ $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        $vis enum $name {
+            $(
+                $(#[$variant_meta])*
+                $variant = $value,
+            )+
+        }
+
+        impl<'a> $crate::types::Parsable<'a> for $name {
+            fn parse(input: &'a [u8]) -> nom::IResult<&'a [u8], Self> {
+                let (input, value) = <u8 as $crate::types::Parsable>::parse(input)?;
+                match value {
+                    $($value => Ok((input, Self::$variant)),)+
+                    _ => Err(nom::Err::Error(nom::error::Error::new(
+                        input,
+                        nom::error::ErrorKind::MapRes,
+                    ))),
+                }
+            }
+        }
+    };
 }
 
 impl Parsable<'_> for u8 {
@@ -621,24 +655,26 @@ impl fmt::Display for PhoneNumber {
     }
 }
 
-/// Type of Address (TON/NPI) as defined in 3GPP TS 24.008 Table 10.5.118 and
-/// 3GPP TS 23.040 Table 9.1.2.5.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ParsableEnum, Default)]
-#[repr(u8)]
-pub enum TypeOfAddress {
-    /// Non-standard placeholder (0) transmitted by Android Goldfish RIL in
-    /// `RadioMessaging::setSmscAddress` (`AT+CSCA=...,0`).
-    /// Not a valid 3GPP TOA octet (Bit 8 is 0).
-    GoldfishCompat = 0,
-    /// Default 3GPP Type of Address (0x81 = 129).
-    /// TON = 000 (Unknown), NPI = 0001 (ISDN / telephony E.164).
-    /// Mandated by 3GPP TS 27.005 §3.1 when number lacks '+'.
-    #[default]
-    Unknown = 129,
-    /// International numbering plan with E.164 (0x91 = 145).
-    /// TON = 001 (International), NPI = 0001 (ISDN / telephony E.164).
-    /// Mandated by 3GPP TS 27.005 §3.1 when number starts with '+'.
-    International = 145,
+parsable_enum! {
+    /// Type of Address (TON/NPI) as defined in 3GPP TS 24.008 Table 10.5.118 and
+    /// 3GPP TS 23.040 Table 9.1.2.5.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[repr(u8)]
+    pub enum TypeOfAddress {
+        /// Non-standard placeholder (0) transmitted by Android Goldfish RIL in
+        /// `RadioMessaging::setSmscAddress` (`AT+CSCA=...,0`).
+        /// Not a valid 3GPP TOA octet (Bit 8 is 0).
+        GoldfishCompat = 0,
+        /// Default 3GPP Type of Address (0x81 = 129).
+        /// TON = 000 (Unknown), NPI = 0001 (ISDN / telephony E.164).
+        /// Mandated by 3GPP TS 27.005 §3.1 when number lacks '+'.
+        #[default]
+        Unknown = 129,
+        /// International numbering plan with E.164 (0x91 = 145).
+        /// TON = 001 (International), NPI = 0001 (ISDN / telephony E.164).
+        /// Mandated by 3GPP TS 27.005 §3.1 when number starts with '+'.
+        International = 145,
+    }
 }
 
 impl TypeOfAddress {
@@ -874,31 +910,37 @@ impl fmt::Debug for ModemSink {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ParsableEnum)]
-#[repr(u8)]
-pub enum CmeeMode {
-    #[default]
-    Disable = 0, // Returns "ERROR"
-    Numeric = 1, // Returns "+CME ERROR: <code>"
-    Verbose = 2, // Returns "+CME ERROR: <verbose string>"
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[repr(u8)]
+    pub enum CmeeMode {
+        #[default]
+        Disable = 0, // Returns "ERROR"
+        Numeric = 1, // Returns "+CME ERROR: <code>"
+        Verbose = 2, // Returns "+CME ERROR: <verbose string>"
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ParsableEnum)]
-#[repr(u8)]
-pub enum RegistrationUnsolicitedMode {
-    #[default]
-    Disable = 0,
-    Enable = 1,
-    EnableWithLocation = 2,
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[repr(u8)]
+    pub enum RegistrationUnsolicitedMode {
+        #[default]
+        Disable = 0,
+        Enable = 1,
+        EnableWithLocation = 2,
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ParsableEnum)]
-#[repr(u8)]
-pub enum RadioPowerLevel {
-    Minimum = 0,
-    #[default]
-    Full = 1,
-    DisableRf = 4,
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[repr(u8)]
+    pub enum RadioPowerLevel {
+        Minimum = 0,
+        #[default]
+        Full = 1,
+        DisableRf = 4,
+    }
 }
 
 /// Standardized 3GPP TS 27.007 Section 9.2 Mobile Equipment Error Codes
@@ -1069,14 +1111,16 @@ impl CmsError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ParsableEnum)]
-#[repr(u8)]
-pub enum SmsMessageStatus {
-    #[default]
-    ReceivedUnread = 0,
-    ReceivedRead = 1,
-    StoredUnsent = 2,
-    StoredSent = 3,
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[repr(u8)]
+    pub enum SmsMessageStatus {
+        #[default]
+        ReceivedUnread = 0,
+        ReceivedRead = 1,
+        StoredUnsent = 2,
+        StoredSent = 3,
+    }
 }
 
 impl From<SmsMessageStatus> for u8 {
@@ -1516,24 +1560,28 @@ impl std::fmt::Display for AidlSignalStrength {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ParsableEnum)]
-#[repr(u8)]
-pub enum CopsMode {
-    #[default]
-    Automatic = 0,
-    Manual = 1,
-    Deregister = 2,
-    SetFormatOnly = 3,
-    ManualAutomatic = 4,
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[repr(u8)]
+    pub enum CopsMode {
+        #[default]
+        Automatic = 0,
+        Manual = 1,
+        Deregister = 2,
+        SetFormatOnly = 3,
+        ManualAutomatic = 4,
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ParsableEnum)]
-#[repr(u8)]
-pub enum CopsFormat {
-    LongAlphanumeric = 0,
-    ShortAlphanumeric = 1,
-    #[default]
-    Numeric = 2,
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[repr(u8)]
+    pub enum CopsFormat {
+        LongAlphanumeric = 0,
+        ShortAlphanumeric = 1,
+        #[default]
+        Numeric = 2,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1604,20 +1652,24 @@ impl<'a> Parsable<'a> for CallHoldParam {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ParsableEnum)]
-#[repr(u8)]
-pub enum FacilityLockMode {
-    Unlock = 0,
-    Lock = 1,
-    QueryStatus = 2,
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum FacilityLockMode {
+        Unlock = 0,
+        Lock = 1,
+        QueryStatus = 2,
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ParsableEnum)]
-#[repr(u8)]
-pub enum SmsBroadcastMode {
-    #[default]
-    Accept = 0,
-    Discard = 1,
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[repr(u8)]
+    pub enum SmsBroadcastMode {
+        #[default]
+        Accept = 0,
+        Discard = 1,
+    }
 }
 
 /// Cell broadcast message configuration (3GPP TS 27.005 §3.3.4).
@@ -1699,68 +1751,82 @@ impl Default for SignalQuality {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ParsableEnum)]
-#[repr(u8)]
-pub enum ProductSerialNumberType {
-    #[default]
-    ImeiWithInfo = 0,
-    Imei = 1,
-    ImeiWithSvn = 2,
-    Svn = 3,
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[repr(u8)]
+    pub enum ProductSerialNumberType {
+        #[default]
+        ImeiWithInfo = 0,
+        Imei = 1,
+        ImeiWithSvn = 2,
+        Svn = 3,
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ParsableEnum)]
-#[repr(u8)]
-pub enum IcfFormat {
-    Data8Stop2 = 1,
-    Data8Parity1Stop1 = 2,
-    #[default]
-    Data8Stop1 = 3,
-    Data7Stop2 = 4,
-    Data7Parity1Stop1 = 5,
-    Data7Stop1 = 6,
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[repr(u8)]
+    pub enum IcfFormat {
+        Data8Stop2 = 1,
+        Data8Parity1Stop1 = 2,
+        #[default]
+        Data8Stop1 = 3,
+        Data7Stop2 = 4,
+        Data7Parity1Stop1 = 5,
+        Data7Stop1 = 6,
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ParsableEnum)]
-#[repr(u8)]
-pub enum IcfParity {
-    Odd = 0,
-    Even = 1,
-    Mark = 2,
-    #[default]
-    Space = 3,
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[repr(u8)]
+    pub enum IcfParity {
+        Odd = 0,
+        Even = 1,
+        Mark = 2,
+        #[default]
+        Space = 3,
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ParsableEnum)]
-#[repr(u8)]
-pub enum FlowControlMode {
-    None = 0,
-    XonXoff = 1,
-    #[default]
-    Hardware = 2,
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[repr(u8)]
+    pub enum FlowControlMode {
+        None = 0,
+        XonXoff = 1,
+        #[default]
+        Hardware = 2,
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ParsableEnum)]
-#[repr(u8)]
-pub enum CallMode {
-    SingleMode = 0,
-    AlternateVoiceData = 1,
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum CallMode {
+        SingleMode = 0,
+        AlternateVoiceData = 1,
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ParsableEnum)]
-#[repr(u8)]
-pub enum CdmaSubscriptionSource {
-    #[default]
-    RuimSim = 0,
-    Nv = 1,
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[repr(u8)]
+    pub enum CdmaSubscriptionSource {
+        #[default]
+        RuimSim = 0,
+        Nv = 1,
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ParsableEnum)]
-#[repr(u8)]
-pub enum ClipProvisionStatus {
-    NotProvisioned = 0,
-    Provisioned = 1,
-    Unknown = 2,
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum ClipProvisionStatus {
+        NotProvisioned = 0,
+        Provisioned = 1,
+        Unknown = 2,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1795,19 +1861,23 @@ impl NumberPresentation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ParsableEnum)]
-#[repr(u8)]
-pub enum CallWaitingMode {
-    Disable = 0,
-    Enable = 1,
-    Query = 2,
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum CallWaitingMode {
+        Disable = 0,
+        Enable = 1,
+        Query = 2,
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ParsableEnum)]
-#[repr(u8)]
-pub enum CallWaitingStatus {
-    NotActive = 0,
-    Active = 1,
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum CallWaitingStatus {
+        NotActive = 0,
+        Active = 1,
+    }
 }
 
 impl<'a> Parsable<'a> for bool {
@@ -1821,13 +1891,15 @@ impl<'a> Parsable<'a> for bool {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ParsableEnum)]
-#[repr(u8)]
-pub enum ClirMode {
-    #[default]
-    SubscriptionDefault = 0,
-    Invocation = 1,
-    Suppression = 2,
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[repr(u8)]
+    pub enum ClirMode {
+        #[default]
+        SubscriptionDefault = 0,
+        Invocation = 1,
+        Suppression = 2,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1839,15 +1911,17 @@ pub enum CallForwardCondition {
     NotReachable = 3,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ParsableEnum)]
-#[repr(u8)]
-pub enum CallForwardingReason {
-    Unconditional = 0,
-    Busy = 1,
-    NoReply = 2,
-    NotReachable = 3,
-    All = 4,
-    AllConditional = 5,
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    #[repr(u8)]
+    pub enum CallForwardingReason {
+        Unconditional = 0,
+        Busy = 1,
+        NoReply = 2,
+        NotReachable = 3,
+        All = 4,
+        AllConditional = 5,
+    }
 }
 
 impl CallForwardingReason {
@@ -1881,14 +1955,16 @@ impl CallForwardingReason {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ParsableEnum)]
-#[repr(u8)]
-pub enum CallForwardingMode {
-    Disable = 0,
-    Enable = 1,
-    Query = 2,
-    Registration = 3,
-    Erasure = 4,
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum CallForwardingMode {
+        Disable = 0,
+        Enable = 1,
+        Query = 2,
+        Registration = 3,
+        Erasure = 4,
+    }
 }
 
 /// Call Forwarding no-reply wait time in seconds (1..=30) per 3GPP TS 27.007
@@ -1907,13 +1983,15 @@ impl<'a> Parsable<'a> for CallForwardTime {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ParsableEnum)]
-#[repr(u8)]
-pub enum CallForwardNumberType {
-    NoValidInfo = 0,
-    Uri = 1,
-    #[default]
-    Number = 2,
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[repr(u8)]
+    pub enum CallForwardNumberType {
+        NoValidInfo = 0,
+        Uri = 1,
+        #[default]
+        Number = 2,
+    }
 }
 
 impl CallForwardNumberType {
@@ -2002,12 +2080,14 @@ impl From<TypeOfAddress> for CallForwardTon {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ParsableEnum)]
-#[repr(u8)]
-pub enum UssdMode {
-    DisableUrc = 0,
-    EnableUrc = 1,
-    Cancel = 2,
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum UssdMode {
+        DisableUrc = 0,
+        EnableUrc = 1,
+        Cancel = 2,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2031,23 +2111,27 @@ pub enum UssdStatus {
     NetworkTimeout = 5,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ParsableEnum)]
-#[repr(u8)]
-pub enum SpeakerMuteMode {
-    Off = 0,
-    #[default]
-    OnAndOffOnCarrier = 1,
-    AlwaysOn = 2,
-    OffDialRingOnConnectOffCarrier = 3,
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[repr(u8)]
+    pub enum SpeakerMuteMode {
+        Off = 0,
+        #[default]
+        OnAndOffOnCarrier = 1,
+        AlwaysOn = 2,
+        OffDialRingOnConnectOffCarrier = 3,
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ParsableEnum)]
-#[repr(u8)]
-pub enum CdmaRoamingPreference {
-    #[default]
-    HomeOnly = 0,
-    RoamingOnly = 1,
-    Automatic = 2,
+parsable_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[repr(u8)]
+    pub enum CdmaRoamingPreference {
+        #[default]
+        HomeOnly = 0,
+        RoamingOnly = 1,
+        Automatic = 2,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2219,15 +2303,17 @@ impl std::fmt::Display for CdmaRoamingPreference {
     }
 }
 
-/// Radio access technologies modelled by the modem.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ParsableEnum)]
-#[repr(u8)]
-pub enum AccessTechnology {
-    Gsm = 0,
-    Wcdma = 2,
-    #[default]
-    Lte = 7,
-    Nr = 11,
+parsable_enum! {
+    /// Radio access technologies modelled by the modem.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[repr(u8)]
+    pub enum AccessTechnology {
+        Gsm = 0,
+        Wcdma = 2,
+        #[default]
+        Lte = 7,
+        Nr = 11,
+    }
 }
 
 impl AccessTechnology {
@@ -2453,15 +2539,17 @@ impl<'a> Parsable<'a> for crate::apdu::Instruction {
     }
 }
 
-/// ITU-T V.250 §6.3.6 Speaker volume level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ParsableEnum)]
-#[repr(u8)]
-pub enum SpeakerVolume {
-    Off = 0,
-    #[default]
-    Low = 1,
-    Medium = 2,
-    High = 3,
+parsable_enum! {
+    /// ITU-T V.250 §6.3.6 Speaker volume level.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[repr(u8)]
+    pub enum SpeakerVolume {
+        Off = 0,
+        #[default]
+        Low = 1,
+        Medium = 2,
+        High = 3,
+    }
 }
 
 impl std::fmt::Display for SpeakerVolume {
@@ -2470,14 +2558,16 @@ impl std::fmt::Display for SpeakerVolume {
     }
 }
 
-/// 3GPP TS 27.007 §10.1.13 Packet Domain Event Reporting mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ParsableEnum)]
-#[repr(u8)]
-pub enum PacketEventReportingMode {
-    #[default]
-    Buffer = 0,
-    Discard = 1,
-    Forward = 2,
+parsable_enum! {
+    /// 3GPP TS 27.007 §10.1.13 Packet Domain Event Reporting mode.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[repr(u8)]
+    pub enum PacketEventReportingMode {
+        #[default]
+        Buffer = 0,
+        Discard = 1,
+        Forward = 2,
+    }
 }
 
 /// 3GPP TS 27.007 §5.5 TE character set selection (+CSCS).
@@ -2756,6 +2846,20 @@ mod tests {
 
         assert!(<CallForwardTon as Parsable>::parse(b"8").is_err());
         assert!(<CallForwardTon as Parsable>::parse(b"127").is_err());
+    }
+
+    #[test]
+    fn test_parsable_enum_maps_explicit_discriminants() {
+        let (rem, toa) = <TypeOfAddress as Parsable>::parse(b"145,0").unwrap();
+        assert_eq!((rem, toa), (&b",0"[..], TypeOfAddress::International));
+        let (rem, toa) = <TypeOfAddress as Parsable>::parse(b"0").unwrap();
+        assert_eq!((rem, toa), (&b""[..], TypeOfAddress::GoldfishCompat));
+    }
+
+    #[test]
+    fn test_parsable_enum_rejects_values_without_a_variant() {
+        assert!(<TypeOfAddress as Parsable>::parse(b"1").is_err());
+        assert!(<TypeOfAddress as Parsable>::parse(b"130").is_err());
     }
 
     #[test]

@@ -18,7 +18,6 @@ use std::{
     ops::RangeInclusive,
 };
 
-use hayes_derive::CommandParser;
 use tracing::{debug, info};
 
 use crate::{
@@ -28,8 +27,8 @@ use crate::{
     types::{
         AdnRecord, ApduData, ApplicationId, CdmaRoamingPreference, CdmaSubscriptionSource,
         CmeError, CmsError, DEFAULT_BARRING_PASSWORD, DEFAULT_PIN, DEFAULT_PIN2, DEFAULT_PUK2,
-        ExecutionResult, Facility, FacilityLockMode, Parsable, PhoneNumber, PinString, PinType,
-        Plmn, QuotedString, ServiceClass, SimSmsMessage,
+        ExecutionResult, Facility, FacilityLockMode, PhoneNumber, PinString, PinType, Plmn,
+        QuotedString, ServiceClass, SimSmsMessage,
     },
 };
 
@@ -39,64 +38,51 @@ enum SimAccessType {
     Cgla,
 }
 
-/// SIM service AT commands.
-#[derive(Debug, PartialEq, Clone, CommandParser)]
-pub enum SimCommand<'a> {
-    #[command(tag = "AT+CPIN?")]
-    GetSimStatus,
-    #[command(tag = "AT+CPINR=")]
-    QueryPinRetries(PinType),
-    #[command(tag = "AT+CPIN=")]
-    EnterPin(PinString<'a>, Option<PinString<'a>>),
-    #[command(tag = "AT+CRSM=")]
-    SimIo {
-        command: apdu::Instruction,
-        file_id: u16,
-        p1: u8,
-        p2: u8,
-        p3: u8,
-        data: Option<ApduData<'a>>,
-        path: Option<ApduData<'a>>,
-    },
-    #[command(tag = "AT+CIMI")]
-    GetImsi,
-    #[command(tag = "AT+CICCID")]
-    GetIccid,
-    #[command(tag = "AT+CCHO=")]
-    OpenLogicalChannel(ApplicationId<'a>),
-    #[command(tag = "AT+CCHC=")]
-    CloseLogicalChannel(u8),
-    #[command(tag = "AT+CGLA=")]
-    TransmitLogicalChannel(u8, u8, ApduData<'a>),
-    #[command(tag = "AT+CPWD=")]
-    ChangePassword(Facility, QuotedString<'a>, QuotedString<'a>),
-    /// 3GPP TS 27.007 §7.4: Selects facility lock state or queries status.
-    #[command(tag = "AT+CLCK=")]
-    SetFacilityLock(Facility, FacilityLockMode, Option<QuotedString<'a>>, Option<ServiceClass>),
-    /// 3GPP2 C.S0023: Set CDMA subscription source
-    #[command(tag = "AT+CCSS=")]
-    SetCdmaSubscriptionSource(CdmaSubscriptionSource),
-    /// 3GPP2 C.S0023: Query CDMA subscription source
-    #[command(tag = "AT+CCSS?")]
-    QueryCdmaSubscriptionSource,
-    /// 3GPP2 C.S0023: Set CDMA roaming preference
-    #[command(tag = "AT+WRMP=")]
-    SetCdmaRoamingPreference(CdmaRoamingPreference),
-    /// 3GPP2 C.S0023: Query CDMA roaming preference
-    #[command(tag = "AT+WRMP?")]
-    QueryCdmaRoamingPreference,
-    /// Generic SIM access (+CSIM)
-    #[command(tag = "AT+CSIM=")]
-    GenericSimAccess(u32, ApduData<'a>),
-    #[command(tag = "AT+MBAU=")]
-    SimAuthentication(ApduData<'a>),
-    /// SIM authentication (Vendor caret version)
-    #[command(tag = "AT^MBAU=")]
-    SimAuthenticationVendor(ApduData<'a>),
-    #[command(tag = "AT+CEID")]
-    GetEid,
-    #[command(tag = "AT+CATR")]
-    GetAtr,
+at_commands! {
+    /// SIM service AT commands.
+    #[derive(Debug, PartialEq, Clone)]
+    pub enum SimCommand<'a> {
+        GetSimStatus => "AT+CPIN?",
+        QueryPinRetries(PinType) => "AT+CPINR=",
+        EnterPin(PinString<'a>, Option<PinString<'a>>) => "AT+CPIN=",
+        SimIo {
+            command: apdu::Instruction,
+            file_id: u16,
+            p1: u8,
+            p2: u8,
+            p3: u8,
+            data: Option<ApduData<'a>>,
+            path: Option<ApduData<'a>>,
+        } => "AT+CRSM=",
+        GetImsi => "AT+CIMI",
+        GetIccid => "AT+CICCID",
+        OpenLogicalChannel(ApplicationId<'a>) => "AT+CCHO=",
+        CloseLogicalChannel(u8) => "AT+CCHC=",
+        TransmitLogicalChannel(u8, u8, ApduData<'a>) => "AT+CGLA=",
+        ChangePassword(Facility, QuotedString<'a>, QuotedString<'a>) => "AT+CPWD=",
+        /// 3GPP TS 27.007 §7.4: Selects facility lock state or queries status.
+        SetFacilityLock(
+            Facility,
+            FacilityLockMode,
+            Option<QuotedString<'a>>,
+            Option<ServiceClass>,
+        ) => "AT+CLCK=",
+        /// 3GPP2 C.S0023: Set CDMA subscription source
+        SetCdmaSubscriptionSource(CdmaSubscriptionSource) => "AT+CCSS=",
+        /// 3GPP2 C.S0023: Query CDMA subscription source
+        QueryCdmaSubscriptionSource => "AT+CCSS?",
+        /// 3GPP2 C.S0023: Set CDMA roaming preference
+        SetCdmaRoamingPreference(CdmaRoamingPreference) => "AT+WRMP=",
+        /// 3GPP2 C.S0023: Query CDMA roaming preference
+        QueryCdmaRoamingPreference => "AT+WRMP?",
+        /// Generic SIM access (+CSIM)
+        GenericSimAccess(u32, ApduData<'a>) => "AT+CSIM=",
+        SimAuthentication(ApduData<'a>) => "AT+MBAU=",
+        /// SIM authentication (Vendor caret version)
+        SimAuthenticationVendor(ApduData<'a>) => "AT^MBAU=",
+        GetEid => "AT+CEID",
+        GetAtr => "AT+CATR",
+    }
 }
 
 const VALID_PIN_LEN: RangeInclusive<usize> = 4..=8;

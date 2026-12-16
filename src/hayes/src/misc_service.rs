@@ -18,7 +18,6 @@ use std::{
     sync::Arc,
 };
 
-use hayes_derive::CommandParser;
 use jiff::{Zoned, civil::DateTime, tz::TimeZone};
 use netsim_model::Quirks;
 use nom::IResult;
@@ -36,88 +35,51 @@ const DEFAULT_IMEI: &str = "867400022047199";
 const DEFAULT_SVN: &str = "01";
 const DEFAULT_INFO: &str = "modem simulator";
 
-/// Miscellaneous modem service AT commands.
-#[derive(Debug, PartialEq, Clone, Copy, CommandParser)]
-pub enum MiscCommand {
-    #[command(tag = "AT+CMEE=?")]
-    QuerySupportedReportMobileEquipmentError,
-    #[command(tag = "AT+CMEE?")]
-    QueryReportMobileEquipmentError,
-    #[command(tag = "AT+CMEE=")]
-    SetReportMobileEquipmentError(CmeeMode),
-    /// Goldfish specific concatenated init command
-    #[command(tag = "ATE0Q0V1")]
-    GoldfishInitSequence,
-    #[command(tag = "ATE")]
-    SetEcho(bool),
-    #[command(tag = "ATL")]
-    SetSpeakerVolume(SpeakerVolume),
-    #[command(tag = "ATM")]
-    SetSpeakerMute(SpeakerMuteMode),
-    #[command(tag = "ATQ")]
-    SetQuietMode(bool),
-    #[command(tag = "ATV")]
-    SetVerboseMode(bool),
-    #[command(tag = "AT&F")]
-    ResetToFactoryDefaults,
-    #[command(tag = "AT&V")]
-    ViewActiveConfiguration,
-    #[command(tag = "AT&W")]
-    WriteActiveConfiguration,
-    #[command(tag = "ATZ")]
-    Reset,
-    #[command(tag = "ATI")]
-    GetIdentificationInformation,
-    #[command(tag = "ATS0=")]
-    SetAutoAnswer(u8),
-    #[command(tag = "ATS3=")]
-    SetCommandTerminationCharacter(u8),
-    #[command(tag = "ATS4=")]
-    SetResponseFormattingCharacter(u8),
-    #[command(tag = "ATS5=")]
-    SetCommandLineEditingCharacter(u8),
-    #[command(tag = "ATS6=")]
-    SetPauseBeforeBlindDialing(u8),
-    #[command(tag = "ATS7=")]
-    SetConnectionCompletionTimeout(u8),
-    #[command(tag = "ATS8=")]
-    SetCommaDialModifierTime(u8),
-    #[command(tag = "ATS10=")]
-    SetAutomaticDisconnectDelay(u8),
-    #[command(tag = "AT+GCAP")]
-    GetCapabilities,
-    #[command(tag = "AT+GMI")]
-    GetManufacturerIdentification,
-    #[command(tag = "AT+GMM")]
-    GetModelId,
-    #[command(tag = "AT+GMR")]
-    GetRevision,
-    #[command(tag = "AT+GSN")]
-    GetSerialNumber,
-    #[command(tag = "AT+CGSN=")]
-    GetProductSerialNumberGsmWithType(ProductSerialNumberType),
-    #[command(tag = "AT+CGSN")]
-    GetProductSerialNumberGsm,
-    #[command(tag = "AT+ICF=")]
-    SetTeTaControlCharacterFraming(IcfFormat, Option<IcfParity>),
-    #[command(tag = "AT+IFC=")]
-    SetTeTaLocalDataFlowControl(FlowControlMode, Option<FlowControlMode>),
-    #[command(tag = "AT+IPR=")]
-    SetTeTaFixedLocalRate(u32),
-    #[command(tag = "AT+CCLK=")]
-    SetTime(CclkTime),
-    #[command(tag = "AT+CCLK?")]
-    QueryTime,
-    #[command(tag = "AT%CTZV=")]
-    SetCtzv(bool),
-    #[command(tag = "AT%CTZV?")]
-    QueryCtzv,
-    #[command(tag = "AT+CMOD=")]
-    SetCallMode(CallMode),
-    #[command(tag = "AT+CSCS=")]
-    SetCharacterSet(CharacterSet),
-    #[command(tag = "AT")]
-    Test,
+at_commands! {
+    /// Miscellaneous modem service AT commands.
+    #[derive(Debug, PartialEq, Clone, Copy)]
+    pub enum MiscCommand {
+        QuerySupportedReportMobileEquipmentError => "AT+CMEE=?",
+        QueryReportMobileEquipmentError => "AT+CMEE?",
+        SetReportMobileEquipmentError(CmeeMode) => "AT+CMEE=",
+        /// Goldfish specific concatenated init command
+        GoldfishInitSequence => "ATE0Q0V1",
+        SetEcho(bool) => "ATE",
+        SetSpeakerVolume(SpeakerVolume) => "ATL",
+        SetSpeakerMute(SpeakerMuteMode) => "ATM",
+        SetQuietMode(bool) => "ATQ",
+        SetVerboseMode(bool) => "ATV",
+        ResetToFactoryDefaults => "AT&F",
+        ViewActiveConfiguration => "AT&V",
+        WriteActiveConfiguration => "AT&W",
+        Reset => "ATZ",
+        GetIdentificationInformation => "ATI",
+        SetAutoAnswer(u8) => "ATS0=",
+        SetCommandTerminationCharacter(u8) => "ATS3=",
+        SetResponseFormattingCharacter(u8) => "ATS4=",
+        SetCommandLineEditingCharacter(u8) => "ATS5=",
+        SetPauseBeforeBlindDialing(u8) => "ATS6=",
+        SetConnectionCompletionTimeout(u8) => "ATS7=",
+        SetCommaDialModifierTime(u8) => "ATS8=",
+        SetAutomaticDisconnectDelay(u8) => "ATS10=",
+        GetCapabilities => "AT+GCAP",
+        GetManufacturerIdentification => "AT+GMI",
+        GetModelId => "AT+GMM",
+        GetRevision => "AT+GMR",
+        GetSerialNumber => "AT+GSN",
+        GetProductSerialNumberGsmWithType(ProductSerialNumberType) => "AT+CGSN=",
+        GetProductSerialNumberGsm => "AT+CGSN",
+        SetTeTaControlCharacterFraming(IcfFormat, Option<IcfParity>) => "AT+ICF=",
+        SetTeTaLocalDataFlowControl(FlowControlMode, Option<FlowControlMode>) => "AT+IFC=",
+        SetTeTaFixedLocalRate(u32) => "AT+IPR=",
+        SetTime(CclkTime) => "AT+CCLK=",
+        QueryTime => "AT+CCLK?",
+        SetCtzv(bool) => "AT%CTZV=",
+        QueryCtzv => "AT%CTZV?",
+        SetCallMode(CallMode) => "AT+CMOD=",
+        SetCharacterSet(CharacterSet) => "AT+CSCS=",
+        Test => "AT",
+    }
 }
 
 /// Characters that Android `NitzData` splits NITZ tokens on (`[/:,+-]`),

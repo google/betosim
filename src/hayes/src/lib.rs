@@ -15,6 +15,9 @@
 #![deny(unsafe_code)]
 #![allow(unreachable_pub)]
 
+#[macro_use]
+mod macros;
+
 pub mod apdu;
 mod call_service;
 mod capabilities;

@@ -12,40 +12,31 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use hayes_derive::CommandParser;
 use tracing::debug;
 
 use crate::{
     CardState, RadioAdmission,
     types::{
         CallHoldAction, CallHoldParam, ClirMode, CmeError, CommandAction, DialArgs, DtmfArgs,
-        ExecutionResult, HangupReason, ModemId, NumberPresentation, Parsable, PhoneNumber,
+        ExecutionResult, HangupReason, ModemId, NumberPresentation, PhoneNumber,
     },
 };
 
-/// Call service AT commands.
-#[derive(Debug, PartialEq, Clone, CommandParser)]
-pub enum CallCommand {
-    #[command(tag = "ATD")]
-    Dial(DialArgs),
-    #[command(tag = "ATA")]
-    Answer,
-    #[command(tag = "ATH")]
-    Hangup,
-    #[command(tag = "AT+CHLD=")]
-    CallHold(CallHoldParam),
-    #[command(tag = "AT+CLCC")]
-    QueryCurrentCalls,
-    #[command(tag = "AT+CMUT=")]
-    SetMute(bool),
-    #[command(tag = "AT+CMUT?")]
-    QueryMute,
-    #[command(tag = "AT+VTS=")]
-    SendDtmf(DtmfArgs),
-    #[command(tag = "AT+WSOS=")]
-    SetEmergencyMode(bool),
-    #[command(tag = "AT+WSOS?")]
-    QueryEmergencyMode,
+at_commands! {
+    /// Call service AT commands.
+    #[derive(Debug, PartialEq, Clone)]
+    pub enum CallCommand {
+        Dial(DialArgs) => "ATD",
+        Answer => "ATA",
+        Hangup => "ATH",
+        CallHold(CallHoldParam) => "AT+CHLD=",
+        QueryCurrentCalls => "AT+CLCC",
+        SetMute(bool) => "AT+CMUT=",
+        QueryMute => "AT+CMUT?",
+        SendDtmf(DtmfArgs) => "AT+VTS=",
+        SetEmergencyMode(bool) => "AT+WSOS=",
+        QueryEmergencyMode => "AT+WSOS?",
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]

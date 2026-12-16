@@ -12,13 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use hayes_derive::CommandParser;
-
 use crate::{
     CardState,
     config::{Stk, StkMenuItem},
     parser::QuotedString,
-    types::{ExecutionResult, HandledCommand, Parsable},
+    types::{ExecutionResult, HandledCommand},
 };
 
 // Constants
@@ -77,17 +75,15 @@ impl From<ProactiveCommandType> for u8 {
     }
 }
 
-/// STK (SIM Toolkit) service AT commands.
-#[derive(Debug, PartialEq, Clone, Copy, CommandParser)]
-pub enum StkCommand<'a> {
-    #[command(tag = "AT+CUSATD?")]
-    QueryStkReady,
-    #[command(tag = "AT+CUSATD=")]
-    SetStkReady(bool, Option<QuotedString<'a>>),
-    #[command(tag = "AT+CUSATE=")]
-    SendStkEnvelope(QuotedString<'a>),
-    #[command(tag = "AT+CUSATT=")]
-    SendStkTerminalResponse(QuotedString<'a>),
+at_commands! {
+    /// STK (SIM Toolkit) service AT commands.
+    #[derive(Debug, PartialEq, Clone, Copy)]
+    pub enum StkCommand<'a> {
+        QueryStkReady => "AT+CUSATD?",
+        SetStkReady(bool, Option<QuotedString<'a>>) => "AT+CUSATD=",
+        SendStkEnvelope(QuotedString<'a>) => "AT+CUSATE=",
+        SendStkTerminalResponse(QuotedString<'a>) => "AT+CUSATT=",
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

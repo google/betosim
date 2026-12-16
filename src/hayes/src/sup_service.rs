@@ -14,7 +14,6 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use hayes_derive::CommandParser;
 use netsim_model::Quirks;
 
 use crate::{
@@ -23,56 +22,51 @@ use crate::{
         CallForwardCondition, CallForwardDestination, CallForwardNumberType, CallForwardTime,
         CallForwardTon, CallForwardingMode, CallForwardingReason, CallWaitingMode,
         CallWaitingStatus, ClipProvisionStatus, ClirMode, ClirStatus, CmeError, ExecutionResult,
-        Parsable, PhoneNumber, ServiceClass, TypeOfAddress, UssdMode, UssdStatus,
+        PhoneNumber, ServiceClass, TypeOfAddress, UssdMode, UssdStatus,
     },
 };
 
-/// Supplementary service AT commands.
-#[derive(Debug, PartialEq, Clone, CommandParser)]
-pub enum SupCommand<'a> {
-    #[command(tag = "AT+CCFC=")]
-    CallForwarding {
-        reason: CallForwardingReason,
-        mode: CallForwardingMode,
-        number: Option<PhoneNumber>,
-        toa: Option<TypeOfAddress>,
-        class: Option<ServiceClass>,
-        subaddr: Option<QuotedString<'a>>,
-        satype: Option<u8>,
-        time: Option<CallForwardTime>,
-    },
-    #[command(tag = "AT+CCFCU=")]
-    CallForwardUtility {
-        reason: CallForwardingReason,
-        mode: CallForwardingMode,
-        number_type: Option<CallForwardNumberType>,
-        ton: Option<CallForwardTon>,
-        number: Option<QuotedString<'a>>,
-        class: Option<ServiceClass>,
-        ruleset: Option<QuotedString<'a>>,
-        subaddr: Option<QuotedString<'a>>,
-        satype: Option<u8>,
-        time: Option<CallForwardTime>,
-    },
-    #[command(tag = "AT+CLIR?")]
-    QueryClir,
-    /// Non-standard Goldfish CLIR syntax
-    #[command(tag = "AT+CLIR: ")]
-    SetClirGoldfish(ClirMode),
-    #[command(tag = "AT+CLIR=")]
-    SetClir(ClirMode),
-    #[command(tag = "AT+CLIP=")]
-    SetClip(bool),
-    #[command(tag = "AT+CLIP?")]
-    QueryClip,
-    #[command(tag = "AT+COLP=")]
-    SetColp(bool),
-    #[command(tag = "AT+CCWA=")]
-    SetCallWaiting(bool, Option<CallWaitingMode>, Option<ServiceClass>),
-    #[command(tag = "AT+CSSN=")]
-    SuppServiceNotification(bool, Option<bool>),
-    #[command(tag = "AT+CUSD=")]
-    SetUssd { mode: UssdMode, message: Option<QuotedString<'a>>, dcs: Option<u8> },
+at_commands! {
+    /// Supplementary service AT commands.
+    #[derive(Debug, PartialEq, Clone)]
+    pub enum SupCommand<'a> {
+        CallForwarding {
+            reason: CallForwardingReason,
+            mode: CallForwardingMode,
+            number: Option<PhoneNumber>,
+            toa: Option<TypeOfAddress>,
+            class: Option<ServiceClass>,
+            subaddr: Option<QuotedString<'a>>,
+            satype: Option<u8>,
+            time: Option<CallForwardTime>,
+        } => "AT+CCFC=",
+        CallForwardUtility {
+            reason: CallForwardingReason,
+            mode: CallForwardingMode,
+            number_type: Option<CallForwardNumberType>,
+            ton: Option<CallForwardTon>,
+            number: Option<QuotedString<'a>>,
+            class: Option<ServiceClass>,
+            ruleset: Option<QuotedString<'a>>,
+            subaddr: Option<QuotedString<'a>>,
+            satype: Option<u8>,
+            time: Option<CallForwardTime>,
+        } => "AT+CCFCU=",
+        QueryClir => "AT+CLIR?",
+        /// Non-standard Goldfish CLIR syntax
+        SetClirGoldfish(ClirMode) => "AT+CLIR: ",
+        SetClir(ClirMode) => "AT+CLIR=",
+        SetClip(bool) => "AT+CLIP=",
+        QueryClip => "AT+CLIP?",
+        SetColp(bool) => "AT+COLP=",
+        SetCallWaiting(bool, Option<CallWaitingMode>, Option<ServiceClass>) => "AT+CCWA=",
+        SuppServiceNotification(bool, Option<bool>) => "AT+CSSN=",
+        SetUssd {
+            mode: UssdMode,
+            message: Option<QuotedString<'a>>,
+            dcs: Option<u8>,
+        } => "AT+CUSD=",
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

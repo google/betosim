@@ -30,9 +30,6 @@ rust_library_host {
         "libtokio",
         "libtracing",
     ],
-    proc_macros: [
-        "libnetsim_next_hayes_derive",
-    ],
 }
 
 rust_library_host {
@@ -63,9 +60,6 @@ rust_library_host {
         "libserde_xml_rs",
         "libtokio",
         "libtracing",
-    ],
-    proc_macros: [
-        "libnetsim_next_hayes_derive",
     ],
 }
 
@@ -107,9 +101,6 @@ rust_test_host {
         "libtokio",
         "libtracing",
         "libtracing_subscriber",
-    ],
-    proc_macros: [
-        "libnetsim_next_hayes_derive",
     ],
 }
 
@@ -175,8 +166,5 @@ rust_test_host {
         "libtokio",
         "libtracing",
         "libtracing_subscriber",
-    ],
-    proc_macros: [
-        "libnetsim_next_hayes_derive",
     ],
 }

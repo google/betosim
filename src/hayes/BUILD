@@ -38,9 +38,6 @@ netsim_rust_library(
     crate_name = "hayes",
     edition = "2024",
     features = ["test-utils"],
-    proc_macro_deps = [
-        "//src/hayes-derive",
-    ],
     test_deps = [
         "@serde_json",
         "@tempfile",
