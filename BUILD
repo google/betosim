@@ -303,3 +303,14 @@ py_test(
     imports = ["scripts"],
     main = "scripts/wifi_rx_bench_test.py",
 )
+
+py_test(
+    name = "run_lsan_tests_test",
+    srcs = [
+        "scripts/run_lsan_tests.py",
+        "scripts/run_lsan_tests_test.py",
+    ],
+    imports = ["scripts"],
+    main = "scripts/run_lsan_tests_test.py",
+    target_compatible_with = ["@platforms//os:linux"],
+)
