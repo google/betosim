@@ -54,11 +54,13 @@ class TestTask(Task):
     startup_options = get_bazel_startup_options()
     targets = get_bazel_targets(self.args)
 
+    cross_compiling = is_cross_compiling(self.args)
     test_cmd = (
-        ["test", "--build_tests_only", "--run_tests=false"]
-        if is_cross_compiling(self.args)
+        ["build", "--build_tests_only"]
+        if cross_compiling
         else ["test", "--test_output=streamed"]
     )
+    log_prefix = "bazel build" if cross_compiling else "bazel test"
     test_env = dict(self.env)
     crates_dir = (
         AOSP_ROOT / "external" / "rust" / "android-crates-io" / "crates"
@@ -74,11 +76,11 @@ class TestTask(Task):
       run(
           [bazel] + startup_options + test_cmd + targets + build_configs,
           test_env,
-          "bazel test",
+          log_prefix,
           NETSIM_ROOT,
       )
     except Exception as e:
-      if self.buildbot:
+      if self.buildbot and not cross_compiling:
         self._copy_bazel_test_logs()
       raise e
     return True
