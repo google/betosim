@@ -683,6 +683,34 @@ impl NfcClientWorld {
         self.last_reset_chip = Some(chip);
     }
 
+    pub async fn when_chip_is_deleted(&mut self, chip_id: ChipId) {
+        self.client.delete(chip_id).await.expect("delete NFC chip");
+        self.packet_senders.remove(&chip_id);
+        self.packet_receivers.remove(&chip_id);
+    }
+
+    pub async fn then_chip_count_is(&self, expected: usize) {
+        let count = self.client.read_count_for_testing().await.expect("read NFC chip count");
+        assert_eq!(count, expected, "unexpected active NFC chip count");
+    }
+
+    pub async fn then_alive_task_count_returns_to(expected: usize) {
+        const MAX_DRAIN_YIELDS: usize = 64;
+        let metrics = tokio::runtime::Handle::current().metrics();
+        // Yield on the current-thread runtime so aborted and channel-closed tasks exit.
+        for _ in 0..MAX_DRAIN_YIELDS {
+            if metrics.num_alive_tasks() == expected {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            metrics.num_alive_tasks(),
+            expected,
+            "alive task count did not return to baseline"
+        );
+    }
+
     pub(crate) async fn then_no_nci_packet_is_received(&mut self, chip_id: ChipId) {
         let rx = self.packet_receivers.get_mut(&chip_id).expect("chip receiver must exist");
         let recv_res = tokio::time::timeout(NCI_DROP_OBSERVATION_WINDOW, rx.recv()).await;

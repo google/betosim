@@ -908,3 +908,35 @@ async fn test_hce_hybrid_discovery_from_idle_activates_listen_mode() {
 
     world.shutdown().await;
 }
+
+/// Scenario: Repeated NFC chip create, update, reset, and delete cycles leave no chips or tasks
+#[tokio::test(flavor = "current_thread")]
+async fn test_nfc_client_crud_and_reset_cycles_restore_chip_and_task_counts() {
+    const SOAK_CYCLES: u32 = 5;
+
+    // Given a started NFC actor with its baseline chip and Tokio task counts recorded
+    let mut world = NfcClientWorld::new().await;
+    world.then_chip_count_is(0).await;
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let baseline_tasks = metrics.num_alive_tasks();
+
+    // When chips are repeatedly created, disabled, reset, and deleted
+    for cycle in 1..=SOAK_CYCLES {
+        let chip_id = ChipId(10 + cycle);
+        let device_id = DeviceId(20 + cycle);
+        world.given_chip_at(chip_id, device_id, 1.0, 2.0, 3.0).await;
+        assert!(
+            metrics.num_alive_tasks() > baseline_tasks,
+            "cycle {cycle}: expected per-chip NFC tasks to be alive"
+        );
+        world.when_chip_enabled_set(chip_id, false).await;
+        world.when_chip_is_reset(chip_id).await;
+        world.when_chip_is_deleted(chip_id).await;
+
+        // Then the active chip count and alive task count return to baseline each cycle
+        world.then_chip_count_is(0).await;
+        NfcClientWorld::then_alive_task_count_returns_to(baseline_tasks).await;
+    }
+
+    world.shutdown().await;
+}
