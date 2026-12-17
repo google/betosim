@@ -22,6 +22,7 @@ use bytes::Bytes;
 use netsim_packets::MacAddr;
 
 pub use crate::proxy::{ProxyConnect, ProxyManager};
+#[cfg(test)]
 use crate::tcp;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -52,12 +53,14 @@ pub struct IcmpConnectionArgs {
     pub guest_id: u16,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionInfo {
     Tcp(TcpConnectionInfo),
     Udp(UdpConnectionInfo),
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TcpConnectionInfo {
     pub local_addr: SocketAddr,
@@ -65,6 +68,7 @@ pub struct TcpConnectionInfo {
     pub state: tcp::State,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UdpConnectionInfo {
     pub local_addr: SocketAddr,

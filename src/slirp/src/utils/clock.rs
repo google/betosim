@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Instant;
+#[cfg(test)]
 use std::{
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// An abstraction for time to allow for mocking in tests.
@@ -28,6 +30,7 @@ impl<C: Clock + ?Sized> Clock for Box<C> {
     }
 }
 
+#[cfg(test)]
 impl<C: Clock> Clock for Arc<Mutex<C>> {
     fn now(&self) -> Instant {
         self.lock().unwrap().now()
@@ -44,11 +47,13 @@ impl Clock for SystemClock {
 }
 
 /// A mock clock for use in tests, allowing for manual time control.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct MockClock {
     now: Instant,
 }
 
+#[cfg(test)]
 impl MockClock {
     pub fn new() -> Self {
         Self { now: Instant::now() }
@@ -59,12 +64,14 @@ impl MockClock {
     }
 }
 
+#[cfg(test)]
 impl Default for MockClock {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(test)]
 impl Clock for MockClock {
     fn now(&self) -> Instant {
         self.now

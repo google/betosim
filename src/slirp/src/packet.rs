@@ -61,7 +61,6 @@ pub struct ParsedPacket<'a> {
     pub ethernet: EthernetPacket<'a>,
     pub network: Option<NetworkPacket<'a>>,
     pub transport: Option<TransportPacket<'a>>,
-    pub payload: &'a [u8],
 }
 
 impl<'a> ParsedPacket<'a> {
@@ -80,23 +79,23 @@ impl<'a> ParsedPacket<'a> {
             }
         };
 
-        let (network, ip_payload) = match ethertype {
+        let network = match ethertype {
             ether_type::IPV4 => {
                 let (ipv4_header, ipv4_payload) = Ipv4Header::parse(eth_payload)?;
-                (Some(NetworkPacket::Ip(IpPacket::V4(ipv4_header, ipv4_payload))), ipv4_payload)
+                Some(NetworkPacket::Ip(IpPacket::V4(ipv4_header, ipv4_payload)))
             }
             ether_type::IPV6 => {
                 let (ipv6_header, ipv6_payload) = Ipv6Header::parse(eth_payload)?;
-                (Some(NetworkPacket::Ip(IpPacket::V6(ipv6_header, ipv6_payload))), ipv6_payload)
+                Some(NetworkPacket::Ip(IpPacket::V6(ipv6_header, ipv6_payload)))
             }
             ether_type::ARP => {
                 let arp_packet = ArpPacket::parse(eth_payload)?;
-                (Some(NetworkPacket::Arp(arp_packet)), &[] as &[u8])
+                Some(NetworkPacket::Arp(arp_packet))
             }
-            _ => (None, eth_payload),
+            _ => None,
         };
 
-        let (transport, transport_payload) = if let Some(NetworkPacket::Ip(ip_packet)) = &network {
+        let transport = if let Some(NetworkPacket::Ip(ip_packet)) = &network {
             let (protocol, ip_payload) = match ip_packet {
                 IpPacket::V4(header, payload) => (header.protocol, *payload),
                 IpPacket::V6(header, payload) => {
@@ -112,36 +111,33 @@ impl<'a> ParsedPacket<'a> {
             };
             parse_transport_packet(protocol, ip_payload)?
         } else {
-            (None, ip_payload)
+            None
         };
 
-        Some(ParsedPacket { ethernet, network, transport, payload: transport_payload })
+        Some(ParsedPacket { ethernet, network, transport })
     }
 }
 
 /// Parses the transport layer packet from an IP payload given its protocol or next header.
-fn parse_transport_packet(
-    protocol: u8,
-    payload: &[u8],
-) -> Option<(Option<TransportPacket<'_>>, &[u8])> {
+fn parse_transport_packet(protocol: u8, payload: &[u8]) -> Option<Option<TransportPacket<'_>>> {
     match protocol {
         IP_P_ICMP => {
             let (icmp_header, icmp_payload) = IcmpHeader::parse(payload)?;
-            Some((Some(TransportPacket::Icmp(icmp_header, icmp_payload)), icmp_payload))
+            Some(Some(TransportPacket::Icmp(icmp_header, icmp_payload)))
         }
         IP_P_ICMPV6 => {
             let (icmpv6_header, icmpv6_payload) = Icmpv6Header::parse(payload)?;
-            Some((Some(TransportPacket::Icmpv6(icmpv6_header, icmpv6_payload)), icmpv6_payload))
+            Some(Some(TransportPacket::Icmpv6(icmpv6_header, icmpv6_payload)))
         }
         IP_P_TCP => {
             let (tcp_header, tcp_payload) = TcpHeader::parse(payload)?;
-            Some((Some(TransportPacket::Tcp(tcp_header, tcp_payload)), tcp_payload))
+            Some(Some(TransportPacket::Tcp(tcp_header, tcp_payload)))
         }
         IP_P_UDP => {
             let (udp_header, udp_payload) = UdpHeader::parse(payload)?;
-            Some((Some(TransportPacket::Udp(udp_header, udp_payload)), udp_payload))
+            Some(Some(TransportPacket::Udp(udp_header, udp_payload)))
         }
-        _ => Some((None, payload)),
+        _ => Some(None),
     }
 }
 
@@ -329,7 +325,6 @@ mod tests {
         } else {
             panic!("Expected TCP packet");
         }
-        assert_eq!(packet.payload, b"hello");
     }
 
     #[test]
@@ -365,7 +360,6 @@ mod tests {
         } else {
             panic!("Expected TCP packet");
         }
-        assert_eq!(packet.payload, b"ping");
     }
 
     #[test]
@@ -397,7 +391,6 @@ mod tests {
         } else {
             panic!("Expected UDP packet");
         }
-        assert_eq!(packet.payload, b"mdns");
     }
 
     #[test]
@@ -419,8 +412,12 @@ mod tests {
         bytes.extend_from_slice(b"raw!");
 
         let packet = ParsedPacket::parse(&bytes).expect("Failed to parse packet");
-        assert!(packet.network.is_some());
+        if let Some(NetworkPacket::Ip(IpPacket::V4(header, payload))) = packet.network {
+            assert_eq!(header.protocol, 253);
+            assert_eq!(payload, b"raw!");
+        } else {
+            panic!("Expected IPv4 packet");
+        }
         assert!(packet.transport.is_none());
-        assert_eq!(packet.payload, b"raw!");
     }
 }

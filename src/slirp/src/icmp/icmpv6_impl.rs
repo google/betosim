@@ -33,10 +33,10 @@ use crate::{
 
 pub struct Icmpv6Manager {
     // Maps (guest_ip, target_ip, guest_id) -> (conn_id, real_dest_addr)
-    pub(crate) flows: HashMap<(Ipv6Addr, Ipv6Addr, u16), (u64, Ipv6Addr)>,
+    flows: HashMap<(Ipv6Addr, Ipv6Addr, u16), (u64, Ipv6Addr)>,
     // Maps conn_id -> (guest_ip, target_ip, guest_id)
-    pub(crate) id_to_flow: HashMap<u64, (Ipv6Addr, Ipv6Addr, u16)>,
-    pub(crate) next_flow_id: u64,
+    id_to_flow: HashMap<u64, (Ipv6Addr, Ipv6Addr, u16)>,
+    next_flow_id: u64,
 }
 
 impl Default for Icmpv6Manager {
@@ -278,6 +278,7 @@ impl Icmpv6Manager {
         );
     }
 
+    #[cfg(test)]
     pub fn send_packet_too_big(
         &mut self,
         responses: &mut Vec<SlirpResponse>,

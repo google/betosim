@@ -208,11 +208,6 @@ impl DnsProxy {
             self.cache.insert(key, DnsCacheEntry { ip, ttl, created_at: now });
         }
     }
-
-    pub fn clear(&mut self) {
-        self.cache.clear();
-        self.recent_queries.clear();
-    }
 }
 
 fn parse_dns_name(payload: &[u8], mut offset: usize) -> Option<(String, usize)> {
@@ -353,6 +348,7 @@ fn synthesize_dns_reply(
 
 /// Parses resolv.conf format text into a list of valid non-unspecified IP
 /// addresses (including container and stub resolver loopback addresses).
+#[cfg(any(unix, test))]
 pub fn parse_resolv_conf_content(content: &str) -> Vec<IpAddr> {
     let mut servers = Vec::new();
     for line in content.lines() {

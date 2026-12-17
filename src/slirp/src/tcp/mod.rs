@@ -20,7 +20,7 @@ mod state;
 mod util;
 
 pub use manager::TcpManager;
-pub use state::{State, TcpConnection};
+pub use state::State;
 
 #[cfg(test)]
 mod tests;

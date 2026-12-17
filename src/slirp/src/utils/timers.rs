@@ -29,6 +29,7 @@ pub struct TimerManager {
 /// A specific event to be executed at a scheduled time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TimerEvent {
+    #[cfg(test)]
     Test,
     Tcp(u64),
     TcpRetransmit(u64),

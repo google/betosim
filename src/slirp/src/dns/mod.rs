@@ -13,9 +13,11 @@
 // limitations under the License.
 
 mod dns_impl;
+#[cfg(test)]
+pub use dns_impl::parse_resolv_conf_content;
 pub use dns_impl::{
     DnsProxy, DnsQueryResult, create_dns_search_option, discover_host_dns_servers,
-    encode_dns_search_list, parse_resolv_conf_content,
+    encode_dns_search_list,
 };
 
 #[cfg(test)]

@@ -301,7 +301,7 @@ A related challenge is when a guest tries to connect to `127.0.0.1`. This addres
 
 ### Phase 7: Management and Operations
 - [x] **State Inspection API**
-  - [x] Implement a `Slirp::connection_info()` method to return a list of active TCP and UDP flows.
+  - [x] Implement a test-only `Slirp::connection_info()` helper to return a list of active TCP and UDP flows.
 - [x] **State Save/Restore**
   - [x] Implement `Slirp::save_state()` to serialize the entire network state (connections, leases, etc.).
   - [x] Implement `Slirp::restore_state()` to deserialize and resume from a saved state.

@@ -17,7 +17,9 @@ use std::{collections::HashMap, net::SocketAddr};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-use crate::{ConnectionArgs, SlirpResponse, UdpConnectionArgs, UdpConnectionInfo};
+#[cfg(test)]
+use crate::UdpConnectionInfo;
+use crate::{ConnectionArgs, SlirpResponse, UdpConnectionArgs};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct UdpFlow {
@@ -54,7 +56,8 @@ impl UdpManager {
         }
     }
 
-    pub(crate) fn get_connections(&self) -> impl Iterator<Item = UdpConnectionInfo> + '_ {
+    #[cfg(test)]
+    pub fn get_connections(&self) -> impl Iterator<Item = UdpConnectionInfo> + '_ {
         self.flows.iter().map(|(guest_addr, (_, real_dest))| UdpConnectionInfo {
             local_addr: *guest_addr,
             peer_addr: *real_dest,

@@ -31,7 +31,9 @@ use super::{
     input::INITIAL_RTO,
     state::{RecvSequenceSpace, SendSequenceSpace, State, TcpConnection},
 };
-use crate::{SlirpResponse, TcpConnectionInfo, timers::TimerManager};
+#[cfg(test)]
+use crate::TcpConnectionInfo;
+use crate::{SlirpResponse, timers::TimerManager};
 
 const DEFAULT_BUFFER_SIZE: usize = 2048;
 const BUFFER_POOL_CAPACITY: usize = 100;
@@ -197,6 +199,7 @@ impl TcpManager {
         }
     }
 
+    #[cfg(test)]
     pub fn new(gateway_ip: Ipv4Addr) -> Self {
         Self::with_gateways(gateway_ip, default_gateway_ipv6())
     }
@@ -227,6 +230,7 @@ impl TcpManager {
         }
     }
 
+    #[cfg(test)]
     pub fn get_connections(&self) -> impl Iterator<Item = TcpConnectionInfo> + '_ {
         self.connections.values().map(|c| TcpConnectionInfo {
             local_addr: c.guest_addr,

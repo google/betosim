@@ -63,10 +63,9 @@ impl Topic {
 
 /// Initializes the logging system by reading the SLIRP_DEBUG environment
 /// variable. This is called automatically on the first log check.
-pub fn init() {
+fn init() {
     INITIALIZED.call_once(|| {
-        let flags =
-            std::env::var("SLIRP_DEBUG").map(|val| Topic::parse_debug_topics(&val)).unwrap_or(0);
+        let flags = std::env::var("SLIRP_DEBUG").map_or(0, |val| Topic::parse_debug_topics(&val));
         ENABLED_TOPICS.store(flags, Ordering::Relaxed);
     });
 }
@@ -77,7 +76,6 @@ pub fn is_enabled(topic: Topic) -> bool {
     (ENABLED_TOPICS.load(Ordering::Relaxed) & (topic as u32)) != 0
 }
 
-#[macro_export]
 macro_rules! slirp_debug {
     ($topic:expr, $($arg:tt)+) => {
         if $crate::logging::is_enabled($topic) {
@@ -85,9 +83,10 @@ macro_rules! slirp_debug {
         }
     };
 }
+pub(crate) use slirp_debug;
 
 #[cfg(test)]
-pub fn reset_for_testing(val: Option<&str>) {
+fn reset_for_testing(val: Option<&str>) {
     init(); // Ensure Once is marked as run!
     let flags = val.map_or(0, Topic::parse_debug_topics);
     ENABLED_TOPICS.store(flags, Ordering::Relaxed);

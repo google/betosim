@@ -452,17 +452,6 @@ async fn start_tcp_hostfwd_listener(
     }
 }
 
-#[allow(dead_code)]
-fn register_tcp_connection(
-    stream: TcpStream,
-    conn_id: u64,
-    slirp_request_sender: mpsc::Sender<SlirpRequest>,
-    connections: Arc<Mutex<HashMap<u64, Connection>>>,
-) -> mpsc::Sender<Bytes> {
-    let mut conns = connections.lock();
-    register_tcp_connection_locked(stream, conn_id, slirp_request_sender, &mut conns)
-}
-
 fn finish_connecting_tcp(
     conn_id: u64,
     stream: TcpStream,

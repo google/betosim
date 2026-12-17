@@ -18,20 +18,20 @@
 mod arp;
 mod dhcp;
 mod dhcpv6;
-pub mod dns;
-pub mod icmp;
+mod dns;
+mod icmp;
 mod ip_fragment;
 mod ndp;
-pub mod packet;
-pub mod tcp;
+mod packet;
+mod tcp;
 
-pub mod logging;
+mod logging;
 mod tftp;
 mod udp;
-pub mod utils;
+mod utils;
 
 #[cfg(test)]
-pub mod tests;
+mod tests;
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -40,13 +40,14 @@ use std::{
 
 use bytes::Bytes;
 use log::{info, trace, warn};
+use logging::slirp_debug;
 use netsim_packets::{
     DHCP_SERVER_PORT, DHCPV6_SERVER_PORT, DNS_PORT, EthernetFrame, EthernetPacket, IP_P_ICMP,
     IP_P_ICMPV6, IP_P_TCP, IP_P_UDP, Icmpv6Header, Ipv4Builder, Ipv4Header, Ipv6Builder,
     Ipv6Header, MacAddr, TFTP_PORT, UdpBuilder, ether_type,
 };
 use serde::{Deserialize, Serialize};
-pub(crate) use utils::{clock, timers};
+use utils::{clock, timers};
 use zerocopy::FromBytes;
 
 use crate::{
@@ -65,9 +66,15 @@ use crate::{
     udp::UdpManager,
 };
 
-pub mod api;
-pub mod proxy;
-pub use api::*;
+mod api;
+mod proxy;
+pub use api::{
+    Config, ConnectionArgs, DEFAULT_DNS_SERVER, GuestFwdRule, HostFwdRule, IcmpConnectionArgs,
+    Proto, ProxyConnect, ProxyManager, SlirpRequest, SlirpResponse, TcpConnectionArgs,
+    UdpConnectionArgs,
+};
+#[cfg(test)]
+use api::{ConnectionInfo, TcpConnectionInfo, UdpConnectionInfo};
 pub use dns::discover_host_dns_servers;
 
 pub struct Slirp {
@@ -91,7 +98,7 @@ impl Slirp {
         Self::new_with_clock(config, Box::new(SystemClock))
     }
 
-    pub(crate) fn new_with_clock(config: Config, clock: Box<dyn Clock>) -> Self {
+    fn new_with_clock(config: Config, clock: Box<dyn Clock>) -> Self {
         let mut arp_table = ArpTable::new();
         arp_table.add_entry(config.host_ipv4, config.gateway_mac);
         let ndp_table = NdpTable::new();
@@ -649,6 +656,7 @@ impl Slirp {
                     self.timer_manager
                         .schedule(Duration::from_secs(600), TimerEvent::NdpRouterAdvertisement);
                 }
+                #[cfg(test)]
                 TimerEvent::Test => {}
             }
         }
@@ -657,7 +665,8 @@ impl Slirp {
         }
     }
 
-    pub fn connection_info(&self) -> impl Iterator<Item = ConnectionInfo> + '_ {
+    #[cfg(test)]
+    fn connection_info(&self) -> impl Iterator<Item = ConnectionInfo> + '_ {
         let tcp_info = self.tcp_manager.get_connections().map(ConnectionInfo::Tcp);
         let udp_info = self.udp_manager.get_connections().map(ConnectionInfo::Udp);
         tcp_info.chain(udp_info)
@@ -749,7 +758,7 @@ impl Slirp {
         responses.push(SlirpResponse::Packet(Bytes::copy_from_slice(&buffer)));
     }
 
-    pub fn save_state(&self) -> Result<Vec<u8>, serde_json::Error> {
+    fn save_state(&self) -> Result<Vec<u8>, serde_json::Error> {
         let state = SlirpStateRef {
             arp_table: &self.arp_table,
             ndp_table: &self.ndp_table,
@@ -760,7 +769,7 @@ impl Slirp {
         serde_json::to_vec(&state)
     }
 
-    pub fn restore_state(
+    fn restore_state(
         &mut self,
         state_bytes: &[u8],
     ) -> Result<Vec<SlirpResponse>, serde_json::Error> {
