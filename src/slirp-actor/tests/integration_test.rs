@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod packet_helpers;
+mod tcp_test_helpers;
 pub mod test_driver;
 pub mod world;
 
@@ -54,6 +55,8 @@ mod recent_fixes_test;
 mod risk_areas_test;
 #[cfg(test)]
 mod snapshot_test;
+#[cfg(test)]
+mod tcp_conformance_test;
 #[cfg(test)]
 mod tcp_options_test;
 #[cfg(test)]

@@ -14,203 +14,44 @@
 
 //! Integration Tests: Layer 4 NAPT (TCP & UDP) Forwarding (b/560172253).
 
-use std::{collections::HashMap, io::ErrorKind, net::Ipv4Addr, time::Duration};
+use std::{collections::HashMap, io::ErrorKind, net::Ipv4Addr};
 
 use netsim_packets::{
-    EthernetFrame, IP_P_TCP, IP_P_UDP, Ipv4Header, PacketBuilder, TCP_FLAG_ACK, TCP_FLAG_FIN,
-    TCP_FLAG_RST, TCP_FLAG_SYN, TcpHeader, UdpHeader, ether_type,
+    EthernetFrame, IP_P_UDP, Ipv4Header, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST, UdpHeader,
+    ether_type,
 };
 use slirp_actor::SlirpBackend;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::UdpSocket,
     time::{Instant, timeout, timeout_at},
 };
 
-use super::{packet_helpers::build_udp_packet_with_dst_mac, test_driver::SlirpTestDriver};
+use super::{
+    packet_helpers::build_udp_packet_with_dst_mac,
+    tcp_test_helpers::{
+        GATEWAY_IPV4, GUEST_IPV4, GUEST_MAC, IO_TIMEOUT, IpVersion, TcpTestSession,
+    },
+    test_driver::SlirpTestDriver,
+};
 
-const GUEST_MAC: [u8; 6] = [0x02, 0x15, 0xb2, 0x00, 0x00, 0x00];
-const GUEST_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
-const GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
-const GUEST_ISN: u32 = 1000;
-const TCP_WINDOW: u16 = 8192;
-const IO_TIMEOUT: Duration = Duration::from_secs(2);
-const READY_BANNER: &[u8] = b"ready";
-
-struct TcpReply {
-    seq: u32,
-    ack_num: u32,
-    syn: bool,
-    ack: bool,
-    rst: bool,
-    payload: Vec<u8>,
-}
-
-fn parse_gateway_ipv4(frame: &[u8], protocol: u8) -> Option<&[u8]> {
+fn parse_gateway_udp(frame: &[u8], host_port: u16) -> Option<(u16, Vec<u8>)> {
     let (eth, eth_payload) = EthernetFrame::parse(frame)?;
     if eth.ethertype.get() != ether_type::IPV4 {
         return None;
     }
     let (ip, ip_payload) = Ipv4Header::parse(eth_payload)?;
-    if ip.protocol != protocol
-        || ip.source_addr != GATEWAY_IP.octets()
-        || ip.dest_addr != GUEST_IP.octets()
+    if ip.protocol != IP_P_UDP
+        || ip.source_addr != GATEWAY_IPV4.octets()
+        || ip.dest_addr != GUEST_IPV4.octets()
     {
         return None;
     }
-    Some(ip_payload)
-}
-
-fn parse_gateway_tcp(frame: &[u8], host_port: u16, guest_port: u16) -> Option<TcpReply> {
-    let ip_payload = parse_gateway_ipv4(frame, IP_P_TCP)?;
-    let (tcp, tcp_payload) = TcpHeader::parse(ip_payload)?;
-    if tcp.source_port.get() != host_port || tcp.dest_port.get() != guest_port {
-        return None;
-    }
-    Some(TcpReply {
-        seq: tcp.sequence_num.get(),
-        ack_num: tcp.ack_num.get(),
-        syn: tcp.syn(),
-        ack: tcp.ack(),
-        rst: tcp.rst(),
-        payload: tcp_payload.to_vec(),
-    })
-}
-
-fn parse_gateway_udp(frame: &[u8], host_port: u16) -> Option<(u16, Vec<u8>)> {
-    let ip_payload = parse_gateway_ipv4(frame, IP_P_UDP)?;
     let (udp, udp_payload) = UdpHeader::parse(ip_payload)?;
     if udp.source_port.get() != host_port {
         return None;
     }
     Some((udp.dest_port.get(), udp_payload.to_vec()))
-}
-
-struct TcpSession {
-    driver: SlirpTestDriver,
-    peer_stream: TcpStream,
-    gw_mac: [u8; 6],
-    guest_port: u16,
-    host_port: u16,
-    guest_seq: u32,
-    server_seq: u32,
-    backend: SlirpBackend,
-}
-
-impl TcpSession {
-    async fn establish(backend: SlirpBackend, guest_port: u16) -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("Failed to bind loopback TCP listener");
-        let host_port = listener.local_addr().expect("Failed to read TCP listener addr").port();
-
-        let mut driver = SlirpTestDriver::new(backend, None).await;
-        let gw_mac = driver.resolve_gateway_mac(GUEST_MAC, GUEST_IP).await;
-
-        let syn = PacketBuilder::new(gw_mac, GUEST_MAC, ether_type::IPV4)
-            .ipv4(GUEST_IP.octets(), GATEWAY_IP.octets(), IP_P_TCP)
-            .tcp(guest_port, host_port, GUEST_ISN, 0, TCP_FLAG_SYN, TCP_WINDOW)
-            .payload(&[]);
-        driver.send_packet(bytes::Bytes::from(syn)).await.expect("Failed to send TCP SYN");
-
-        let syn_ack_frame = timeout(
-            IO_TIMEOUT,
-            driver.recv_matching(|frame| {
-                parse_gateway_tcp(frame, host_port, guest_port)
-                    .is_some_and(|reply| reply.syn && reply.ack)
-            }),
-        )
-        .await
-        .unwrap_or_else(|_| panic!("Timeout waiting for TCP SYN-ACK on {backend:?}"))
-        .expect("Driver downlink closed");
-        let syn_ack = parse_gateway_tcp(&syn_ack_frame, host_port, guest_port)
-            .expect("Matched SYN-ACK frame failed to parse");
-        assert_eq!(
-            syn_ack.ack_num,
-            GUEST_ISN + 1,
-            "SYN-ACK must acknowledge guest SYN sequence number on {backend:?}"
-        );
-
-        let (mut peer_stream, _) = timeout(IO_TIMEOUT, listener.accept())
-            .await
-            .unwrap_or_else(|_| panic!("Timeout accepting host TCP connection on {backend:?}"))
-            .expect("Failed to accept host TCP connection");
-
-        let server_after_syn = syn_ack.seq.wrapping_add(1);
-        let ack = PacketBuilder::new(gw_mac, GUEST_MAC, ether_type::IPV4)
-            .ipv4(GUEST_IP.octets(), GATEWAY_IP.octets(), IP_P_TCP)
-            .tcp(guest_port, host_port, GUEST_ISN + 1, server_after_syn, TCP_FLAG_ACK, TCP_WINDOW)
-            .payload(&[]);
-        driver.send_packet(bytes::Bytes::from(ack)).await.expect("Failed to send TCP ACK");
-
-        // Wait for an ARP round-trip through the same FIFO uplink queue so the
-        // handshake ACK moves the backend into Established before host writes.
-        let _ = driver.resolve_gateway_mac(GUEST_MAC, GUEST_IP).await;
-
-        // A host-to-guest banner proves both the host socket registration and
-        // the downlink TCP path are active before follow-up uplink writes.
-        peer_stream.write_all(READY_BANNER).await.expect("Failed to write TCP ready banner");
-
-        let mut session = Self {
-            driver,
-            peer_stream,
-            gw_mac,
-            guest_port,
-            host_port,
-            guest_seq: GUEST_ISN + 1,
-            server_seq: server_after_syn,
-            backend,
-        };
-
-        let banner = session
-            .recv_matching(|reply| !reply.payload.is_empty(), "downlink TCP ready banner")
-            .await;
-        assert_eq!(banner.seq, server_after_syn, "Unexpected ready banner seq on {backend:?}");
-        assert_eq!(banner.payload, READY_BANNER, "Ready banner payload mismatch on {backend:?}");
-        session.server_seq = server_after_syn.wrapping_add(READY_BANNER.len() as u32);
-        session
-    }
-
-    async fn send_segment(&mut self, flags: u16, payload: &[u8]) {
-        let frame = PacketBuilder::new(self.gw_mac, GUEST_MAC, ether_type::IPV4)
-            .ipv4(GUEST_IP.octets(), GATEWAY_IP.octets(), IP_P_TCP)
-            .tcp(
-                self.guest_port,
-                self.host_port,
-                self.guest_seq,
-                self.server_seq,
-                flags,
-                TCP_WINDOW,
-            )
-            .payload(payload);
-        self.driver
-            .send_packet(bytes::Bytes::from(frame))
-            .await
-            .expect("Failed to send TCP segment");
-        let seq_advance = payload.len() as u32 + u32::from((flags & TCP_FLAG_FIN) != 0);
-        self.guest_seq = self.guest_seq.wrapping_add(seq_advance);
-    }
-
-    async fn recv_matching(
-        &mut self,
-        predicate: impl Fn(&TcpReply) -> bool + Send + Sync,
-        label: &str,
-    ) -> TcpReply {
-        let host_port = self.host_port;
-        let guest_port = self.guest_port;
-        let backend = self.backend;
-        let frame = timeout(
-            IO_TIMEOUT,
-            self.driver.recv_matching(|frame| {
-                parse_gateway_tcp(frame, host_port, guest_port)
-                    .is_some_and(|reply| predicate(&reply))
-            }),
-        )
-        .await
-        .unwrap_or_else(|_| panic!("Timeout waiting for {label} on {backend:?}"))
-        .expect("Driver downlink closed");
-        parse_gateway_tcp(&frame, host_port, guest_port).expect("Matched TCP frame failed to parse")
-    }
 }
 
 async fn spawn_udp_echo_server(expected_datagrams: usize) -> u16 {
@@ -236,7 +77,7 @@ async fn spawn_udp_echo_server(expected_datagrams: usize) -> u16 {
 
 async fn run_tcp_handshake_test(backend: SlirpBackend) {
     // Given an established TCP NAPT session to a loopback host listener
-    let mut session = TcpSession::establish(backend, 12345).await;
+    let mut session = TcpTestSession::establish(backend, IpVersion::V4, 12345).await;
 
     // When the guest sends TCP payload data and the host echoes a reply
     let uplink = b"hello_tcp_napt";
@@ -244,13 +85,13 @@ async fn run_tcp_handshake_test(backend: SlirpBackend) {
     session.send_segment(TCP_FLAG_ACK, uplink).await;
 
     let mut host_buf = vec![0u8; uplink.len()];
-    timeout(IO_TIMEOUT, session.peer_stream.read_exact(&mut host_buf))
+    timeout(IO_TIMEOUT, session.peer_stream().read_exact(&mut host_buf))
         .await
         .unwrap_or_else(|_| panic!("Timeout reading guest TCP payload on {backend:?}"))
         .expect("Failed to read guest TCP payload");
     assert_eq!(host_buf, uplink, "Host TCP peer payload mismatch on {backend:?}");
 
-    session.peer_stream.write_all(downlink).await.expect("Failed to write TCP echo reply");
+    session.peer_stream().write_all(downlink).await.expect("Failed to write TCP echo reply");
 
     // Then SLiRP acknowledges the guest payload and delivers the host reply
     let reply =
@@ -276,7 +117,7 @@ async fn test_tcp_handshake() {
 
 async fn run_tcp_fin_teardown_test(backend: SlirpBackend) {
     // Given an established TCP NAPT session to a loopback host listener
-    let mut session = TcpSession::establish(backend, 12346).await;
+    let mut session = TcpTestSession::establish(backend, IpVersion::V4, 12346).await;
 
     // When the guest initiates graceful close with FIN/ACK
     session.send_segment(TCP_FLAG_FIN | TCP_FLAG_ACK, &[]).await;
@@ -288,7 +129,7 @@ async fn run_tcp_fin_teardown_test(backend: SlirpBackend) {
         .await;
 
     let mut buf = [0u8; 16];
-    let n = timeout(IO_TIMEOUT, session.peer_stream.read(&mut buf))
+    let n = timeout(IO_TIMEOUT, session.peer_stream().read(&mut buf))
         .await
         .unwrap_or_else(|_| panic!("Timeout waiting for host EOF after guest FIN on {backend:?}"))
         .expect("Host TCP read failed after guest FIN");
@@ -309,7 +150,7 @@ async fn test_tcp_fin_teardown() {
 
 async fn run_tcp_rst_abort_test(backend: SlirpBackend) {
     // Given an established TCP NAPT session to a loopback host listener
-    let mut session = TcpSession::establish(backend, 12347).await;
+    let mut session = TcpTestSession::establish(backend, IpVersion::V4, 12347).await;
 
     // When the guest aborts the connection with TCP RST
     session.send_segment(TCP_FLAG_RST, &[]).await;
@@ -317,7 +158,7 @@ async fn run_tcp_rst_abort_test(backend: SlirpBackend) {
     // Then SLiRP tears down the host socket and resets subsequent packets on the 4-tuple
     let mut buf = [0u8; 16];
     let read_res =
-        timeout(IO_TIMEOUT, session.peer_stream.read(&mut buf)).await.unwrap_or_else(|_| {
+        timeout(IO_TIMEOUT, session.peer_stream().read(&mut buf)).await.unwrap_or_else(|_| {
             panic!("Timeout waiting for host TCP teardown after guest RST on {backend:?}")
         });
     assert!(
@@ -350,7 +191,7 @@ async fn run_udp_outbound_test(backend: SlirpBackend) {
     // Given a Slirp driver with resolved gateway MAC and a loopback UDP echo server
     let echo_port = spawn_udp_echo_server(1).await;
     let mut driver = SlirpTestDriver::new(backend, None).await;
-    let gw_mac = driver.resolve_gateway_mac(GUEST_MAC, GUEST_IP).await;
+    let gw_mac = driver.resolve_gateway_mac(GUEST_MAC, GUEST_IPV4).await;
 
     // When the guest sends a UDP datagram via the gateway loopback alias
     let guest_port = 54321;
@@ -358,8 +199,8 @@ async fn run_udp_outbound_test(backend: SlirpBackend) {
     let udp_packet = build_udp_packet_with_dst_mac(
         &GUEST_MAC,
         &gw_mac,
-        &GUEST_IP.octets(),
-        &GATEWAY_IP.octets(),
+        &GUEST_IPV4.octets(),
+        &GATEWAY_IPV4.octets(),
         guest_port,
         echo_port,
         payload,
@@ -398,15 +239,15 @@ async fn run_udp_concurrent_ports_test(backend: SlirpBackend) {
         [(10001, b"flow_10001"), (10002, b"flow_10002"), (10003, b"flow_10003")];
     let echo_port = spawn_udp_echo_server(flows.len()).await;
     let mut driver = SlirpTestDriver::new(backend, None).await;
-    let gw_mac = driver.resolve_gateway_mac(GUEST_MAC, GUEST_IP).await;
+    let gw_mac = driver.resolve_gateway_mac(GUEST_MAC, GUEST_IPV4).await;
 
     // When the guest sends distinct UDP datagrams across 3 ephemeral ports
     for &(guest_port, payload) in &flows {
         let packet = build_udp_packet_with_dst_mac(
             &GUEST_MAC,
             &gw_mac,
-            &GUEST_IP.octets(),
-            &GATEWAY_IP.octets(),
+            &GUEST_IPV4.octets(),
+            &GATEWAY_IPV4.octets(),
             guest_port,
             echo_port,
             payload,
