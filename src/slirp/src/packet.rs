@@ -109,7 +109,11 @@ impl<'a> ParsedPacket<'a> {
                     (next_header, ip_payload)
                 }
             };
-            parse_transport_packet(protocol, ip_payload)?
+            match TransportParse::parse(protocol, ip_payload) {
+                TransportParse::Parsed(packet) => Some(packet),
+                TransportParse::Unsupported => None,
+                TransportParse::Malformed => return None,
+            }
         } else {
             None
         };
@@ -118,26 +122,42 @@ impl<'a> ParsedPacket<'a> {
     }
 }
 
-/// Parses the transport layer packet from an IP payload given its protocol or next header.
-fn parse_transport_packet(protocol: u8, payload: &[u8]) -> Option<Option<TransportPacket<'_>>> {
-    match protocol {
-        IP_P_ICMP => {
-            let (icmp_header, icmp_payload) = IcmpHeader::parse(payload)?;
-            Some(Some(TransportPacket::Icmp(icmp_header, icmp_payload)))
+enum TransportParse<'a> {
+    Parsed(TransportPacket<'a>),
+    Unsupported,
+    Malformed,
+}
+
+impl<'a> TransportParse<'a> {
+    /// Parses the transport layer packet from an IP payload given its protocol or next header.
+    fn parse(protocol: u8, payload: &'a [u8]) -> Self {
+        match protocol {
+            IP_P_ICMP => match IcmpHeader::parse(payload) {
+                Some((icmp_header, icmp_payload)) => {
+                    Self::Parsed(TransportPacket::Icmp(icmp_header, icmp_payload))
+                }
+                None => Self::Malformed,
+            },
+            IP_P_ICMPV6 => match Icmpv6Header::parse(payload) {
+                Some((icmpv6_header, icmpv6_payload)) => {
+                    Self::Parsed(TransportPacket::Icmpv6(icmpv6_header, icmpv6_payload))
+                }
+                None => Self::Malformed,
+            },
+            IP_P_TCP => match TcpHeader::parse(payload) {
+                Some((tcp_header, tcp_payload)) => {
+                    Self::Parsed(TransportPacket::Tcp(tcp_header, tcp_payload))
+                }
+                None => Self::Malformed,
+            },
+            IP_P_UDP => match UdpHeader::parse(payload) {
+                Some((udp_header, udp_payload)) => {
+                    Self::Parsed(TransportPacket::Udp(udp_header, udp_payload))
+                }
+                None => Self::Malformed,
+            },
+            _ => Self::Unsupported,
         }
-        IP_P_ICMPV6 => {
-            let (icmpv6_header, icmpv6_payload) = Icmpv6Header::parse(payload)?;
-            Some(Some(TransportPacket::Icmpv6(icmpv6_header, icmpv6_payload)))
-        }
-        IP_P_TCP => {
-            let (tcp_header, tcp_payload) = TcpHeader::parse(payload)?;
-            Some(Some(TransportPacket::Tcp(tcp_header, tcp_payload)))
-        }
-        IP_P_UDP => {
-            let (udp_header, udp_payload) = UdpHeader::parse(payload)?;
-            Some(Some(TransportPacket::Udp(udp_header, udp_payload)))
-        }
-        _ => Some(None),
     }
 }
 
@@ -419,5 +439,26 @@ mod tests {
             panic!("Expected IPv4 packet");
         }
         assert!(packet.transport.is_none());
+    }
+
+    #[test]
+    fn test_parse_malformed_tcp_packet() {
+        let mut bytes = Vec::new();
+        // Ethernet
+        bytes.extend_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        bytes.extend_from_slice(&[0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB]);
+        bytes.extend_from_slice(&ether_type::IPV4.to_be_bytes());
+        // IPv4 with protocol TCP and Total Length 30 (20-byte IP header + 10-byte truncated TCP)
+        bytes.extend_from_slice(&[0x45, 0x00]);
+        bytes.extend_from_slice(&30u16.to_be_bytes());
+        bytes.extend_from_slice(&1u16.to_be_bytes());
+        bytes.extend_from_slice(&0u16.to_be_bytes());
+        bytes.extend_from_slice(&[64, IP_P_TCP]);
+        bytes.extend_from_slice(&0u16.to_be_bytes());
+        bytes.extend_from_slice(&[192, 168, 0, 1]);
+        bytes.extend_from_slice(&[192, 168, 0, 2]);
+        bytes.extend_from_slice(&[0u8; 10]);
+
+        assert!(ParsedPacket::parse(&bytes).is_none());
     }
 }
