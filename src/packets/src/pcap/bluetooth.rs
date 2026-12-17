@@ -385,8 +385,9 @@ mod tests {
         );
         let expected_p_hdr = LLID_L2CAP_START | (FLOW_GO << 2) | ((payload.len() as u8) << 3);
         assert_eq!(rest[0], expected_p_hdr);
-        assert_eq!(&rest[1..1 + payload.len()], payload);
-        assert_eq!(&rest[1 + payload.len()..], &[0, 0]);
+        let (actual_payload, crc) = rest[1..].split_at(payload.len());
+        assert_eq!(actual_payload, payload);
+        assert_eq!(crc, &[0, 0]);
     }
 
     #[test]

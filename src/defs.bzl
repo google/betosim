@@ -115,7 +115,6 @@ NETSIM_TEST_CLIPPY_ALLOWS = {
     "fn_params_excessive_bools": "allow",
     "ignore_without_reason": "allow",
     "pub_underscore_fields": "allow",
-    "range_plus_one": "allow",
     "stable_sort_primitive": "allow",
     "unchecked_time_subtraction": "allow",
 }
