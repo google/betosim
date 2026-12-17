@@ -63,19 +63,36 @@ async fn test_global_reset_isolation() {
 }
 
 // Scenario: Repeated CRUD and global reset cycles restore daemon baseline counts
-//   Given a running Netsim Daemon with baseline device and AP counts
+//   Given a running Netsim Daemon with baseline device, AP, task, and (on Linux) FD counts
 //   When dynamic devices and APs are created, mutated, optionally deleted, and reset across 5 cycles
-//   Then each reset restores the device list to baseline and retains only the default AP
-#[tokio::test]
+//   Then each reset restores devices and the default AP, and keeps alive tasks and (on Linux) open FDs at or below baseline
+#[tokio::test(flavor = "current_thread")]
 async fn test_crud_and_global_reset_soak_restores_baseline() {
-    let mut world = World::new().await;
+    // Isolate on Linux so process-wide /proc/self/fd excludes sibling test threads.
+    #[cfg(target_os = "linux")]
+    if World::when_delegated_to_isolated_child(
+        module_path!(),
+        "test_crud_and_global_reset_soak_restores_baseline",
+    ) {
+        return;
+    }
+
+    // Pass a non-default IP-literal DNS server (RFC 5737) so the native slirp
+    // backend skips async host DNS discovery before spawning its worker tasks.
+    // Packet capture stays disabled; --pcap FD cleanup is tracked in b/597513067.
+    let mut world = World::new_with_cli_args(&["--no-shutdown", "--host-dns=192.0.2.53"]).await;
     world.when_spawn_daemon().await;
+    world.when_wait_for_slirp_initialized().await;
 
     let mut baseline_device_ids: Vec<u32> =
         world.when_list_devices().await.into_iter().map(|d| d.id).collect();
     baseline_device_ids.sort_unstable();
     let baseline_aps = world.when_list_access_points().await;
     assert_eq!(baseline_aps.len(), 1, "Expected only Default AP at baseline");
+    // Sample after the initial RPCs so the shared gRPC channel is already connected.
+    let baseline_tasks = World::alive_task_count();
+    #[cfg(target_os = "linux")]
+    let baseline_fds = World::open_fd_count();
 
     for cycle in 0..5 {
         let ap_id = world.when_create_access_point(&format!("SoakAp-{cycle}"), 36, "a").await;
@@ -108,5 +125,10 @@ async fn test_crud_and_global_reset_soak_restores_baseline() {
         assert_eq!(aps_after[0].id, 0);
         assert_eq!(aps_after[0].ssid, "AndroidWifi");
         assert_eq!(aps_after[0].channel, baseline_aps[0].channel);
+
+        let context = format!("Cycle {cycle}");
+        world.then_alive_tasks_within(baseline_tasks, &context).await;
+        #[cfg(target_os = "linux")]
+        World::then_open_fds_within(baseline_fds, &context).await;
     }
 }

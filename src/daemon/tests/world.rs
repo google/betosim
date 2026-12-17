@@ -66,6 +66,8 @@ const SUBPROCESS_FD_STARTUP_STR_ENV: &str = "NETSIM_DAEMON_TEST_FD_STARTUP_STR";
 const SUBPROCESS_GUEST_FDS_ENV: &str = "NETSIM_DAEMON_TEST_GUEST_FDS";
 const SUBPROCESS_USER: &str = "netsimtest";
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(target_os = "linux")]
+const SOAK_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(60);
 const SUBPROCESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const CHILD_TEST_PASS_MARKER: &str = "1 passed; 0 failed";
 const REDACTED_WIFI_PASSWORD_FIELD: &str = r#"wifi_password: "<redacted>""#;
@@ -784,13 +786,20 @@ impl World {
         test_name: &str,
         extra_env: &[(&str, &str)],
     ) -> IsolatedChildOutput {
-        Self::run_isolated_child_test_with_cmd(module_path, test_name, extra_env, |_| {})
+        Self::run_isolated_child_test_with_cmd(
+            module_path,
+            test_name,
+            extra_env,
+            SUBPROCESS_TIMEOUT,
+            |_| {},
+        )
     }
 
     fn run_isolated_child_test_with_cmd(
         module_path: &str,
         test_name: &str,
         extra_env: &[(&str, &str)],
+        child_timeout: Duration,
         configure_cmd: impl FnOnce(&mut Command),
     ) -> IsolatedChildOutput {
         let android_tmp = tempfile::tempdir().expect("Failed to create temp ANDROID_TMP");
@@ -832,7 +841,7 @@ impl World {
         let stderr_reader = std::thread::spawn(move || read_pipe(stderr_pipe));
 
         let netsimd_temp = expected_netsimd_temp_dir(android_tmp.path());
-        let deadline = Instant::now() + SUBPROCESS_TIMEOUT;
+        let deadline = Instant::now() + child_timeout;
         let status = loop {
             match child.child_mut().try_wait() {
                 Ok(Some(status)) => {
@@ -848,7 +857,7 @@ impl World {
                             &netsimd_temp,
                         );
                         panic!(
-                            "Isolated child test {exact_filter} timed out after {SUBPROCESS_TIMEOUT:?}; wait={wait_status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}\nlogs:\n{logs}"
+                            "Isolated child test {exact_filter} timed out after {child_timeout:?}; wait={wait_status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}\nlogs:\n{logs}"
                         );
                     }
                     std::thread::sleep(SUBPROCESS_POLL_INTERVAL);
@@ -1049,6 +1058,94 @@ impl World {
                 "Did not expect tcp.port in netsim.ini without cuttlefish, got {ini_map:?}"
             );
         }
+    }
+
+    /// Runs `<module_path>::<test_name>` in an isolated child process with
+    /// `SOAK_SUBPROCESS_TIMEOUT` and returns `true` in the parent after it
+    /// passes, or `false` when already running in that child.
+    #[cfg(target_os = "linux")]
+    pub fn when_delegated_to_isolated_child(module_path: &str, test_name: &str) -> bool {
+        if Self::is_isolated_child_for(test_name) {
+            return false;
+        }
+        let _output = Self::run_isolated_child_test_with_cmd(
+            module_path,
+            test_name,
+            &[],
+            SOAK_SUBPROCESS_TIMEOUT,
+            |_| {},
+        );
+        true
+    }
+
+    /// Waits until `SlirpActor` initializes its backend and yields once so the
+    /// native slirp loop task spawns its child tasks before baseline sampling.
+    /// Callers should pass a non-default `--host-dns` IP literal to skip async
+    /// host DNS discovery.
+    pub async fn when_wait_for_slirp_initialized(&mut self) {
+        let ready = timeout(DEVICE_POLL_TIMEOUT, async {
+            while !self
+                .slirp_client
+                .status()
+                .await
+                .expect("Failed to query SlirpActor status")
+                .initialized
+            {
+                tokio::time::sleep(DEVICE_POLL_INTERVAL).await;
+            }
+        })
+        .await;
+        assert!(ready.is_ok(), "SlirpActor did not initialize within {DEVICE_POLL_TIMEOUT:?}");
+        tokio::task::yield_now().await;
+    }
+
+    pub fn alive_task_count() -> usize {
+        tokio::runtime::Handle::current().metrics().num_alive_tasks()
+    }
+
+    /// Returns the process-wide open file descriptor count on Linux.
+    /// Callers must run in an isolated child process so sibling tests cannot skew it.
+    #[cfg(target_os = "linux")]
+    pub fn open_fd_count() -> usize {
+        std::fs::read_dir("/proc/self/fd").expect("Failed to read /proc/self/fd").count()
+    }
+
+    async fn wait_until_at_most(
+        label: &str,
+        context: &str,
+        baseline: usize,
+        sample: fn() -> usize,
+    ) {
+        let mut actual = sample();
+        let drained = timeout(DEVICE_POLL_TIMEOUT, async {
+            while actual > baseline {
+                tokio::time::sleep(DEVICE_POLL_INTERVAL).await;
+                actual = sample();
+            }
+        })
+        .await;
+        assert!(
+            drained.is_ok(),
+            "{context}: {label} {actual} exceeded baseline {baseline} after {DEVICE_POLL_TIMEOUT:?}"
+        );
+    }
+
+    /// Polls until alive Tokio tasks drain to at most `baseline` while the daemon
+    /// task remains running. Polling lets per-cycle delete/reset stats writes and
+    /// chip-removal notifications finish, and `<=` avoids flakes if a periodic
+    /// stats autosave was in flight at baseline capture.
+    pub async fn then_alive_tasks_within(&mut self, baseline: usize, context: &str) {
+        Self::wait_until_at_most("alive task count", context, baseline, Self::alive_task_count)
+            .await;
+        tokio::task::yield_now().await;
+        assert!(!self.is_daemon_finished(), "{context}: daemon task exited unexpectedly");
+    }
+
+    /// Polls until process-wide open FDs drain to at most `baseline`, allowing
+    /// transient background stats writes or startup resolver FDs to close.
+    #[cfg(target_os = "linux")]
+    pub async fn then_open_fds_within(baseline: usize, context: &str) {
+        Self::wait_until_at_most("open FD count", context, baseline, Self::open_fd_count).await;
     }
 
     /// When I call reset
@@ -2203,7 +2300,7 @@ mod cuttlefish_nfc {
 
     use super::{
         DEVICE_POLL_INTERVAL, DEVICE_POLL_TIMEOUT, SUBPROCESS_DISCOVERY_DIR_ENV,
-        SUBPROCESS_FD_STARTUP_STR_ENV, SUBPROCESS_GUEST_FDS_ENV, World,
+        SUBPROCESS_FD_STARTUP_STR_ENV, SUBPROCESS_GUEST_FDS_ENV, SUBPROCESS_TIMEOUT, World,
     };
 
     const NCI_CORE_RSP_HDR: u8 = 0x40;
@@ -2406,6 +2503,7 @@ mod cuttlefish_nfc {
                     (SUBPROCESS_FD_STARTUP_STR_ENV, &fd_startup_str),
                     (SUBPROCESS_GUEST_FDS_ENV, &guest_specs_json),
                 ],
+                SUBPROCESS_TIMEOUT,
                 |cmd| {
                     command_fds::CommandFdExt::preserved_fds(cmd, preserved_fds);
                 },
