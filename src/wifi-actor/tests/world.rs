@@ -14,6 +14,7 @@
 
 use std::{
     collections::HashMap,
+    net::Ipv6Addr,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -33,8 +34,9 @@ use netsim_packets::{
     EAP_CODE_REQUEST, EAP_TYPE_IDENTITY, EAPOL_KEY_DESC_TYPE_RSN, EAPOL_TYPE_KEY,
     EAPOL_TYPE_PACKET, EAPOL_TYPE_START, EAPOL_VERSION, EapHeader, EapolHeader, EapolKeyFrame,
     EthernetFrame, FineTimingMeasurement, FrameControl, FrameDirection, FrameType, HwsimAttrSet,
-    HwsimCmd, HwsimFrame, HwsimMsg, IP_P_UDP, IeIterator, Ieee80211, Ieee80211ToAp, Ipv4Header,
-    LlcSnapHeader, MacAddr, MacAddress, MacHeader3Addr, NlMsgHdr, PacketBuilder,
+    HwsimCmd, HwsimFrame, HwsimMsg, IP_P_ICMPV6, IP_P_UDP, Icmpv6Header, Icmpv6Type, IeIterator,
+    Ieee80211, Ieee80211ToAp, Ipv4Header, Ipv6Header, LlcSnapHeader, MacAddr, MacAddress,
+    MacHeader3Addr, NDP_HOP_LIMIT, NlMsgHdr, PacketBuilder, RouterAdvertisement,
     SIFS_DURATION_PICOSECONDS, SequenceControl, UdpHeader, category, decode_timestamp_48bit,
     ether_type, management_subtype, p2p, public_action, tags, write_ie,
 };
@@ -51,6 +53,12 @@ use crate::hwsim_helper::*;
 
 pub const AP_BSSID: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x00];
 pub const TEST_AP_PERM_MAC: [u8; 6] = [0x42, 0x00, 0x00, 0x03, 0xe9, 0x00];
+/// RFC 2464 Ethernet mapping for the IPv6 link-local all-nodes multicast group.
+pub const ALL_NODES_MULTICAST_MAC: [u8; 6] = [0x33, 0x33, 0x00, 0x00, 0x00, 0x01];
+/// RFC 4291 link-local all-nodes multicast address (`ff02::1`).
+pub const ALL_NODES_MULTICAST_IPV6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
+const IPV6_VERSION: u8 = 6;
+const ICMPV6_CODE_NONE: u8 = 0;
 const HWSIM_TX_STAT_ACK: u32 = 1 << 2;
 
 #[derive(Clone, Copy, Debug)]
@@ -128,20 +136,93 @@ pub async fn recv_next_tx_info_ack(chip: &mut ChipChannels) -> bool {
     }
 }
 
-fn is_ap_beacon(msg: &HwsimMsg, ap_bssid: [u8; 6]) -> bool {
-    let bssid = MacAddress::new(ap_bssid);
-    msg.hwsim_hdr.hwsim_cmd == HwsimCmd::Frame
-        && HwsimFrame::parse(msg).is_ok_and(|frame| {
-            frame.ieee80211.is_mgmt()
-                && frame.ieee80211.stype() == management_subtype::BEACON
-                && frame.ieee80211.get_source() == bssid
-                && frame.ieee80211.get_bssid() == Some(bssid)
-        })
+fn is_ap_beacon(ieee: &Ieee80211, bssid: MacAddress) -> bool {
+    ieee.is_mgmt()
+        && ieee.stype() == management_subtype::BEACON
+        && ieee.get_source() == bssid
+        && ieee.get_bssid() == Some(bssid)
 }
 
-async fn recv_next_hwsim_msg_skipping_ap_beacons(
+/// Matches unencrypted, unsolicited all-nodes IPv6 Router Advertisements
+/// (RFC 4861) forwarded from `bssid`. Source MAC is unchecked because C
+/// libslirp and native Rust slirp use different gateway MAC addresses.
+fn is_ap_unsolicited_ipv6_ra(ieee: &Ieee80211, bssid: MacAddress) -> bool {
+    if !ieee.is_payload_bearing_data()
+        || !ieee.is_from_ds()
+        || ieee.is_to_ds()
+        || ieee.needs_decryption()
+        || ieee.get_bssid() != Some(bssid)
+        || ieee.get_destination() != MacAddress::new(ALL_NODES_MULTICAST_MAC)
+    {
+        return false;
+    }
+    let Ok(eth_bytes) = ieee.to_ieee8023() else {
+        return false;
+    };
+    let Some((eth, ip_bytes)) = EthernetFrame::parse(&eth_bytes) else {
+        return false;
+    };
+    if eth.ethertype.get() != ether_type::IPV6 {
+        return false;
+    }
+    let Some((ipv6, icmp_bytes)) = Ipv6Header::parse(ip_bytes) else {
+        return false;
+    };
+    // Ipv6Header::parse clamps truncated payloads instead of returning None.
+    if ipv6.version() != IPV6_VERSION
+        || usize::from(ipv6.payload_length.get()) != icmp_bytes.len()
+        || ipv6.next_header != IP_P_ICMPV6
+        || ipv6.hop_limit != NDP_HOP_LIMIT
+        || !Ipv6Addr::from(ipv6.source_addr).is_unicast_link_local()
+        || Ipv6Addr::from(ipv6.dest_addr) != ALL_NODES_MULTICAST_IPV6
+    {
+        return false;
+    }
+    let Some((icmp, ra_body)) = Icmpv6Header::parse(icmp_bytes) else {
+        return false;
+    };
+    icmp.icmpv6_type == Icmpv6Type::RouterAdvertisement as u8
+        && icmp.icmpv6_code == ICMPV6_CODE_NONE
+        && RouterAdvertisement::parse(ra_body).is_some()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ApFrameFilter {
+    BeaconsOnly([u8; 6]),
+    Background([u8; 6]),
+}
+
+impl ApFrameFilter {
+    fn matches(self, msg: &HwsimMsg) -> bool {
+        let (ap_bssid, allow_ra) = match self {
+            Self::BeaconsOnly(bssid) => (bssid, false),
+            Self::Background(bssid) => (bssid, true),
+        };
+        let bssid = MacAddress::new(ap_bssid);
+        msg.hwsim_hdr.hwsim_cmd == HwsimCmd::Frame
+            && HwsimFrame::parse(msg).is_ok_and(|frame| {
+                is_ap_beacon(&frame.ieee80211, bssid)
+                    || (allow_ra && is_ap_unsolicited_ipv6_ra(&frame.ieee80211, bssid))
+            })
+    }
+
+    const fn expected_desc(self) -> &'static str {
+        match self {
+            Self::BeaconsOnly(_) => "only AP beacons",
+            Self::Background(_) => "only AP beacons or unencrypted unsolicited IPv6 RAs",
+        }
+    }
+}
+
+/// Returns whether `msg` is a beacon or unencrypted, unsolicited IPv6 Router
+/// Advertisement from `ap_bssid`.
+pub fn is_ap_background_frame(msg: &HwsimMsg, ap_bssid: [u8; 6]) -> bool {
+    ApFrameFilter::Background(ap_bssid).matches(msg)
+}
+
+async fn recv_next_hwsim_msg_skipping_ap_background(
     chip: &mut ChipChannels,
-    skip_ap_beacons: Option<[u8; 6]>,
+    skip_ap_background: Option<[u8; 6]>,
     context: &str,
 ) -> HwsimMsg {
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
@@ -153,7 +234,7 @@ async fn recv_next_hwsim_msg_skipping_ap_beacons(
                 .unwrap_or_else(|| panic!("stream closed while waiting for {context}"));
             let msg = HwsimMsg::decode_full(&pkt_bytes)
                 .unwrap_or_else(|e| panic!("Failed to decode HwsimMsg for {context}: {e:?}"));
-            if skip_ap_beacons.is_some_and(|bssid| is_ap_beacon(&msg, bssid)) {
+            if skip_ap_background.is_some_and(|bssid| is_ap_background_frame(&msg, bssid)) {
                 continue;
             }
             return msg;
@@ -164,24 +245,25 @@ async fn recv_next_hwsim_msg_skipping_ap_beacons(
 }
 
 async fn recv_next_hwsim_msg(chip: &mut ChipChannels, context: &str) -> HwsimMsg {
-    recv_next_hwsim_msg_skipping_ap_beacons(chip, None, context).await
+    recv_next_hwsim_msg_skipping_ap_background(chip, None, context).await
 }
 
 /// Requires the immediate next non-ignored frame to be `TxInfoFrame` so tests
 /// verify the ACK precedes FTM responses (unlike `recv_next_tx_info_ack`).
-async fn recv_tx_info_acked_skipping_ap_beacons(
+async fn recv_tx_info_acked_skipping_ap_background(
     chip: &mut ChipChannels,
-    skip_ap_beacons: Option<[u8; 6]>,
+    skip_ap_background: Option<[u8; 6]>,
     context: &str,
 ) -> bool {
-    let hwsim_msg = recv_next_hwsim_msg_skipping_ap_beacons(chip, skip_ap_beacons, context).await;
+    let hwsim_msg =
+        recv_next_hwsim_msg_skipping_ap_background(chip, skip_ap_background, context).await;
     assert_eq!(hwsim_msg.hwsim_hdr.hwsim_cmd, HwsimCmd::TxInfoFrame, "Expected TxInfoFrame");
     let attrs = HwsimAttrSet::parse(&hwsim_msg.attributes).expect("Failed to parse attributes");
     (attrs.flags.expect("Expected flags attribute in TxInfoFrame") & HWSIM_TX_STAT_ACK) != 0
 }
 
 async fn recv_tx_info_acked(chip: &mut ChipChannels, context: &str) -> bool {
-    recv_tx_info_acked_skipping_ap_beacons(chip, None, context).await
+    recv_tx_info_acked_skipping_ap_background(chip, None, context).await
 }
 
 pub(crate) fn decode_ftm_response(
@@ -244,7 +326,7 @@ const FTM_TRIGGER_START: u8 = 1;
 const FC_TYPE_SHIFT: u16 = 2;
 const FC_SUBTYPE_SHIFT: u16 = 4;
 const FC_FROM_DS_BIT: u16 = 1 << 9;
-const FC_PROTECTED_BIT: u16 = 1 << 14;
+pub const FC_PROTECTED_BIT: u16 = 1 << 14;
 const RTM_NEWLINK: u16 = 16;
 const QOS_CTRL_EMPTY: [u8; 2] = [0x00, 0x00];
 pub const TEST_PTK_KEY: [u8; 16] = [0x42; 16];
@@ -258,7 +340,7 @@ const PTK_BITS: usize = 384;
 const KCK_LEN: usize = 16;
 const WPA_SNONCE: [u8; 32] = [0x33; 32];
 
-fn build_p2p_mgmt_frame(
+pub fn build_p2p_mgmt_frame(
     subtype: u8,
     dst: [u8; 6],
     src: [u8; 6],
@@ -1537,7 +1619,7 @@ impl World {
         &mut self,
         chip_idx: usize,
         wait_ms: u64,
-        skip_ap_beacons: Option<[u8; 6]>,
+        ap_filter: Option<ApFrameFilter>,
     ) {
         let chip = &mut self.chips[chip_idx];
         // Wait for the requested duration to verify no unexpected frames are received.
@@ -1551,14 +1633,15 @@ impl World {
                         && usize::try_from(msg.nl_hdr.nlmsg_len) == Ok(packet.len())
                     {
                         let hwsim_cmd = msg.hwsim_hdr.hwsim_cmd;
-                        if let Some(ap_bssid) = skip_ap_beacons {
-                            if is_ap_beacon(&msg, ap_bssid) {
+                        if let Some(filter) = ap_filter {
+                            if filter.matches(&msg) {
                                 continue;
                             }
                             panic!(
-                                "Chip {} received an unexpected HwsimMsg ({hwsim_cmd:?}, len={}) but expected only AP beacons",
+                                "Chip {} received an unexpected HwsimMsg ({hwsim_cmd:?}, len={}) but expected {}",
                                 chip.id,
-                                packet.len()
+                                packet.len(),
+                                filter.expected_desc()
                             );
                         }
                         if hwsim_cmd == HwsimCmd::TxInfoFrame {
@@ -1583,11 +1666,7 @@ impl World {
                     }
                     let len = packet.len();
                     let preview = if len > 10 { &packet[0..10] } else { &packet[..] };
-                    let expected = if skip_ap_beacons.is_some() {
-                        "only AP beacons"
-                    } else {
-                        "nothing"
-                    };
+                    let expected = ap_filter.map_or("nothing", ApFrameFilter::expected_desc);
                     panic!(
                         "Chip {} received a packet (len={len}, bytes={preview:?}) but expected {expected}",
                         chip.id
@@ -2467,8 +2546,12 @@ impl World {
         dst_mac: &[u8; 6],
         payload: &[u8],
     ) {
-        let gw = self.mock_gateway.as_ref().expect("MockGateway not configured");
         let eth = Self::create_ethernet_frame(src_mac, dst_mac, payload);
+        self.when_gateway_injects_downlink_ethernet(eth);
+    }
+
+    pub fn when_gateway_injects_downlink_ethernet(&self, eth: Vec<u8>) {
+        let gw = self.mock_gateway.as_ref().expect("MockGateway not configured");
         gw.inject_downlink_ethernet(eth);
     }
 
@@ -2653,7 +2736,6 @@ impl World {
             .expect("sending downlink frame into gateway should succeed");
     }
 
-    #[cfg(target_os = "linux")]
     pub async fn then_chip_receives_ethernet_frame(
         &mut self,
         receiver_idx: usize,
@@ -3416,7 +3498,7 @@ impl World {
         chip_idx: usize,
         ap_bssid: [u8; 6],
     ) {
-        let acked = recv_tx_info_acked_skipping_ap_beacons(
+        let acked = recv_tx_info_acked_skipping_ap_background(
             &mut self.chips[chip_idx],
             Some(ap_bssid),
             "TxInfoFrame ACK",
@@ -3438,7 +3520,7 @@ impl World {
         chip_idx: usize,
         ap_bssid: [u8; 6],
     ) {
-        let acked = recv_tx_info_acked_skipping_ap_beacons(
+        let acked = recv_tx_info_acked_skipping_ap_background(
             &mut self.chips[chip_idx],
             Some(ap_bssid),
             "TxInfoFrame NACK",
@@ -3455,7 +3537,27 @@ impl World {
         chip_idx: usize,
         ap_bssid: [u8; 6],
     ) {
-        self.assert_chip_receives_nothing_within(chip_idx, 1000, Some(ap_bssid)).await;
+        self.assert_chip_receives_nothing_within(
+            chip_idx,
+            1000,
+            Some(ApFrameFilter::BeaconsOnly(ap_bssid)),
+        )
+        .await;
+    }
+
+    /// Asserts that `chip_idx` receives no frames for 1 s other than beacons and
+    /// unencrypted, unsolicited IPv6 Router Advertisements from `ap_bssid`.
+    pub async fn then_chip_receives_nothing_except_ap_background(
+        &mut self,
+        chip_idx: usize,
+        ap_bssid: [u8; 6],
+    ) {
+        self.assert_chip_receives_nothing_within(
+            chip_idx,
+            1000,
+            Some(ApFrameFilter::Background(ap_bssid)),
+        )
+        .await;
     }
 
     pub(crate) async fn then_chip_receives_beacon(&mut self, chip_idx: usize) {
@@ -3496,13 +3598,13 @@ impl World {
         chip_idx: usize,
         context: &str,
         expected_responder_mac: Option<[u8; 6]>,
-        skip_ap_beacons: Option<[u8; 6]>,
+        skip_ap_background: Option<[u8; 6]>,
     ) -> FineTimingMeasurement {
         let station_mac = self.chips[chip_idx].mac;
         let chip = &mut self.chips[chip_idx];
 
         let hwsim_msg =
-            recv_next_hwsim_msg_skipping_ap_beacons(chip, skip_ap_beacons, context).await;
+            recv_next_hwsim_msg_skipping_ap_background(chip, skip_ap_background, context).await;
         assert_eq!(
             hwsim_msg.hwsim_hdr.hwsim_cmd,
             HwsimCmd::Frame,
@@ -3541,14 +3643,14 @@ impl World {
         expected_rtt_ps: u64,
         tolerance_ps: u64,
         expected_responder_mac: Option<[u8; 6]>,
-        skip_ap_beacons: Option<[u8; 6]>,
+        skip_ap_background: Option<[u8; 6]>,
     ) {
         let ftm1 = self
             .recv_ftm_measurement_frame(
                 chip_idx,
                 "FTM frame 1",
                 expected_responder_mac,
-                skip_ap_beacons,
+                skip_ap_background,
             )
             .await;
         assert_eq!(ftm1.dialog_token, 1, "Expected initial FTM dialog_token = 1");
@@ -3561,7 +3663,7 @@ impl World {
                 chip_idx,
                 "FTM frame 2",
                 expected_responder_mac,
-                skip_ap_beacons,
+                skip_ap_background,
             )
             .await;
         assert_eq!(ftm2.dialog_token, 0, "Expected measurement FTM dialog_token = 0");
