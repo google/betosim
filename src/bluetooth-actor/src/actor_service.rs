@@ -1148,4 +1148,96 @@ mod tests {
         assert!(matches!(err, BluetoothError::Chip(ChipError::ChipNotFound(ChipId(99)))));
         assert_eq!((ctx.remove_streams, ctx.aborts), (0, 0));
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_beacon_crud_and_reset_cycles_clear_maps_and_tasks() {
+        const SOAK_CYCLES: u32 = 5;
+        // Reuse one ID and address so later cycles exercise same-ID RootCanal re-creation.
+        const CHIP_ID: ChipId = ChipId(11);
+        const BEACON_ADDRESS: &str = "11:22:33:44:55:01";
+        const INITIAL_TIMEOUT_MS: u64 = 60_000;
+        const UPDATED_TIMEOUT_MS: u64 = 120_000;
+        const MAX_DRAIN_YIELDS: usize = 16;
+
+        let mut actor = test_actor();
+        let mut ctx = NoopContext;
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let baseline_tasks = metrics.num_alive_tasks();
+
+        for cycle in 1..=SOAK_CYCLES {
+            let bt = Bluetooth {
+                address: BEACON_ADDRESS.to_string(),
+                mode: BluetoothMode::Beacon(Box::new(BeaconParams {
+                    ble_beacon: BleBeacon {
+                        address: BEACON_ADDRESS.to_string(),
+                        settings: Some(AdvertiseSettings {
+                            timeout: INITIAL_TIMEOUT_MS,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                })),
+                ..Default::default()
+            };
+            let _ = create_and_read_bt(&mut actor, &mut ctx, CHIP_ID, bt).await;
+            assert!(actor.beacon_timeouts.contains_key(&CHIP_ID), "cycle {cycle}: missing timeout");
+            assert!(
+                metrics.num_alive_tasks() > baseline_tasks,
+                "cycle {cycle}: expected beacon timeout task to be alive"
+            );
+
+            let update = ChipUpdate {
+                variant: Some(ChipVariantUpdate::Bluetooth(BluetoothUpdate {
+                    ble_beacon: Some(BleBeaconUpdate {
+                        settings: Some(AdvertiseSettingsUpdate {
+                            timeout: Some(UPDATED_TIMEOUT_MS),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            actor.handle_update(CHIP_ID, update, &mut ctx).await.unwrap();
+
+            actor.invalid_packets.get(&CHIP_ID).unwrap().lock().push_back(InvalidPacket {
+                reason: netsim_model::InvalidPacketReason::ParseError,
+                description: "truncated-hci".to_string(),
+            });
+            actor
+                .handle_action(None, BluetoothAction::Reset { id: CHIP_ID }, &mut ctx)
+                .await
+                .unwrap();
+            assert!(
+                actor.invalid_packets.get(&CHIP_ID).unwrap().lock().is_empty(),
+                "cycle {cycle}: reset should clear buffered invalid packets"
+            );
+            assert_eq!(
+                actor.beacon_timeouts.len(),
+                1,
+                "cycle {cycle}: expected one timeout handle"
+            );
+
+            actor.handle_delete(CHIP_ID, &mut ctx).await.unwrap();
+            assert!(actor.chips.read().is_empty(), "cycle {cycle}: chips not empty");
+            assert!(actor.initial_chips.is_empty(), "cycle {cycle}: initial_chips not empty");
+            assert!(actor.beacon_timeouts.is_empty(), "cycle {cycle}: beacon_timeouts not empty");
+            assert!(actor.invalid_packets.is_empty(), "cycle {cycle}: invalid_packets not empty");
+            assert!(actor.rootcanal.is_empty(), "cycle {cycle}: rootcanal controllers not empty");
+
+            // Yield on the current-thread runtime so aborted timers and notify_chip_removed finish.
+            for _ in 0..MAX_DRAIN_YIELDS {
+                if metrics.num_alive_tasks() == baseline_tasks {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                metrics.num_alive_tasks(),
+                baseline_tasks,
+                "cycle {cycle}: alive task count did not return to baseline"
+            );
+        }
+    }
 }
