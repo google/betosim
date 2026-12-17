@@ -138,6 +138,7 @@ async fn test_sink_closure_notification() {
     // Then
     world.then_device_is_notified_chip_removed(2).await;
     world.then_chip_is_not_found(2).await;
+    world.then_initial_chip_count_is(0).await;
 }
 
 #[test]
@@ -443,4 +444,23 @@ async fn test_reset_deleted_chip_returns_chip_not_found() {
         matches!(err.as_chip_error(), Some(ChipError::ChipNotFound(id)) if *id == chip_id),
         "expected ChipNotFound({chip_id}), got {err:?}",
     );
+}
+
+/// Scenario: Deleting a Wi-Fi chip removes its initial snapshot without breaking survivor reset
+#[tokio::test]
+async fn test_delete_chip_cleans_up_initial_chips_across_reset() {
+    // Given two provisioned Wi-Fi chips where the surviving chip is disabled
+    let mut world = World::new().await;
+    let deleted_id = world.given_a_chip(10).await;
+    let survivor_id = world.given_a_chip(20).await;
+    world.when_rf_state_is_set(survivor_id, false).await;
+
+    // When the first chip is deleted and the surviving chip is reset
+    world.when_chip_is_deleted_closing_test_channels(deleted_id).await;
+    world.when_chip_is_reset(survivor_id).await;
+
+    // Then only the surviving chip remains in initial_chips and its default RF state is restored
+    world.then_initial_chip_count_is(1).await;
+    world.then_chip_rf_state_is_default(survivor_id).await;
+    world.then_chip_is_not_found(deleted_id).await;
 }

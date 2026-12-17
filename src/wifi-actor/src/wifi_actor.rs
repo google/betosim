@@ -43,6 +43,8 @@ pub enum WifiReq {
         id: ChipId,
     },
     #[cfg(any(test, feature = "testing"))]
+    InitialChipCount,
+    #[cfg(any(test, feature = "testing"))]
     ListStations,
     #[cfg(any(test, feature = "testing"))]
     SetPosition {
@@ -71,6 +73,8 @@ pub enum WifiResponse {
     #[cfg(any(test, feature = "testing"))]
     HostMdnsForwardingEnabled(bool),
     Chip(Box<netsim_model::Chip>),
+    #[cfg(any(test, feature = "testing"))]
+    InitialChipCount(usize),
     #[cfg(any(test, feature = "testing"))]
     Stations(Box<[wifi::Station]>),
 }
@@ -187,6 +191,7 @@ impl WifiActor {
         if let Some(chip) = self.active_chips.remove(&id) {
             ctx.abort(id);
             ctx.remove_stream(id);
+            self.initial_chips.remove(&id);
             self.senders.remove(&id);
             self.medium.remove(id.0);
 

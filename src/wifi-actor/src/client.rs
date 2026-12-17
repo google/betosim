@@ -88,6 +88,15 @@ impl WifiClient {
     }
 
     #[cfg(any(test, feature = "testing"))]
+    pub async fn initial_chip_count(&self) -> Result<usize, ClientError> {
+        match self.inner.perform_action(None, WifiReq::InitialChipCount).await {
+            Ok(WifiResponse::InitialChipCount(count)) => Ok(count),
+            Ok(_) => Err(ClientError::Recv("Unexpected action result".into())),
+            Err(e) => Err(ClientError::Send(e.to_string())),
+        }
+    }
+
+    #[cfg(any(test, feature = "testing"))]
     pub async fn list_stations(&self) -> Result<Vec<wifi::Station>, ClientError> {
         match self.inner.perform_action(None, crate::wifi_actor::WifiReq::ListStations).await {
             Ok(crate::wifi_actor::WifiResponse::Stations(stations)) => Ok(stations.into_vec()),

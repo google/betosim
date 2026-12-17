@@ -1919,6 +1919,12 @@ impl World {
         assert!(chip.is_err());
     }
 
+    pub async fn then_initial_chip_count_is(&self, expected: usize) {
+        let actual =
+            self.wifi_client.initial_chip_count().await.expect("Failed to read initial_chip_count");
+        assert_eq!(actual, expected, "unexpected initial_chips entry count");
+    }
+
     pub fn then_error_stats_are_empty(&self) {
         assert_eq!(self.error_stats.snapshot(), &[]);
     }

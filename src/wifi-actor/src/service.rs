@@ -206,6 +206,10 @@ impl ActorService for WifiActor {
                 Ok(WifiResponse::Chip(Box::new(chip)))
             }
             #[cfg(any(test, feature = "testing"))]
+            WifiReq::InitialChipCount => {
+                Ok(WifiResponse::InitialChipCount(self.initial_chips.len()))
+            }
+            #[cfg(any(test, feature = "testing"))]
             WifiReq::ListStations => {
                 Ok(WifiResponse::Stations(self.medium.list_stations().into_boxed_slice()))
             }
