@@ -43,6 +43,14 @@ tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 tracing = "0.1"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
+] }
+
 [dev-dependencies]
 actor-framework = { path = "../actor-framework", features = ["testing"] }
 netsim-testing = { path = "../testing", features = ["testing"] }

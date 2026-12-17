@@ -62,15 +62,12 @@ use crate::{
 };
 
 mod api;
-mod proxy;
 pub use api::{
     Config, ConnectionArgs, DEFAULT_DNS_SERVER, GuestFwdRule, HostFwdRule, IcmpConnectionArgs,
-    Proto, ProxyConnect, ProxyManager, SlirpRequest, SlirpResponse, TcpConnectionArgs,
-    UdpConnectionArgs,
+    Proto, SlirpRequest, SlirpResponse, TcpConnectionArgs, UdpConnectionArgs,
 };
 #[cfg(test)]
 use api::{ConnectionInfo, TcpConnectionInfo, UdpConnectionInfo};
-pub use dns::discover_host_dns_servers;
 
 pub struct Slirp {
     config: Config,

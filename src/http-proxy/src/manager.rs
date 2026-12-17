@@ -21,7 +21,6 @@ use std::{
 
 use bytes::Bytes;
 use parking_lot::Mutex;
-use slirp::{ProxyConnect, ProxyManager};
 use tokio::{
     runtime::Runtime,
     task::{AbortHandle, JoinSet},
@@ -29,7 +28,7 @@ use tokio::{
 use tracing::{debug, warn};
 
 use crate::{
-    Connector, DnsManager, Result,
+    Connector, DnsManager, ProxyConnect, ProxyManager, Result,
     util::{ProxyConfig, into_raw_descriptor},
 };
 
@@ -58,9 +57,9 @@ impl ConnectTasks {
 
 /// # Manager
 ///
-/// The `Manager` struct implements the `ProxyManager` trait from
-/// `slirp`.  It is responsible for managing TCP connections
-/// through an HTTP proxy using the `Connector` struct.
+/// The `Manager` struct implements the [`ProxyManager`] trait. It is
+/// responsible for managing TCP connections through an HTTP proxy using
+/// the `Connector` struct.
 ///
 /// The `Manager` uses a `tokio::runtime::Runtime` to spawn tasks for
 /// establishing proxy connections.  It takes a proxy configuration
@@ -78,7 +77,7 @@ impl ConnectTasks {
 /// ```
 /// use std::net::SocketAddr;
 ///
-/// use slirp::ProxyConnect;
+/// use http_proxy::ProxyConnect;
 ///
 /// struct MyProxyConnect;
 ///

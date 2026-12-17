@@ -23,7 +23,6 @@ rust_library_host {
         "librand",
         "libserde",
         "libserde_json",
-        "libtokio",
         "libzerocopy",
     ],
 }
@@ -50,7 +49,6 @@ rust_library_host {
         "librand",
         "libserde",
         "libserde_json",
-        "libtokio",
         "libzerocopy",
     ],
 }

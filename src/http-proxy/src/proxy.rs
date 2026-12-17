@@ -39,7 +39,7 @@ pub trait ProxyConnect: Send {
     fn proxy_connect_stream(&self, _stream: io::Result<TcpStream>, _addr: SocketAddr) {}
 }
 
-/// HTTP Proxy callback trait
+/// HTTP Proxy callback trait.
 pub trait ProxyManager: Send + Sync {
     /// Attempts to establish a connection through the proxy.
     fn try_connect(
@@ -48,6 +48,7 @@ pub trait ProxyManager: Send + Sync {
         connect_id: usize,
         connect_func: Box<dyn ProxyConnect + Send>,
     ) -> bool;
+
     /// Removes a proxy connection.
     fn remove(&self, connect_id: usize);
 }

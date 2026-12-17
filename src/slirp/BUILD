@@ -21,12 +21,9 @@ netsim_rust_library(
     srcs = glob(["src/**/*.rs"]),
     crate_name = "slirp",
     edition = "2024",
-    select_deps = select({
-        "@bazel_tools//src/conditions:windows": [
-            "@windows-sys",
-        ],
-        "//conditions:default": [],
-    }),
+    test_deps = [
+        "@tokio",
+    ],
     deps = [
         "//src/packets",
         "//src/secret",
@@ -35,7 +32,6 @@ netsim_rust_library(
         "@rand",
         "@serde",
         "@serde_json",
-        "@tokio",
         "@zerocopy",
     ],
 )

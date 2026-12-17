@@ -25,9 +25,7 @@
 //! optional Basic authentication.
 //!
 //! The crate also includes a `Manager` struct that implements the
-//! `ProxyManager` trait from `slirp`, allowing it to be used
-//! with the `slirp` library for managing TCP connections through
-//! the proxy.
+//! [`ProxyManager`] trait for managing C-FFI proxy callbacks.
 //!
 //! ## Example
 //!
@@ -57,7 +55,7 @@ mod dns;
 mod dns_manager;
 mod error;
 mod manager;
-
+mod proxy;
 mod rewriter;
 mod util;
 
@@ -65,3 +63,4 @@ pub use connector::Connector;
 pub use dns_manager::DnsManager;
 pub use error::{Error, Result};
 pub use manager::Manager;
+pub use proxy::{ProxyConnect, ProxyManager};

@@ -44,7 +44,7 @@ netsim_rust_library(
     }),
     test_deps = ["//src/packets"],
     deps = [
-        "//src/slirp",
+        "//src/http-proxy",
         "@bytes",
         "@tokio",
         "@tracing",

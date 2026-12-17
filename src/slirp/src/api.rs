@@ -14,7 +14,6 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
     time::Duration,
 };
 
@@ -22,7 +21,6 @@ use bytes::Bytes;
 use netsim_packets::MacAddr;
 use netsim_secret::Secret;
 
-pub use crate::proxy::{ProxyConnect, ProxyManager};
 #[cfg(test)]
 use crate::tcp;
 
@@ -191,10 +189,6 @@ pub struct Config {
     pub hostfwd: Vec<HostFwdRule>,
     pub socks5_proxy: Option<SocketAddr>,
     pub http_proxy: Option<Secret<String>>,
-    pub proxy_manager: Option<Arc<dyn ProxyManager>>,
-    /// Opaque handle to the proxy manager's TX channel to avoid circular crate
-    /// dependencies.
-    pub proxy_tx: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl std::fmt::Debug for Config {
@@ -214,8 +208,6 @@ impl std::fmt::Debug for Config {
             .field("hostfwd", &self.hostfwd)
             .field("socks5_proxy", &self.socks5_proxy)
             .field("http_proxy", &self.http_proxy)
-            .field("proxy_manager", &self.proxy_manager.is_some())
-            .field("proxy_tx", &self.proxy_tx.is_some())
             .finish()
     }
 }
@@ -239,8 +231,6 @@ impl Default for Config {
             hostfwd: Vec::new(),
             socks5_proxy: None,
             http_proxy: None,
-            proxy_manager: None,
-            proxy_tx: None,
         }
     }
 }

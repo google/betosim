@@ -15,9 +15,9 @@ use std::collections::hash_map::Entry;
 
 use actor_framework::{ActorService, DynContext};
 #[cfg(not(feature = "cuttlefish"))]
-use libslirp_rs::LibSlirp;
+use http_proxy::ProxyManager;
 #[cfg(not(feature = "cuttlefish"))]
-use slirp::ProxyManager;
+use libslirp_rs::LibSlirp;
 
 use crate::{
     error::SlirpError,
@@ -129,23 +129,6 @@ impl SlirpActor {
 
         if let Some(ref proxy) = self.http_proxy {
             native_config.http_proxy = Some(proxy.clone());
-            #[cfg(feature = "http-proxy")]
-            {
-                let (tx, rx) = std::sync::mpsc::channel();
-                match http_proxy::Manager::new(proxy.expose_secret(), rx) {
-                    Ok(manager) => {
-                        native_config.proxy_manager = Some(std::sync::Arc::new(manager));
-                        native_config.proxy_tx =
-                            Some(std::sync::Arc::new(std::sync::Mutex::new(tx)));
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            "Failed to initialize HTTP Proxy Manager for Native backend"
-                        );
-                    }
-                }
-            }
         }
 
         let (downlink_tx, downlink_rx) = tokio::sync::mpsc::unbounded_channel::<bytes::Bytes>();
@@ -177,7 +160,7 @@ impl SlirpActor {
                 if native_config.dns_servers.is_empty()
                     || native_config.dns_servers == [slirp::DEFAULT_DNS_SERVER]
                 {
-                    let discovered = slirp::discover_host_dns_servers().await;
+                    let discovered = crate::host_dns::discover_host_dns_servers().await;
                     if !discovered.is_empty() {
                         native_config.dns_servers = discovered;
                     } else if native_config.dns_servers.is_empty() {

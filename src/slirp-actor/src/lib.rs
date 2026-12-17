@@ -15,6 +15,7 @@
 #![deny(unsafe_code)]
 
 mod error;
+mod host_dns;
 mod lifecycle;
 mod native;
 mod service;

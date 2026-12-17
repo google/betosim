@@ -21,11 +21,10 @@ use std::{
 };
 
 use bytes::Bytes;
-use http_proxy::{Connector, DnsManager, Error, Manager};
+use http_proxy::{Connector, DnsManager, Error, Manager, ProxyConnect, ProxyManager};
 use netsim_packets::{
     DnsFlags, DnsPacketBuilder, IP_P_TCP, IP_P_UDP, PacketBuilder, ether_type, parse,
 };
-use slirp::{ProxyConnect, ProxyManager};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},

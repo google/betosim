@@ -13,16 +13,13 @@
 // limitations under the License.
 
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
 
 use crate::{
     Config,
-    dns::{
-        DnsProxy, DnsQueryResult, create_dns_search_option, discover_host_dns_servers,
-        encode_dns_search_list, parse_resolv_conf_content,
-    },
+    dns::{DnsProxy, DnsQueryResult, create_dns_search_option, encode_dns_search_list},
 };
 
 fn build_dns_query_bytes(tx_id: u16, name: &str, qtype: u16) -> Vec<u8> {
@@ -133,120 +130,6 @@ fn test_dns_proxy_failover() {
 }
 
 #[test]
-fn test_parse_resolv_conf_standard() {
-    let resolv_conf = "
-# Dynamic resolv.conf file for glibc resolver
-nameserver 8.8.8.8
-nameserver 2001:4860:4860::8888
-search corp.example.com example.com
-options edns0 trust-ad
-";
-    let servers = parse_resolv_conf_content(resolv_conf);
-    assert_eq!(
-        servers,
-        vec![
-            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
-            IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888)),
-        ]
-    );
-}
-
-#[test]
-fn test_parse_resolv_conf_ipv6_scope_id() {
-    let resolv_conf = "
-; Resolv.conf with IPv6 scope ID
-nameserver fe80::1%eth0
-nameserver fe80::2%wlan0
-";
-    let servers = parse_resolv_conf_content(resolv_conf);
-    assert_eq!(
-        servers,
-        vec![
-            IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
-            IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2)),
-        ]
-    );
-}
-
-#[test]
-fn test_parse_resolv_conf_preserves_loopback_and_skips_unspecified() {
-    let resolv_conf = "
-# Unspecified addresses should be filtered; loopback and external preserved in order
-nameserver 127.0.0.53
-nameserver 127.0.0.1
-nameserver ::1
-nameserver 0.0.0.0
-nameserver ::
-nameserver 1.1.1.1
-";
-    let servers = parse_resolv_conf_content(resolv_conf);
-    assert_eq!(
-        servers,
-        vec![
-            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53)),
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpAddr::V6(Ipv6Addr::LOCALHOST),
-            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
-        ]
-    );
-}
-
-#[test]
-fn test_parse_resolv_conf_container_and_stub_resolvers() {
-    let resolv_conf = "
-# Docker container embedded DNS and systemd-resolved stub alongside public resolvers
-nameserver 127.0.0.11
-nameserver 127.0.0.53
-nameserver 8.8.8.8
-nameserver 2001:4860:4860::8888
-";
-    let servers = parse_resolv_conf_content(resolv_conf);
-    assert_eq!(
-        servers,
-        vec![
-            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 11)),
-            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53)),
-            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
-            IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888)),
-        ]
-    );
-}
-
-#[test]
-fn test_parse_resolv_conf_ipv6_loopback_zone_and_dedup() {
-    let resolv_conf = "
-nameserver ::1%lo
-nameserver 127.0.0.11
-nameserver 8.8.8.8
-nameserver 127.0.0.11
-nameserver 8.8.8.8
-";
-    let servers = parse_resolv_conf_content(resolv_conf);
-    assert_eq!(
-        servers,
-        vec![
-            IpAddr::V6(Ipv6Addr::LOCALHOST),
-            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 11)),
-            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
-        ]
-    );
-}
-
-#[test]
-fn test_parse_resolv_conf_deduplication() {
-    let resolv_conf = "
-nameserver 8.8.8.8
-nameserver 8.8.4.4
-nameserver 8.8.8.8
-";
-    let servers = parse_resolv_conf_content(resolv_conf);
-    assert_eq!(
-        servers,
-        vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), IpAddr::V4(Ipv4Addr::new(8, 8, 4, 4)),]
-    );
-}
-
-#[test]
 fn test_encode_dns_search_list() {
     let domains = vec!["corp.example.com".to_string(), "example.com".to_string()];
     let encoded = encode_dns_search_list(&domains);
@@ -281,15 +164,4 @@ fn test_create_dns_search_option() {
     assert_eq!(option[0], 119); // Option code
     let len = option[1] as usize;
     assert_eq!(option.len(), 2 + len);
-}
-
-#[tokio::test]
-async fn test_discover_host_dns_servers_async() {
-    let servers = discover_host_dns_servers().await;
-    // Host discovery should always return at least one non-empty address (real
-    // or localhost fallback)
-    assert!(!servers.is_empty());
-    for server in &servers {
-        assert!(!server.is_unspecified());
-    }
 }

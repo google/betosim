@@ -55,7 +55,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use slirp::{ProxyConnect, ProxyManager};
+use http_proxy::{ProxyConnect, ProxyManager};
 use tracing::{debug, info, warn};
 
 use crate::{

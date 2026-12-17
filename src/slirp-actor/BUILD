@@ -32,6 +32,11 @@ netsim_rust_library(
             "//src/http-proxy",
             "//src/libslirp-rs",
         ],
+    }) + select({
+        "@bazel_tools//src/conditions:windows": [
+            "@windows-sys",
+        ],
+        "//conditions:default": [],
     }),
     select_testing_deps = select({
         "//:no_libslirp": [],
@@ -39,6 +44,11 @@ netsim_rust_library(
             "//src/http-proxy:testing",
             "//src/libslirp-rs:testing",
         ],
+    }) + select({
+        "@bazel_tools//src/conditions:windows": [
+            "@windows-sys",
+        ],
+        "//conditions:default": [],
     }),
     test_deps = [
         "//src/testing",

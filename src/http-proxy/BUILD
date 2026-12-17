@@ -27,7 +27,6 @@ netsim_rust_library(
     ],
     deps = [
         "//src/packets",
-        "//src/slirp",
         "@base64",
         "@bytes",
         "@http",
