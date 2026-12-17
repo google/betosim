@@ -169,7 +169,7 @@ fn test_handle_ndp_packet_router_solicitation_unicast() {
     assert_eq!(dst_ip, GUEST_LINK_LOCAL);
     assert_eq!(prefix, Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0).octets());
     assert_eq!(prefix_len, SLAAC_PREFIX_LEN);
-    assert_eq!(dns_server, config.host_ipv6);
+    assert_eq!(dns_server, config.dns_ipv6);
 }
 
 #[test]
@@ -302,7 +302,7 @@ fn test_encode_router_advertisement() {
     assert_eq!(rdnss.option_type, ndp_option::RDNSS);
     assert_eq!(rdnss.length, RdnssOption::LENGTH_UNITS);
     assert_eq!(rdnss.lifetime.get(), u32::from(RA_ROUTER_LIFETIME_SECS));
-    assert_eq!(rdnss.dns_servers, [config.host_ipv6.octets()]);
+    assert_eq!(rdnss.dns_servers, [config.dns_ipv6.octets()]);
     assert!(rest.is_empty());
 
     assert_eq!(icmpv6_checksum(ip_payload, GATEWAY_LINK_LOCAL_IPV6, ALL_NODES_MULTICAST_V6), 0);
@@ -335,4 +335,20 @@ fn test_ndp_reply_encode_short_buffers() {
     let ra = NdpReply::periodic_router_advertisement(&config);
     let full_ra_len = ra.encode(&mut buf).unwrap();
     assert!(ra.encode(&mut buf[..full_ra_len - 1]).is_none());
+}
+
+#[test]
+fn test_handle_ndp_packet_neighbor_solicitation_dns_ipv6() {
+    let config = Config::default();
+    let ipv6_hdr =
+        Ipv6Header::new(GUEST_LINK_LOCAL.octets(), config.dns_ipv6.octets(), IP_P_ICMPV6);
+    let ns = NeighborSolicitation { target_addr: config.dns_ipv6.octets() };
+    let icmpv6_hdr = icmpv6_header(Icmpv6Type::NeighborSolicitation);
+    let reply = handle_ndp_packet(&config, GUEST_MAC, &ipv6_hdr, &icmpv6_hdr, ns.as_bytes());
+    let Some(NdpReply::NeighborAdvertisement { src_ip, target_ip, target_mac, .. }) = reply else {
+        panic!("expected NeighborAdvertisement for dns_ipv6, got {reply:?}");
+    };
+    assert_eq!(src_ip, config.dns_ipv6);
+    assert_eq!(target_ip, config.dns_ipv6);
+    assert_eq!(target_mac, config.gateway_mac);
 }

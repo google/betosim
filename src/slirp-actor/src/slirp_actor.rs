@@ -378,13 +378,13 @@ impl SlirpActor {
             network: Ipv4Addr::from(u32::from(self.config.host_ipv4) & u32::from(netmask)),
             netmask,
             gateway: self.config.host_ipv4,
-            dns: self.config.host_ipv4,
+            dns: self.config.dns_ipv4,
             dhcp_start: Ipv4Addr::new(10, 0, 2, 16),
             in6_enabled: true,
             prefix_addr6,
             prefix_len: 64,
             gateway6: self.config.host_ipv6,
-            dns6: self.config.host_ipv6,
+            dns6: self.config.dns_ipv6,
         }
     }
 
@@ -552,12 +552,9 @@ mod tests {
 
     use super::*;
 
-    const DEFAULT_SLIRP_DNS_V4: IpAddr = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
-
     fn validated_ambient_http_proxy(proxy: &str) -> Option<String> {
         validate_ambient_http_proxy(Some(proxy.to_string().into())).map(Secret::into_exposed)
     }
-
     #[test]
     fn test_validate_ambient_http_proxy_unreachable_loopback_cleared() {
         let reserved = netsim_testing::ReservedClosedPort::try_new_dual_stack().unwrap();
@@ -653,11 +650,7 @@ mod tests {
             SlirpBackend::default(),
         )
         .await;
-        let expected = match SlirpBackend::default() {
-            SlirpBackend::Native => vec![DEFAULT_SLIRP_DNS_V4],
-            SlirpBackend::CFfi => vec![],
-        };
-        assert_eq!(actor.configured_dns_servers(), expected);
+        assert_eq!(actor.configured_dns_servers(), Vec::<IpAddr>::new());
     }
 
     fn config_with_sentinel_dns(sentinel: IpAddr) -> SlirpConfig {

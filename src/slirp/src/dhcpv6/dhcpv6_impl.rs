@@ -169,7 +169,7 @@ impl Dhcpv6Manager {
             client_id,
             &OPTION_DNS_SERVERS.to_be_bytes(),
             &16u16.to_be_bytes(),
-            &config.host_ipv6.octets(),
+            &config.dns_ipv6.octets(),
         ]
         .concat();
 

@@ -12,11 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{
-    collections::HashMap,
-    net::{IpAddr, Ipv4Addr},
-    time::Duration,
-};
+use std::{collections::HashMap, time::Duration};
 
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
@@ -974,7 +970,6 @@ async fn test_disable_address_reuse_rejects_duplicate_bluetooth_mac() {
     world.then_device_list_does_not_contain_by_name("BtStrict2").await;
 }
 
-const DEFAULT_SLIRP_DNS_V4: IpAddr = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
 const TEST_DNS_V4: &str = "192.0.2.53";
 const TEST_DNS_V6: &str = "2001:db8::53";
 
@@ -985,15 +980,8 @@ async fn test_default_host_dns_reports_backend_default_slirp_dns() {
     let mut world = World::new_with_cli_args(&["--no-shutdown"]).await;
     // When the daemon is spawned
     world.when_spawn_daemon().await;
-    // Then SlirpActor reports [8.8.8.8] on Native and an empty list on CFfi
-    match slirp_actor::SlirpBackend::default() {
-        slirp_actor::SlirpBackend::Native => {
-            world.then_slirp_configured_dns_servers_are(&[DEFAULT_SLIRP_DNS_V4]).await;
-        }
-        slirp_actor::SlirpBackend::CFfi => {
-            world.then_slirp_configured_dns_servers_are(&[]).await;
-        }
-    }
+    // Then SlirpActor reports an empty configured DNS list on both backends
+    world.then_slirp_configured_dns_servers_are(&[]).await;
 }
 
 // Scenario: --host-dns configures SlirpActor DNS servers and drops invalid entries

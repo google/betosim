@@ -115,7 +115,7 @@ impl NdpReply {
             dst_ip,
             prefix,
             prefix_len: SLAAC_PREFIX_LEN,
-            dns_server: config.host_ipv6,
+            dns_server: config.dns_ipv6,
         }
     }
 
@@ -241,7 +241,10 @@ pub fn handle_ndp_packet(
     if icmpv6_header.icmpv6_type == Icmpv6Type::NeighborSolicitation as u8 {
         let ns = NeighborSolicitation::parse(icmpv6_payload)?;
         let target_ip = Ipv6Addr::from(ns.target_addr);
-        if target_ip != config.host_ipv6 && target_ip != GATEWAY_LINK_LOCAL_IPV6 {
+        if target_ip != config.host_ipv6
+            && target_ip != config.dns_ipv6
+            && target_ip != GATEWAY_LINK_LOCAL_IPV6
+        {
             return None;
         }
 

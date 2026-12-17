@@ -56,40 +56,43 @@ fn test_echo_reply() {
     let mut icmp_manager = IcmpManager::new();
     let config = Config::default();
     let payload = b"hello";
-    let (ipv4_header, icmp_packet) = create_echo_request(payload, 64);
-    let mut responses = Vec::new();
+    for target_ip in [config.host_ipv4, config.dns_ipv4] {
+        let (mut ipv4_header, icmp_packet) = create_echo_request(payload, 64);
+        ipv4_header.dest_addr = target_ip.octets();
+        let mut responses = Vec::new();
 
-    let mut eth_buf = vec![0u8; 14 + 20 + icmp_packet.len()];
-    let (eth_header_slice, eth_payload_slice) = eth_buf.split_at_mut(14);
-    let eth_frame = EthernetFrame::mut_from_bytes(eth_header_slice).unwrap();
-    eth_frame.dst_addr = MacAddr { bytes: [0x1, 0x2, 0x3, 0x4, 0x5, 0x6] };
-    eth_frame.src_addr = MacAddr { bytes: [0x6, 0x5, 0x4, 0x3, 0x2, 0x1] };
-    eth_frame.ethertype = 0x0800.into();
-    eth_payload_slice[..20].copy_from_slice(ipv4_header.as_bytes());
-    eth_payload_slice[20..].copy_from_slice(&icmp_packet);
-    let parsed_packet = ParsedPacket::parse(&eth_buf).unwrap();
+        let mut eth_buf = vec![0u8; 14 + 20 + icmp_packet.len()];
+        let (eth_header_slice, eth_payload_slice) = eth_buf.split_at_mut(14);
+        let eth_frame = EthernetFrame::mut_from_bytes(eth_header_slice).unwrap();
+        eth_frame.dst_addr = MacAddr { bytes: [0x1, 0x2, 0x3, 0x4, 0x5, 0x6] };
+        eth_frame.src_addr = MacAddr { bytes: [0x6, 0x5, 0x4, 0x3, 0x2, 0x1] };
+        eth_frame.ethertype = 0x0800.into();
+        eth_payload_slice[..20].copy_from_slice(ipv4_header.as_bytes());
+        eth_payload_slice[20..].copy_from_slice(&icmp_packet);
+        let parsed_packet = ParsedPacket::parse(&eth_buf).unwrap();
 
-    icmp_manager.handle_packet(&mut responses, &config, &parsed_packet, &icmp_packet);
+        icmp_manager.handle_packet(&mut responses, &config, &parsed_packet, &icmp_packet);
 
-    assert_eq!(responses.len(), 1);
-    let SlirpResponse::Packet(reply_packet) = responses.pop().unwrap() else {
-        panic!("Expected a packet response");
-    };
+        assert_eq!(responses.len(), 1);
+        let SlirpResponse::Packet(reply_packet) = responses.pop().unwrap() else {
+            panic!("Expected a packet response");
+        };
 
-    let (_, reply_ip) = EthernetFrame::parse(&reply_packet).unwrap();
-    let (reply_ip_header, reply_icmp) = Ipv4Header::parse(reply_ip).unwrap();
-    let (reply_icmp_header, reply_icmp_payload) = IcmpHeader::parse(reply_icmp).unwrap();
+        let (_, reply_ip) = EthernetFrame::parse(&reply_packet).unwrap();
+        let (reply_ip_header, reply_icmp) = Ipv4Header::parse(reply_ip).unwrap();
+        let (reply_icmp_header, reply_icmp_payload) = IcmpHeader::parse(reply_icmp).unwrap();
 
-    assert_eq!(reply_ip_header.source_addr, config.host_ipv4.octets());
-    assert_eq!(reply_ip_header.dest_addr, config.guest_ipv4.octets());
-    assert_eq!(reply_icmp_header.icmp_type, IcmpType::EchoReply as u8);
+        assert_eq!(reply_ip_header.source_addr, target_ip.octets());
+        assert_eq!(reply_ip_header.dest_addr, config.guest_ipv4.octets());
+        assert_eq!(reply_icmp_header.icmp_type, IcmpType::EchoReply as u8);
 
-    let identifier = u16::from_be_bytes([reply_icmp_header.rest[0], reply_icmp_header.rest[1]]);
-    let sequence_number =
-        u16::from_be_bytes([reply_icmp_header.rest[2], reply_icmp_header.rest[3]]);
-    assert_eq!(identifier, 1);
-    assert_eq!(sequence_number, 1);
-    assert_eq!(reply_icmp_payload, payload);
+        let identifier = u16::from_be_bytes([reply_icmp_header.rest[0], reply_icmp_header.rest[1]]);
+        let sequence_number =
+            u16::from_be_bytes([reply_icmp_header.rest[2], reply_icmp_header.rest[3]]);
+        assert_eq!(identifier, 1);
+        assert_eq!(sequence_number, 1);
+        assert_eq!(reply_icmp_payload, payload);
+    }
 }
 
 #[test]

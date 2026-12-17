@@ -29,7 +29,6 @@ netsim_rust_library(
     select_deps = select({
         "//:no_libslirp": [],
         "//conditions:default": [
-            "//src/http-proxy",
             "//src/libslirp-rs",
         ],
     }) + select({
@@ -41,7 +40,6 @@ netsim_rust_library(
     select_testing_deps = select({
         "//:no_libslirp": [],
         "//conditions:default": [
-            "//src/http-proxy:testing",
             "//src/libslirp-rs:testing",
         ],
     }) + select({
@@ -56,6 +54,7 @@ netsim_rust_library(
     ],
     deps = [
         "//src/actor-framework",
+        "//src/http-proxy",
         "//src/model",
         "//src/packets",
         "//src/secret",

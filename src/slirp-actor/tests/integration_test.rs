@@ -399,18 +399,13 @@ async fn test_static_ip_allocation_and_reclamation() {
     assert_eq!(lease1.v4.ip_address, Ipv4Addr::new(10, 0, 2, 32));
     assert_eq!(lease1.v4.prefixlen, 24);
     assert_eq!(lease1.v4.gateway, Ipv4Addr::new(10, 0, 2, 2));
-    let (expected_dns, expected_dns6) = if cfg!(feature = "cuttlefish") {
-        (Ipv4Addr::new(10, 0, 2, 2), Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 2))
-    } else {
-        (Ipv4Addr::new(10, 0, 2, 3), Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 3))
-    };
-    assert_eq!(lease1.v4.dns, expected_dns);
+    assert_eq!(lease1.v4.dns, Ipv4Addr::new(10, 0, 2, 3));
     assert!(lease1.v6.is_some());
     let v6_1 = lease1.v6.unwrap();
     assert_eq!(v6_1.ip_address, Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0x20));
     assert_eq!(v6_1.prefixlen, 64);
     assert_eq!(v6_1.gateway, Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 2));
-    assert_eq!(v6_1.dns, expected_dns6);
+    assert_eq!(v6_1.dns, Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 3));
 
     let lease1_repeat = allocate_lease(&mut actor, chip1, &mut ctx)
         .await

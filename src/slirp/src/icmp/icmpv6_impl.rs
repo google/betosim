@@ -73,7 +73,7 @@ impl Icmpv6Manager {
             let dest_ip = Ipv6Addr::from(ipv6_header.dest_addr);
             let guest_ip = Ipv6Addr::from(ipv6_header.source_addr);
 
-            if dest_ip == config.host_ipv6 {
+            if dest_ip == config.host_ipv6 || dest_ip == config.dns_ipv6 {
                 let guest_mac = match packet.ethernet {
                     netsim_packets::EthernetPacket::Untagged { frame, .. }
                     | netsim_packets::EthernetPacket::Vlan { frame, .. } => frame.src_addr,
@@ -324,8 +324,8 @@ impl Icmpv6Manager {
         // Parse offending IPv6 header to get source/destination
         let (original_ipv6_header, _) = Ipv6Header::parse(offending_packet).unwrap();
         let dest_ip = Ipv6Addr::from(original_ipv6_header.source_addr);
-        // ICMPv6 error source should be the gateway's IPv6
-        let src_ip = config.host_ipv6;
+        let orig_dst = Ipv6Addr::from(original_ipv6_header.dest_addr);
+        let src_ip = if orig_dst == config.dns_ipv6 { orig_dst } else { config.host_ipv6 };
 
         // 1. Fill Ethernet Header
         let (eth_slice, eth_payload) = buffer.split_at_mut(eth_header_len);

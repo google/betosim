@@ -179,8 +179,10 @@ pub struct Config {
     pub gateway_mac: MacAddr,
     pub guest_ipv4: Ipv4Addr,
     pub host_ipv4: Ipv4Addr,
+    pub dns_ipv4: Ipv4Addr,
     pub guest_ipv6: Ipv6Addr,
     pub host_ipv6: Ipv6Addr,
+    pub dns_ipv6: Ipv6Addr,
     pub domain_name: Option<String>,
     pub dns_search: Option<Vec<String>>,
     pub client_hostname: Option<String>,
@@ -198,8 +200,10 @@ impl std::fmt::Debug for Config {
             .field("gateway_mac", &self.gateway_mac)
             .field("guest_ipv4", &self.guest_ipv4)
             .field("host_ipv4", &self.host_ipv4)
+            .field("dns_ipv4", &self.dns_ipv4)
             .field("guest_ipv6", &self.guest_ipv6)
             .field("host_ipv6", &self.host_ipv6)
+            .field("dns_ipv6", &self.dns_ipv6)
             .field("domain_name", &self.domain_name)
             .field("dns_search", &self.dns_search)
             .field("client_hostname", &self.client_hostname)
@@ -221,12 +225,14 @@ impl Default for Config {
             gateway_mac: MacAddr { bytes: [0xde, 0xad, 0xbe, 0xef, 0x12, 0x35] },
             guest_ipv4: Ipv4Addr::new(10, 0, 2, 15),
             host_ipv4: Ipv4Addr::new(10, 0, 2, 2),
+            dns_ipv4: Ipv4Addr::new(10, 0, 2, 3),
             guest_ipv6: "fec0::1".parse().unwrap(),
             host_ipv6: "fec0::2".parse().unwrap(),
+            dns_ipv6: Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 3),
             domain_name: None,
             dns_search: None,
             client_hostname: None,
-            dns_servers: vec![DEFAULT_DNS_SERVER],
+            dns_servers: Vec::new(),
             guestfwd: Vec::new(),
             hostfwd: Vec::new(),
             socks5_proxy: None,

@@ -21,9 +21,10 @@ use std::{
 
 use bytes::Bytes;
 use netsim_packets::{
-    EthernetFrame, IP_P_ICMP, IP_P_ICMPV6, IP_P_TCP, IP_P_UDP, IcmpHeader, Icmpv6Header,
-    Ipv4Builder, Ipv4Header, Ipv6Builder, Ipv6Header, MacAddr, NeighborAdvertisement,
-    PacketBuilder, TcpBuilder, TcpHeader, UdpHeader, UdpPacketBuilder, ether_type,
+    ArpPacket, ArpPacketBuilder, EthernetFrame, IP_P_ICMP, IP_P_ICMPV6, IP_P_TCP, IP_P_UDP,
+    IcmpHeader, Icmpv6Header, Ipv4Builder, Ipv4Header, Ipv6Builder, Ipv6Header, MacAddr,
+    NeighborAdvertisement, PacketBuilder, TCP_FLAG_ACK, TCP_FLAG_RST, TCP_FLAG_SYN, TcpBuilder,
+    TcpHeader, UdpHeader, UdpPacketBuilder, ether_type,
 };
 use zerocopy::{FromBytes, IntoBytes};
 
@@ -532,102 +533,103 @@ fn test_ndp_ns_guest_dad_ignored() {
 
 #[test]
 fn test_dns_redirection_and_reply_integration() {
-    let config = Config::default();
-    let mut slirp = Slirp::new(config.clone());
+    let defaults = Config::default();
+    for target_ip in [defaults.host_ipv4, defaults.dns_ipv4] {
+        let config = Config::default();
+        let mut slirp = Slirp::new(config.clone());
 
-    // 1. Build a DNS query UDP packet (sent to gateway on port 53)
-    let src_port = 12345;
-    let dst_port = 53;
-    let dns_query = b"dns_query_payload";
+        // 1. Build a DNS query UDP packet (sent to gateway on port 53)
+        let src_port = 12345;
+        let dst_port = 53;
+        let dns_query = b"dns_query_payload";
 
-    let mut udp_packet = vec![0u8; 8 + dns_query.len()];
-    let mut udp_builder = UdpPacketBuilder::new(&mut udp_packet, src_port, dst_port).unwrap();
-    udp_builder.payload_mut().copy_from_slice(dns_query);
-    udp_builder.build();
+        let mut udp_packet = vec![0u8; 8 + dns_query.len()];
+        let mut udp_builder = UdpPacketBuilder::new(&mut udp_packet, src_port, dst_port).unwrap();
+        udp_builder.payload_mut().copy_from_slice(dns_query);
+        udp_builder.build();
 
-    let mut ipv4_packet = vec![0u8; 20 + udp_packet.len()];
-    let (ipv4_header_slice, ipv4_payload_slice) = ipv4_packet.split_at_mut(20);
-    let mut ipv4_builder = Ipv4Builder::new(
-        ipv4_header_slice,
-        IP_P_UDP,
-        config.guest_ipv4,
-        config.host_ipv4, // Sent to gateway IP
-    )
-    .unwrap();
-    ipv4_builder.payload_len(udp_packet.len());
-    ipv4_builder.build();
-    ipv4_payload_slice.copy_from_slice(&udp_packet);
+        let mut ipv4_packet = vec![0u8; 20 + udp_packet.len()];
+        let (ipv4_header_slice, ipv4_payload_slice) = ipv4_packet.split_at_mut(20);
+        let mut ipv4_builder =
+            Ipv4Builder::new(ipv4_header_slice, IP_P_UDP, config.guest_ipv4, target_ip).unwrap();
+        ipv4_builder.payload_len(udp_packet.len());
+        ipv4_builder.build();
+        ipv4_payload_slice.copy_from_slice(&udp_packet);
 
-    let mut eth_packet = vec![0u8; 14 + ipv4_packet.len()];
-    let (eth_header, eth_payload) = eth_packet.split_at_mut(14);
-    let eth_frame = EthernetFrame::mut_from_bytes(eth_header).unwrap();
-    eth_frame.dst_addr = config.gateway_mac;
-    eth_frame.src_addr = config.guest_mac;
-    eth_frame.ethertype = 0x0800.into();
-    eth_payload.copy_from_slice(&ipv4_packet);
+        let mut eth_packet = vec![0u8; 14 + ipv4_packet.len()];
+        let (eth_header, eth_payload) = eth_packet.split_at_mut(14);
+        let eth_frame = EthernetFrame::mut_from_bytes(eth_header).unwrap();
+        eth_frame.dst_addr = config.gateway_mac;
+        eth_frame.src_addr = config.guest_mac;
+        eth_frame.ethertype = 0x0800.into();
+        eth_payload.copy_from_slice(&ipv4_packet);
 
-    // 2. Send DNS query to Slirp
-    let responses = slirp.handle_request(SlirpRequest::Packet(Bytes::copy_from_slice(&eth_packet)));
+        // 2. Send DNS query to Slirp
+        let responses =
+            slirp.handle_request(SlirpRequest::Packet(Bytes::copy_from_slice(&eth_packet)));
 
-    // 3. Verify it is intercepted and redirected to the host DNS server (default
-    //    8.8.8.8)
-    assert_eq!(responses.len(), 2, "Should return EstablishConnection and WriteToConnection");
+        // 3. Verify it is intercepted and redirected to the host DNS server (default
+        //    8.8.8.8)
+        assert_eq!(responses.len(), 2, "Should return EstablishConnection and WriteToConnection");
 
-    let mut conn_id = None;
-    let has_establish = responses.iter().any(|r| match r {
-        SlirpResponse::EstablishConnection(id, ConnectionArgs::Udp(args)) => {
-            conn_id = Some(*id);
-            // Verify destination is redirected to 8.8.8.8:53!
-            args.destination == SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53)
-                && args.guest_ip == config.guest_ipv4
-                && args.guest_port == src_port
-        }
-        _ => false,
-    });
-    assert!(has_establish, "Should trigger EstablishConnection to redirected DNS server");
+        let mut conn_id = None;
+        let has_establish = responses.iter().any(|r| match r {
+            SlirpResponse::EstablishConnection(id, ConnectionArgs::Udp(args)) => {
+                conn_id = Some(*id);
+                // Verify destination is redirected to 8.8.8.8:53!
+                args.destination == SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53)
+                    && args.guest_ip == config.guest_ipv4
+                    && args.guest_port == src_port
+            }
+            _ => false,
+        });
+        assert!(has_establish, "Should trigger EstablishConnection to redirected DNS server");
 
-    let conn_id = conn_id.expect("Should have allocated a connection ID");
-    assert!(conn_id >= (1 << 63), "UDP connection ID should have MSB set");
+        let conn_id = conn_id.expect("Should have allocated a connection ID");
+        assert!(conn_id >= (1 << 63), "UDP connection ID should have MSB set");
 
-    let has_write = responses.iter().any(|r| match r {
-        SlirpResponse::WriteToConnection(id, data) => *id == conn_id && data[..] == dns_query[..],
-        _ => false,
-    });
-    assert!(has_write, "Should trigger WriteToConnection with query payload");
+        let has_write = responses.iter().any(|r| match r {
+            SlirpResponse::WriteToConnection(id, data) => {
+                *id == conn_id && data[..] == dns_query[..]
+            }
+            _ => false,
+        });
+        assert!(has_write, "Should trigger WriteToConnection with query payload");
 
-    // 4. Simulate a DNS reply from the host DNS server
-    let dns_reply = b"dns_reply_payload";
-    let reply_responses =
-        slirp.handle_request(SlirpRequest::Data(conn_id, Bytes::copy_from_slice(dns_reply)));
+        // 4. Simulate a DNS reply from the host DNS server
+        let dns_reply = b"dns_reply_payload";
+        let reply_responses =
+            slirp.handle_request(SlirpRequest::Data(conn_id, Bytes::copy_from_slice(dns_reply)));
 
-    // 5. Verify the reply is translated back and sent to the guest
-    assert_eq!(reply_responses.len(), 1, "Should return exactly one reply packet");
+        // 5. Verify the reply is translated back and sent to the guest
+        assert_eq!(reply_responses.len(), 1, "Should return exactly one reply packet");
 
-    let SlirpResponse::Packet(response_packet) = &reply_responses[0] else {
-        panic!("Expected Packet response");
-    };
+        let SlirpResponse::Packet(response_packet) = &reply_responses[0] else {
+            panic!("Expected Packet response");
+        };
 
-    // Parse Ethernet
-    let (eth_frame_reply, eth_payload_reply) = EthernetFrame::parse(response_packet).unwrap();
-    assert_eq!(eth_frame_reply.dst_addr, config.guest_mac);
-    assert_eq!(eth_frame_reply.src_addr, config.gateway_mac);
-    assert_eq!(eth_frame_reply.ethertype.get(), 0x0800); // IPv4
+        // Parse Ethernet
+        let (eth_frame_reply, eth_payload_reply) = EthernetFrame::parse(response_packet).unwrap();
+        assert_eq!(eth_frame_reply.dst_addr, config.guest_mac);
+        assert_eq!(eth_frame_reply.src_addr, config.gateway_mac);
+        assert_eq!(eth_frame_reply.ethertype.get(), 0x0800); // IPv4
 
-    // Parse IP
-    let (ip_header_reply, ip_payload_reply) = Ipv4Header::parse(eth_payload_reply).unwrap();
-    assert_eq!(ip_header_reply.protocol, IP_P_UDP);
-    // Source IP must be translated back to gateway IP!
-    assert_eq!(Ipv4Addr::from(ip_header_reply.source_addr), config.host_ipv4);
-    assert_eq!(Ipv4Addr::from(ip_header_reply.dest_addr), config.guest_ipv4);
+        // Parse IP
+        let (ip_header_reply, ip_payload_reply) = Ipv4Header::parse(eth_payload_reply).unwrap();
+        assert_eq!(ip_header_reply.protocol, IP_P_UDP);
+        // Source IP must be translated back to gateway IP!
+        assert_eq!(Ipv4Addr::from(ip_header_reply.source_addr), target_ip);
+        assert_eq!(Ipv4Addr::from(ip_header_reply.dest_addr), config.guest_ipv4);
 
-    // Parse UDP
-    let (udp_header_reply, udp_payload_reply) = UdpHeader::parse(ip_payload_reply).unwrap();
-    // Source port must be translated back to 53!
-    assert_eq!(udp_header_reply.source_port.get(), 53);
-    assert_eq!(udp_header_reply.dest_port.get(), src_port);
+        // Parse UDP
+        let (udp_header_reply, udp_payload_reply) = UdpHeader::parse(ip_payload_reply).unwrap();
+        // Source port must be translated back to 53!
+        assert_eq!(udp_header_reply.source_port.get(), 53);
+        assert_eq!(udp_header_reply.dest_port.get(), src_port);
 
-    // Verify payload
-    assert_eq!(udp_payload_reply, dns_reply);
+        // Verify payload
+        assert_eq!(udp_payload_reply, dns_reply);
+    }
 }
 
 #[test]
@@ -1569,7 +1571,7 @@ fn test_ndp_router_solicitation_unicast_source() {
     assert_eq!(rdnss.option_type, netsim_packets::ndp_option::RDNSS);
     assert_eq!(rdnss.length, netsim_packets::RdnssOption::LENGTH_UNITS);
     assert_eq!(rdnss.lifetime.get(), u32::from(crate::ndp::RA_ROUTER_LIFETIME_SECS));
-    assert_eq!(rdnss.dns_servers, [config.host_ipv6.octets()]);
+    assert_eq!(rdnss.dns_servers, [config.dns_ipv6.octets()]);
     assert!(rest.is_empty());
 
     assert_eq!(
@@ -1978,7 +1980,7 @@ fn test_dhcpv6_integration() {
             netsim_packets::OPTION_DNS_SERVERS => {
                 has_dns_servers = true;
                 assert_eq!(val.len(), 16);
-                assert_eq!(val, config.host_ipv6.octets());
+                assert_eq!(val, config.dns_ipv6.octets());
             }
             netsim_packets::OPTION_DOMAIN_LIST => {
                 has_domain_list = true;
@@ -2254,73 +2256,313 @@ fn test_tcp_connect_failure_sends_icmp_unreachable() {
 
 #[test]
 fn test_dns_over_tcp_redirection_integration() {
+    let defaults = Config::default();
+    for target_ip in [defaults.host_ipv4, defaults.dns_ipv4] {
+        let config = Config { dns_servers: vec![crate::DEFAULT_DNS_SERVER], ..Config::default() };
+        let mut slirp = Slirp::new(config.clone());
+
+        // 1. Guest sends TCP SYN to gateway/DNS IP on port 53 (DNS)
+        let guest_port = 12345;
+        let guest_iss = 1000;
+
+        let mut tcp_syn = vec![0u8; 20];
+        let mut tcp_builder = TcpBuilder::new(&mut tcp_syn, config.guest_ipv4, target_ip).unwrap();
+        tcp_builder
+            .source_port(guest_port)
+            .dest_port(53)
+            .sequence_num(guest_iss)
+            .flags(netsim_packets::TCP_FLAG_SYN)
+            .window_size(8192);
+        tcp_builder.build();
+
+        let mut ip_syn = vec![0u8; 20 + tcp_syn.len()];
+        let (ip_header_slice, ip_payload_slice) = ip_syn.split_at_mut(20);
+        let mut ipv4_builder =
+            Ipv4Builder::new(ip_header_slice, IP_P_TCP, config.guest_ipv4, target_ip).unwrap();
+        ipv4_builder.payload_len(tcp_syn.len());
+        ipv4_builder.build();
+        ip_payload_slice.copy_from_slice(&tcp_syn);
+
+        let mut eth_syn = vec![0u8; 14 + ip_syn.len()];
+        let (eth_header_slice, eth_payload_slice) = eth_syn.split_at_mut(14);
+        let eth_frame_syn = EthernetFrame::mut_from_bytes(eth_header_slice).unwrap();
+        eth_frame_syn.dst_addr = config.gateway_mac;
+        eth_frame_syn.src_addr = config.guest_mac;
+        eth_frame_syn.ethertype = 0x0800.into();
+        eth_payload_slice.copy_from_slice(&ip_syn);
+
+        let responses =
+            slirp.handle_request(SlirpRequest::Packet(Bytes::copy_from_slice(&eth_syn)));
+
+        // Slirp replies with EstablishConnection (redirected to 8.8.8.8:53!) and
+        // SYN-ACK packet
+        assert_eq!(responses.len(), 2);
+
+        let mut has_establish = false;
+        let mut has_packet = false;
+
+        let expected_dns_host_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53);
+
+        for resp in responses {
+            match resp {
+                SlirpResponse::EstablishConnection(_, ConnectionArgs::Tcp(args)) => {
+                    has_establish = true;
+                    assert_eq!(args.destination, expected_dns_host_addr); // Redirected to 8.8.8.8:53!
+                    assert_eq!(args.guest_ip, IpAddr::V4(config.guest_ipv4));
+                    assert_eq!(args.guest_port, guest_port);
+                }
+                SlirpResponse::Packet(p) => {
+                    has_packet = true;
+                    // Verify SYN-ACK packet source IP is still the gateway IP (so the guest is
+                    // fooled!)
+                    let (_, eth_payload) = EthernetFrame::parse(&p).unwrap();
+                    let (ip_header, _) = Ipv4Header::parse(eth_payload).unwrap();
+                    assert_eq!(Ipv4Addr::from(ip_header.source_addr), target_ip);
+                }
+                _ => panic!("Unexpected response: {resp:?}"),
+            }
+        }
+
+        assert!(has_establish, "Missing EstablishConnection");
+        assert!(has_packet, "Missing Packet");
+    }
+}
+
+fn build_arp_request_frame(config: &Config, target_ip: Ipv4Addr) -> Bytes {
+    let mut arp = vec![0u8; 42];
+    let (eth_hdr, arp_body) = arp.split_at_mut(14);
+    let eth = EthernetFrame::mut_from_bytes(eth_hdr).unwrap();
+    eth.dst_addr = MacAddr::new([0xff; 6]);
+    eth.src_addr = config.guest_mac;
+    eth.ethertype = ether_type::ARP.into();
+    ArpPacketBuilder::new(arp_body)
+        .unwrap()
+        .hardware_type(1)
+        .protocol_type(ether_type::IPV4)
+        .hardware_addr_len(6)
+        .protocol_addr_len(4)
+        .opcode(1)
+        .sender_hardware_addr(config.guest_mac)
+        .sender_protocol_addr(config.guest_ipv4.octets())
+        .target_hardware_addr(MacAddr::new([0; 6]))
+        .target_protocol_addr(target_ip.octets())
+        .build();
+    Bytes::from(arp)
+}
+
+#[test]
+fn test_dns_ipv4_arp_reply_integration() {
     let config = Config::default();
     let mut slirp = Slirp::new(config.clone());
+    let arp_resp = slirp
+        .handle_request(SlirpRequest::Packet(build_arp_request_frame(&config, config.dns_ipv4)));
+    let [SlirpResponse::Packet(reply)] = arp_resp.as_slice() else {
+        panic!("expected ARP reply for dns_ipv4, got {arp_resp:?}");
+    };
+    let (_, eth_payload) = EthernetFrame::parse(reply).unwrap();
+    let arp_reply = ArpPacket::parse(eth_payload).unwrap();
+    assert_eq!(arp_reply.sender_hardware_addr, config.gateway_mac);
+    assert_eq!(Ipv4Addr::from(arp_reply.sender_protocol_addr), config.dns_ipv4);
+}
 
-    // 1. Guest sends TCP SYN to gateway IP on port 53 (DNS)
-    let guest_port = 12345;
-    let guest_iss = 1000;
+#[test]
+fn test_restore_state_reseeds_dns_ipv4_arp_integration() {
+    let config = Config::default();
+    let legacy = Config { dns_ipv4: config.host_ipv4, ..config.clone() };
+    let saved = Slirp::new(legacy).save_state().unwrap();
 
-    let mut tcp_syn = vec![0u8; 20];
-    let mut tcp_builder =
-        TcpBuilder::new(&mut tcp_syn, config.guest_ipv4, config.host_ipv4).unwrap();
-    tcp_builder
-        .source_port(guest_port)
-        .dest_port(53)
-        .sequence_num(guest_iss)
-        .flags(netsim_packets::TCP_FLAG_SYN)
-        .window_size(8192);
-    tcp_builder.build();
+    let mut restored = Slirp::new(config.clone());
+    let _ = restored.restore_state(&saved).unwrap();
+    let arp_resp = restored
+        .handle_request(SlirpRequest::Packet(build_arp_request_frame(&config, config.dns_ipv4)));
+    let [SlirpResponse::Packet(reply)] = arp_resp.as_slice() else {
+        panic!("expected ARP reply for dns_ipv4 after restore, got {arp_resp:?}");
+    };
+    let (_, eth_payload) = EthernetFrame::parse(reply).unwrap();
+    let arp_reply = ArpPacket::parse(eth_payload).unwrap();
+    assert_eq!(arp_reply.sender_hardware_addr, config.gateway_mac);
+    assert_eq!(Ipv4Addr::from(arp_reply.sender_protocol_addr), config.dns_ipv4);
+}
 
-    let mut ip_syn = vec![0u8; 20 + tcp_syn.len()];
-    let (ip_header_slice, ip_payload_slice) = ip_syn.split_at_mut(20);
-    let mut ipv4_builder =
-        Ipv4Builder::new(ip_header_slice, IP_P_TCP, config.guest_ipv4, config.host_ipv4).unwrap();
-    ipv4_builder.payload_len(tcp_syn.len());
-    ipv4_builder.build();
-    ip_payload_slice.copy_from_slice(&tcp_syn);
-
-    let mut eth_syn = vec![0u8; 14 + ip_syn.len()];
-    let (eth_header_slice, eth_payload_slice) = eth_syn.split_at_mut(14);
-    let eth_frame_syn = EthernetFrame::mut_from_bytes(eth_header_slice).unwrap();
-    eth_frame_syn.dst_addr = config.gateway_mac;
-    eth_frame_syn.src_addr = config.guest_mac;
-    eth_frame_syn.ethertype = 0x0800.into();
-    eth_payload_slice.copy_from_slice(&ip_syn);
-
-    let responses = slirp.handle_request(SlirpRequest::Packet(Bytes::copy_from_slice(&eth_syn)));
-
-    // Slirp replies with EstablishConnection (redirected to 8.8.8.8:53!) and
-    // SYN-ACK packet
-    assert_eq!(responses.len(), 2);
-
-    let mut has_establish = false;
-    let mut has_packet = false;
-
-    let expected_dns_host_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53);
-
-    for resp in responses {
-        match resp {
-            SlirpResponse::EstablishConnection(_, ConnectionArgs::Tcp(args)) => {
-                has_establish = true;
-                assert_eq!(args.destination, expected_dns_host_addr); // Redirected to 8.8.8.8:53!
-                assert_eq!(args.guest_ip, IpAddr::V4(config.guest_ipv4));
-                assert_eq!(args.guest_port, guest_port);
-            }
-            SlirpResponse::Packet(p) => {
-                has_packet = true;
-                // Verify SYN-ACK packet source IP is still the gateway IP (so the guest is
-                // fooled!)
-                let (_, eth_payload) = EthernetFrame::parse(&p).unwrap();
-                let (ip_header, _) = Ipv4Header::parse(eth_payload).unwrap();
-                assert_eq!(Ipv4Addr::from(ip_header.source_addr), config.host_ipv4);
-            }
-            _ => panic!("Unexpected response: {resp:?}"),
-        }
+#[test]
+fn test_dns_ipv4_unmapped_tcp_sends_rst_integration() {
+    let config = Config::default();
+    let mut slirp = Slirp::new(config.clone());
+    for port in [53u16, 853] {
+        let tcp_syn = build_ipv4_tcp_syn_frame(&config, config.dns_ipv4, 40000 + port, port, 1);
+        let tcp_resp = slirp.handle_request(SlirpRequest::Packet(tcp_syn));
+        let [SlirpResponse::Packet(reply)] = tcp_resp.as_slice() else {
+            panic!("expected TCP RST for unmapped dns_ipv4:{port}, got {tcp_resp:?}");
+        };
+        let (_, eth_payload) = EthernetFrame::parse(reply).unwrap();
+        let (ip, ip_payload) = Ipv4Header::parse(eth_payload).unwrap();
+        assert_eq!(Ipv4Addr::from(ip.source_addr), config.dns_ipv4);
+        let (tcp, _) = TcpHeader::parse(ip_payload).unwrap();
+        assert!(tcp.rst() && tcp.ack(), "expected RST+ACK for dns_ipv4:{port}");
+        assert_eq!((tcp.sequence_num.get(), tcp.ack_num.get()), (0, 2));
     }
+}
 
-    assert!(has_establish, "Missing EstablishConnection");
-    assert!(has_packet, "Missing Packet");
+#[test]
+fn test_dns_ipv4_unmapped_tcp_rst_ignored_integration() {
+    let config = Config::default();
+    let mut slirp = Slirp::new(config.clone());
+    let rst =
+        PacketBuilder::new(config.gateway_mac.bytes, config.guest_mac.bytes, ether_type::IPV4)
+            .ipv4(config.guest_ipv4.octets(), config.dns_ipv4.octets(), IP_P_TCP)
+            .tcp(40853, 853, 10, 0, TCP_FLAG_RST, 0)
+            .payload(&[]);
+    assert!(slirp.handle_request(SlirpRequest::Packet(Bytes::from(rst))).is_empty());
+}
+
+#[test]
+fn test_dns_ipv4_unmapped_tcp_ack_sends_plain_rst_integration() {
+    let config = Config::default();
+    let mut slirp = Slirp::new(config.clone());
+    let ack =
+        PacketBuilder::new(config.gateway_mac.bytes, config.guest_mac.bytes, ether_type::IPV4)
+            .ipv4(config.guest_ipv4.octets(), config.dns_ipv4.octets(), IP_P_TCP)
+            .tcp(40854, 853, 99, 12345, TCP_FLAG_ACK, 8192)
+            .payload(&[]);
+    let resp = slirp.handle_request(SlirpRequest::Packet(Bytes::from(ack)));
+    let [SlirpResponse::Packet(reply)] = resp.as_slice() else {
+        panic!("expected plain TCP RST for unmapped ACK to dns_ipv4:853, got {resp:?}");
+    };
+    let (_, eth_payload) = EthernetFrame::parse(reply).unwrap();
+    let (ip, ip_payload) = Ipv4Header::parse(eth_payload).unwrap();
+    assert_eq!(Ipv4Addr::from(ip.source_addr), config.dns_ipv4);
+    let (tcp, _) = TcpHeader::parse(ip_payload).unwrap();
+    assert!(tcp.rst() && !tcp.ack(), "expected plain RST without ACK");
+    assert_eq!(tcp.sequence_num.get(), 12345);
+}
+
+#[test]
+fn test_dns_ipv6_unmapped_tcp_sends_rst_integration() {
+    let config = Config::default();
+    let mut slirp = Slirp::new(config.clone());
+    for port in [53u16, 853] {
+        let syn =
+            PacketBuilder::new(config.gateway_mac.bytes, config.guest_mac.bytes, ether_type::IPV6)
+                .ipv6(config.guest_ipv6.octets(), config.dns_ipv6.octets(), IP_P_TCP)
+                .hop_limit(64)
+                .tcp(41000 + port, port, 7, 0, TCP_FLAG_SYN, 8192)
+                .payload(&[]);
+        let tcp_resp = slirp.handle_request(SlirpRequest::Packet(Bytes::from(syn)));
+        let [SlirpResponse::Packet(reply)] = tcp_resp.as_slice() else {
+            panic!("expected TCP RST for unmapped dns_ipv6:{port}, got {tcp_resp:?}");
+        };
+        let (_, eth_payload) = EthernetFrame::parse(reply).unwrap();
+        let (ip, ip_payload) = Ipv6Header::parse(eth_payload).unwrap();
+        assert_eq!(Ipv6Addr::from(ip.source_addr), config.dns_ipv6);
+        let (tcp, _) = TcpHeader::parse(ip_payload).unwrap();
+        assert!(tcp.rst() && tcp.ack(), "expected RST+ACK for dns_ipv6:{port}");
+        assert_eq!((tcp.sequence_num.get(), tcp.ack_num.get()), (0, 8));
+    }
+}
+
+#[test]
+fn test_dns_ipv4_non_dns_udp_sends_port_unreachable_integration() {
+    let config = Config::default();
+    let mut slirp = Slirp::new(config.clone());
+    let udp_853 =
+        PacketBuilder::new(config.gateway_mac.bytes, config.guest_mac.bytes, ether_type::IPV4)
+            .ipv4(config.guest_ipv4.octets(), config.dns_ipv4.octets(), IP_P_UDP)
+            .udp(40001, 853)
+            .payload(b"x");
+    let udp_resp = slirp.handle_request(SlirpRequest::Packet(Bytes::from(udp_853)));
+    let [SlirpResponse::Packet(reply)] = udp_resp.as_slice() else {
+        panic!("expected ICMP port unreachable for non-53 UDP to dns_ipv4, got {udp_resp:?}");
+    };
+    let (_, eth_payload) = EthernetFrame::parse(reply).unwrap();
+    let (ip, ip_payload) = Ipv4Header::parse(eth_payload).unwrap();
+    assert_eq!(Ipv4Addr::from(ip.source_addr), config.dns_ipv4);
+    assert_eq!(ip.protocol, IP_P_ICMP);
+    let (icmp, _) = IcmpHeader::parse(ip_payload).unwrap();
+    assert_eq!((icmp.icmp_type, icmp.icmp_code), (3, 3));
+}
+
+#[test]
+fn test_dns_ipv6_non_dns_udp_sends_port_unreachable_integration() {
+    let config = Config::default();
+    let mut slirp = Slirp::new(config.clone());
+    let udp_853 =
+        PacketBuilder::new(config.gateway_mac.bytes, config.guest_mac.bytes, ether_type::IPV6)
+            .ipv6(config.guest_ipv6.octets(), config.dns_ipv6.octets(), IP_P_UDP)
+            .hop_limit(64)
+            .udp(40002, 853)
+            .payload(b"x");
+    let udp_resp = slirp.handle_request(SlirpRequest::Packet(Bytes::from(udp_853)));
+    let [SlirpResponse::Packet(reply)] = udp_resp.as_slice() else {
+        panic!("expected ICMPv6 port unreachable for non-53 UDP to dns_ipv6, got {udp_resp:?}");
+    };
+    let (_, eth_payload) = EthernetFrame::parse(reply).unwrap();
+    let (ip, ip_payload) = Ipv6Header::parse(eth_payload).unwrap();
+    assert_eq!(Ipv6Addr::from(ip.source_addr), config.dns_ipv6);
+    assert_eq!(ip.next_header, IP_P_ICMPV6);
+    let (icmp, _) = Icmpv6Header::parse(ip_payload).unwrap();
+    assert_eq!((icmp.icmpv6_type, icmp.icmpv6_code), (1, 4));
+}
+
+#[test]
+fn test_dns_ipv6_udp_redirection_and_reply_integration() {
+    let upstream: Ipv6Addr = "2001:db8::53".parse().unwrap();
+    let config = Config { dns_servers: vec![IpAddr::V6(upstream)], ..Config::default() };
+    let mut slirp = Slirp::new(config.clone());
+    let query =
+        PacketBuilder::new(config.gateway_mac.bytes, config.guest_mac.bytes, ether_type::IPV6)
+            .ipv6(config.guest_ipv6.octets(), config.dns_ipv6.octets(), IP_P_UDP)
+            .hop_limit(64)
+            .udp(42053, 53)
+            .payload(b"dns6");
+    let responses = slirp.handle_request(SlirpRequest::Packet(Bytes::from(query)));
+    let conn_id = responses
+        .iter()
+        .find_map(|r| match r {
+            SlirpResponse::EstablishConnection(id, ConnectionArgs::Udp(args))
+                if args.destination == SocketAddr::new(IpAddr::V6(upstream), 53) =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .expect("expected redirected IPv6 UDP DNS connection");
+    let reply_resp =
+        slirp.handle_request(SlirpRequest::Data(conn_id, Bytes::from_static(b"reply6")));
+    let [SlirpResponse::Packet(reply)] = reply_resp.as_slice() else {
+        panic!("expected IPv6 UDP DNS reply, got {reply_resp:?}");
+    };
+    let (_, eth_payload) = EthernetFrame::parse(reply).unwrap();
+    let (ip, ip_payload) = Ipv6Header::parse(eth_payload).unwrap();
+    assert_eq!(Ipv6Addr::from(ip.source_addr), config.dns_ipv6);
+    let (udp, _) = UdpHeader::parse(ip_payload).unwrap();
+    assert_eq!((udp.source_port.get(), udp.dest_port.get()), (53, 42053));
+}
+
+#[test]
+fn test_dns_ipv6_tcp_redirection_integration() {
+    let upstream: Ipv6Addr = "2001:db8::53".parse().unwrap();
+    let config = Config { dns_servers: vec![IpAddr::V6(upstream)], ..Config::default() };
+    let mut slirp = Slirp::new(config.clone());
+    let syn =
+        PacketBuilder::new(config.gateway_mac.bytes, config.guest_mac.bytes, ether_type::IPV6)
+            .ipv6(config.guest_ipv6.octets(), config.dns_ipv6.octets(), IP_P_TCP)
+            .hop_limit(64)
+            .tcp(42054, 53, 100, 0, TCP_FLAG_SYN, 8192)
+            .payload(&[]);
+    let responses = slirp.handle_request(SlirpRequest::Packet(Bytes::from(syn)));
+    assert!(responses.iter().any(|r| matches!(
+        r,
+        SlirpResponse::EstablishConnection(_, ConnectionArgs::Tcp(args))
+            if args.destination == SocketAddr::new(IpAddr::V6(upstream), 53)
+    )));
+    assert!(responses.iter().any(|r| {
+        let SlirpResponse::Packet(p) = r else {
+            return false;
+        };
+        EthernetFrame::parse(p)
+            .and_then(|(_, ep)| Ipv6Header::parse(ep))
+            .is_some_and(|(ip, _)| Ipv6Addr::from(ip.source_addr) == config.dns_ipv6)
+    }));
 }
 
 fn build_ipv4_tcp_syn_frame(

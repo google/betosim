@@ -40,7 +40,7 @@ use logging::slirp_debug;
 use netsim_packets::{
     DHCP_SERVER_PORT, DHCPV6_SERVER_PORT, DNS_PORT, EthernetFrame, EthernetPacket, IP_P_ICMP,
     IP_P_ICMPV6, IP_P_TCP, IP_P_UDP, Icmpv6Header, Ipv4Builder, Ipv4Header, Ipv6Builder,
-    Ipv6Header, MacAddr, UdpBuilder, ether_type,
+    Ipv6Header, MacAddr, TcpHeader, UdpBuilder, ether_type,
 };
 use serde::{Deserialize, Serialize};
 use utils::{clock, timers};
@@ -92,6 +92,7 @@ impl Slirp {
     fn new_with_clock(config: Config, clock: Box<dyn Clock>) -> Self {
         let mut arp_table = ArpTable::new();
         arp_table.add_entry(config.host_ipv4, config.gateway_mac);
+        arp_table.add_entry(config.dns_ipv4, config.gateway_mac);
         let ndp_table = NdpTable::new();
 
         let mut timer_manager = TimerManager::new(clock);
@@ -119,20 +120,24 @@ impl Slirp {
     fn get_effective_guestfwd(config: &Config) -> Vec<GuestFwdRule> {
         let mut guestfwd = config.guestfwd.clone();
 
-        // Add implicit DNS-over-TCP redirection rule for IPv4
+        // Add implicit DNS-over-TCP redirection rules for IPv4
         if let Some(dns_ipv4) = config.dns_servers.iter().find(|ip| ip.is_ipv4()) {
-            guestfwd.push(GuestFwdRule {
-                virtual_addr: SocketAddr::new(IpAddr::V4(config.host_ipv4), DNS_PORT),
-                host_addr: SocketAddr::new(*dns_ipv4, DNS_PORT),
-            });
+            for virtual_ip in [config.host_ipv4, config.dns_ipv4] {
+                guestfwd.push(GuestFwdRule {
+                    virtual_addr: SocketAddr::new(IpAddr::V4(virtual_ip), DNS_PORT),
+                    host_addr: SocketAddr::new(*dns_ipv4, DNS_PORT),
+                });
+            }
         }
 
-        // Add implicit DNS-over-TCP redirection rule for IPv6
+        // Add implicit DNS-over-TCP redirection rules for IPv6
         if let Some(dns_ipv6) = config.dns_servers.iter().find(|ip| ip.is_ipv6()) {
-            guestfwd.push(GuestFwdRule {
-                virtual_addr: SocketAddr::new(IpAddr::V6(config.host_ipv6), DNS_PORT),
-                host_addr: SocketAddr::new(*dns_ipv6, DNS_PORT),
-            });
+            for virtual_ip in [config.host_ipv6, config.dns_ipv6] {
+                guestfwd.push(GuestFwdRule {
+                    virtual_addr: SocketAddr::new(IpAddr::V6(virtual_ip), DNS_PORT),
+                    host_addr: SocketAddr::new(*dns_ipv6, DNS_PORT),
+                });
+            }
         }
 
         guestfwd
@@ -155,7 +160,9 @@ impl Slirp {
                         // Intercept DNS replies to update cache!
                         let is_dns_reply = src_addr.port() == DNS_PORT
                             && (src_addr.ip() == IpAddr::V4(self.config.host_ipv4)
-                                || src_addr.ip() == IpAddr::V6(self.config.host_ipv6));
+                                || src_addr.ip() == IpAddr::V4(self.config.dns_ipv4)
+                                || src_addr.ip() == IpAddr::V6(self.config.host_ipv6)
+                                || src_addr.ip() == IpAddr::V6(self.config.dns_ipv6));
                         if is_dns_reply {
                             self.dns_proxy.handle_reply(&payload, self.timer_manager.clock().now());
                         }
@@ -416,7 +423,7 @@ impl Slirp {
         }
 
         let dest_ip = Ipv4Addr::from(header.dest_addr);
-        let is_for_gateway = dest_ip == self.config.host_ipv4;
+        let is_for_gateway = dest_ip == self.config.host_ipv4 || dest_ip == self.config.dns_ipv4;
 
         // Check TTL expiration for routed packets
         if !is_for_gateway && header.ttl <= 1 {
@@ -427,13 +434,21 @@ impl Slirp {
 
         match header.protocol {
             IP_P_TCP => {
-                self.tcp_manager.handle_packet(
-                    responses,
-                    &mut self.timer_manager,
-                    packet,
-                    &header,
+                if !self.reject_unmapped_dns_tcp(
+                    guest_mac,
+                    IpAddr::V4(source_ip),
+                    IpAddr::V4(dest_ip),
                     payload,
-                );
+                    responses,
+                ) {
+                    self.tcp_manager.handle_packet(
+                        responses,
+                        &mut self.timer_manager,
+                        packet,
+                        &header,
+                        payload,
+                    );
+                }
             }
             IP_P_UDP => {
                 self.handle_udp_packet(packet, ipv4_packet, responses);
@@ -466,13 +481,22 @@ impl Slirp {
         if header.next_header == IP_P_ICMPV6 {
             self.handle_icmpv6_packet(guest_mac, packet, header, payload, responses);
         } else if header.next_header == IP_P_TCP {
-            self.tcp_manager.handle_ipv6_packet(
-                responses,
-                &mut self.timer_manager,
-                packet,
-                header,
+            let dest_ip = IpAddr::V6(Ipv6Addr::from(header.dest_addr));
+            if !self.reject_unmapped_dns_tcp(
+                guest_mac,
+                IpAddr::V6(source_ip),
+                dest_ip,
                 payload,
-            );
+                responses,
+            ) {
+                self.tcp_manager.handle_ipv6_packet(
+                    responses,
+                    &mut self.timer_manager,
+                    packet,
+                    header,
+                    payload,
+                );
+            }
         } else if header.next_header == IP_P_UDP {
             self.handle_udp_packet(packet, ipv6_packet, responses);
         }
@@ -563,8 +587,11 @@ impl Slirp {
         let src_addr = SocketAddr::new(src_ip, src_port);
         let dst_addr = SocketAddr::new(dest_ip, dest_port);
 
+        let is_to_dns = is_to_gateway
+            || dest_ip == IpAddr::V4(self.config.dns_ipv4)
+            || dest_ip == IpAddr::V6(self.config.dns_ipv6);
         // 2. Handle DNS Redirection
-        if is_to_gateway && dest_port == DNS_PORT {
+        if is_to_dns && dest_port == DNS_PORT {
             use crate::dns::DnsQueryResult;
             let result = self.dns_proxy.handle_query(
                 udp_payload,
@@ -597,7 +624,7 @@ impl Slirp {
             self.config.host_ipv4,
             self.config.host_ipv6,
         );
-        if is_to_gateway && redirect_dest.is_none() {
+        if is_to_dns && redirect_dest.is_none() {
             match dst_addr {
                 SocketAddr::V4(_) => {
                     self.icmp_manager.send_port_unreachable(responses, &self.config, l3_packet);
@@ -610,6 +637,42 @@ impl Slirp {
         }
 
         self.udp_manager.handle_packet(responses, udp_payload, src_addr, dst_addr, redirect_dest);
+    }
+
+    fn reject_unmapped_dns_tcp(
+        &mut self,
+        guest_mac: MacAddr,
+        src_ip: IpAddr,
+        dst_ip: IpAddr,
+        payload: &[u8],
+        responses: &mut Vec<SlirpResponse>,
+    ) -> bool {
+        let is_dns_only = (dst_ip == IpAddr::V4(self.config.dns_ipv4)
+            && dst_ip != IpAddr::V4(self.config.host_ipv4))
+            || (dst_ip == IpAddr::V6(self.config.dns_ipv6)
+                && dst_ip != IpAddr::V6(self.config.host_ipv6));
+        if !is_dns_only {
+            return false;
+        }
+        let is_mapped = TcpHeader::parse(payload).is_some_and(|(tcp, _)| {
+            let dst = SocketAddr::new(dst_ip, tcp.dest_port.get());
+            self.tcp_manager.guestfwd.iter().any(|rule| rule.virtual_addr == dst)
+        });
+        if is_mapped {
+            return false;
+        }
+        self.tcp_manager.send_rst_for_closed(
+            responses,
+            &mut self.timer_manager,
+            tcp::ClosedTcpEndpoints {
+                guest_mac,
+                gateway_mac: self.config.gateway_mac,
+                guest_ip: src_ip,
+                host_ip: dst_ip,
+            },
+            payload,
+        );
+        true
     }
 
     fn poll_timers(&mut self, responses: &mut Vec<SlirpResponse>) {
@@ -748,6 +811,8 @@ impl Slirp {
         let state: SlirpStateOwned = serde_json::from_slice(state_bytes)?;
 
         self.arp_table = state.arp_table;
+        self.arp_table.add_entry(self.config.host_ipv4, self.config.gateway_mac);
+        self.arp_table.add_entry(self.config.dns_ipv4, self.config.gateway_mac);
         self.ndp_table = state.ndp_table;
         self.dhcp_manager = state.dhcp_manager;
         self.tcp_manager = state.tcp_manager;

@@ -605,7 +605,7 @@ fn test_dhcp_inform_with_config() {
     let options = parse_dhcp_options(&ack_dhcp.options);
     assert_eq!(options.get(&1).unwrap(), &[255, 255, 255, 0]);
     assert_eq!(options.get(&3).unwrap(), &config.host_ipv4.octets());
-    assert_eq!(options.get(&6).unwrap(), &config.host_ipv4.octets());
+    assert_eq!(options.get(&6).unwrap(), &config.dns_ipv4.octets());
     assert_eq!(options.get(&15).unwrap(), b"example.com");
     assert!(options.contains_key(&119));
 }
@@ -822,7 +822,9 @@ fn test_dhcp_option_builder_network_config() {
     let mut packet = DhcpPacket::new_reply([1, 2, 3, 4], [0; 2], [0; 4], [0; 4], [0; 16], [0; 4]);
     let host_ipv4 = Ipv4Addr::new(10, 0, 2, 2);
     packet.set_options(
-        DhcpOptionBuilder::new().message_type(DhcpMessageType::Ack).network_config(host_ipv4),
+        DhcpOptionBuilder::new()
+            .message_type(DhcpMessageType::Ack)
+            .network_config(host_ipv4, Ipv4Addr::new(10, 0, 2, 2)),
     );
     let parsed_opts = parse_dhcp_options(&packet.options);
     assert_eq!(parsed_opts.get(&53).unwrap(), &[DhcpMessageType::Ack as u8]);

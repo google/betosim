@@ -20,6 +20,7 @@ mod state;
 mod util;
 
 pub use manager::TcpManager;
+pub use output::ClosedTcpEndpoints;
 pub use state::State;
 
 #[cfg(test)]

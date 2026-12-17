@@ -78,7 +78,7 @@ impl IcmpManager {
             let dest_ip = Ipv4Addr::from(ipv4_header.dest_addr);
             let guest_ip = Ipv4Addr::from(ipv4_header.source_addr);
 
-            if dest_ip == config.host_ipv4 {
+            if dest_ip == config.host_ipv4 || dest_ip == config.dns_ipv4 {
                 let guest_mac = match packet.ethernet {
                     netsim_packets::EthernetPacket::Untagged { frame, .. }
                     | netsim_packets::EthernetPacket::Vlan { frame, .. } => frame.src_addr,
@@ -306,12 +306,14 @@ impl IcmpManager {
         eth_frame.ethertype = 0x0800.into();
 
         let (original_ipv4_header, _) = Ipv4Header::parse(offending_packet).unwrap();
+        let orig_dst = Ipv4Addr::from(original_ipv4_header.dest_addr);
+        let src_ip = if orig_dst == config.dns_ipv4 { orig_dst } else { config.host_ipv4 };
 
         let (ipv4_header_slice, ipv4_payload) = eth_payload.split_at_mut(ipv4_header_len);
         let mut ipv4_builder = Ipv4Builder::new(
             ipv4_header_slice,
             1,
-            config.host_ipv4,
+            src_ip,
             Ipv4Addr::from(original_ipv4_header.source_addr),
         )
         .unwrap();

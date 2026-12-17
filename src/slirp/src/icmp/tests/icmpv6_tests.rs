@@ -56,36 +56,38 @@ fn test_echo_reply() {
     let mut icmpv6_manager = Icmpv6Manager::new();
     let config = Config::default();
     let payload = b"hello";
-    let (ipv6_header, icmp_packet) =
-        create_icmpv6_echo_request(config.guest_ipv6, config.host_ipv6, payload, 64);
-    let mut responses = Vec::new();
+    for target_ip in [config.host_ipv6, config.dns_ipv6] {
+        let (ipv6_header, icmp_packet) =
+            create_icmpv6_echo_request(config.guest_ipv6, target_ip, payload, 64);
+        let mut responses = Vec::new();
 
-    let mut eth_buf = vec![0u8; 14 + 40 + icmp_packet.len()];
-    let (eth_header_slice, eth_payload_slice) = eth_buf.split_at_mut(14);
-    let eth_frame = EthernetFrame::mut_from_bytes(eth_header_slice).unwrap();
-    eth_frame.dst_addr = MacAddr { bytes: [0x1, 0x2, 0x3, 0x4, 0x5, 0x6] };
-    eth_frame.src_addr = MacAddr { bytes: [0x6, 0x5, 0x4, 0x3, 0x2, 0x1] };
-    eth_frame.ethertype = 0x86DD.into(); // IPv6
-    eth_payload_slice[..40].copy_from_slice(ipv6_header.as_bytes());
-    eth_payload_slice[40..].copy_from_slice(&icmp_packet);
-    let parsed_packet = ParsedPacket::parse(&eth_buf).unwrap();
+        let mut eth_buf = vec![0u8; 14 + 40 + icmp_packet.len()];
+        let (eth_header_slice, eth_payload_slice) = eth_buf.split_at_mut(14);
+        let eth_frame = EthernetFrame::mut_from_bytes(eth_header_slice).unwrap();
+        eth_frame.dst_addr = MacAddr { bytes: [0x1, 0x2, 0x3, 0x4, 0x5, 0x6] };
+        eth_frame.src_addr = MacAddr { bytes: [0x6, 0x5, 0x4, 0x3, 0x2, 0x1] };
+        eth_frame.ethertype = 0x86DD.into();
+        eth_payload_slice[..40].copy_from_slice(ipv6_header.as_bytes());
+        eth_payload_slice[40..].copy_from_slice(&icmp_packet);
+        let parsed_packet = ParsedPacket::parse(&eth_buf).unwrap();
 
-    icmpv6_manager.handle_packet(&mut responses, &config, &parsed_packet, &icmp_packet);
+        icmpv6_manager.handle_packet(&mut responses, &config, &parsed_packet, &icmp_packet);
 
-    assert_eq!(responses.len(), 1);
-    let SlirpResponse::Packet(reply_packet) = responses.pop().unwrap() else {
-        panic!("Expected a packet response");
-    };
+        assert_eq!(responses.len(), 1);
+        let SlirpResponse::Packet(reply_packet) = responses.pop().unwrap() else {
+            panic!("Expected a packet response");
+        };
 
-    let (_, reply_ip) = EthernetFrame::parse(&reply_packet).unwrap();
-    let (reply_ip_header, reply_icmp) = Ipv6Header::parse(reply_ip).unwrap();
-    let (reply_icmp_header, reply_icmp_payload) = Icmpv6Header::parse(reply_icmp).unwrap();
+        let (_, reply_ip) = EthernetFrame::parse(&reply_packet).unwrap();
+        let (reply_ip_header, reply_icmp) = Ipv6Header::parse(reply_ip).unwrap();
+        let (reply_icmp_header, reply_icmp_payload) = Icmpv6Header::parse(reply_icmp).unwrap();
 
-    assert_eq!(Ipv6Addr::from(reply_ip_header.source_addr), config.host_ipv6);
-    assert_eq!(Ipv6Addr::from(reply_ip_header.dest_addr), config.guest_ipv6);
-    assert_eq!(reply_icmp_header.icmpv6_type, Icmpv6Type::EchoReply as u8);
-    assert_eq!(reply_icmp_header.echo_fields(), Some((1, 1)));
-    assert_eq!(reply_icmp_payload, payload);
+        assert_eq!(Ipv6Addr::from(reply_ip_header.source_addr), target_ip);
+        assert_eq!(Ipv6Addr::from(reply_ip_header.dest_addr), config.guest_ipv6);
+        assert_eq!(reply_icmp_header.icmpv6_type, Icmpv6Type::EchoReply as u8);
+        assert_eq!(reply_icmp_header.echo_fields(), Some((1, 1)));
+        assert_eq!(reply_icmp_payload, payload);
+    }
 }
 
 #[test]

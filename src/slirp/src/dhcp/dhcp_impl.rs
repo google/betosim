@@ -142,10 +142,10 @@ impl DhcpOptionBuilder {
         self.add_option(53, &[msg_type as u8])
     }
 
-    pub fn network_config(self, host_ipv4: Ipv4Addr) -> Self {
+    pub fn network_config(self, host_ipv4: Ipv4Addr, dns_ipv4: Ipv4Addr) -> Self {
         self.add_option(1, &[255, 255, 255, 0]) // Subnet mask
             .add_option(3, &host_ipv4.octets()) // Router
-            .add_option(6, &host_ipv4.octets()) // DNS server
+            .add_option(6, &dns_ipv4.octets()) // DNS server
     }
 
     pub fn domain_options(mut self, config: &Config) -> Self {
@@ -364,7 +364,7 @@ impl DhcpManager {
         ack_packet.set_options(
             DhcpOptionBuilder::new()
                 .message_type(DhcpMessageType::Ack)
-                .network_config(config.host_ipv4)
+                .network_config(config.host_ipv4, config.dns_ipv4)
                 .domain_options(config),
         );
         self.send_packet(responses, config, &ack_packet);
@@ -418,7 +418,9 @@ impl DhcpManager {
             config.host_ipv4.octets(),
         );
 
-        reply_packet.set_options(DhcpOptionBuilder::new().network_config(config.host_ipv4));
+        reply_packet.set_options(
+            DhcpOptionBuilder::new().network_config(config.host_ipv4, config.dns_ipv4),
+        );
 
         self.send_packet(responses, config, &reply_packet);
     }
@@ -486,7 +488,7 @@ impl DhcpManager {
         reply_packet.set_options(
             DhcpOptionBuilder::new()
                 .message_type(msg_type)
-                .network_config(config.host_ipv4)
+                .network_config(config.host_ipv4, config.dns_ipv4)
                 .domain_options(config)
                 .hostname(config),
         );

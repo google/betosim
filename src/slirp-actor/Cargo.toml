@@ -31,7 +31,7 @@ path = "tests/integration_test.rs"
 actor-framework = { path = "../actor-framework" }
 bytes = "1.4"
 futures = "0.3"
-http-proxy = { path = "../http-proxy", optional = true }
+http-proxy = { path = "../http-proxy" }
 libslirp-rs = { path = "../libslirp-rs", optional = true }
 netsim-model = { path = "../model" }
 netsim-packets = { path = "../packets" }
@@ -58,7 +58,7 @@ slirp-actor = { path = ".", default-features = false, features = ["testing"] }
 zerocopy = "0.8"
 
 [features]
-default = ["cuttlefish", "http-proxy"]
+default = ["cuttlefish"]
 cuttlefish = []
 testing = ["actor-framework/testing", "netsim-model/testing"]
 

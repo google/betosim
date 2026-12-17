@@ -8,8 +8,6 @@ or the C `libslirp` FFI backend (`SlirpBackend::CFfi`).
 
 - `cuttlefish` (enabled by default): Selects `SlirpBackend::Native` by default
   and redirects `SlirpBackend::CFfi` requests to `SlirpBackend::Native`.
-- `http-proxy` (enabled by default): Required when `cuttlefish` is disabled;
-  enables HTTP proxy support via `http-proxy`.
 - `libslirp-rs`: Required when `cuttlefish` is disabled; enables the C
   `libslirp` FFI backend.
 - `testing`: Enables actor/model test helpers.
@@ -33,14 +31,13 @@ In-tree Bazel CI exercises the C `libslirp` backend (without `cuttlefish`):
 bazel test //src/slirp-actor:test //src/slirp-actor:integration-test
 ```
 
-To run the same C `libslirp` path with Cargo (including the
-`#[cfg(not(feature = "cuttlefish"))]` HTTP-proxy unit tests and real C-FFI
-parity tests), disable default features, enable `libslirp-rs` and
-`http-proxy`, and point `OBJS_PATH` at a directory containing
-`archives/liblibslirp.a` and `lib64/libglib2_<platform>.*`:
+To run the same C `libslirp` path with Cargo (including real C-FFI parity
+tests), disable default features, enable `libslirp-rs`, and point `OBJS_PATH`
+at a directory containing `archives/liblibslirp.a` and
+`lib64/libglib2_<platform>.*`:
 
 ```bash
 cd src
 OBJS_PATH=/path/to/objs cargo test -p slirp-actor \
-  --no-default-features --features libslirp-rs,http-proxy
+  --no-default-features --features libslirp-rs
 ```

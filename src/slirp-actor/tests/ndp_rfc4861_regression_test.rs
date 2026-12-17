@@ -230,17 +230,8 @@ fn assert_ra_wire_layout(frame: &[u8], backend: SlirpBackend) {
                 rdnss_found = true;
                 assert_eq!(opt_len, 3, "[backend={backend:?}] RDNSS Option length");
                 let address = &icmpv6[offset + 8..offset + 24];
-                if matches!(backend, SlirpBackend::Native) {
-                    let expected_address = GATEWAY_IPV6.octets();
-                    assert_eq!(address, &expected_address, "[backend={backend:?}] RDNSS Address");
-                } else {
-                    let expected_address1 = Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 3).octets();
-                    let expected_address2 = GATEWAY_IPV6.octets();
-                    assert!(
-                        address == expected_address1 || address == expected_address2,
-                        "[backend={backend:?}] RDNSS Address"
-                    );
-                }
+                let expected_address = Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 3).octets();
+                assert_eq!(address, &expected_address, "[backend={backend:?}] RDNSS Address");
             }
             _ => {}
         }

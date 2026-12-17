@@ -11,7 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-use std::collections::hash_map::Entry;
+use std::{collections::hash_map::Entry, time::Duration};
 
 use actor_framework::{ActorService, DynContext};
 #[cfg(not(feature = "cuttlefish"))]
@@ -27,6 +27,8 @@ use crate::{
     },
 };
 
+const PROXY_INIT_TIMEOUT: Duration = Duration::from_secs(15);
+
 #[cfg(not(feature = "cuttlefish"))]
 fn to_native_config(config: &libslirp_rs::SlirpConfig) -> slirp::Config {
     let mut guest_ipv6_octets = config.vprefix_addr6.octets();
@@ -40,8 +42,10 @@ fn to_native_config(config: &libslirp_rs::SlirpConfig) -> slirp::Config {
 
     slirp::Config {
         host_ipv4: config.vhost,
+        dns_ipv4: config.vnameserver,
         guest_ipv4: config.vdhcp_start,
         host_ipv6: config.vhost6,
+        dns_ipv6: config.vnameserver6,
         guest_ipv6,
         domain_name: config.vdomainname.clone(),
         dns_search,
@@ -68,7 +72,7 @@ impl SlirpActor {
         id
     }
 
-    fn init_backend(&mut self, ctx: &mut DynContext<Self>) -> Result<(), SlirpError> {
+    async fn init_backend(&mut self, ctx: &mut DynContext<Self>) -> Result<(), SlirpError> {
         match self.backend_type {
             #[cfg(not(feature = "cuttlefish"))]
             SlirpBackend::CFfi => self.init_c_ffi_backend(ctx),
@@ -78,9 +82,9 @@ impl SlirpActor {
                     "C-FFI backend requested on cuttlefish build; defaulting to Native slirp"
                 );
                 self.backend_type = SlirpBackend::Native;
-                self.init_native_backend(ctx)
+                self.init_native_backend(ctx).await
             }
-            SlirpBackend::Native => self.init_native_backend(ctx),
+            SlirpBackend::Native => self.init_native_backend(ctx).await,
         }
     }
 
@@ -121,13 +125,28 @@ impl SlirpActor {
         Ok(())
     }
 
-    fn init_native_backend(&mut self, ctx: &mut DynContext<Self>) -> Result<(), SlirpError> {
+    async fn init_native_backend(&mut self, ctx: &mut DynContext<Self>) -> Result<(), SlirpError> {
         #[cfg(feature = "cuttlefish")]
         let mut native_config = self.config.clone();
         #[cfg(not(feature = "cuttlefish"))]
         let mut native_config = to_native_config(&self.config);
 
         if let Some(ref proxy) = self.http_proxy {
+            let Ok(result) = tokio::time::timeout(
+                PROXY_INIT_TIMEOUT,
+                http_proxy::Connector::from_proxy_str(proxy.expose_secret()),
+            )
+            .await
+            else {
+                tracing::error!("Timed out initializing HTTP proxy");
+                return Err(SlirpError::Internal(
+                    "HTTP proxy initialization timed out".to_string(),
+                ));
+            };
+            let _ = result.map_err(|error| {
+                tracing::error!(%error, "Failed to initialize HTTP proxy");
+                SlirpError::Internal(error.to_string())
+            })?;
             native_config.http_proxy = Some(proxy.clone());
         }
 
@@ -157,9 +176,7 @@ impl SlirpActor {
                 // routed to hardcoded public servers. Explicitly configured DNS
                 // server lists are preserved and never
                 // overridden.
-                if native_config.dns_servers.is_empty()
-                    || native_config.dns_servers == [slirp::DEFAULT_DNS_SERVER]
-                {
+                if native_config.dns_servers.is_empty() {
                     let discovered = crate::host_dns::discover_host_dns_servers().await;
                     if !discovered.is_empty() {
                         native_config.dns_servers = discovered;
@@ -255,7 +272,7 @@ impl ActorService for SlirpActor {
             // Both actors exchange pre-formatted L2 802.3 Ethernet frames with the switch.
             SlirpReq::Register { client_id, stream, mut sink, notifier, isolated } => {
                 if self.backend_instance.is_none() {
-                    self.init_backend(ctx)?;
+                    self.init_backend(ctx).await?;
                 }
 
                 if let Entry::Vacant(e) = self.clients.entry(client_id) {
@@ -299,16 +316,26 @@ impl ActorService for SlirpActor {
             SlirpReq::SwitchBackend(new_backend) => {
                 if self.backend_type != new_backend {
                     tracing::info!("SlirpActor: Switching backend to {:?}", new_backend);
-                    self.active_task_id = None;
-                    if let Some(stream_id) = self.active_stream_id.take() {
-                        ctx.remove_typed_stream(stream_id);
-                    }
-                    if let Some(old_instance) = self.backend_instance.take() {
-                        old_instance.shutdown();
-                    }
+                    let old_backend = self.backend_type;
+                    let old_task_id = self.active_task_id.take();
+                    let old_stream_id = self.active_stream_id.take();
+                    let old_instance = self.backend_instance.take();
                     self.backend_type = new_backend;
                     if !self.clients.is_empty() {
-                        self.init_backend(ctx)?;
+                        let init_result = self.init_backend(ctx).await;
+                        if let Err(err) = init_result {
+                            self.backend_type = old_backend;
+                            self.active_task_id = old_task_id;
+                            self.active_stream_id = old_stream_id;
+                            self.backend_instance = old_instance;
+                            return Err(err);
+                        }
+                    }
+                    if let Some(stream_id) = old_stream_id {
+                        ctx.remove_typed_stream(stream_id);
+                    }
+                    if let Some(old_instance) = old_instance {
+                        old_instance.shutdown();
                     }
                 }
             }
@@ -373,11 +400,7 @@ mod tests {
         (SlirpReq::Register { client_id, stream, sink, notifier: None, isolated: false }, rx_out)
     }
 
-    // Proxy support is implemented in the C-FFI backend (libslirp-rs).
-    // On cuttlefish builds, netsim uses the Native backend which does not
-    // support HTTP proxies.
     #[tokio::test]
-    #[cfg(not(feature = "cuttlefish"))]
     async fn test_invalid_http_proxy_returns_error() {
         let mut actor = SlirpActor::new(
             Default::default(),
@@ -423,7 +446,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(not(feature = "cuttlefish"))]
     async fn test_valid_http_proxy_registers_successfully() {
         let mut actor = SlirpActor::new(
             Default::default(),
@@ -571,5 +593,30 @@ mod tests {
 
         actor2.on_task_closed(old_task_id2, &mut ctx2).await;
         assert!(actor2.backend_instance.is_some());
+    }
+
+    #[tokio::test]
+    async fn switch_backend_preserves_active_backend_on_init_error() {
+        let (initial, target) = if cfg!(feature = "cuttlefish") {
+            (SlirpBackend::Native, SlirpBackend::CFfi)
+        } else {
+            (SlirpBackend::CFfi, SlirpBackend::Native)
+        };
+        let mut actor = SlirpActor::new_with_backend(Default::default(), None, None, initial).await;
+        let mut ctx = ServiceTestContext::default();
+        let (req, _rx) = make_register_req(1);
+        actor.handle_action(None, req, &mut ctx).await.unwrap();
+        let old_stream_id = actor.active_stream_id;
+        let old_task_id = actor.active_task_id;
+
+        actor.http_proxy = Some("://invalid-proxy".to_string().into());
+        assert!(
+            actor.handle_action(None, SlirpReq::SwitchBackend(target), &mut ctx).await.is_err()
+        );
+        assert_eq!(actor.backend_type, initial);
+        assert_eq!(actor.active_stream_id, old_stream_id);
+        assert_eq!(actor.active_task_id, old_task_id);
+        assert!(actor.backend_instance.is_some());
+        assert!(ctx.removed_typed_streams.is_empty());
     }
 }

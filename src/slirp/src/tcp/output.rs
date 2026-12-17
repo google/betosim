@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use bytes::Bytes;
 use log::trace;
 use netsim_packets::{
     EthernetFrame, Ipv4Builder, Ipv6Builder, MacAddr, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST,
-    TCP_FLAG_SYN, TcpBuilder, TcpOptionMss, TcpOptionSackPermitted, TcpOptionWindowScale,
-    option_kind,
+    TCP_FLAG_SYN, TcpBuilder, TcpHeader, TcpOptionMss, TcpOptionSackPermitted,
+    TcpOptionWindowScale, option_kind,
 };
 use zerocopy::FromBytes;
 
@@ -28,6 +28,13 @@ use crate::{
     SlirpResponse,
     timers::{TimerEvent, TimerManager},
 };
+
+pub struct ClosedTcpEndpoints {
+    pub guest_mac: MacAddr,
+    pub gateway_mac: MacAddr,
+    pub guest_ip: IpAddr,
+    pub host_ip: IpAddr,
+}
 
 impl TcpManager {
     pub(crate) fn send_tcp_packet(
@@ -51,6 +58,47 @@ impl TcpManager {
         if self.buffer_pool.len() < 100 {
             self.buffer_pool.push(buffer);
         }
+    }
+
+    pub fn send_rst_for_closed(
+        &mut self,
+        responses: &mut Vec<SlirpResponse>,
+        timers: &mut TimerManager,
+        endpoints: ClosedTcpEndpoints,
+        tcp_segment: &[u8],
+    ) {
+        let Some((tcp, tcp_payload)) = TcpHeader::parse(tcp_segment) else {
+            return;
+        };
+        if tcp.rst() {
+            return;
+        }
+        let (sequence_num, ack_num, ack) = if tcp.ack() {
+            (tcp.ack_num.get(), 0, false)
+        } else {
+            let seg_len = (tcp_payload.len() as u32)
+                .wrapping_add(u32::from(tcp.syn()))
+                .wrapping_add(u32::from(tcp.fin()));
+            (0, tcp.sequence_num.get().wrapping_add(seg_len), true)
+        };
+        self.send_tcp_packet(
+            responses,
+            timers,
+            endpoints.guest_mac,
+            endpoints.gateway_mac,
+            &SendTcpPacketArgs {
+                conn_id: None,
+                sequence_num,
+                ack_num,
+                guest_addr: SocketAddr::new(endpoints.guest_ip, tcp.source_port.get()),
+                host_addr: SocketAddr::new(endpoints.host_ip, tcp.dest_port.get()),
+                ack,
+                fin: false,
+                syn: false,
+                rst: true,
+                payload: &[],
+            },
+        );
     }
 
     #[allow(clippy::too_many_arguments)]

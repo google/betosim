@@ -165,7 +165,7 @@ fn test_dhcpv6_information_request_reply() {
             OPTION_DNS_SERVERS => {
                 has_dns_servers = true;
                 assert_eq!(val.len(), 16);
-                assert_eq!(val, config.host_ipv6.octets());
+                assert_eq!(val, config.dns_ipv6.octets());
             }
             OPTION_DOMAIN_LIST => {
                 has_domain_list = true;
