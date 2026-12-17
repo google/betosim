@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::net::SocketAddr;
+use std::{fmt, net::SocketAddr};
 
 use base64::{Engine as _, engine::general_purpose};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
 };
 
@@ -24,6 +24,14 @@ use crate::{Error, Result, rewriter};
 
 const HTTP_PORT: u16 = 80;
 const HTTP_VERSION: &str = "1.1";
+const HTTP_STATUS_OK: u16 = 200;
+// Matches Squid's default reply_header_max_size (64 KiB) to bound memory on
+// misbehaving proxies without rejecting large proxy responses.
+const MAX_CONNECT_RESPONSE_BYTES: usize = 64 * 1024;
+// Matches hyper-util's CONNECT tunnel header limit.
+const MAX_CONNECT_HEADERS: usize = 100;
+// Stack chunk size per peek/read_exact call while draining response headers.
+const PEEK_BUF_SIZE: usize = 1024;
 
 /// Establishes a TCP connection to a target address through an HTTP proxy.
 ///
@@ -34,6 +42,16 @@ pub struct Connector {
     proxy_addr: SocketAddr,
     username: Option<String>,
     password: Option<String>,
+}
+
+impl fmt::Debug for Connector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connector")
+            .field("proxy_addr", &self.proxy_addr)
+            .field("username", &self.username.as_ref().map(|_| "<redacted>"))
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl Connector {
@@ -88,14 +106,79 @@ impl Connector {
         request.push_str("\r\n");
         stream.write_all(request.as_bytes()).await?;
 
-        // Read the proxy's response
-        let mut reader = BufReader::new(stream);
-        let mut response = String::new();
-        reader.read_line(&mut response).await?;
-        if response.starts_with(&format!("HTTP/{HTTP_VERSION} 200")) {
-            Ok(reader.into_inner())
-        } else {
-            Err(Error::ConnectionError(addr, response.trim_end_matches("\r\n").to_string()))
+        // Peek before consuming so early tunnel bytes after the blank line
+        // remain unread in the socket.
+        drain_connect_response(&mut stream, addr).await?;
+        Ok(stream)
+    }
+}
+
+/// Parses a buffered HTTP CONNECT response with `httparse`, returning the
+/// header byte length once complete with HTTP 200, or `None` while partial.
+fn parse_connect_response(buf: &[u8], addr: SocketAddr) -> Result<Option<usize>> {
+    let mut headers = [httparse::EMPTY_HEADER; MAX_CONNECT_HEADERS];
+    let mut parsed = httparse::Response::new(&mut headers);
+    let header_len = match parsed.parse(buf) {
+        Ok(httparse::Status::Complete(len)) => len,
+        Ok(httparse::Status::Partial) => return Ok(None),
+        Err(err) => {
+            return Err(Error::ConnectionError(
+                addr,
+                format!("Invalid proxy CONNECT response: {err}"),
+            ));
+        }
+    };
+
+    if parsed.code == Some(HTTP_STATUS_OK) {
+        return Ok(Some(header_len));
+    }
+    let version = parsed.version.unwrap_or(1);
+    let code = parsed.code.unwrap_or(0);
+    let reason = parsed.reason.unwrap_or_default();
+    let status = if reason.is_empty() {
+        format!("HTTP/1.{version} {code}")
+    } else {
+        format!("HTTP/1.{version} {code} {reason}")
+    };
+    Err(Error::ConnectionError(addr, status))
+}
+
+async fn drain_connect_response(stream: &mut TcpStream, addr: SocketAddr) -> Result<()> {
+    let mut response = Vec::new();
+    let mut chunk = [0u8; PEEK_BUF_SIZE];
+
+    loop {
+        let n = stream.peek(&mut chunk).await?;
+        if n == 0 {
+            return Err(Error::ConnectionError(
+                addr,
+                "Unexpected EOF while reading proxy CONNECT response".to_string(),
+            ));
+        }
+
+        let old_len = response.len();
+        let peeked = chunk
+            .get(..n)
+            .ok_or_else(|| Error::ConnectionError(addr, "Invalid peek length".to_string()))?;
+        response.extend_from_slice(peeked);
+
+        let header_len = parse_connect_response(&response, addr)?;
+        let consume_end = header_len.unwrap_or(response.len());
+        if consume_end > MAX_CONNECT_RESPONSE_BYTES {
+            return Err(Error::ConnectionError(
+                addr,
+                "Proxy CONNECT response headers exceeded limit".to_string(),
+            ));
+        }
+
+        let consume_buf = consume_end
+            .checked_sub(old_len)
+            .and_then(|len| chunk.get_mut(..len))
+            .ok_or_else(|| Error::ConnectionError(addr, "Invalid read length".to_string()))?;
+        stream.read_exact(consume_buf).await?;
+
+        if header_len.is_some() {
+            return Ok(());
         }
     }
 }
@@ -107,7 +190,7 @@ fn base64_encode(src: impl AsRef<[u8]>) -> String {
 #[cfg(test)]
 mod tests {
     use tokio::{
-        io::AsyncReadExt,
+        io::{AsyncBufReadExt, AsyncReadExt, BufReader},
         net::{TcpListener, lookup_host},
     };
 
@@ -386,5 +469,136 @@ mod tests {
         client.connect(addr).await.unwrap();
         handle.await.unwrap();
         Ok(())
+    }
+
+    async fn connect_via_mock_proxy(
+        target_addr: SocketAddr,
+        response: Vec<u8>,
+    ) -> (Result<TcpStream>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = stream.read(&mut req_buf).await.unwrap();
+            if !response.is_empty() {
+                let _ = stream.write_all(&response).await;
+            }
+        });
+
+        let client = Connector::new(proxy_addr, None, None);
+        (client.connect(target_addr).await, server)
+    }
+
+    #[tokio::test]
+    async fn test_connect_drains_headers_and_preserves_early_tunnel_bytes() {
+        let target_addr: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        // Pad so "\r\n\r" ends at PEEK_BUF_SIZE and "\nSPLIT-PAYLOAD" starts
+        // on the next peek, deterministically exercising multi-peek framing.
+        let split_prefix = b"HTTP/1.0 200 OK\r\nX-Pad: ";
+        let split_pad_len = PEEK_BUF_SIZE - split_prefix.len() - b"\r\n\r".len();
+        let multi_peek_split =
+            [split_prefix.as_slice(), &vec![b'a'; split_pad_len], b"\r\n\r\nSPLIT-PAYLOAD"]
+                .concat();
+        let cases: [(&str, Vec<u8>, &[u8]); 3] = [
+            (
+                "coalesced headers and early banner",
+                b"HTTP/1.1 200 Connection established\r\nProxy-Agent: test\r\n\r\nEARLY-BANNER"
+                    .to_vec(),
+                b"EARLY-BANNER",
+            ),
+            (
+                "multi-peek split crlfcrlf boundary and early bytes",
+                multi_peek_split,
+                b"SPLIT-PAYLOAD",
+            ),
+            (
+                "bare lf and reasonless 200 with early bytes",
+                b"HTTP/1.1 200\nProxy-Agent: bare-lf\n\nLF-PAYLOAD".to_vec(),
+                b"LF-PAYLOAD",
+            ),
+        ];
+
+        for (label, response, expected) in cases {
+            let (res, server) = connect_via_mock_proxy(target_addr, response).await;
+            let mut stream = res.unwrap_or_else(|e| panic!("{label}: connect failed: {e}"));
+            let mut received = Vec::new();
+            stream.read_to_end(&mut received).await.unwrap();
+            server.await.unwrap();
+            assert_eq!(received.as_slice(), expected, "case: {label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_connect_rejects_malformed_truncated_and_oversized_responses() {
+        let target_addr: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let oversized = [
+            b"HTTP/1.1 200 OK\r\nX-Pad: ".as_slice(),
+            &vec![b'X'; MAX_CONNECT_RESPONSE_BYTES],
+            b"\r\n\r\n",
+        ]
+        .concat();
+        let too_many_headers = [
+            b"HTTP/1.1 200 OK\r\n".as_slice(),
+            &"X: 1\r\n".repeat(MAX_CONNECT_HEADERS + 1).into_bytes(),
+            b"\r\n",
+        ]
+        .concat();
+        let cases: [(&str, Vec<u8>, &str); 8] = [
+            (
+                "non-200 with reason",
+                b"HTTP/1.1 403 Forbidden\r\n\r\n".to_vec(),
+                "HTTP/1.1 403 Forbidden",
+            ),
+            ("non-200 reasonless", b"HTTP/1.1 502\r\n\r\n".to_vec(), "HTTP/1.1 502"),
+            (
+                "non-200 prefix 2000",
+                b"HTTP/1.1 2000 Weird\r\n\r\n".to_vec(),
+                "Invalid proxy CONNECT response",
+            ),
+            (
+                "non-http/1.x protocol",
+                b"HTTP/2 200 OK\r\n\r\n".to_vec(),
+                "Invalid proxy CONNECT response",
+            ),
+            (
+                "truncated before blank line",
+                b"HTTP/1.1 200 OK\r\nProxy-Agent: x\r\n".to_vec(),
+                "Unexpected EOF",
+            ),
+            ("empty eof", Vec::new(), "Unexpected EOF"),
+            ("oversized response headers", oversized, "exceeded limit"),
+            ("too many headers", too_many_headers, "too many headers"),
+        ];
+
+        for (label, response, expected_detail) in cases {
+            let (res, server) = connect_via_mock_proxy(target_addr, response).await;
+            let err = res.expect_err(&format!("expected error for case: {label}"));
+            server.await.unwrap();
+            match err {
+                Error::ConnectionError(err_addr, detail) => {
+                    assert_eq!(err_addr, target_addr, "case: {label}");
+                    assert!(
+                        detail.contains(expected_detail),
+                        "case {label}: expected '{expected_detail}' in '{detail}'"
+                    );
+                }
+                other => panic!("case {label}: expected ConnectionError, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_connector_debug_redacts_credentials() {
+        let connector = Connector::new(
+            "127.0.0.1:8080".parse().unwrap(),
+            Some("alice".into()),
+            Some("s3cr3tPass".into()),
+        );
+        let debug_output = format!("{connector:?}");
+        assert!(debug_output.contains("127.0.0.1:8080"), "debug output: {debug_output}");
+        assert!(!debug_output.contains("alice"), "username leaked: {debug_output}");
+        assert!(!debug_output.contains("s3cr3tPass"), "password leaked: {debug_output}");
     }
 }

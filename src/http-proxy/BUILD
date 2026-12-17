@@ -30,6 +30,7 @@ netsim_rust_library(
         "//src/slirp",
         "@base64",
         "@bytes",
+        "@httparse",
         "@parking_lot",
         "@percent-encoding",
         "@thiserror",
