@@ -24,7 +24,6 @@ from tasks.compile_install_task import CompileInstallTask
 from tasks.configure_task import ConfigureTask
 from tasks.install_emulator_task import InstallEmulatorTask
 from tasks.run_pytest_task import RunPyTestTask
-from tasks.run_verify_task import RunVerifyTask
 from tasks.task import Task
 from tasks.test_task import TestTask
 from tasks.zip_artifact_task import ZipArtifactTask
@@ -40,7 +39,6 @@ TASK_LIST = [
     "ZipArtifact",
     "InstallEmulator",
     "RunPyTest",
-    "RunVerify",
     "LocalRunAll",
 ]
 
@@ -64,7 +62,6 @@ def get_tasks(args, env) -> Mapping[str, Task]:
       "ZipArtifact": ZipArtifactTask(args),
       "InstallEmulator": InstallEmulatorTask(args),
       "RunPyTest": RunPyTestTask(args),
-      "RunVerify": RunVerifyTask(args, env),
   }
 
   # Enable all tasks for buildbots
@@ -94,7 +91,6 @@ def get_tasks(args, env) -> Mapping[str, Task]:
       "zipartifact": ["ZipArtifact"],
       "installemulator": ["InstallEmulator"],
       "runpytest": ["RunPyTest"],
-      "runverify": ["RunVerify"],
       "fullbuild": ["Configure", "Build", "InstallEmulator"],
       "localrunall": [
           "Configure",

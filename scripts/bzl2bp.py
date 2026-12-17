@@ -25,7 +25,6 @@ NEXT_DIR = os.path.join(os.path.dirname(SCRIPT_DIR), "src")
 
 SKIPPED_TEST_PACKAGES = {
     "libslirp-rs",
-    "verify",
 }
 
 
@@ -1052,9 +1051,6 @@ def main():
         rel_path = ""
       else:
         rel_path += "/"
-
-      if "verify/" in rel_path:
-        continue
 
       global soong_targets
       soong_targets = []
