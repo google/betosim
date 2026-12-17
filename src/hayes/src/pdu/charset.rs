@@ -15,10 +15,10 @@
 //! 3GPP TS 23.038 Character Sets (GSM 7-bit default alphabet & extension table) and septet packing.
 
 /// GSM 7-bit carriage return (`<CR>`, `0x0D`) used as padding character per 3GPP TS 23.038.
-pub(super) const GSM7_CR: u8 = 0x0D;
+pub const GSM7_CR: u8 = 0x0D;
 
 /// 3GPP TS 23.038 § 6.2.1.1: escape septet (`0x1B`) introducing an Extension Table character.
-pub(super) const GSM7_ESC: u8 = 0x1B;
+pub const GSM7_ESC: u8 = 0x1B;
 
 const GSM7_BASIC_SPECIALS: &[(char, u8)] = &[
     ('@', 0x00),
@@ -89,7 +89,7 @@ fn char_to_gsm7_basic(ch: char) -> Option<u8> {
 }
 
 /// Maps a 3GPP TS 23.038 GSM 7-bit default alphabet code point to a Unicode character.
-pub(super) fn gsm7_basic_to_char(code: u8) -> char {
+pub fn gsm7_basic_to_char(code: u8) -> char {
     if let Some(&(ch, _)) = GSM7_BASIC_SPECIALS.iter().find(|(_, c)| *c == code) {
         return ch;
     }
@@ -106,7 +106,7 @@ fn char_to_gsm7_ext(ch: char) -> Option<u8> {
 }
 
 /// Maps a GSM 7-bit extension table code point to a Unicode character.
-pub(super) fn gsm7_ext_to_char(code: u8) -> Option<char> {
+pub fn gsm7_ext_to_char(code: u8) -> Option<char> {
     GSM7_EXTENSION_MAP.iter().find(|(_, c)| *c == code).map(|&(ch, _)| ch)
 }
 
@@ -124,7 +124,7 @@ fn gsm7_char_cost(ch: char) -> Option<usize> {
 
 /// 3GPP TS 23.038 § 4 Data Coding Scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct DataCodingScheme(u8);
+pub struct DataCodingScheme(u8);
 
 impl DataCodingScheme {
     pub const GSM_7BIT_DEFAULT: Self = Self(0x00);
@@ -168,7 +168,7 @@ impl DataCodingScheme {
 
 /// Target character alphabet for SMS text encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Alphabet {
+pub enum Alphabet {
     Gsm7,
     Ucs2,
 }
@@ -176,9 +176,9 @@ pub(super) enum Alphabet {
 /// Maximum TP-User-Data payload size in octets per 3GPP TS 23.040 § 9.2.3.24.
 const MAX_TP_UD_OCTETS: usize = 140;
 /// Total octets in an 8-bit reference concatenated SMS UDH (`[UDHL=0x05, IEI=0x00, IEDL=0x03, ref, total, seq]`).
-pub(super) const CONCAT_UDH_OCTETS: usize = 6;
+pub const CONCAT_UDH_OCTETS: usize = 6;
 /// Number of 7-bit septets occupied by the 6-octet (48-bit) concatenation UDH (`ceil(48 / 7) = 7`, leaving 1 fill bit).
-pub(super) const CONCAT_UDH_SEPTETS: usize = (CONCAT_UDH_OCTETS * 8).div_ceil(7);
+pub const CONCAT_UDH_SEPTETS: usize = (CONCAT_UDH_OCTETS * 8).div_ceil(7);
 /// Maximum GSM 7-bit septets in an unsegmented SMS (`(140 * 8) / 7 = 160`).
 const GSM7_MAX_UNSEGMENTED_SEPTETS: usize = (MAX_TP_UD_OCTETS * 8) / 7;
 /// Maximum UTF-16 code units in an unsegmented UCS-2 SMS (`140 / 2 = 70`).
@@ -211,14 +211,14 @@ impl Alphabet {
         }
     }
 
-    pub(super) const fn max_concat_segment_capacity(self) -> usize {
+    pub const fn max_concat_segment_capacity(self) -> usize {
         match self {
             Self::Gsm7 => GSM7_MAX_CONCAT_SEPTETS,
             Self::Ucs2 => UCS2_MAX_CONCAT_CHARS,
         }
     }
 
-    pub(super) fn char_cost(self, ch: char) -> usize {
+    pub fn char_cost(self, ch: char) -> usize {
         match self {
             Self::Gsm7 => gsm7_char_cost(ch).unwrap_or(1),
             Self::Ucs2 => ch.len_utf16(),
@@ -231,13 +231,13 @@ impl Alphabet {
 }
 
 /// Encodes a UTF-8 string into UCS-2 (UTF-16BE) bytes.
-pub(super) fn encode_ucs2_bytes(text: &str) -> Vec<u8> {
+pub fn encode_ucs2_bytes(text: &str) -> Vec<u8> {
     text.encode_utf16().flat_map(u16::to_be_bytes).collect()
 }
 
 /// Encodes a UTF-8 string into GSM 7-bit default alphabet septets (including extension table).
 /// Returns `None` if `text` contains any character outside the 3GPP TS 23.038 alphabet.
-pub(super) fn encode_gsm7_septets(text: &str) -> Option<Vec<u8>> {
+pub fn encode_gsm7_septets(text: &str) -> Option<Vec<u8>> {
     let mut septets = Vec::with_capacity(text.len());
     for ch in text.chars() {
         if let Some(code) = char_to_gsm7_basic(ch) {
@@ -259,7 +259,7 @@ pub(super) fn encode_gsm7_septets(text: &str) -> Option<Vec<u8>> {
 /// User Data Header starts on a septet boundary (3GPP TS 23.040 § 9.2.3.24).
 ///
 /// Unused bits in the final octet are zero-filled per SMS standard.
-pub(super) fn pack_septets_with_fill(septets: &[u8], fill_bits: u8) -> Vec<u8> {
+pub fn pack_septets_with_fill(septets: &[u8], fill_bits: u8) -> Vec<u8> {
     if septets.is_empty() {
         return Vec::new();
     }

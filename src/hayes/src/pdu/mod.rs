@@ -22,14 +22,14 @@ use tracing::{debug, warn};
 
 use crate::types::TypeOfAddress;
 
-pub(crate) mod bcd;
-pub(crate) mod cbs;
+pub mod bcd;
+mod cbs;
 mod charset;
 mod segment;
 
 pub use cbs::{CBS_CONTENT_LEN, CBS_HEADER_LEN, CBS_PDU_LEN, CbsPdu};
 use charset::DataCodingScheme;
-pub(crate) use segment::TextMessage;
+pub use segment::TextMessage;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ParseError {
@@ -286,7 +286,7 @@ fn parse_pdu_nom(input: &[u8]) -> IResult<&[u8], SubmitPdu> {
     ))
 }
 
-pub(crate) fn encode_timestamp_bcd(timestamp: &Zoned) -> [u8; 7] {
+fn encode_timestamp_bcd(timestamp: &Zoned) -> [u8; 7] {
     let utc = timestamp.with_time_zone(TimeZone::UTC);
     [
         bcd::to_bcd_byte((utc.year().rem_euclid(100)) as u8),
@@ -299,13 +299,13 @@ pub(crate) fn encode_timestamp_bcd(timestamp: &Zoned) -> [u8; 7] {
     ]
 }
 
-pub(crate) fn get_current_timestamp_bcd() -> [u8; 7] {
+pub fn get_current_timestamp_bcd() -> [u8; 7] {
     encode_timestamp_bcd(&Zoned::now())
 }
 
 /// Encodes a phone number into the raw bytes format expected for PDU address
 /// fields (OA/DA).
-pub fn encode_address(number: &str) -> Vec<u8> {
+fn encode_address(number: &str) -> Vec<u8> {
     let clean_number = number.strip_prefix('+').unwrap_or(number);
     let address_len_digits = clean_number.len() as u8;
     let address_type = TypeOfAddress::from_number(number).as_u8();
@@ -316,7 +316,7 @@ pub fn encode_address(number: &str) -> Vec<u8> {
 
 /// Represents a framed SMS-DELIVER PDU ready for wire serialization or delivery.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct DeliverPdu {
+pub struct DeliverPdu {
     sender: String,
     scts_bcd: [u8; 7],
     user_data: segment::EncodedUserData,
@@ -350,7 +350,7 @@ impl DeliverPdu {
 /// Creates SMS-DELIVER PDUs from sender number and plain text, segmenting
 /// into concatenated parts with UDH if necessary per 3GPP TS 23.040 § 9.2.3.24.1.
 /// Returns the hex-encoded PDU strings.
-pub(crate) fn create_deliver_pdus<F>(
+pub fn create_deliver_pdus<F>(
     sender: &str,
     text: &str,
     scts_bcd: [u8; 7],
@@ -363,7 +363,7 @@ where
     Ok(pdus.into_iter().map(|pdu| pdu.to_hex()).collect())
 }
 
-pub(crate) fn try_decode_hex(pdu: &[u8]) -> Option<Vec<u8>> {
+fn try_decode_hex(pdu: &[u8]) -> Option<Vec<u8>> {
     std::str::from_utf8(pdu).ok().and_then(|s| hex::decode(s.trim()).ok())
 }
 

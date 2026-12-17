@@ -57,7 +57,7 @@ impl ConcatHeader {
 
 /// Encoded user data payload of an SMS TPDU.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct EncodedUserData {
+pub struct EncodedUserData {
     dcs: DataCodingScheme,
     has_udh: bool,
     udl: u8,
@@ -108,19 +108,19 @@ impl EncodedUserData {
         }
     }
 
-    pub(super) fn dcs(&self) -> DataCodingScheme {
+    pub fn dcs(&self) -> DataCodingScheme {
         self.dcs
     }
 
-    pub(super) fn has_udh(&self) -> bool {
+    pub fn has_udh(&self) -> bool {
         self.has_udh
     }
 
-    pub(super) fn udl(&self) -> u8 {
+    pub fn udl(&self) -> u8 {
         self.udl
     }
 
-    pub(super) fn payload(&self) -> &[u8] {
+    pub fn payload(&self) -> &[u8] {
         &self.payload
     }
 }
@@ -151,7 +151,7 @@ impl<'a> TextMessage<'a> {
     /// Splits `text` into segment slices of at most `max_concat_segment_capacity()`
     /// (153 GSM-7 septets or 67 UCS-2 code units), never splitting escape sequences
     /// or UTF-16 surrogate pairs.
-    pub(crate) fn split_segments(self) -> Result<Vec<&'a str>, EncodeError> {
+    pub fn split_segments(self) -> Result<Vec<&'a str>, EncodeError> {
         if self.alphabet.measure(self.text) <= self.alphabet.max_unsegmented_capacity() {
             return Ok(vec![self.text]);
         }
@@ -180,7 +180,7 @@ impl<'a> TextMessage<'a> {
     }
 
     /// Encodes this message into one or more SMS-DELIVER PDUs.
-    pub(super) fn to_deliver_pdus<F>(
+    pub fn to_deliver_pdus<F>(
         self,
         sender: &str,
         scts_bcd: [u8; 7],
