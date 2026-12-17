@@ -360,6 +360,11 @@ pub fn handle_start_pmsr(
 }
 
 #[cfg(any(test, feature = "testing"))]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    reason = "Test-only helpers; Bazel applies test_clippy_lint_config to wifi:testing"
+)]
 pub mod testing {
     use super::*;
 

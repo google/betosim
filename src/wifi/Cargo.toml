@@ -33,3 +33,6 @@ tracing-subscriber = "0.3"
 
 [features]
 testing = []
+
+[lints]
+workspace = true
