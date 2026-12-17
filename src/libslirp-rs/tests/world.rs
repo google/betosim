@@ -25,9 +25,10 @@ use std::{
 use bytes::Bytes;
 use libslirp_rs::{LibSlirp, SlirpConfig};
 use netsim_packets::{
-    ArpPacket, EthernetPacket, IP_P_ICMPV6, IP_P_UDP, IcmpType, Icmpv6Header, Icmpv6Type, IpPacket,
-    Ipv6Header, MacAddr, NDP_HOP_LIMIT, PacketBuilder, PrefixInformationOption, RdnssOption,
-    RouterAdvertisement, TransportPacket, arp_op, ether_type, na_flags, ndp_option, parse,
+    ArpPacket, EthernetPacket, IP_P_ICMPV6, IP_P_UDP, IcmpType, Icmpv6Header, Icmpv6Type,
+    Icmpv6UnreachableCode, IpPacket, Ipv6Header, MacAddr, NDP_HOP_LIMIT, PacketBuilder,
+    PrefixInformationOption, RdnssOption, RouterAdvertisement, TransportPacket, arp_op, ether_type,
+    na_flags, ndp_option, parse,
 };
 
 /// RFC 4443 §2.1 reserves ICMPv6 types 0..=127 for error messages and 128..=255
@@ -246,6 +247,7 @@ pub struct World {
     pub replies: Vec<UdpReply>,
     ra_packets: Vec<RouterAdvertisementPacket>,
     icmpv4_unreach_codes: Vec<u8>,
+    icmpv6_unreach_codes: Vec<u8>,
     icmpv6_error_count: usize,
     icmpv6_ns_targets: Vec<Ipv6Addr>,
     initial_fd_count: usize,
@@ -284,6 +286,7 @@ impl World {
             replies: Vec::new(),
             ra_packets: Vec::new(),
             icmpv4_unreach_codes: Vec::new(),
+            icmpv6_unreach_codes: Vec::new(),
             icmpv6_error_count: 0,
             icmpv6_ns_targets: Vec::new(),
             initial_fd_count,
@@ -428,10 +431,10 @@ impl World {
         self.when_collect_until(timeout, |w| w.replies.len() >= expected_count);
     }
 
-    /// When waiting for at least one ICMPv4 Destination Unreachable packet
+    /// When waiting for at least one ICMPv6 Destination Unreachable packet
     /// within a timeout.
-    pub fn when_wait_for_icmpv4_unreach(&mut self, timeout: Duration) {
-        self.when_collect_until(timeout, |w| !w.icmpv4_unreach_codes.is_empty());
+    pub fn when_wait_for_icmpv6_unreach(&mut self, timeout: Duration) {
+        self.when_collect_until(timeout, |w| !w.icmpv6_unreach_codes.is_empty());
     }
 
     fn when_collect_until(&mut self, timeout: Duration, mut stop: impl FnMut(&Self) -> bool) {
@@ -505,6 +508,12 @@ impl World {
                                     {
                                         if icmpv6_header.icmpv6_type < ICMPV6_INFO_TYPE_MIN {
                                             self.icmpv6_error_count += 1;
+                                            if icmpv6_header.icmpv6_type
+                                                == Icmpv6Type::DestinationUnreachable as u8
+                                            {
+                                                self.icmpv6_unreach_codes
+                                                    .push(icmpv6_header.icmpv6_code);
+                                            }
                                         } else if icmpv6_header.icmpv6_type
                                             == Icmpv6Type::RouterAdvertisement as u8
                                             && let Some(ra) = parse_router_advertisement(
@@ -662,13 +671,14 @@ impl World {
         );
     }
 
-    /// Then at least one ICMPv4 Destination Unreachable with `expected_code`
+    /// Then at least one ICMPv6 Destination Unreachable with `expected_code`
     /// was received.
-    pub fn then_received_icmpv4_unreach_code(&self, expected_code: u8) {
+    pub fn then_received_icmpv6_unreach_code(&self, expected_code: Icmpv6UnreachableCode) {
+        let code = expected_code as u8;
         assert!(
-            self.icmpv4_unreach_codes.contains(&expected_code),
-            "Expected ICMPv4 Destination Unreachable code {expected_code}, got {:?}",
-            self.icmpv4_unreach_codes
+            self.icmpv6_unreach_codes.contains(&code),
+            "Expected ICMPv6 Destination Unreachable code {code} ({expected_code:?}), got {:?}",
+            self.icmpv6_unreach_codes
         );
     }
 
