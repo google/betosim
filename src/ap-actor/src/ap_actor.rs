@@ -239,10 +239,28 @@ pub struct ApActorUpdate {
     pub ap_update: Option<ApUpdate>,
 }
 
+/// IEEE 802.11 downlink frame paired with its originating AP channel frequency
+/// in MHz.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApDownlinkFrame {
+    pub frame: bytes::Bytes,
+    pub freq_mhz: Option<u32>,
+}
+
+impl ApDownlinkFrame {
+    pub const fn new(frame: bytes::Bytes, freq_mhz: Option<u32>) -> Self {
+        Self { frame, freq_mhz }
+    }
+
+    pub const fn from_channel(frame: bytes::Bytes, channel: u8) -> Self {
+        Self { frame, freq_mhz: crate::service::channel_to_freq(channel) }
+    }
+}
+
 pub enum ApReq {
     Register {
         stream: std::pin::Pin<Box<dyn tokio_stream::Stream<Item = bytes::Bytes> + Sync + Send>>,
-        sink: tokio::sync::mpsc::UnboundedSender<bytes::Bytes>,
+        sink: tokio::sync::mpsc::UnboundedSender<ApDownlinkFrame>,
         shared_keys: std::sync::Arc<shared::SharedKeyStore>,
         beacon_interval: std::time::Duration,
     },
@@ -274,7 +292,7 @@ pub enum ApResponse {
 
 #[derive(Clone, Debug)]
 pub struct ApActor {
-    pub(crate) sink: Option<tokio::sync::mpsc::UnboundedSender<bytes::Bytes>>,
+    pub(crate) sink: Option<tokio::sync::mpsc::UnboundedSender<ApDownlinkFrame>>,
     pub(crate) aps: HashMap<ApId, ApState>,
     pub(crate) manager: Ieee80211Manager,
     pub(crate) shared_keys: std::sync::Arc<shared::SharedKeyStore>,
@@ -291,7 +309,7 @@ pub struct ApState {
     pub(crate) sae_sessions: HashMap<MacAddr, crate::sae::SaeStateMachine>,
     pub(crate) eap_sessions: HashMap<MacAddr, crate::eap_auth::EapAuthenticator>,
     pub associations: std::collections::HashSet<MacAddr>,
-    pub(crate) delayed_frames: std::collections::VecDeque<(std::time::Instant, bytes::Bytes)>,
+    pub(crate) delayed_frames: std::collections::VecDeque<(std::time::Instant, ApDownlinkFrame)>,
     pub(crate) enabled: bool,
     tx_sequence: u16,
     pub(crate) start_time: std::time::Instant,
@@ -355,8 +373,8 @@ impl ApState {
     }
 
     pub(crate) fn purge_delayed_frames(&mut self, sta_mac: &MacAddr) {
-        self.delayed_frames.retain(|(_, frame)| {
-            !netsim_packets::Ieee80211::decode(frame)
+        self.delayed_frames.retain(|(_, downlink)| {
+            !netsim_packets::Ieee80211::decode(&downlink.frame)
                 .is_ok_and(|ieee| ieee.get_destination() == *sta_mac)
         });
     }
@@ -422,9 +440,10 @@ mod tests {
         state.enabled = false;
         let sta_mac = MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x10]);
         state.associations.insert(sta_mac);
-        state
-            .delayed_frames
-            .push_back((std::time::Instant::now(), bytes::Bytes::from_static(b"frame")));
+        state.delayed_frames.push_back((
+            std::time::Instant::now(),
+            ApDownlinkFrame::new(bytes::Bytes::from_static(b"frame"), None),
+        ));
         let _ = state.next_seq_control();
 
         assert_eq!(state.config.ssid, "MutatedSsid");
@@ -489,12 +508,18 @@ mod tests {
             let mut eth = EthernetFrame::new(dst, bssid, ether_type::EAPOL).as_bytes().to_vec();
             eth.resize(MIN_ETH_LEN, 0);
             let pkt = Ieee80211::from_ieee8023(&eth, bssid, FrameDirection::FromAp, 1).unwrap();
-            (std::time::Instant::now(), bytes::Bytes::from(pkt.encode_to_vec().unwrap()))
+            (
+                std::time::Instant::now(),
+                ApDownlinkFrame::new(bytes::Bytes::from(pkt.encode_to_vec().unwrap()), None),
+            )
         };
         let mut state = ApState::default();
         state.delayed_frames.extend([make_delayed(sta_a), make_delayed(sta_b)]);
         state.purge_delayed_frames(&sta_a);
         assert_eq!(state.delayed_frames.len(), 1);
-        assert_eq!(Ieee80211::decode(&state.delayed_frames[0].1).unwrap().get_destination(), sta_b);
+        assert_eq!(
+            Ieee80211::decode(&state.delayed_frames[0].1.frame).unwrap().get_destination(),
+            sta_b
+        );
     }
 }

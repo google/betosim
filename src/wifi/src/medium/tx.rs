@@ -185,7 +185,7 @@ impl<K: KeyStore> Medium<K> {
                 if let Ok(ieee80211) =
                     Ieee80211::from_ieee8023_qos(packet, bssid, FrameDirection::FromAp, true, seq)
                 {
-                    let _ = self.route_infra_packet(ieee80211, now);
+                    let _ = self.route_infra_packet(ieee80211, None, now);
                 }
             }
             return Ok(());
@@ -200,7 +200,7 @@ impl<K: KeyStore> Medium<K> {
         let ieee80211 =
             Ieee80211::from_ieee8023_qos(packet, bssid, FrameDirection::FromAp, true, seq)
                 .map_err(conversion_err)?;
-        self.route_infra_packet(ieee80211, now)
+        self.route_infra_packet(ieee80211, None, now)
     }
 
     /// Processes a downlink Ethernet frame from an infra gateway (Slirp or TAP),
@@ -246,11 +246,14 @@ impl<K: KeyStore> Medium<K> {
 
     /// Processes a raw IEEE 802.11 frame received from the hosted AP backend and
     /// queues resulting HWSIM deliveries in [`Self::drain_guest_packets`].
-    pub fn handle_ap_frame(&mut self, frame: &[u8], now: Duration) {
+    ///
+    /// Uses `freq_mhz` when non-zero; otherwise looks up the BSSID frequency in
+    /// the key store.
+    pub fn handle_ap_frame(&mut self, frame: &[u8], freq_mhz: Option<u32>, now: Duration) {
         trace!("AP_PKT: len {}", frame.len());
         self.wifi_stats.incr_hostapd_frames_rx();
         if !frame.is_empty() {
-            let res = self.transmit_from_infra(frame, now);
+            let res = self.transmit_from_infra(frame, freq_mhz, now);
             self.wifi_stats.log_outcome(res, |_, ()| {});
         }
     }
@@ -259,14 +262,19 @@ impl<K: KeyStore> Medium<K> {
     /// infrastructure.
     ///
     /// Decodes the packet and delegates to `route_infra_packet`.
-    pub(super) fn transmit_from_infra(&mut self, packet: &[u8], now: Duration) -> WifiResult<()> {
+    pub(super) fn transmit_from_infra(
+        &mut self,
+        packet: &[u8],
+        freq_mhz: Option<u32>,
+        now: Duration,
+    ) -> WifiResult<()> {
         if self.debug.debug_no_traffic {
             return Ok(());
         }
         let ieee80211 = Ieee80211::decode_full(packet).map_err(|e| {
             WifiError::Internal(Box::from(format!("Failed to process IEEE 802.11 response: {e}")))
         })?;
-        self.route_infra_packet(ieee80211, now)
+        self.route_infra_packet(ieee80211, freq_mhz, now)
     }
 
     /// Returns whether `client_id` can receive a non-Beacon hosted-AP frame on `freq`.
@@ -298,6 +306,7 @@ impl<K: KeyStore> Medium<K> {
     pub(super) fn route_infra_packet(
         &mut self,
         ieee80211: Ieee80211,
+        freq_mhz: Option<u32>,
         now: Duration,
     ) -> WifiResult<()> {
         self.sync_ap_stations();
@@ -310,7 +319,8 @@ impl<K: KeyStore> Medium<K> {
         .cloned();
         let dest_addr = ieee80211.get_destination();
         let via_infra_ap = self.is_hosted_ap_frame(&ieee80211);
-        let ap_freq = self.hosted_ap_freq(&ieee80211);
+        let ap_freq =
+            freq_mhz.filter(|&freq| freq != 0).or_else(|| self.hosted_ap_freq(&ieee80211));
         let mut targets = self.resolve_targets(
             &dest_addr,
             Self::multicast_target_preference(&ieee80211, via_infra_ap),
@@ -1281,7 +1291,7 @@ mod tests {
         let ieee =
             mgmt_frame_with_addrs(management_subtype::BEACON, 0, BROADCAST_MAC, bssid.bytes, &[]);
         let raw_beacon = ieee.encode_to_vec().unwrap();
-        medium.handle_ap_frame(&raw_beacon, Duration::ZERO);
+        medium.handle_ap_frame(&raw_beacon, None, Duration::ZERO);
         assert_eq!(medium.wifi_stats.counts.hostapd_frames_rx, 1);
         assert_eq!(medium.drain_guest_packets().len(), 1);
     }
@@ -1741,7 +1751,7 @@ mod tests {
     ) -> Vec<(u32, Bytes)> {
         let fc = u16::from(stype) << FC_SUBTYPE_SHIFT;
         medium
-            .route_infra_packet(make_hdr(fc, BROADCAST_MAC, bssid, bssid), TX_TEST_CLOCK_BASE)
+            .route_infra_packet(make_hdr(fc, BROADCAST_MAC, bssid, bssid), None, TX_TEST_CLOCK_BASE)
             .unwrap();
         medium.drain_guest_packets().collect()
     }
@@ -1866,7 +1876,7 @@ mod tests {
 
         let fc = u16::from(management_subtype::AUTHENTICATION) << FC_SUBTYPE_SHIFT;
         let auth_resp = make_hdr(fc, STA_A_MAC, HOSTED_BSSID, HOSTED_BSSID);
-        medium.route_infra_packet(auth_resp, TX_TEST_CLOCK_BASE).unwrap();
+        medium.route_infra_packet(auth_resp, None, TX_TEST_CLOCK_BASE).unwrap();
         let out: Vec<_> = medium.drain_guest_packets().collect();
         assert_single_rx(&out, 1, FREQ_5180);
         assert!(
@@ -1880,6 +1890,83 @@ mod tests {
         let macs = [(STA_A_MAC, FREQ_2412), (STA_B_MAC, FREQ_5180)];
         add_dual_mac_client(&mut medium, 1, macs, FREQ_5180);
         assert_single_rx(&route_beacon(&mut medium, HOSTED_BSSID), 1, FREQ_5180);
+    }
+
+    fn handle_ap_mgmt(
+        medium: &mut Medium<TestKeyStore>,
+        stype: u8,
+        dst: [u8; 6],
+        freq_mhz: Option<u32>,
+    ) -> Vec<(u32, Bytes)> {
+        let raw = mgmt_frame_with_addrs(stype, 0, dst, HOSTED_BSSID, &[]).encode_to_vec().unwrap();
+        medium.handle_ap_frame(&raw, freq_mhz, TX_TEST_CLOCK_BASE);
+        medium.drain_guest_packets().collect()
+    }
+
+    fn add_station_with_scan(
+        medium: &mut Medium<TestKeyStore>,
+        id: u32,
+        mac: [u8; 6],
+        home_freq: u32,
+        scan_freq: u32,
+    ) {
+        let sta = add_station(medium, id, mac, None);
+        record_tx(medium, id, sta, TxActivity::HostedAp, home_freq);
+        record_tx(medium, id, sta, TxActivity::ScanProbe, scan_freq);
+        medium.stations.get_mut(&sta).unwrap().update_freq(scan_freq);
+    }
+
+    #[test]
+    fn test_handle_ap_frame_uses_carried_freq_after_bssid_removal() {
+        let mut medium = mock_medium();
+        add_station_with_scan(&mut medium, 1, STA_A_MAC, FREQ_2437, FREQ_5180);
+
+        let out = handle_ap_mgmt(
+            &mut medium,
+            management_subtype::DEAUTHENTICATION,
+            STA_A_MAC,
+            Some(FREQ_2437),
+        );
+        assert_single_rx(&out, 1, FREQ_2437);
+    }
+
+    #[test]
+    fn test_handle_ap_frame_gates_off_channel_station_after_bssid_removal() {
+        let mut medium = mock_medium();
+        add_station_with_scan(&mut medium, 1, STA_A_MAC, FREQ_2437, FREQ_5180);
+        add_station(&mut medium, 2, STA_B_MAC, Some(FREQ_5180));
+
+        let out = handle_ap_mgmt(
+            &mut medium,
+            management_subtype::PROBE_RESPONSE,
+            BROADCAST_MAC,
+            Some(FREQ_2437),
+        );
+        assert_single_rx(&out, 1, FREQ_2437);
+    }
+
+    #[test]
+    fn test_handle_ap_frame_prefers_carried_freq_over_updated_bssid() {
+        let (mut medium, _) = hosted_ap_medium(FREQ_5180);
+        add_station_with_scan(&mut medium, 1, STA_A_MAC, FREQ_2437, FREQ_5180);
+
+        let out = handle_ap_mgmt(
+            &mut medium,
+            management_subtype::DEAUTHENTICATION,
+            STA_A_MAC,
+            Some(FREQ_2437),
+        );
+        assert_single_rx(&out, 1, FREQ_2437);
+    }
+
+    #[test]
+    fn test_handle_ap_frame_treats_zero_carried_freq_as_unset() {
+        let (mut medium, _) = hosted_ap_medium(FREQ_5180);
+        let sta = add_station(&mut medium, 1, STA_A_MAC, Some(FREQ_5180));
+        medium.stations.get_mut(&sta).unwrap().update_freq(FREQ_2412);
+
+        let out = handle_ap_mgmt(&mut medium, management_subtype::BEACON, BROADCAST_MAC, Some(0));
+        assert_single_rx(&out, 1, FREQ_5180);
     }
 
     #[test]
@@ -2038,7 +2125,7 @@ mod tests {
             SequenceControl::new(0),
         );
         let ieee80211 = Ieee80211::decode(header.as_bytes()).unwrap();
-        medium.route_infra_packet(ieee80211, TX_TEST_CLOCK_BASE).unwrap();
+        medium.route_infra_packet(ieee80211, None, TX_TEST_CLOCK_BASE).unwrap();
         let out_queue: Vec<_> = medium.drain_guest_packets().collect();
 
         assert_eq!(out_queue.len(), 1);

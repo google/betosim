@@ -31,6 +31,7 @@ pub use client::WifiClient;
 pub use error::WifiError;
 pub use gateway::GatewayTrait;
 pub use key_store::SharedKeyStoreAdapter;
+pub use lifecycle::WifiTypedStream;
 pub use slirp_gateway::SlirpGateway;
 pub use stats::{Clock, MockClock, SystemClock};
 #[cfg(target_os = "linux")]
@@ -48,7 +49,7 @@ pub fn new() -> (ResourceActor<WifiActor>, WifiClient) {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use super::WifiActor;
+    use super::{WifiActor, WifiTypedStream};
 
     pub(crate) struct NoopContext;
 
@@ -59,7 +60,7 @@ pub(crate) mod test_support {
         fn add_typed_stream(
             &mut self,
             _id: usize,
-            _stream: actor_framework::BoxTypedStream<bytes::Bytes>,
+            _stream: actor_framework::BoxTypedStream<WifiTypedStream>,
         ) {
         }
         fn remove_typed_stream(&mut self, _id: usize) {}

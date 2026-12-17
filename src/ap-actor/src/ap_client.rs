@@ -16,11 +16,11 @@ use actor_framework::ResourceClient;
 use futures::TryFutureExt;
 use netsim_model::{ClientError, Position};
 
-use crate::ap_actor::{ApActor, ApConfig, ApId, ApReq, ApState};
+use crate::ap_actor::{ApActor, ApConfig, ApDownlinkFrame, ApId, ApReq, ApState};
 
 #[cfg(feature = "testing")]
 type PacketInterceptor =
-    std::sync::Arc<dyn Fn(&tokio::sync::mpsc::UnboundedSender<bytes::Bytes>) + Send + Sync>;
+    std::sync::Arc<dyn Fn(&tokio::sync::mpsc::UnboundedSender<ApDownlinkFrame>) + Send + Sync>;
 
 /// Client for interacting with the Access Point Actor.
 ///
@@ -54,7 +54,10 @@ impl ApClient {
     #[cfg(feature = "testing")]
     pub fn new_with_interceptor(
         client: ResourceClient<ApActor>,
-        interceptor: impl Fn(&tokio::sync::mpsc::UnboundedSender<bytes::Bytes>) + Send + Sync + 'static,
+        interceptor: impl Fn(&tokio::sync::mpsc::UnboundedSender<ApDownlinkFrame>)
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         Self { client, interceptor: Some(std::sync::Arc::new(interceptor)) }
     }
@@ -63,7 +66,7 @@ impl ApClient {
     pub async fn register(
         &self,
         stream: std::pin::Pin<Box<dyn tokio_stream::Stream<Item = bytes::Bytes> + Sync + Send>>,
-        sink: tokio::sync::mpsc::UnboundedSender<bytes::Bytes>,
+        sink: tokio::sync::mpsc::UnboundedSender<ApDownlinkFrame>,
         shared_keys: std::sync::Arc<super::shared::SharedKeyStore>,
         beacon_interval: std::time::Duration,
     ) -> Result<(), ClientError> {

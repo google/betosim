@@ -101,6 +101,7 @@ const TEST_STA_94: &str = "02:00:00:00:00:94";
 const TEST_STA_95: &str = "02:00:00:00:00:95";
 const TEST_STA_96: &str = "02:00:00:00:00:96";
 const TEST_STA_99: &str = "02:00:00:00:00:99";
+const KEY_INFO_M1: u16 = 0x008A;
 const KEY_INFO_M2: u16 = 0x010A;
 const KEY_INFO_M4: u16 = 0x030A;
 const EAPOL_KEY_BODY_LEN: u16 = 95;
@@ -197,11 +198,21 @@ impl ApWorld {
         )
     }
 
-    async fn recv_eapol_key_for(&mut self, sta: MacAddr) -> EapolKeyFrame {
+    async fn recv_eapol_key_with_freq(&mut self, sta: MacAddr) -> (EapolKeyFrame, Option<u32>) {
         let msg = self
-            .recv_frame(|f, _| f.is_eapol().unwrap_or(false) && f.get_destination() == sta)
+            .recv_downlink(|f, _| f.is_eapol().unwrap_or(false) && f.get_destination() == sta)
             .await;
-        decode_eapol_key(&msg)
+        (decode_eapol_key(&msg.frame), msg.freq_mhz)
+    }
+
+    async fn recv_eapol_key_for(&mut self, sta: MacAddr) -> EapolKeyFrame {
+        self.recv_eapol_key_with_freq(sta).await.0
+    }
+
+    async fn given_wpa_ap_on_channel(&mut self, channel: u8) {
+        let cfg =
+            ApConfig { channel, ..Self::ap_cfg("WpaAP", self.ap_bssid, Some("CorrectPassword")) };
+        self.given_a_registered_ap_with_config(cfg).await;
     }
 
     async fn given_default_wpa_ap(&mut self, ssid: &str, pass: &str) {
@@ -353,7 +364,7 @@ impl ApWorld {
         let rx = self.rx_from_ap.as_mut().expect("AP not registered");
         let mut deauths = Vec::new();
         while let Ok(msg) = rx.try_recv() {
-            if let Some(deauth) = decode_deauth(&msg) {
+            if let Some(deauth) = decode_deauth(&msg.frame) {
                 deauths.push(deauth);
             }
         }
@@ -458,6 +469,16 @@ impl ApWorld {
     fn then_default_ap_requires_controlled_port(&self) {
         assert!(self.shared_keys.requires_controlled_port(&self.ap_bssid));
     }
+
+    async fn then_station_receives_eapol_m1_with_freq(
+        &mut self,
+        sta_mac: &str,
+        expected_freq_mhz: u32,
+    ) {
+        let (m1, freq_mhz) = self.recv_eapol_key_with_freq(parse_mac(sta_mac)).await;
+        assert_eq!(u16::from_be_bytes(m1.key_info), KEY_INFO_M1);
+        assert_eq!(freq_mhz, Some(expected_freq_mhz));
+    }
 }
 
 // Scenario: WPA Handshake Failure (Wrong Password)
@@ -490,6 +511,24 @@ async fn test_wpa_handshake_success() {
     world.when_station_completes_wpa_handshake(sta, "WpaAP", "CorrectPassword").await;
     // Then
     world.then_station_has_ptk_session(sta, true);
+}
+
+// Scenario: Delayed EAPOL M1 carries the AP's configured channel frequency.
+#[tokio::test]
+async fn test_delayed_eapol_m1_carries_ap_channel_freq() {
+    const CH_11: u8 = 11;
+    const FREQ_2462: u32 = 2462;
+
+    // Given a registered WPA2 AP on non-default channel 11
+    let mut world = ApWorld::new().await;
+    world.given_wpa_ap_on_channel(CH_11).await;
+
+    // When a station associates so the AP queues a delayed EAPOL M1
+    world.when_station_sends_assoc_req(TEST_STA_99).await;
+
+    // Then the emitted EAPOL M1 carries channel 11's frequency (2462 MHz)
+    world.then_station_receives_assoc_resp(TEST_STA_99).await;
+    world.then_station_receives_eapol_m1_with_freq(TEST_STA_99, FREQ_2462).await;
 }
 
 // Scenario: Unassociated station without an active WPA session sending EAPOL-Key

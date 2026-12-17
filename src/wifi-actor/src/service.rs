@@ -41,7 +41,7 @@ impl ActorService for WifiActor {
     type ActionResult = WifiResponse;
     type Error = WifiError;
     type Entity = Chip;
-    type TypedStream = bytes::Bytes;
+    type TypedStream = crate::WifiTypedStream;
 
     async fn handle_create(
         &mut self,

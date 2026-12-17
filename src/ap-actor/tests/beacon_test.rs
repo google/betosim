@@ -83,7 +83,8 @@ async fn test_wifi6_beacon() {
     let msg = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
         .await
         .expect("Timeout")
-        .expect("Beacon");
+        .expect("Beacon")
+        .frame;
 
     // Verify HE IE (ID 255, Ext 35)
     let mut offset = 36;
@@ -131,6 +132,7 @@ async fn test_create_two_aps() {
         if let Ok(Some(msg)) =
             tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
         {
+            let msg = msg.frame;
             if msg.len() > 38 {
                 let len = msg[37] as usize;
                 if msg.len() >= 38 + len {
@@ -283,7 +285,7 @@ async fn test_probe_response_ssid_mismatch() {
         if let Ok(Some(msg)) =
             tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await
         {
-            if let Ok(f) = Ieee80211::decode(&msg) {
+            if let Ok(f) = Ieee80211::decode(&msg.frame) {
                 if f.stype() == management_subtype::BEACON {
                     continue;
                 }
@@ -344,7 +346,7 @@ async fn test_probe_response_bssid_mismatch() {
         if let Ok(Some(msg)) =
             tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await
         {
-            if let Ok(f) = Ieee80211::decode(&msg) {
+            if let Ok(f) = Ieee80211::decode(&msg.frame) {
                 if f.stype() == management_subtype::BEACON {
                     continue;
                 }
@@ -391,7 +393,8 @@ async fn test_create_ap_with_country_and_tim() {
     let msg = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
         .await
         .expect("Timeout")
-        .expect("Beacon");
+        .expect("Beacon")
+        .frame;
 
     // Check for Country IE (Tag 7) and TIM IE (Tag 5)
     let mut offset = 36; // Skip Header (24) + Fixed Params (12)
@@ -466,7 +469,8 @@ async fn test_hidden_ssid() {
     let msg = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
         .await
         .expect("Timeout")
-        .expect("Beacon");
+        .expect("Beacon")
+        .frame;
 
     // SSID IE is Tag 0.
     // Parse to find Tag 0 and check len.
@@ -516,7 +520,7 @@ async fn test_hidden_ssid() {
         if let Ok(Some(msg)) =
             tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await
         {
-            if let Ok(f) = Ieee80211::decode(&msg) {
+            if let Ok(f) = Ieee80211::decode(&msg.frame) {
                 if f.stype() == management_subtype::BEACON {
                     continue;
                 }
@@ -580,7 +584,8 @@ async fn test_wmm_ie_presence() {
     let msg = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
         .await
         .expect("Timeout")
-        .expect("Beacon");
+        .expect("Beacon")
+        .frame;
 
     // Then: Check for WMM Vendor Specific IE (OUI 00:50:f2, Type 2)
     let mut offset = 36;
@@ -634,7 +639,8 @@ async fn test_beacon_and_probe_response_frame_structure_parity() {
     let beacon_msg = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
         .await
         .expect("Timeout receiving beacon")
-        .expect("Beacon channel closed");
+        .expect("Beacon channel closed")
+        .frame;
 
     // When 2: Send Probe Request to elicit Probe Response
     let tx = world.tx_to_ap.as_mut().expect("AP registered");

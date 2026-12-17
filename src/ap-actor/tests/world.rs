@@ -15,7 +15,7 @@
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use actor_framework::ResourceActor;
-use ap_actor::{ApActor, ApClient, ApConfig, DownlinkPortAction, SharedKeyStore};
+use ap_actor::{ApActor, ApClient, ApConfig, ApDownlinkFrame, DownlinkPortAction, SharedKeyStore};
 use common::util::netsim_logger::{ErrorStatsLayer, ErrorStatsTable};
 use netsim_model::WifiMode;
 use netsim_packets::{
@@ -70,7 +70,7 @@ pub(crate) struct TestApId(u32);
 pub struct ApWorld {
     pub client: ApClient,
     pub tx_to_ap: Option<mpsc::UnboundedSender<bytes::Bytes>>,
-    pub rx_from_ap: Option<mpsc::UnboundedReceiver<bytes::Bytes>>,
+    pub rx_from_ap: Option<mpsc::UnboundedReceiver<ApDownlinkFrame>>,
     pub ap_id: Option<u32>,
     pub ap_bssid: MacAddr,
     pub actor_handle: Option<tokio::task::JoinHandle<()>>,
@@ -266,6 +266,7 @@ impl ApWorld {
             else {
                 continue;
             };
+            let msg = msg.frame;
 
             // Parse Beacon Header
             let Ok((header, rest)) = Ref::<&[u8], BeaconFrameHeader>::from_prefix(&msg) else {
@@ -513,7 +514,7 @@ impl ApWorld {
         let rx = self.rx_from_ap.as_mut().expect("AP registered");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(BARRIER_TIMEOUT_SECS);
         loop {
-            let msg = tokio::time::timeout_at(deadline, rx.recv()).await.unwrap().unwrap();
+            let msg = tokio::time::timeout_at(deadline, rx.recv()).await.unwrap().unwrap().frame;
             if let Ok(f) = Ieee80211::decode(&msg) {
                 assert!(allow_eapol || !f.is_eapol().unwrap_or(false), "Unexpected EAPOL frame");
                 if f.is_mgmt()
@@ -714,6 +715,7 @@ impl ApWorld {
                 Err(_) => {}
                 Ok(None) => panic!("AP output stream closed unexpectedly"),
                 Ok(Some(msg)) => {
+                    let msg = msg.frame;
                     if let Ok(frame) = Ieee80211::decode(&msg) {
                         if frame.stype() == management_subtype::BEACON {
                             continue;
@@ -1029,6 +1031,13 @@ impl ApWorld {
     where
         F: Fn(&Ieee80211, &[u8]) -> bool,
     {
+        self.recv_downlink(filter).await.frame.to_vec()
+    }
+
+    pub async fn recv_downlink<F>(&mut self, filter: F) -> ApDownlinkFrame
+    where
+        F: Fn(&Ieee80211, &[u8]) -> bool,
+    {
         let rx = self.rx_from_ap.as_mut().expect("AP not registered");
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_secs(2) {
@@ -1037,11 +1046,11 @@ impl ApWorld {
                 continue;
             };
 
-            if let Ok(frame) = Ieee80211::decode(&msg)
-                && filter(&frame, &msg)
+            if let Ok(frame) = Ieee80211::decode(&msg.frame)
+                && filter(&frame, &msg.frame)
             {
                 // Let the filter decide whether to accept the frame (including Beacons)
-                return msg.to_vec();
+                return msg;
             }
         }
         panic!("Timed out waiting for frame");

@@ -14,6 +14,7 @@
 
 use std::time::Duration;
 
+use ap_actor::ApDownlinkFrame;
 use bytes::Bytes;
 use netsim_model::ChipId;
 use netsim_packets::FrameDirection;
@@ -532,7 +533,10 @@ async fn test_open_network_mdns_m2u() {
     )
     .unwrap();
     let bytes = ieee80211.encode_to_vec().unwrap();
-    world.ap_injector.send(bytes::Bytes::from(bytes)).expect("Failed to inject mDNS packet");
+    world
+        .ap_injector
+        .send(ApDownlinkFrame::new(bytes::Bytes::from(bytes), None))
+        .expect("Failed to inject mDNS packet");
 
     let chip = &mut world.chips[0];
     let timeout = tokio::time::sleep(std::time::Duration::from_secs(3));
@@ -666,7 +670,10 @@ async fn test_open_network_dhcp() {
 
     // Inject directly into AP injector to bypass
     // world.when_infra_transmits_multicast payload helper
-    world.ap_injector.send(bytes::Bytes::from(bytes)).expect("Failed to inject DHCP packet");
+    world
+        .ap_injector
+        .send(ApDownlinkFrame::new(bytes::Bytes::from(bytes), None))
+        .expect("Failed to inject DHCP packet");
 
     let chip = &mut world.chips[0];
     let timeout = tokio::time::sleep(std::time::Duration::from_secs(3));
@@ -762,7 +769,10 @@ async fn test_secure_network_dhcp_broadcast() {
         101,
     )
     .unwrap();
-    world.ap_injector.send(Bytes::from(ieee_dhcp.encode_to_vec().unwrap())).unwrap();
+    world
+        .ap_injector
+        .send(ApDownlinkFrame::new(Bytes::from(ieee_dhcp.encode_to_vec().unwrap()), None))
+        .unwrap();
 
     // 2. Inject an IPv6 Router Advertisement (critical multicast)
     let mut eth_ra = Vec::new();
@@ -789,7 +799,10 @@ async fn test_secure_network_dhcp_broadcast() {
         102,
     )
     .unwrap();
-    world.ap_injector.send(Bytes::from(ieee_ra.encode_to_vec().unwrap())).unwrap();
+    world
+        .ap_injector
+        .send(ApDownlinkFrame::new(Bytes::from(ieee_ra.encode_to_vec().unwrap()), None))
+        .unwrap();
 
     // 3. Inject a non-DHCP multicast packet (mDNS) (should be M2U'd to unicast)
     let mut eth_mdns = Vec::new();
@@ -810,7 +823,10 @@ async fn test_secure_network_dhcp_broadcast() {
         103,
     )
     .unwrap();
-    world.ap_injector.send(Bytes::from(ieee_mdns.encode_to_vec().unwrap())).unwrap();
+    world
+        .ap_injector
+        .send(ApDownlinkFrame::new(Bytes::from(ieee_mdns.encode_to_vec().unwrap()), None))
+        .unwrap();
 
     let chip = &mut world.chips[0];
     let timeout = tokio::time::sleep(std::time::Duration::from_secs(3));

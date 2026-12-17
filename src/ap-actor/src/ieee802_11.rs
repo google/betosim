@@ -656,7 +656,13 @@ impl Ieee80211Manager {
                 // asynchronous Netlink Association event. Without it,
                 // wpa_supplicant drops M1 before reaching ASSOCIATED state.
                 let delay = std::time::Instant::now() + std::time::Duration::from_millis(150);
-                ap.delayed_frames.push_back((delay, bytes::Bytes::from(m1_frame)));
+                ap.delayed_frames.push_back((
+                    delay,
+                    crate::ap_actor::ApDownlinkFrame::from_channel(
+                        bytes::Bytes::from(m1_frame),
+                        ap.config.channel,
+                    ),
+                ));
                 info!("ApActor: Triggered 150ms buffer for EAPOL M1 handshake to {}", src);
             }
         }

@@ -17,7 +17,8 @@ use tracing::{error, info, warn};
 
 use crate::{
     ap_actor::{
-        ApActor, ApConfig, ApId, ApReq, ApResponse, ApState, DEFAULT_AP_ID, WIFI_STREAM_ID,
+        ApActor, ApConfig, ApDownlinkFrame, ApId, ApReq, ApResponse, ApState, DEFAULT_AP_ID,
+        WIFI_STREAM_ID,
     },
     error::ApError,
 };
@@ -119,11 +120,6 @@ impl ActorService for ApActor {
             if let Some(ssid) = ap_u.ssid {
                 ap_state.config.ssid = ssid;
             }
-            if let Some(channel) = ap_u.channel {
-                ap_state.config.channel = channel;
-                self.shared_keys.set_bssid_freq(ap_state.config.bssid, channel_to_freq(channel));
-                station_changed = true;
-            }
             for mac_str in ap_u.force_disconnect {
                 // Find MAC for this string
                 let Ok(mac) = mac_str.parse::<netsim_packets::MacAddr>() else {
@@ -144,6 +140,11 @@ impl ActorService for ApActor {
                 ap_state.clear_station_state(&mac);
                 self.shared_keys.remove_station_for_bssid(&mac, &ap_state.config.bssid);
                 send_deauth(self.sink.as_ref(), &self.manager, ap_state, mac);
+            }
+            if let Some(channel) = ap_u.channel {
+                ap_state.config.channel = channel;
+                self.shared_keys.set_bssid_freq(ap_state.config.bssid, channel_to_freq(channel));
+                station_changed = true;
             }
         }
 
@@ -295,14 +296,16 @@ fn bssid_mode_flags(cfg: &ApConfig) -> (bool, bool) {
 }
 
 fn send_deauth(
-    sink: Option<&tokio::sync::mpsc::UnboundedSender<bytes::Bytes>>,
+    sink: Option<&tokio::sync::mpsc::UnboundedSender<ApDownlinkFrame>>,
     manager: &crate::ieee802_11::Ieee80211Manager,
     ap_state: &mut ApState,
     mac: netsim_packets::MacAddr,
 ) {
     if let Some(sink) = sink {
         let frame = manager.build_deauth_frame(ap_state, mac, DEAUTH_REASON_STA_LEAVING);
-        if let Err(error) = sink.send(bytes::Bytes::from(frame)) {
+        let downlink =
+            ApDownlinkFrame::from_channel(bytes::Bytes::from(frame), ap_state.config.channel);
+        if let Err(error) = sink.send(downlink) {
             error!(
                 code = crate::err::Code::DeauthSendFailed as u32,
                 %error,
@@ -314,14 +317,23 @@ fn send_deauth(
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
 
-    use netsim_packets::{Ieee80211, MacAddr, MacHeader3Addr, management_subtype};
+    use netsim_packets::{
+        FrameControl, Ieee80211, MacAddr, MacHeader3Addr, SequenceControl, management_subtype,
+        tags, write_ie,
+    };
     use tokio::sync::mpsc;
-    use zerocopy::FromBytes;
+    use zerocopy::{FromBytes, IntoBytes};
 
     use super::*;
-    use crate::shared::{CCMP_TK_LEN, SharedKeyStore};
+    use crate::{
+        ap_client::ApClient,
+        shared::{CCMP_TK_LEN, SharedKeyStore},
+    };
 
     const SHARED_BSSID: MacAddr = MacAddr::new([0x02, 0xAA, 0x00, 0x00, 0x00, 0x03]);
     const TEST_STA: MacAddr = MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x11]);
@@ -377,12 +389,13 @@ mod tests {
         let _ = handle.await;
 
         let mut deauths = Vec::new();
-        while let Ok(raw) = rx.try_recv() {
-            let frame = Ieee80211::decode(&raw).expect("valid 802.11 frame");
+        while let Ok(downlink) = rx.try_recv() {
+            let raw = &downlink.frame;
+            let frame = Ieee80211::decode(raw).expect("valid 802.11 frame");
             if !frame.is_mgmt() || frame.stype() != management_subtype::DEAUTHENTICATION {
                 continue;
             }
-            let (hdr, rest) = MacHeader3Addr::read_from_prefix(&raw).expect("deauth MAC header");
+            let (hdr, rest) = MacHeader3Addr::read_from_prefix(raw).expect("deauth MAC header");
             let reason = u16::from_le_bytes(rest.try_into().expect("2-byte deauth reason code"));
             deauths.push(DeauthFrame { da: hdr.addr1, sa: hdr.addr2, bssid: hdr.addr3, reason });
         }
@@ -434,5 +447,224 @@ mod tests {
         assert_eq!(deauth.reason, DEAUTH_REASON_STA_LEAVING);
         assert!(!shared_keys.has_station(&TEST_STA));
         assert_eq!(shared_keys.get_station_bssid(&OTHER_STA), Some(SHARED_BSSID));
+    }
+
+    const CH_1: u8 = 1;
+    const CH_11: u8 = 11;
+    const CH_36: u8 = 36;
+    const FREQ_2412: u32 = 2412;
+    const FREQ_2462: u32 = 2462;
+    const FREQ_5180: u32 = 5180;
+    const FC_PROBE_REQ: u16 = (management_subtype::PROBE_REQUEST as u16) << 4;
+    const TEST_BEACON_INTERVAL: Duration = Duration::from_secs(60);
+    const TEST_FAST_BEACON_INTERVAL: Duration = Duration::from_millis(10);
+    const TEST_RECV_TIMEOUT: Duration = Duration::from_secs(2);
+
+    struct RegisteredAp {
+        shared_keys: Arc<SharedKeyStore>,
+        client: ApClient,
+        to_ap: mpsc::UnboundedSender<bytes::Bytes>,
+        rx: mpsc::UnboundedReceiver<ApDownlinkFrame>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl RegisteredAp {
+        async fn stop(self) {
+            self.handle.abort();
+            let _ = self.handle.await;
+        }
+    }
+
+    async fn start_registered_ap(id: ApId, channel: u8, sta: Option<MacAddr>) -> RegisteredAp {
+        let shared_keys = Arc::new(SharedKeyStore::new());
+        let mut actor = ApActor::new(Arc::clone(&shared_keys));
+        let config = ApConfig { bssid: SHARED_BSSID, channel, ..ApConfig::default() };
+        if id == DEFAULT_AP_ID {
+            actor.default_ap_config = Some(config.clone());
+        }
+        let mut ap = ApState::new(id, config);
+        if let Some(mac) = sta {
+            ap.associations.insert(mac);
+        }
+        actor.aps.insert(id, ap);
+        let (runner, client) = crate::new();
+        let handle = tokio::spawn(runner.run(actor));
+        let (to_ap, to_ap_rx) = mpsc::unbounded_channel();
+        let (downlink_tx, rx) = mpsc::unbounded_channel();
+        client
+            .register(
+                Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(to_ap_rx)),
+                downlink_tx,
+                Arc::clone(&shared_keys),
+                TEST_BEACON_INTERVAL,
+            )
+            .await
+            .unwrap();
+        RegisteredAp { shared_keys, client, to_ap, rx, handle }
+    }
+
+    fn take_single_deauth(rx: &mut mpsc::UnboundedReceiver<ApDownlinkFrame>) -> ApDownlinkFrame {
+        let mut deauths = Vec::new();
+        while let Ok(downlink) = rx.try_recv() {
+            let frame = Ieee80211::decode(&downlink.frame).expect("valid 802.11 frame");
+            if frame.is_mgmt() && frame.stype() == management_subtype::DEAUTHENTICATION {
+                deauths.push(downlink);
+            }
+        }
+        let [deauth] = deauths.try_into().expect("expected 1 deauth frame");
+        deauth
+    }
+
+    async fn recv_first(
+        rx: &mut mpsc::UnboundedReceiver<ApDownlinkFrame>,
+        pred: fn(&ApDownlinkFrame) -> bool,
+    ) -> ApDownlinkFrame {
+        tokio::time::timeout(TEST_RECV_TIMEOUT, async {
+            loop {
+                let item = rx.recv().await.expect("downlink channel closed");
+                if pred(&item) {
+                    break item;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for downlink frame")
+    }
+
+    fn is_mgmt_subtype(downlink: &ApDownlinkFrame, stype: u8) -> bool {
+        Ieee80211::decode(&downlink.frame).is_ok_and(|f| f.is_mgmt() && f.stype() == stype)
+    }
+
+    fn build_probe_req(da: MacAddr, sa: MacAddr) -> bytes::Bytes {
+        let mut raw = MacHeader3Addr::new(
+            FrameControl::new(FC_PROBE_REQ),
+            0,
+            da,
+            sa,
+            da,
+            SequenceControl::new(0),
+        )
+        .as_bytes()
+        .to_vec();
+        write_ie(&mut raw, tags::SSID, &[]).unwrap();
+        bytes::Bytes::from(raw)
+    }
+
+    #[tokio::test]
+    async fn test_delete_deauth_carries_ap_freq_and_clears_key_store() {
+        let mut ap = start_registered_ap(SURVIVOR_AP_ID, CH_11, Some(TEST_STA)).await;
+        ap.client.destroy_ap(SURVIVOR_AP_ID.0).await.unwrap();
+
+        assert_eq!(ap.shared_keys.get_bssid_freq(&SHARED_BSSID), None);
+        assert_eq!(take_single_deauth(&mut ap.rx).freq_mhz, Some(FREQ_2462));
+        ap.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_channel_update_preserves_queued_deauth_freq() {
+        let mut ap = start_registered_ap(SURVIVOR_AP_ID, CH_11, Some(TEST_STA)).await;
+        ap.client.disconnect(SURVIVOR_AP_ID.0, TEST_STA.to_string()).await.unwrap();
+        ap.client.update_ap_config(SURVIVOR_AP_ID.0, None, Some(CH_36), None, None).await.unwrap();
+
+        assert_eq!(ap.shared_keys.get_bssid_freq(&SHARED_BSSID), Some(FREQ_5180));
+        assert_eq!(take_single_deauth(&mut ap.rx).freq_mhz, Some(FREQ_2462));
+        ap.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_combined_channel_update_and_force_disconnect_uses_prior_freq() {
+        let mut ap = start_registered_ap(SURVIVOR_AP_ID, CH_11, Some(TEST_STA)).await;
+        ap.client
+            .update_ap_config(
+                SURVIVOR_AP_ID.0,
+                None,
+                Some(CH_36),
+                Some(vec![TEST_STA.to_string()]),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(ap.shared_keys.get_bssid_freq(&SHARED_BSSID), Some(FREQ_5180));
+        assert_eq!(take_single_deauth(&mut ap.rx).freq_mhz, Some(FREQ_2462));
+        ap.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_reset_after_default_ap_channel_update_preserves_queued_deauth_freq() {
+        let mut ap = start_registered_ap(DEFAULT_AP_ID, CH_1, Some(TEST_STA)).await;
+        ap.client.update_ap_config(DEFAULT_AP_ID.0, None, Some(CH_36), None, None).await.unwrap();
+        ap.client.disconnect(DEFAULT_AP_ID.0, TEST_STA.to_string()).await.unwrap();
+        ap.client.reset().await.unwrap();
+
+        assert_eq!(ap.shared_keys.get_bssid_freq(&SHARED_BSSID), Some(FREQ_2412));
+        assert_eq!(take_single_deauth(&mut ap.rx).freq_mhz, Some(FREQ_5180));
+        ap.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_delayed_frame_preserves_freq_after_channel_update() {
+        let shared_keys = Arc::new(SharedKeyStore::new());
+        let mut actor = ApActor::new(Arc::clone(&shared_keys));
+        let config = ApConfig { bssid: SHARED_BSSID, channel: CH_11, ..ApConfig::default() };
+        let mut state = ApState::new(SURVIVOR_AP_ID, config);
+        state.delayed_frames.push_back((
+            Instant::now(),
+            ApDownlinkFrame::from_channel(bytes::Bytes::from_static(b"m1"), CH_11),
+        ));
+        actor.aps.insert(SURVIVOR_AP_ID, state);
+        let (runner, client) = crate::new();
+        let handle = tokio::spawn(runner.run(actor));
+        client.update_ap_config(SURVIVOR_AP_ID.0, None, Some(CH_36), None, None).await.unwrap();
+        let (downlink_tx, mut rx) = mpsc::unbounded_channel();
+        client
+            .register(
+                Box::pin(tokio_stream::pending()),
+                downlink_tx,
+                Arc::clone(&shared_keys),
+                TEST_FAST_BEACON_INTERVAL,
+            )
+            .await
+            .unwrap();
+
+        let delayed = recv_first(&mut rx, |item| item.frame.as_ref() == b"m1").await;
+        assert_eq!(delayed.freq_mhz, Some(FREQ_2462));
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn test_beacon_carries_ap_channel_freq() {
+        let mut ap = start_registered_ap(SURVIVOR_AP_ID, CH_36, None).await;
+        let beacon =
+            recv_first(&mut ap.rx, |item| is_mgmt_subtype(item, management_subtype::BEACON)).await;
+        assert_eq!(beacon.freq_mhz, Some(FREQ_5180));
+        ap.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_broadcast_probe_response_carries_ap_channel_freq() {
+        let mut ap = start_registered_ap(SURVIVOR_AP_ID, CH_36, None).await;
+        ap.to_ap.send(build_probe_req(MacAddr::BROADCAST, TEST_STA)).unwrap();
+
+        let resp = recv_first(&mut ap.rx, |item| {
+            is_mgmt_subtype(item, management_subtype::PROBE_RESPONSE)
+        })
+        .await;
+        assert_eq!(resp.freq_mhz, Some(FREQ_5180));
+        ap.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_unicast_probe_response_carries_ap_channel_freq() {
+        let mut ap = start_registered_ap(SURVIVOR_AP_ID, CH_36, None).await;
+        ap.to_ap.send(build_probe_req(SHARED_BSSID, OTHER_STA)).unwrap();
+
+        let resp = recv_first(&mut ap.rx, |item| {
+            is_mgmt_subtype(item, management_subtype::PROBE_RESPONSE)
+        })
+        .await;
+        assert_eq!(resp.freq_mhz, Some(FREQ_5180));
+        ap.stop().await;
     }
 }

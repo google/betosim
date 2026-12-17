@@ -13,12 +13,20 @@
 // limitations under the License.
 
 use actor_framework::{ActorLifecycle, DynContext};
+use ap_actor::ApDownlinkFrame;
+use futures::StreamExt;
 use netsim_model::ChipId;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{error, info};
 
 use crate::wifi_actor::WifiActor;
+
+#[derive(Clone, Debug)]
+pub enum WifiTypedStream {
+    ApDownlink(ApDownlinkFrame),
+    Mdns(bytes::Bytes),
+}
 
 /// ID for the Slirp infrastructure stream
 pub(crate) const SLIRP_ID: ChipId = ChipId(u32::MAX - 1);
@@ -40,7 +48,10 @@ impl ActorLifecycle for WifiActor {
             // Downlink: AP -> Wifi (AP writes to tx, Wifi reads from rx)
             let (ap_downlink_tx, ap_downlink_rx) = create_channel_stream();
 
-            ctx.add_typed_stream(AP_SUBSCRIPTION_ID, Box::pin(ap_downlink_rx));
+            ctx.add_typed_stream(
+                AP_SUBSCRIPTION_ID,
+                Box::pin(ap_downlink_rx.map(WifiTypedStream::ApDownlink)),
+            );
 
             // Set initial beacon interval to 100ms
             if let Err(error) = ap_client
@@ -126,17 +137,20 @@ impl ActorLifecycle for WifiActor {
 
     async fn on_typed_stream(
         &mut self,
-        id: usize,
-        packet: bytes::Bytes,
+        _id: usize,
+        packet: WifiTypedStream,
         _ctx: &mut DynContext<Self>,
     ) {
-        if id == AP_SUBSCRIPTION_ID {
-            self.medium.handle_ap_frame(&packet, self.clock.now());
-            self.flush_medium_queues().await;
-        } else if id == MDNS_SUBSCRIPTION_ID {
-            let res = self.medium.process_ieee8023_response(&packet, self.clock.now());
-            self.medium.wifi_stats.log_outcome(res, |_, ()| {});
-            self.flush_medium_queues().await;
+        match packet {
+            WifiTypedStream::ApDownlink(downlink) => {
+                self.medium.handle_ap_frame(&downlink.frame, downlink.freq_mhz, self.clock.now());
+                self.flush_medium_queues().await;
+            }
+            WifiTypedStream::Mdns(packet) => {
+                let res = self.medium.process_ieee8023_response(&packet, self.clock.now());
+                self.medium.wifi_stats.log_outcome(res, |_, ()| {});
+                self.flush_medium_queues().await;
+            }
         }
     }
 }
@@ -156,7 +170,7 @@ where
     Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
 {
     let (mdns_tx, mdns_rx) = create_channel_stream();
-    ctx.add_typed_stream(MDNS_SUBSCRIPTION_ID, Box::pin(mdns_rx));
+    ctx.add_typed_stream(MDNS_SUBSCRIPTION_ID, Box::pin(mdns_rx.map(WifiTypedStream::Mdns)));
 
     tokio::spawn(async move {
         if let Err(error) = run(mdns_tx).await {
@@ -176,18 +190,26 @@ mod tests {
     use actor_framework::ResourceActor;
     use ap_actor::{ApActor, ApClient, SharedKeyStore};
     use common::util::netsim_logger::{ErrorStatsLayer, ErrorStatsTable};
-    use netsim_packets::MacAddress;
+    use netsim_packets::{
+        FrameControl, HwsimAttrSet, HwsimMsg, Ieee80211, MacAddr, MacAddress, MacHeader3Addr,
+        SequenceControl, management_subtype,
+    };
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::layer::SubscriberExt;
+    use zerocopy::IntoBytes;
 
     use super::*;
     use crate::{MockClock, test_support::NoopContext};
 
-    const MDNS_TEST_CHIP_ID: ChipId = ChipId(1);
-    const MDNS_TEST_STA_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x10];
+    const TEST_CHIP_ID: ChipId = ChipId(1);
+    const TEST_STA_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x10];
     const MDNS_TEST_HOST_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 50);
+    const FC_SUBTYPE_SHIFT: u16 = 4;
+    const AP_TEST_FREQ_MHZ: u32 = 2462;
+    const SCAN_TEST_FREQ_MHZ: u32 = 5180;
+    const AP_TEST_BSSID: [u8; 6] = [0x02, 0xAA, 0x00, 0x00, 0x00, 0x11];
 
-    fn mdns_test_actor() -> (WifiActor, tokio::sync::mpsc::UnboundedReceiver<bytes::Bytes>) {
+    fn test_actor() -> (WifiActor, tokio::sync::mpsc::UnboundedReceiver<bytes::Bytes>) {
         let (_dev_runner, dev_base) = ResourceActor::<device_actor::DeviceActor>::new(1);
         let device_client = device_actor::DeviceClient::new(Box::new(dev_base));
         let mut actor = WifiActor::new(
@@ -199,10 +221,9 @@ mod tests {
             Arc::new(MockClock::new()),
             false,
         );
-        let sta_mac = MacAddress::new(MDNS_TEST_STA_MAC);
-        actor.medium.insert_station_for_test(MDNS_TEST_CHIP_ID.0, sta_mac);
+        actor.medium.insert_station_for_test(TEST_CHIP_ID.0, MacAddress::new(TEST_STA_MAC));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        actor.senders.insert(MDNS_TEST_CHIP_ID, tx);
+        actor.senders.insert(TEST_CHIP_ID, tx);
         (actor, rx)
     }
 
@@ -245,12 +266,18 @@ mod tests {
 
     #[tokio::test]
     async fn test_on_typed_stream_mdns_without_ap_drops_cleanly() {
-        let (mut actor, mut rx) = mdns_test_actor();
+        let (mut actor, mut rx) = test_actor();
         let mdns_eth =
             crate::mdns_forwarder::create_mdns_frame(b"host-mdns-no-ap", MDNS_TEST_HOST_IP);
 
         let mut ctx = NoopContext;
-        actor.on_typed_stream(MDNS_SUBSCRIPTION_ID, bytes::Bytes::from(mdns_eth), &mut ctx).await;
+        actor
+            .on_typed_stream(
+                MDNS_SUBSCRIPTION_ID,
+                WifiTypedStream::Mdns(bytes::Bytes::from(mdns_eth)),
+                &mut ctx,
+            )
+            .await;
 
         assert!(rx.try_recv().is_err(), "host mDNS must drop cleanly when no AP is active");
         let stats = crate::stats::to_proto(&actor.medium.wifi_stats).wifi_stats;
@@ -265,13 +292,13 @@ mod tests {
         let table = Arc::new(ErrorStatsTable::new());
         let subscriber =
             tracing_subscriber::registry().with(ErrorStatsLayer::with_table(Arc::clone(&table)));
-        let (mut actor, mut rx) = mdns_test_actor();
+        let (mut actor, mut rx) = test_actor();
 
         let mut ctx = NoopContext;
         actor
             .on_typed_stream(
                 MDNS_SUBSCRIPTION_ID,
-                bytes::Bytes::from_static(&[0x01, 0x02, 0x03]),
+                WifiTypedStream::Mdns(bytes::Bytes::from_static(&[0x01, 0x02, 0x03])),
                 &mut ctx,
             )
             .with_subscriber(subscriber)
@@ -282,5 +309,55 @@ mod tests {
         assert_eq!(stats.hostapd_frames_rx(), 0);
         assert_eq!(stats.other_errors(), 1);
         assert_eq!(table.snapshot(), vec![(wifi::err::Code::StatsInternalError as u32, 1)]);
+    }
+
+    #[tokio::test]
+    async fn test_on_typed_stream_ap_downlink_forwards_carried_freq() {
+        let (mut actor, mut rx) = test_actor();
+        let sta_mac = MacAddress::new(TEST_STA_MAC);
+        let scan_probe = MacHeader3Addr::new(
+            FrameControl::new(u16::from(management_subtype::PROBE_REQUEST) << FC_SUBTYPE_SHIFT),
+            0,
+            MacAddr::BROADCAST,
+            MacAddr::new(TEST_STA_MAC),
+            MacAddr::BROADCAST,
+            SequenceControl::new(0),
+        );
+        let scan_msg = wifi::create_hwsim_msg_from_frame(
+            &Ieee80211::decode(scan_probe.as_bytes()).unwrap(),
+            &sta_mac,
+            SCAN_TEST_FREQ_MHZ,
+            Some(&sta_mac),
+        )
+        .unwrap();
+        actor
+            .process_guest_packet(
+                TEST_CHIP_ID.0,
+                bytes::Bytes::from(scan_msg.encode_to_vec().unwrap()),
+            )
+            .await;
+        while rx.try_recv().is_ok() {}
+
+        let bssid = MacAddr::new(AP_TEST_BSSID);
+        let beacon = MacHeader3Addr::new(
+            FrameControl::new(u16::from(management_subtype::BEACON) << FC_SUBTYPE_SHIFT),
+            0,
+            MacAddr::BROADCAST,
+            bssid,
+            bssid,
+            SequenceControl::new(0),
+        );
+        let downlink = ApDownlinkFrame::new(
+            bytes::Bytes::copy_from_slice(beacon.as_bytes()),
+            Some(AP_TEST_FREQ_MHZ),
+        );
+        let mut ctx = NoopContext;
+        actor
+            .on_typed_stream(AP_SUBSCRIPTION_ID, WifiTypedStream::ApDownlink(downlink), &mut ctx)
+            .await;
+
+        let delivered = rx.try_recv().unwrap();
+        let hwsim = HwsimMsg::decode_full(&delivered).unwrap();
+        assert_eq!(HwsimAttrSet::parse(&hwsim.attributes).unwrap().freq, Some(AP_TEST_FREQ_MHZ));
     }
 }

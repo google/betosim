@@ -550,7 +550,7 @@ impl<K: KeyStore> Medium<K> {
         self.wifi_stats.log_outcome(res, |_, ()| {});
         if acked {
             for resp in responses {
-                let res = self.transmit_from_infra(&resp, now);
+                let res = self.transmit_from_infra(&resp, None, now);
                 self.wifi_stats.log_outcome(res, |_, ()| {});
             }
         }

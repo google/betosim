@@ -21,7 +21,7 @@ use std::{
 
 use actor_framework::ResourceActor;
 use ap_actor::{
-    ApActor, ApClient,
+    ApActor, ApClient, ApDownlinkFrame,
     ffi::{DigestType, Hmac, Pbkdf2HmacSha1},
 };
 use bytes::Bytes;
@@ -291,7 +291,7 @@ pub struct World {
     raw_chips: HashMap<u32, ChipChannels>,
     mock_gateway: Option<MockGateway>,
     // Injector for AP packets
-    pub ap_injector: mpsc::UnboundedSender<Bytes>,
+    pub ap_injector: mpsc::UnboundedSender<ApDownlinkFrame>,
     pub device_action_rx: mpsc::UnboundedReceiver<DeviceAction>,
     pub baseline_stats: Option<netsim_proto::stats::WifiStats>,
     pub mock_clock: std::sync::Arc<wifi_actor::MockClock>,
@@ -501,7 +501,7 @@ impl World {
 
         let ap_client_interceptor = {
             let capture_tx = capture_tx_arc.clone();
-            move |sink: &mpsc::UnboundedSender<Bytes>| {
+            move |sink: &mpsc::UnboundedSender<ApDownlinkFrame>| {
                 let _ = capture_tx.send(sink.clone());
             }
         };
@@ -960,7 +960,9 @@ impl World {
                 .unwrap();
         let bytes = ieee80211.encode_to_vec().unwrap();
 
-        self.ap_injector.send(Bytes::from(bytes)).expect("Failed to inject AP packet");
+        self.ap_injector
+            .send(ApDownlinkFrame::new(Bytes::from(bytes), None))
+            .expect("Failed to inject AP packet");
     }
 
     pub async fn when_infra_transmits_unicast_to_mac(&mut self, dst_mac: [u8; 6], payload: &str) {
@@ -971,7 +973,9 @@ impl World {
                 .unwrap();
         let bytes = ieee80211.encode_to_vec().unwrap();
 
-        self.ap_injector.send(Bytes::from(bytes)).expect("Failed to inject AP packet");
+        self.ap_injector
+            .send(ApDownlinkFrame::new(Bytes::from(bytes), None))
+            .expect("Failed to inject AP packet");
     }
 
     pub async fn when_infra_transmits_multicast(&mut self, payload: &str) {
@@ -984,7 +988,9 @@ impl World {
                 .unwrap();
         let bytes = ieee80211.encode_to_vec().unwrap();
 
-        self.ap_injector.send(Bytes::from(bytes)).expect("Failed to inject AP multicast packet");
+        self.ap_injector
+            .send(ApDownlinkFrame::new(Bytes::from(bytes), None))
+            .expect("Failed to inject AP multicast packet");
     }
 
     /// Simulates a Chip transmitting a Data Frame (ToDS=1) to another Chip via

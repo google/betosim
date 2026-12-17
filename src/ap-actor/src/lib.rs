@@ -32,8 +32,8 @@ use actor_framework::ResourceActor;
 
 pub use crate::{
     ap_actor::{
-        ApActor, ApActorUpdate, ApConfig, ApId, ApReq, ApResponse, ApState, ApUpdate,
-        DEFAULT_AP_BSSID, EXPECTED_DEFAULT_AP_BSSID, expected_default_ap_bssid,
+        ApActor, ApActorUpdate, ApConfig, ApDownlinkFrame, ApId, ApReq, ApResponse, ApState,
+        ApUpdate, DEFAULT_AP_BSSID, EXPECTED_DEFAULT_AP_BSSID, expected_default_ap_bssid,
     },
     ap_client::ApClient,
     error::ApError,

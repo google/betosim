@@ -1212,7 +1212,7 @@ mod tests {
 
     fn route_freqs(medium: &mut Medium<TestKeyStore>, dst: [u8; 6]) -> Vec<Option<u32>> {
         let frame = from_ap_or_to_ap(FrameDirection::FromAp, dst, BSSID_MAC);
-        medium.route_infra_packet(frame, Duration::ZERO).unwrap();
+        medium.route_infra_packet(frame, None, Duration::ZERO).unwrap();
         medium
             .drain_guest_packets()
             .map(|(_, b)| netsim_packets::HwsimMsg::decode_full(&b).unwrap().attributes)
@@ -1575,7 +1575,7 @@ mod tests {
             SequenceControl::new(0),
         );
         let ibss = Ieee80211::decode(header.as_bytes()).unwrap();
-        medium.route_infra_packet(ibss, Duration::ZERO).unwrap();
+        medium.route_infra_packet(ibss, None, Duration::ZERO).unwrap();
         let out: Vec<_> = medium.drain_guest_packets().collect();
         assert_eq!(out_signal(&out), Some((-63_i32).cast_unsigned()));
     }
@@ -1586,7 +1586,7 @@ mod tests {
         let (mut medium, m1, m2) = two_guest_medium((a, a), (b, b));
         medium.set_chip_links(2, [(1, -63)]);
         let from_ds = from_ap_or_to_ap(netsim_packets::FrameDirection::FromAp, m1.bytes, m2.bytes);
-        medium.route_infra_packet(from_ds, Duration::ZERO).unwrap();
+        medium.route_infra_packet(from_ds, None, Duration::ZERO).unwrap();
         let out: Vec<_> = medium.drain_guest_packets().collect();
         assert_eq!(out_signal(&out), Some((-30_i32).cast_unsigned()));
     }
@@ -1597,7 +1597,7 @@ mod tests {
         let (mut medium, m1, m2) = two_guest_medium((a, a), (b, b));
         medium.key_store.add_bssid_with_freq(MacAddress::new(BSSID_MAC), 5180);
         let from_ds = from_ap_or_to_ap(netsim_packets::FrameDirection::FromAp, m1.bytes, m2.bytes);
-        medium.route_infra_packet(from_ds, Duration::ZERO).unwrap();
+        medium.route_infra_packet(from_ds, None, Duration::ZERO).unwrap();
         let out: Vec<_> = medium.drain_guest_packets().collect();
         assert_eq!(out_signal(&out), Some((-37_i32).cast_unsigned()));
     }
@@ -1610,7 +1610,7 @@ mod tests {
         medium.key_store.add_ap_station(ap_info(1, bssid, 2412));
         medium.key_store.add_bssid_with_freq(bssid, 5180);
         let from_ds = from_ap_or_to_ap(netsim_packets::FrameDirection::FromAp, m1.bytes, m2.bytes);
-        medium.route_infra_packet(from_ds, Duration::ZERO).unwrap();
+        medium.route_infra_packet(from_ds, None, Duration::ZERO).unwrap();
         let out: Vec<_> = medium.drain_guest_packets().collect();
         assert_eq!(out_signal(&out), Some((-37_i32).cast_unsigned()));
     }

@@ -17,7 +17,10 @@ use netsim_model::ChipId;
 use netsim_packets::{Ieee80211, management_subtype};
 use tracing::{debug, info, warn};
 
-use crate::ap_actor::{ApActor, ApId, WIFI_STREAM_ID};
+use crate::{
+    ap_actor::{ApActor, ApDownlinkFrame, ApId, WIFI_STREAM_ID},
+    service::channel_to_freq,
+};
 
 impl ActorLifecycle for ApActor {
     async fn on_start(&mut self, _ctx: &mut DynContext<Self>) {
@@ -54,8 +57,9 @@ impl ActorLifecycle for ApActor {
 
                 // Beacon generation logic
                 if let Ok(frames) = self.manager.generate_beacon(ap, interval) {
+                    let channel = ap.config.channel;
                     for frame in frames {
-                        if sink.send(frame).is_err() {
+                        if sink.send(ApDownlinkFrame::from_channel(frame, channel)).is_err() {
                             warn!(
                                 code = crate::err::Code::BeaconSinkClosed as u32,
                                 "Sink closed, stopping ApActor"
@@ -106,7 +110,8 @@ impl ActorLifecycle for ApActor {
                         ctx,
                     ) {
                         for frame in frames {
-                            let _ = sink.send(frame);
+                            let _ =
+                                sink.send(ApDownlinkFrame::from_channel(frame, ap.config.channel));
                         }
                     }
                 }
@@ -121,6 +126,7 @@ impl ActorLifecycle for ApActor {
                 );
             let src = ieee_frame.get_source();
             let mut frames_to_send = Vec::new();
+            let mut response_freq_mhz = None;
             let mut clear_other_aps = false;
             let mut handled = false;
             if self.sink.is_some() {
@@ -141,6 +147,7 @@ impl ActorLifecycle for ApActor {
                             clear_other_aps = is_assoc_or_reassoc_req
                                 && ap.associations.contains(&src)
                                 && self.shared_keys.get_station_bssid(&src) == Some(dest);
+                            response_freq_mhz = channel_to_freq(ap.config.channel);
                             frames_to_send = frames;
                         }
                         handled = true;
@@ -159,7 +166,7 @@ impl ActorLifecycle for ApActor {
 
             if let Some(sink) = &self.sink {
                 for frame in frames_to_send {
-                    if sink.send(frame).is_err() {
+                    if sink.send(ApDownlinkFrame::new(frame, response_freq_mhz)).is_err() {
                         warn!(
                             code = crate::err::Code::UnicastResponseSinkClosed as u32,
                             "Sink closed, stopping ApActor"
