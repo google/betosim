@@ -32,7 +32,11 @@ use std::{
     time::Duration,
 };
 
-use tokio::{sync::Mutex, task::JoinHandle};
+use tokio::{
+    sync::{Mutex, Semaphore},
+    task::JoinHandle,
+    time::Instant,
+};
 use tracing::{info, warn};
 
 use super::ini_file::{IniParserOptions, parse_ini};
@@ -66,9 +70,15 @@ impl NetsimConfig {
 // entries); remaining siblings still rely on active and in-memory MAC deduplication.
 const MAX_AVD_SCAN_ENTRIES: usize = 512;
 const MAX_AVD_RAW_SCAN_MULTIPLIER: usize = 4;
-// Bound AVD scan wait against emulator startup budgets; timeouts degrade to in-memory
-// allocation without disk writes.
-const AVD_SCAN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounds AVD scan and validation waits against startup budgets; timeouts
+/// degrade to in-memory allocation without disk writes.
+pub const AVD_SCAN_TIMEOUT: Duration = Duration::from_secs(5);
+// Cap concurrent blocking AVD validation and scan tasks (8 vs Tokio's 512
+// default blocking threads; persist_netsim_mac_excluding stays separate) so 8
+// stalled syscalls on unauthenticated inputs cannot exhaust the pool and later
+// loads degrade to ephemeral MACs.
+const MAX_CONCURRENT_AVD_BLOCKING_TASKS: usize = 8;
+static AVD_BLOCKING_SEMAPHORE: Semaphore = Semaphore::const_new(MAX_CONCURRENT_AVD_BLOCKING_TASKS);
 static PERSIST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn list_avd_ini_files_bounded(
@@ -143,20 +153,35 @@ fn get_path_from_avd_ini(ini_content: &str) -> Result<PathBuf, String> {
 const MAX_INI_FILE_BYTES: u64 = 64 * 1024;
 
 fn read_ini_file_bounded(path: &Path) -> Result<String, Box<dyn Error>> {
-    let metadata = fs::metadata(path)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(format!("INI path is not a regular file: {}", path.display()).into());
     }
     if metadata.len() > MAX_INI_FILE_BYTES {
         return Err(format!("INI file exceeds maximum size: {}", path.display()).into());
     }
-    let file = fs::File::open(path)?;
     let mut content = String::new();
     file.take(MAX_INI_FILE_BYTES + 1).read_to_string(&mut content)?;
     if content.len() as u64 > MAX_INI_FILE_BYTES {
         return Err(format!("INI file exceeds maximum size: {}", path.display()).into());
     }
     Ok(content)
+}
+
+/// Reads a bounded `.ini` file without following final symlinks or blocking on
+/// FIFOs (on Unix) and returns its trimmed `path=` target.
+pub fn read_avd_ini_target_path(ini_path: &Path) -> Option<PathBuf> {
+    let content = read_ini_file_bounded(ini_path).ok()?;
+    get_path_from_avd_ini(&content).ok()
 }
 
 fn get_avd_data_path(avd_path: &Path) -> Result<PathBuf, Box<dyn Error>> {
@@ -185,18 +210,172 @@ fn has_avd_extension(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("avd"))
 }
 
-/// Returns true when `path` is a real (non-symlink) AVD directory and not netsimd's discovery dir.
+fn canonicalize_avd_parent(path: &Path) -> Option<PathBuf> {
+    let trimmed = path.components().as_path();
+    let file_name = trimmed.file_name()?;
+    let parent = trimmed.parent()?;
+    let normalized = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    Some(fs::canonicalize(normalized).ok()?.join(file_name))
+}
+
+/// Canonicalizes `path` while rejecting a final-component symlink.
+///
+/// Ancestor symlinks (such as `/var` -> `/private/var` on macOS) are preserved,
+/// and canonicalization runs after the symlink check so case-insensitive
+/// filesystems still normalize final-component casing.
+pub fn resolve_non_symlink_path(path: &Path) -> io::Result<PathBuf> {
+    let Some(candidate) = canonicalize_avd_parent(path) else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("AVD path not found: {}", path.display()),
+        ));
+    };
+    if fs::symlink_metadata(&candidate)?.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Refusing symlinked AVD path: {}", candidate.display()),
+        ));
+    }
+    let canonical = fs::canonicalize(&candidate)?;
+    if canonical.parent() != candidate.parent()
+        || fs::symlink_metadata(&candidate)?.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Refusing symlinked AVD path: {}", candidate.display()),
+        ));
+    }
+    Ok(canonical)
+}
+
+#[cfg(unix)]
+fn check_avd_dir_mode(stat: &nix::sys::stat::FileStat) -> io::Result<()> {
+    use nix::sys::stat::Mode;
+
+    if Mode::from_bits_truncate(stat.st_mode).contains(Mode::S_IWOTH) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Refusing to use world-writable AVD directory",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_avd_dir_owner(
+    stat: &nix::sys::stat::FileStat,
+    expected_uid: nix::unistd::Uid,
+) -> io::Result<()> {
+    if stat.st_uid != expected_uid.as_raw() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Refusing to use AVD directory owned by another user",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_regular_file(stat: &nix::sys::stat::FileStat) -> bool {
+    use nix::sys::stat::SFlag;
+
+    (SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT) == SFlag::S_IFREG
+}
+
+#[cfg(unix)]
+fn is_owned_regular_file(stat: &nix::sys::stat::FileStat, expected_uid: nix::unistd::Uid) -> bool {
+    is_regular_file(stat) && stat.st_uid == expected_uid.as_raw()
+}
+
+/// Returns true when `ini_path` is a regular (non-symlink) file and, on Unix,
+/// resides in a non-world-writable directory and is owned by the effective
+/// user.
+pub fn is_trusted_avd_ini(ini_path: &Path) -> bool {
+    is_trusted_avd_ini_with_uid(
+        ini_path,
+        #[cfg(unix)]
+        nix::unistd::geteuid,
+    )
+}
+
+fn is_trusted_avd_ini_with_uid(
+    ini_path: &Path,
+    #[cfg(unix)] expected_uid: impl FnOnce() -> nix::unistd::Uid,
+) -> bool {
+    let path = ini_path.components().as_path();
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    #[cfg(unix)]
+    {
+        use nix::sys::stat::{lstat, stat};
+
+        let Ok(parent_stat) = stat(parent) else {
+            return false;
+        };
+        if check_avd_dir_mode(&parent_stat).is_err() {
+            return false;
+        }
+        let Ok(ini_stat) = lstat(path) else {
+            return false;
+        };
+        if !is_regular_file(&ini_stat) {
+            return false;
+        }
+        is_owned_regular_file(&ini_stat, expected_uid())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+        fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+    }
+}
+
+/// Returns true when `path` is a real (non-symlink) AVD directory, not
+/// netsimd's discovery directory, and (on Unix) owned by the effective user
+/// and not world-writable.
 pub fn is_avd_directory(path: &Path) -> bool {
     is_avd_directory_excluding(path, &super::os_utils::discovery_directory_path())
 }
 
 fn is_avd_directory_excluding(path: &Path, discovery_dir: &Path) -> bool {
+    is_avd_directory_with_uid(
+        path,
+        discovery_dir,
+        #[cfg(unix)]
+        nix::unistd::geteuid,
+    )
+}
+
+fn is_avd_directory_with_uid(
+    path: &Path,
+    discovery_dir: &Path,
+    #[cfg(unix)] expected_uid: impl FnOnce() -> nix::unistd::Uid,
+) -> bool {
     let path = path.components().as_path();
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
+    #[cfg(unix)]
+    let dir_stat = {
+        use nix::sys::stat::{SFlag, lstat};
+
+        let Ok(stat) = lstat(path) else {
+            return false;
+        };
+        if (SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT) != SFlag::S_IFDIR
+            || check_avd_dir_mode(&stat).is_err()
+        {
+            return false;
+        }
+        stat
     };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return false;
+    #[cfg(not(unix))]
+    {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return false;
+        }
     }
     let Ok(canon_path) = fs::canonicalize(path) else {
         return false;
@@ -208,8 +387,30 @@ fn is_avd_directory_excluding(path: &Path, discovery_dir: &Path) -> bool {
             if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
         Err(_) => return false,
     }
-    has_avd_extension(path)
-        || fs::symlink_metadata(path.join("config.ini")).is_ok_and(|m| m.is_file())
+    #[cfg(unix)]
+    {
+        let config_stat = if has_avd_extension(path) {
+            None
+        } else {
+            let Ok(stat) = nix::sys::stat::lstat(&path.join("config.ini")) else {
+                return false;
+            };
+            if !is_regular_file(&stat) {
+                return false;
+            }
+            Some(stat)
+        };
+        // Defer `geteuid()` until path markers pass so non-AVD inputs never
+        // invoke it inside stricter sandboxes.
+        let uid = expected_uid();
+        check_avd_dir_owner(&dir_stat, uid).is_ok()
+            && config_stat.is_none_or(|stat| is_owned_regular_file(&stat, uid))
+    }
+    #[cfg(not(unix))]
+    {
+        has_avd_extension(path)
+            || fs::symlink_metadata(path.join("config.ini")).is_ok_and(|m| m.is_file())
+    }
 }
 
 fn write_netsim_ini_atomic(avd_dir: &Path, config: &NetsimConfig) -> io::Result<()> {
@@ -230,10 +431,20 @@ fn write_netsim_ini_pinned(
     discovery_dir: &Path,
     config: &NetsimConfig,
 ) -> io::Result<()> {
+    write_netsim_ini_pinned_for_uid(avd_dir, discovery_dir, config, nix::unistd::geteuid)
+}
+
+#[cfg(unix)]
+fn write_netsim_ini_pinned_for_uid(
+    avd_dir: &Path,
+    discovery_dir: &Path,
+    config: &NetsimConfig,
+    expected_uid: impl FnOnce() -> nix::unistd::Uid,
+) -> io::Result<()> {
     use nix::{
         errno::Errno,
         fcntl::{AtFlags, OFlag, open, openat, renameat},
-        sys::stat::{Mode, SFlag, fstat, fstatat, stat},
+        sys::stat::{Mode, fstat, fstatat, stat},
         unistd::{UnlinkatFlags, unlinkat},
     };
 
@@ -244,6 +455,7 @@ fn write_netsim_ini_pinned(
         Mode::empty(),
     )?;
     let dir_stat = fstat(&dir_fd)?;
+    check_avd_dir_mode(&dir_stat)?;
     match stat(discovery_dir) {
         Ok(disc_stat)
             if (dir_stat.st_dev, dir_stat.st_ino) == (disc_stat.st_dev, disc_stat.st_ino) =>
@@ -256,12 +468,23 @@ fn write_netsim_ini_pinned(
         Ok(_) | Err(Errno::ENOENT | Errno::ENOTDIR) => {}
         Err(error) => return Err(error.into()),
     }
-    let has_config_ini = || {
-        fstatat(&dir_fd, "config.ini", AtFlags::AT_SYMLINK_NOFOLLOW).is_ok_and(|st| {
-            (SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT) == SFlag::S_IFREG
-        })
+    let config_stat = if has_avd_extension(path) {
+        None
+    } else {
+        let st = fstatat(&dir_fd, "config.ini", AtFlags::AT_SYMLINK_NOFOLLOW)
+            .ok()
+            .filter(is_regular_file)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Refusing to persist netsim.ini outside an AVD directory",
+                )
+            })?;
+        Some(st)
     };
-    if !has_avd_extension(path) && !has_config_ini() {
+    let uid = expected_uid();
+    check_avd_dir_owner(&dir_stat, uid)?;
+    if config_stat.is_some_and(|st| !is_owned_regular_file(&st, uid)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Refusing to persist netsim.ini outside an AVD directory",
@@ -420,35 +643,112 @@ fn scan_root_for(path: &Path) -> Option<PathBuf> {
     Some(fs::canonicalize(normalized).unwrap_or_else(|_| normalized.to_path_buf()))
 }
 
-/// Loads persisted and sibling AVD Bluetooth MACs on a blocking thread with scan and timeout caps.
-/// Returns `None` if `avd_path` is empty, missing/not a directory, or scanning times out.
+async fn acquire_avd_blocking_permit(
+    semaphore: &'static Semaphore,
+    deadline: Instant,
+) -> Option<tokio::sync::SemaphorePermit<'static>> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let permit = tokio::time::timeout_at(deadline, semaphore.acquire()).await.ok()?.ok()?;
+    (Instant::now() < deadline).then_some(permit)
+}
+
+/// Runs `op` on Tokio's blocking pool before `deadline`, capped by a shared
+/// concurrency semaphore so stalled filesystem calls cannot exhaust worker
+/// threads. The permit stays held until `op` returns even after a timeout.
+pub async fn run_avd_blocking_bounded<T, F>(avd_path: &str, deadline: Instant, op: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Option<T> + Send + 'static,
+{
+    run_blocking_with_semaphore(&AVD_BLOCKING_SEMAPHORE, avd_path, deadline, op).await
+}
+
+async fn run_blocking_with_semaphore<T, F>(
+    semaphore: &'static Semaphore,
+    avd_path: &str,
+    deadline: Instant,
+    op: F,
+) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Option<T> + Send + 'static,
+{
+    let Some(permit) = acquire_avd_blocking_permit(semaphore, deadline).await else {
+        warn!("Timed out waiting for AVD path validation: {avd_path}");
+        return None;
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        op()
+    });
+    match tokio::time::timeout_at(deadline, task).await {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => {
+            warn!(%error, "AVD path validation task failed: {avd_path}");
+            None
+        }
+        Err(_elapsed) => {
+            warn!("Timed out validating AVD path: {avd_path}");
+            None
+        }
+    }
+}
+
+/// Loads persisted and sibling AVD Bluetooth MACs on a blocking thread with
+/// scan and timeout caps. Returns `None` if `avd_path` is empty, a
+/// final-component symlink, missing/not a trusted AVD directory, an untrusted
+/// `.ini` redirect, or scanning times out.
 pub async fn load_avd_mac_context(avd_path: &str) -> Option<AvdMacContext> {
+    load_avd_mac_context_until(avd_path, Instant::now() + AVD_SCAN_TIMEOUT).await
+}
+
+/// Same as [`load_avd_mac_context`], bounded by an existing caller deadline
+/// and the shared blocking-task semaphore.
+pub async fn load_avd_mac_context_until(
+    avd_path: &str,
+    deadline: Instant,
+) -> Option<AvdMacContext> {
     if avd_path.is_empty() {
         return None;
     }
+    let Some(permit) = acquire_avd_blocking_permit(&AVD_BLOCKING_SEMAPHORE, deadline).await else {
+        warn!(code = err::Code::MacResolveFailed as u32, "Timed out scanning {avd_path}");
+        return None;
+    };
     let (path_buf, cancel) = (PathBuf::from(avd_path), Arc::new(AtomicBool::new(false)));
     let (cancel_bg, dispatch) =
         (Arc::clone(&cancel), tracing::dispatcher::get_default(Clone::clone));
     let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         tracing::dispatcher::with_default(&dispatch, || {
             let log_err = |error: &dyn std::fmt::Display| {
                 let code = err::Code::AvdConfigReadFailed as u32;
                 warn!(code, %error, "Error reading {}", path_buf.display());
             };
-            let avd_dir = get_avd_data_path(&path_buf).inspect_err(|e| log_err(e)).ok()?;
-            if !avd_dir.is_dir() {
+            let input_path =
+                resolve_non_symlink_path(&path_buf).inspect_err(|e| log_err(e)).ok()?;
+            let avd_dir = get_avd_data_path(&input_path).inspect_err(|e| log_err(e)).ok()?;
+            let avd_dir = resolve_non_symlink_path(&avd_dir).inspect_err(|e| log_err(e)).ok()?;
+            if !fs::symlink_metadata(&avd_dir).is_ok_and(|m| m.is_dir()) {
                 let code = err::Code::AvdConfigReadFailed as u32;
                 warn!(code, "AVD data path is not a directory: {}", avd_dir.display());
                 return None;
             }
-            let avd_dir = fs::canonicalize(&avd_dir).inspect_err(|e| log_err(e)).ok()?;
+            if !is_avd_directory(&avd_dir)
+                || (input_path != avd_dir && !is_trusted_avd_ini(&input_path))
+            {
+                warn!("Ignoring untrusted or non-AVD path: {}", path_buf.display());
+                return None;
+            }
             let persisted_mac = read_netsim_config_for_avd(&avd_dir)
                 .inspect_err(|e| log_err(e))
                 .ok()
                 .and_then(|c| c.bluetooth_address)
                 .filter(|a| is_valid_mac_address(a))
                 .map(|a| normalize_mac_address(&a));
-            let input_root = scan_root_for(&path_buf);
+            let input_root = scan_root_for(&input_path);
             let avd_root = scan_root_for(&avd_dir).filter(|root| input_root.as_ref() != Some(root));
             let mut sibling_macs = HashSet::new();
             for root in input_root.into_iter().chain(avd_root) {
@@ -464,18 +764,23 @@ pub async fn load_avd_mac_context(avd_path: &str) -> Option<AvdMacContext> {
             Some(AvdMacContext { avd_dir, persisted_mac, sibling_macs })
         })
     });
-    await_scan_with_timeout(task, &cancel, avd_path, AVD_SCAN_TIMEOUT).await
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    await_scan_with_timeout(task, &cancel, avd_path, remaining).await
 }
 
 /// Validates and atomically writes a Bluetooth MAC into `avd_dir/netsim.ini` in a single blocking
 /// operation.
 ///
-/// Rejects final-component symlinks, netsimd's discovery directory, and directories that neither
-/// end in `.avd` nor contain a regular (non-symlink) `config.ini`. On Unix, pins the target
-/// directory with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, checks the discovery
-/// directory via `stat` `(st_dev, st_ino)` (failing closed on unexpected errors) and `config.ini`
-/// via `fstatat` with `AT_SYMLINK_NOFOLLOW`, and writes via `openat` and `renameat` on that
-/// descriptor. On non-Unix, runs path-based validation in the same blocking call before
+/// Rejects final-component symlinks, netsimd's discovery directory, and
+/// directories that neither end in `.avd` nor contain a regular (non-symlink)
+/// `config.ini`. On Unix, pins the target directory with
+/// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, verifies directory
+/// ownership (`st_uid == geteuid()`), rejects world-writable directories
+/// (`S_IWOTH`), checks the discovery directory via `stat` `(st_dev, st_ino)`
+/// (failing closed on unexpected errors) and, for non-`.avd` directories,
+/// verifies `config.ini` ownership via `fstatat` with `AT_SYMLINK_NOFOLLOW`,
+/// then writes via `openat` and `renameat` on that descriptor. On non-Unix,
+/// runs path-based validation in the same blocking call before
 /// `write_netsim_ini_atomic`.
 ///
 /// # Errors
@@ -1913,5 +2218,344 @@ mod tests {
                 .is_err()
         );
         assert!(!spoof.join("netsim.ini").exists());
+    }
+
+    #[cfg(unix)]
+    fn other_uid() -> nix::unistd::Uid {
+        nix::unistd::Uid::from_raw(nix::unistd::geteuid().as_raw().wrapping_add(1))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_is_avd_directory_rejects_world_writable_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (root, disc) = make_persist_fixture();
+        let avd = root.path().join("World.avd");
+        fs::create_dir_all(&avd).unwrap();
+        fs::set_permissions(&avd, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!is_avd_directory_excluding(&avd, &disc));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_is_avd_directory_accepts_group_writable_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (root, disc) = make_persist_fixture();
+        let avd = root.path().join("Group.avd");
+        fs::create_dir_all(&avd).unwrap();
+        fs::set_permissions(&avd, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(is_avd_directory_excluding(&avd, &disc));
+    }
+
+    #[cfg(unix)]
+    fn set_world_writable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fs::set_permissions(path, fs::Permissions::from_mode(0o777)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_persist_netsim_mac_rejects_world_writable_directory() {
+        let (root, disc) = make_persist_fixture();
+        let overlay = root.path().join("shared_overlay");
+        fs::create_dir_all(&overlay).unwrap();
+        fs::write(overlay.join("config.ini"), "avd.name=Phone\n").unwrap();
+        set_world_writable(&overlay);
+        let err = persist_netsim_mac_excluding(overlay.clone(), "AA:BB:CC:00:40:01".into(), disc)
+            .await
+            .unwrap_err();
+        assert!(err.contains("world-writable"), "unexpected error: {err}");
+        assert!(!overlay.join("netsim.ini").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_is_avd_directory_rejects_directory_owned_by_other_uid() {
+        let (root, disc) = make_persist_fixture();
+        let avd = root.path().join("Foreign.avd");
+        fs::create_dir_all(&avd).unwrap();
+        assert!(!is_avd_directory_with_uid(&avd, &disc, other_uid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_netsim_ini_pinned_rejects_directory_owned_by_other_uid() {
+        let (root, disc) = make_persist_fixture();
+        let avd = root.path().join("Foreign.avd");
+        fs::create_dir_all(&avd).unwrap();
+        let cfg = NetsimConfig { bluetooth_address: Some("AA:BB:CC:00:40:01".into()) };
+        let err = write_netsim_ini_pinned_for_uid(&avd, &disc, &cfg, other_uid).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!avd.join("netsim.ini").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_is_owned_regular_file_rejects_other_uid() {
+        let root = tempfile::tempdir().unwrap();
+        let config_ini = root.path().join("config.ini");
+        fs::write(&config_ini, "avd.name=Phone\n").unwrap();
+        let stat = nix::sys::stat::lstat(&config_ini).unwrap();
+        assert!(is_owned_regular_file(&stat, nix::unistd::geteuid()));
+        assert!(!is_owned_regular_file(&stat, other_uid()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_read_ini_file_bounded_rejects_fifo_without_blocking() {
+        use nix::{fcntl::OFlag, sys::stat::Mode, unistd::mkfifo};
+
+        let root = tempfile::tempdir().unwrap();
+        let fifo = root.path().join("hang.ini");
+        mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        let fifo_bg = fifo.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(read_ini_file_bounded(&fifo_bg).map_err(|e| e.to_string()));
+        });
+        let result = match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(res) => res,
+            Err(err) => {
+                // Unblock a reader stuck in open(O_RDONLY) on regression.
+                let _ = nix::fcntl::open(&fifo, OFlag::O_WRONLY | OFlag::O_NONBLOCK, Mode::empty());
+                let _ = handle.join();
+                panic!("reading a FIFO should not block: {err}");
+            }
+        };
+        let _ = handle.join();
+        let err = result.unwrap_err();
+        assert!(err.contains("not a regular file"), "unexpected error: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_read_ini_file_bounded_rejects_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real.ini");
+        fs::write(&real, "path=/tmp\n").unwrap();
+        let link = root.path().join("link.ini");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = read_ini_file_bounded(&link).unwrap_err();
+        let os_err = err.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error);
+        assert_eq!(os_err, Some(libc::ELOOP));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_load_avd_mac_context_rejects_symlinked_avd_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("Real.avd");
+        let link = root.path().join("Link.avd");
+        fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(load_avd_mac_context(link.to_str().unwrap()).await.is_none());
+        assert!(load_avd_mac_context(link.join("").to_str().unwrap()).await.is_none());
+        assert!(load_avd_mac_context(link.join(".").to_str().unwrap()).await.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_load_avd_mac_context_rejects_ini_pointing_to_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("Real.avd");
+        let link = root.path().join("Link.avd");
+        fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let ini = root.path().join("Real.ini");
+        fs::write(&ini, format!("path={}\n", link.display())).unwrap();
+        assert!(load_avd_mac_context(ini.to_str().unwrap()).await.is_none());
+        fs::write(&ini, format!("path={}/\n", link.display())).unwrap();
+        assert!(load_avd_mac_context(ini.to_str().unwrap()).await.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_is_avd_directory_skips_uid_lookup_for_non_avd_paths() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (root, disc) = make_persist_fixture();
+        let plain = root.path().join("not_an_avd");
+        let world = root.path().join("World.avd");
+        let real = root.path().join("Real.avd");
+        let link = root.path().join("Link.avd");
+        let spoof = root.path().join("spoof_config");
+        let missing = root.path().join("Missing.avd");
+        fs::create_dir_all(&plain).unwrap();
+        fs::create_dir_all(&world).unwrap();
+        fs::create_dir_all(&real).unwrap();
+        fs::create_dir_all(&spoof).unwrap();
+        fs::set_permissions(&world, fs::Permissions::from_mode(0o777)).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let target = root.path().join("target.ini");
+        fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink(&target, spoof.join("config.ini")).unwrap();
+        let cfg = NetsimConfig { bluetooth_address: Some("AA:BB:CC:00:40:01".into()) };
+        for path in [&plain, &world, &disc, &link, &spoof, &missing] {
+            let never = || panic!("uid lookup should not run for {}", path.display());
+            assert!(
+                !is_avd_directory_with_uid(path, &disc, never),
+                "expected is_avd_directory_with_uid to reject {}",
+                path.display()
+            );
+            assert!(
+                write_netsim_ini_pinned_for_uid(path, &disc, &cfg, never).is_err(),
+                "expected write_netsim_ini_pinned_for_uid to reject {}",
+                path.display()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_run_blocking_with_semaphore_bounds_concurrency() {
+        static SEM: Semaphore = Semaphore::const_new(1);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let first = tokio::spawn(run_blocking_with_semaphore(
+            &SEM,
+            "first.avd",
+            Instant::now() + Duration::from_millis(100),
+            move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                let _ = done_tx.send(());
+                Some(1_u8)
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(2), entered_rx).await.unwrap().unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), first).await.unwrap().unwrap(),
+            None
+        );
+        assert_eq!(SEM.available_permits(), 0);
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_bg = Arc::clone(&ran);
+        let second = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_blocking_with_semaphore(
+                &SEM,
+                "second.avd",
+                Instant::now() + Duration::from_millis(20),
+                move || {
+                    ran_bg.store(true, Ordering::SeqCst);
+                    Some(2_u8)
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second, None);
+        assert!(!ran.load(Ordering::SeqCst));
+        let _ = release_tx.send(());
+        done_rx.recv_timeout(Duration::from_secs(1)).expect("blocking thread should exit");
+        let third = run_blocking_with_semaphore(
+            &SEM,
+            "third.avd",
+            Instant::now() + Duration::from_secs(1),
+            || Some(3_u8),
+        )
+        .await;
+        assert_eq!(third, Some(3_u8));
+    }
+
+    #[tokio::test]
+    async fn test_run_blocking_with_semaphore_skips_spawn_when_deadline_expired() {
+        static SEM: Semaphore = Semaphore::const_new(1);
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_bg = Arc::clone(&ran);
+        let result = run_blocking_with_semaphore(&SEM, "expired.avd", Instant::now(), move || {
+            ran_bg.store(true, Ordering::SeqCst);
+            Some(1_u8)
+        })
+        .await;
+        assert_eq!(result, None);
+        assert!(SEM.try_acquire().is_ok());
+        assert!(!ran.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_load_avd_mac_context_until_expired_deadline_records_error_code() {
+        let (table, _guard) = isolated_error_stats();
+        let root = tempfile::tempdir().unwrap();
+        let avd = root.path().join("Pixel.avd");
+        fs::create_dir_all(&avd).unwrap();
+        let res = load_avd_mac_context_until(avd.to_str().unwrap(), Instant::now()).await;
+        assert_eq!(res, None);
+        assert_eq!(table.snapshot(), vec![(err::Code::MacResolveFailed as u32, 1)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_is_trusted_avd_ini_rejects_world_writable_parent_without_uid_lookup() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let shared = root.path().join("shared");
+        fs::create_dir_all(&shared).unwrap();
+        let evil_ini = shared.join("evil.ini");
+        fs::write(&evil_ini, "path=/tmp/Real.avd\n").unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        let never = || panic!("uid lookup should not run for world-writable parent");
+        assert!(!is_trusted_avd_ini_with_uid(&evil_ini, never));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_is_trusted_avd_ini_accepts_group_writable_parent() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let group = root.path().join("group");
+        fs::create_dir_all(&group).unwrap();
+        let ok_ini = group.join("ok.ini");
+        fs::write(&ok_ini, "path=/tmp/Real.avd\n").unwrap();
+        fs::set_permissions(&group, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(is_trusted_avd_ini_with_uid(&ok_ini, nix::unistd::geteuid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_is_trusted_avd_ini_rejects_other_uid() {
+        let root = tempfile::tempdir().unwrap();
+        let ini = root.path().join("Pixel.ini");
+        fs::write(&ini, "path=/tmp/Real.avd\n").unwrap();
+        assert!(!is_trusted_avd_ini_with_uid(&ini, other_uid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_is_trusted_avd_ini_rejects_symlink_without_uid_lookup() {
+        let root = tempfile::tempdir().unwrap();
+        let ini = root.path().join("Pixel.ini");
+        let link = root.path().join("Link.ini");
+        fs::write(&ini, "path=/tmp/Real.avd\n").unwrap();
+        std::os::unix::fs::symlink(&ini, &link).unwrap();
+        let never = || panic!("uid lookup should not run for symlinked ini");
+        assert!(!is_trusted_avd_ini_with_uid(&link, never));
+    }
+
+    #[tokio::test]
+    async fn test_load_avd_mac_context_rejects_non_avd_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let plain = root.path().join("not_an_avd");
+        fs::create_dir_all(&plain).unwrap();
+        assert_eq!(load_avd_mac_context(plain.to_str().unwrap()).await, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_load_avd_mac_context_rejects_world_writable_ini_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let avd = root.path().join("Real.avd");
+        let shared = root.path().join("shared");
+        fs::create_dir_all(&avd).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+        let evil_ini = shared.join("evil.ini");
+        fs::write(&evil_ini, format!("path={}\n", avd.display())).unwrap();
+        set_world_writable(&shared);
+        assert_eq!(load_avd_mac_context(evil_ini.to_str().unwrap()).await, None);
     }
 }

@@ -52,7 +52,7 @@ testing = []
 cuttlefish = []
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", features = ["fs"] }
+nix = { version = "0.31", features = ["fs", "user"] }
 
 [lints]
 workspace = true

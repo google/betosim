@@ -52,6 +52,7 @@ rust_library(
         "mman",
         "socket",
         "uio",
+        "user",
     ],
     edition = "2021",
     rustc_flags = [

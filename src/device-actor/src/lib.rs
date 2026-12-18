@@ -32,20 +32,20 @@ mod utils;
 pub mod client;
 use std::{
     fs,
-    io::Read as _,
     path::{Path, PathBuf},
 };
 
 pub use actor_framework::{ResourceActor, ResourceClient};
 pub use client::DeviceClient;
-use common::util::bluetooth_mac::is_avd_directory;
+use common::util::bluetooth_mac::{
+    AVD_SCAN_TIMEOUT, is_avd_directory, is_trusted_avd_ini, load_avd_mac_context_until,
+    read_avd_ini_target_path, resolve_non_symlink_path, run_avd_blocking_bounded,
+};
 pub use device_actor::DeviceActor;
 pub use device_api::{DeviceAction, DeviceActionResult};
 pub use error::DeviceError;
 use netsim_model::{AvdMacSnapshot, ChipKind};
 use tracing::warn;
-
-const MAX_AVD_INI_BYTES: u64 = 64 * 1024;
 
 /// Creates a new Device actor runner and its client.
 pub fn new() -> (ResourceActor<DeviceActor>, DeviceClient) {
@@ -54,63 +54,76 @@ pub fn new() -> (ResourceActor<DeviceActor>, DeviceClient) {
     (runner, DeviceClient::new(Box::new(client)))
 }
 
-fn read_ini_target_path(ini_path: &Path) -> Option<PathBuf> {
-    let meta = fs::metadata(ini_path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_AVD_INI_BYTES {
-        return None;
-    }
-    let mut content = String::new();
-    fs::File::open(ini_path).ok()?.take(MAX_AVD_INI_BYTES + 1).read_to_string(&mut content).ok()?;
-    if content.len() as u64 > MAX_AVD_INI_BYTES {
-        return None;
-    }
-    content.lines().find_map(|line| {
-        let trimmed = line.trim();
-        trimmed
-            .starts_with("path=")
-            .then(|| trimmed.split_once('=').map(|(_, v)| PathBuf::from(v.trim())))?
-    })
-}
-
 fn canonicalize_avd_input(raw_path: &str) -> Option<PathBuf> {
-    let canonical = fs::canonicalize(raw_path).ok()?;
-    let is_ini =
-        canonical.is_file() && canonical.extension().is_some_and(|e| e.eq_ignore_ascii_case("ini"));
-    if is_ini {
-        let target = read_ini_target_path(&canonical).and_then(|p| fs::canonicalize(p).ok());
-        if target.as_deref().is_some_and(is_avd_directory) {
-            return Some(canonical);
+    let normalized = match resolve_non_symlink_path(Path::new(raw_path)) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            warn!(%error, "Ignoring symlinked avd_path: {raw_path}");
+            return None;
         }
-        warn!("Ignoring AVD .ini pointing to non-AVD path: {}", canonical.display());
+        Err(_) => return None,
+    };
+    let meta = fs::symlink_metadata(&normalized).ok()?;
+    if meta.file_type().is_symlink() {
+        warn!("Ignoring symlinked avd_path: {}", normalized.display());
         return None;
     }
-    if is_avd_directory(&canonical) {
-        Some(canonical)
+    let is_ini =
+        meta.is_file() && normalized.extension().is_some_and(|e| e.eq_ignore_ascii_case("ini"));
+    if is_ini {
+        let target =
+            read_avd_ini_target_path(&normalized).and_then(|p| resolve_non_symlink_path(&p).ok());
+        // Check the target AVD before verifying `.ini` ownership so non-AVD
+        // `.ini` files (such as `netsim.ini`) avoid invoking `geteuid()`.
+        if target.as_deref().is_some_and(is_avd_directory) && is_trusted_avd_ini(&normalized) {
+            return Some(normalized);
+        }
+        warn!("Ignoring untrusted or non-AVD .ini: {}", normalized.display());
+        return None;
+    }
+    if is_avd_directory(&normalized) {
+        Some(normalized)
     } else {
-        warn!("Ignoring non-AVD avd_path: {}", canonical.display());
+        warn!("Ignoring non-AVD avd_path: {}", normalized.display());
         None
     }
 }
 
 /// Validates, canonicalizes, and loads an AVD Bluetooth MAC snapshot off-actor.
 ///
-/// Rejects arbitrary non-AVD filesystem paths and netsimd's discovery directory before scanning or
-/// persisting `netsim.ini`.
+/// Rejects arbitrary non-AVD filesystem paths, final-component symlinks,
+/// netsimd's discovery directory, and (on Unix) world-writable or
+/// other-user-owned directories before scanning or persisting `netsim.ini`.
 pub async fn load_avd_mac_snapshot(
     chip_kind: ChipKind,
     use_legacy_address: bool,
     avd_path: &str,
+) -> Option<AvdMacSnapshot> {
+    load_avd_mac_snapshot_until(
+        chip_kind,
+        use_legacy_address,
+        avd_path,
+        tokio::time::Instant::now() + AVD_SCAN_TIMEOUT,
+    )
+    .await
+}
+
+async fn load_avd_mac_snapshot_until(
+    chip_kind: ChipKind,
+    use_legacy_address: bool,
+    avd_path: &str,
+    deadline: tokio::time::Instant,
 ) -> Option<AvdMacSnapshot> {
     if chip_kind != ChipKind::BLUETOOTH || use_legacy_address || avd_path.is_empty() {
         return None;
     }
     let raw = avd_path.to_string();
     let canonical =
-        tokio::task::spawn_blocking(move || canonicalize_avd_input(&raw)).await.ok().flatten()?;
-    let ctx = common::util::bluetooth_mac::load_avd_mac_context(canonical.to_str()?).await?;
+        run_avd_blocking_bounded(avd_path, deadline, move || canonicalize_avd_input(&raw)).await?;
+    let ctx = load_avd_mac_context_until(canonical.to_str()?, deadline).await?;
     let avd_dir = ctx.avd_dir;
-    let canonical_dir = tokio::task::spawn_blocking(move || {
-        let dir = fs::canonicalize(&avd_dir).ok()?;
+    let canonical_dir = run_avd_blocking_bounded(avd_path, deadline, move || {
+        let dir = resolve_non_symlink_path(&avd_dir).ok()?;
         if is_avd_directory(&dir) {
             Some(dir)
         } else {
@@ -118,9 +131,7 @@ pub async fn load_avd_mac_snapshot(
             None
         }
     })
-    .await
-    .ok()
-    .flatten()?;
+    .await?;
     Some(AvdMacSnapshot {
         avd_dir: canonical_dir,
         persisted_mac: ctx.persisted_mac,
@@ -193,5 +204,91 @@ mod avd_mac_tests {
         );
         assert_eq!(load_avd_mac_snapshot(ChipKind::BLUETOOTH, true, path).await, None);
         assert_eq!(load_avd_mac_snapshot(ChipKind::WIFI, false, path).await, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_canonicalize_avd_input_rejects_symlinked_avd_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("Real.avd");
+        let link = dir.path().join("Link.avd");
+        fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(canonicalize_avd_input(link.to_str().unwrap()), None);
+        assert_eq!(canonicalize_avd_input(link.join("").to_str().unwrap()), None);
+        assert_eq!(canonicalize_avd_input(link.join(".").to_str().unwrap()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_canonicalize_avd_input_rejects_symlinked_ini() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("Real.avd");
+        fs::create_dir_all(&real).unwrap();
+        let ini = dir.path().join("Real.ini");
+        fs::write(&ini, format!("path={}\n", real.display())).unwrap();
+        let link = dir.path().join("Link.ini");
+        std::os::unix::fs::symlink(&ini, &link).unwrap();
+        assert_eq!(canonicalize_avd_input(link.to_str().unwrap()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_canonicalize_avd_input_rejects_ini_pointing_to_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("Real.avd");
+        let link = dir.path().join("Link.avd");
+        fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let ini = dir.path().join("Real.ini");
+        fs::write(&ini, format!("path={}\n", link.display())).unwrap();
+        assert_eq!(canonicalize_avd_input(ini.to_str().unwrap()), None);
+        fs::write(&ini, format!("path={}/\n", link.display())).unwrap();
+        assert_eq!(canonicalize_avd_input(ini.to_str().unwrap()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_canonicalize_avd_input_accepts_ancestor_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_root = dir.path().join("real_root");
+        let alias_root = dir.path().join("alias_root");
+        let avd = real_root.join("Pixel_9.avd");
+        fs::create_dir_all(&avd).unwrap();
+        std::os::unix::fs::symlink(&real_root, &alias_root).unwrap();
+        let via_alias = alias_root.join("Pixel_9.avd");
+        assert_eq!(
+            canonicalize_avd_input(via_alias.to_str().unwrap()),
+            Some(fs::canonicalize(&avd).unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_load_avd_mac_snapshot_returns_none_when_deadline_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let avd = dir.path().join("Pixel_9.avd");
+        fs::create_dir_all(&avd).unwrap();
+        let expired = tokio::time::Instant::now();
+        assert_eq!(
+            load_avd_mac_snapshot_until(ChipKind::BLUETOOTH, false, avd.to_str().unwrap(), expired)
+                .await,
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_canonicalize_avd_input_rejects_ini_in_world_writable_parent() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("Real.avd");
+        let shared = dir.path().join("shared");
+        fs::create_dir_all(&real).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+        let ini = shared.join("evil.ini");
+        fs::write(&ini, format!("path={}\n", real.display())).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(canonicalize_avd_input(ini.to_str().unwrap()), None);
     }
 }
