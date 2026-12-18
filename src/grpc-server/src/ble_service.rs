@@ -15,11 +15,12 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use device_actor::DeviceClient;
+use device_actor::{DeviceClient, DeviceError};
 use futures::SinkExt;
-use grpcio::{RpcContext, ServerStreamingSink, WriteFlags};
+use grpcio::{RpcContext, RpcStatus, RpcStatusCode, ServerStreamingSink, WriteFlags};
 use netsim_model::{
-    BluetoothMode, DeviceAddChip, DeviceConfig, Pose, Position, ScannerParams, SnifferParams,
+    BluetoothMode, ClientError, DeviceAddChip, DeviceConfig, Pose, Position, ScannerParams,
+    SnifferParams,
 };
 use netsim_proto::{
     ble_service::{ScanRequest, ScanResponse, SniffRequest, SniffResponse},
@@ -86,6 +87,23 @@ fn build_ble_chip(
     (add_chip, packet_rx)
 }
 
+/// Rejected caller input (such as a non-finite position) is a client error, so
+/// it maps to `INVALID_ARGUMENT` instead of being logged as an internal error.
+/// Returns `None` after logging any other error.
+fn add_chip_error_status(
+    device_client: &DeviceClient,
+    error: &ClientError,
+    code: Code,
+    context: &str,
+) -> Option<RpcStatus> {
+    if matches!(DeviceError::downcast_from(error), Some(DeviceError::InvalidInput(_))) {
+        tracing::debug!(%error, "{context}");
+        return Some(RpcStatus::with_message(RpcStatusCode::INVALID_ARGUMENT, error.to_string()));
+    }
+    log_actor_error(error, device_client.is_shutting_down(), code, context);
+    None
+}
+
 #[derive(Clone)]
 pub(crate) struct BleServiceImpl {
     device_client: DeviceClient,
@@ -115,8 +133,10 @@ impl BleService for BleServiceImpl {
             );
 
             if let Err(error) = device_client.add_chip(add_chip).await {
-                let down = device_client.is_shutting_down();
-                log_actor_error(&error, down, Code::BleCreateScanner, "BLE scan create");
+                let (code, context) = (Code::BleCreateScanner, "BLE scan create");
+                if let Some(status) = add_chip_error_status(&device_client, &error, code, context) {
+                    let _ = stream_sink.fail(status).await;
+                }
                 return;
             }
 
@@ -159,8 +179,10 @@ impl BleService for BleServiceImpl {
             );
 
             if let Err(error) = device_client.add_chip(add_chip).await {
-                let down = device_client.is_shutting_down();
-                log_actor_error(&error, down, Code::BleCreateSniffer, "BLE sniff create");
+                let (code, context) = (Code::BleCreateSniffer, "BLE sniff create");
+                if let Some(status) = add_chip_error_status(&device_client, &error, code, context) {
+                    let _ = stream_sink.fail(status).await;
+                }
                 return;
             }
 
@@ -184,23 +206,49 @@ impl BleService for BleServiceImpl {
 
 #[cfg(test)]
 mod tests {
+    use actor_framework::ResourceRequest;
+    use device_actor::DeviceActor;
+    use device_api::DeviceAction;
     use futures::StreamExt;
     use netsim_proto::ble_service_grpc::{BleServiceClient, create_ble_service};
 
     use super::*;
     use crate::err::*;
 
-    async fn check_ble(expected: Option<Code>, device: DeviceClient, scan: bool) {
+    async fn check_ble(
+        expected: Option<Code>,
+        device: DeviceClient,
+        scan: bool,
+    ) -> Option<RpcStatus> {
+        let mut failure = None;
         assert_locked_error_stats(expected, async {
             let (_s, ch) = start_grpc_service(create_ble_service(BleServiceImpl::new(device)));
             let c = BleServiceClient::new(ch);
-            if scan {
-                let _ = c.scan(&ScanRequest::new()).unwrap().next().await;
+            let first = if scan {
+                c.scan(&ScanRequest::new()).unwrap().next().await.map(|r| r.map(drop))
             } else {
-                let _ = c.sniff(&SniffRequest::new()).unwrap().next().await;
+                c.sniff(&SniffRequest::new()).unwrap().next().await.map(|r| r.map(drop))
+            };
+            if let Some(Err(grpcio::Error::RpcFailure(status))) = first {
+                failure = Some(status);
             }
         })
         .await;
+        failure
+    }
+
+    fn rejecting_device_client(message: &'static str) -> DeviceClient {
+        DeviceClient::new(Box::new(one_shot_client::<DeviceActor>(move |req| {
+            let ResourceRequest::Action {
+                action: DeviceAction::AddChipByGuid { .. },
+                respond_to,
+                ..
+            } = req
+            else {
+                panic!("Expected AddChipByGuid action");
+            };
+            let _ = respond_to.send(Err(DeviceError::InvalidInput(message.into())));
+        })))
     }
 
     #[tokio::test]
@@ -276,6 +324,19 @@ mod tests {
     async fn test_ble_shutdown_records_no_error_stats() {
         for scan in [true, false] {
             check_ble(None, shutting_down_device_client().await, scan).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_ble_create_invalid_input_fails_stream_without_error_stats() {
+        let message = "Device position must be finite";
+        for scan in [true, false] {
+            let status = check_ble(None, rejecting_device_client(message), scan)
+                .await
+                .unwrap_or_else(|| panic!("scan={scan}: stream should fail"));
+
+            assert_eq!(status.code(), RpcStatusCode::INVALID_ARGUMENT, "scan={scan}");
+            assert!(status.message().contains(message), "scan={scan}: {}", status.message());
         }
     }
 }

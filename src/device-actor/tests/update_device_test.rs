@@ -20,15 +20,16 @@
 
 use std::collections::HashMap;
 
-use device_api::DeviceUpdate;
+use device_api::{DeviceUpdate, Orientation, PoseUpdate, Position};
 use netsim_model::{
     Chip, ChipClient, ChipId, ChipKind, ChipUpdate, ChipVariantUpdate, MockChipClient, Pose,
     WifiUpdate,
 };
 
 use crate::world::{
-    DEFAULT_MANUFACTURER, ExpectedCellularChip, MATCHED_MANUFACTURER, UPDATED_MANUFACTURER,
-    UPDATED_PRODUCT_NAME, World,
+    DEFAULT_MANUFACTURER, ERR_NON_FINITE_ORIENTATION, ERR_NON_FINITE_POSITION,
+    ExpectedCellularChip, MATCHED_MANUFACTURER, NON_FINITE_POSES, UPDATED_MANUFACTURER,
+    UPDATED_PRODUCT_NAME, World, assert_invalid_input,
 };
 
 // Scenario: Update device properties propagates to chips
@@ -1430,4 +1431,77 @@ async fn test_patch_device_pose_preserves_cellular_chip_metadata() {
             },
         )
         .await;
+}
+
+// Scenario: Updating a device with a non-finite pose is rejected without mutation
+#[tokio::test]
+async fn test_update_device_rejects_non_finite_pose_without_mutation() {
+    // Given a device with Bluetooth and Wi-Fi chips at a finite non-default pose
+    let initial_pos = Position { x: 5.0, y: 6.0, z: 7.0 };
+    let initial_orient = Orientation { yaw: 0.4, pitch: 0.5, roll: 0.6 };
+    let world = World::new().await;
+    let device_id = world
+        .when_create_device_at_position_and_orientation("pose-dev", initial_pos, initial_orient)
+        .await;
+    world
+        .given_chip_added_to_device(
+            device_id,
+            "wifi-chip",
+            device_api::ChipCreateVariant::Wifi(Default::default()),
+        )
+        .await;
+    let initial_ts = world.given_recorded_last_modified().await;
+
+    for (case, pose, expected_err) in NON_FINITE_POSES {
+        // When I send an update with a NaN or infinite position or orientation and a rename
+        let update = DeviceUpdate {
+            id: device_id.0,
+            name: Some("renamed".to_string()),
+            pose: PoseUpdate { position: Some(pose.position), orientation: Some(pose.orientation) },
+            ..Default::default()
+        };
+        let err = world.client.update(device_id, update).await.expect_err(case);
+        // Then the update fails with InvalidInput
+        assert_invalid_input(&err, expected_err, case);
+    }
+
+    for (case, pose, expected_err) in [
+        (
+            "position-only x=NaN",
+            PoseUpdate {
+                position: Some(Position { x: f32::NAN, ..initial_pos }),
+                orientation: None,
+            },
+            ERR_NON_FINITE_POSITION,
+        ),
+        (
+            "orientation-only yaw=+Inf",
+            PoseUpdate {
+                position: None,
+                orientation: Some(Orientation { yaw: f32::INFINITY, ..initial_orient }),
+            },
+            ERR_NON_FINITE_ORIENTATION,
+        ),
+    ] {
+        // When I send a position-only or orientation-only update with a non-finite value
+        let update = DeviceUpdate { id: device_id.0, pose, ..Default::default() };
+        let err = world.client.update(device_id, update).await.expect_err(case);
+        // Then the update fails with InvalidInput
+        assert_invalid_input(&err, expected_err, case);
+    }
+
+    // Then no chip client is updated and device state stays intact
+    world.then_chips_received_updates(&[]);
+    world.then_device_name_is(device_id, "pose-dev").await;
+    world
+        .then_device_and_chips_position_and_orientation_match(
+            device_id,
+            initial_pos,
+            initial_orient,
+        )
+        .await;
+    world
+        .then_all_chip_actors_position_and_orientation_match(device_id, initial_pos, initial_orient)
+        .await;
+    world.then_last_modified_is(initial_ts).await;
 }

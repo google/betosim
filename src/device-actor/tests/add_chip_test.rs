@@ -22,7 +22,7 @@ use std::collections::HashMap;
 
 use netsim_model::{ChipKind, MockChipClient};
 
-use crate::world::World;
+use crate::world::{NON_FINITE_POSES, World, assert_invalid_input};
 
 const CELL_NAME: &str = "CELLULAR";
 const WIFI_NAME: &str = "WIFI";
@@ -699,4 +699,28 @@ async fn test_notify_chip_address_ignores_ble_beacon_chip() {
         .unwrap();
     // Then the beacon chip's address is unchanged
     assert_eq!(bt_addr(&world.client.get(beacon_id).await.unwrap().unwrap()), beacon_addr);
+}
+
+// Scenario: AddChipByGuid rejects a non-finite pose when creating a new device
+#[tokio::test]
+async fn test_add_chip_by_guid_rejects_non_finite_pose_for_new_device() {
+    // Given a running Device Actor
+    let world = World::new().await;
+
+    for (case, pose, expected_err) in NON_FINITE_POSES {
+        // When I add a chip for a new GUID with a NaN or infinite pose component
+        let mut params = World::create_device_add_chip_params(
+            format!("guid-bad-pose-{case}"),
+            "beacon".to_string(),
+            "00:00:00:00:00:00".to_string(),
+        );
+        params.device_config.pose = pose;
+        let err = world.client.add_chip(params).await.expect_err(case);
+        // Then the request fails with InvalidInput
+        assert_invalid_input(&err, expected_err, case);
+    }
+
+    // Then no device or chip is created
+    assert!(world.client.list().await.unwrap().is_empty());
+    assert!(world.mock_chips.lock().unwrap().is_empty());
 }

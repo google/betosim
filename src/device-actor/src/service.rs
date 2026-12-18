@@ -30,7 +30,7 @@ use device_api::{
 use link_api::LinkClient;
 use netsim_model::{
     AvdMacSnapshot, Chip, ChipClient, ChipCreate, ChipId, ChipKind, ChipUpdate, PacketSink,
-    PacketStream,
+    PacketStream, Pose, PoseUpdate,
 };
 use netsim_proto::protobuf::Message;
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,23 @@ const CHIP_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(
 
 fn is_chip_not_found(error: &netsim_model::ClientError) -> bool {
     matches!(error.as_chip_error(), Some(netsim_model::ChipError::ChipNotFound(_)))
+}
+
+fn validate_pose(pose: Pose) -> Result<(), DeviceError> {
+    validate_pose_update(&PoseUpdate {
+        position: Some(pose.position),
+        orientation: Some(pose.orientation),
+    })
+}
+
+fn validate_pose_update(pose: &PoseUpdate) -> Result<(), DeviceError> {
+    if pose.position.is_some_and(|p| !p.is_finite()) {
+        return Err(DeviceError::InvalidInput("Device position must be finite".to_string()));
+    }
+    if pose.orientation.is_some_and(|o| !o.is_finite()) {
+        return Err(DeviceError::InvalidInput("Device orientation must be finite".to_string()));
+    }
+    Ok(())
 }
 
 /// Validates the 6-octet `XX:XX:XX:XX:XX:XX` format expected by
@@ -991,6 +1008,7 @@ impl DeviceActor {
         avd_mac: Option<AvdMacSnapshot>,
         ctx: &mut DynContext<Self>,
     ) -> Result<DeviceId, DeviceError> {
+        validate_pose(params.device_config.pose)?;
         info!("DeviceActor: Create device {}", params.device_config.name);
 
         let is_auto_id = id.is_none();
@@ -1518,6 +1536,7 @@ impl ActorService for DeviceActor {
         let Some(existing_device) = self.devices.get(&id) else {
             return Err(DeviceError::DeviceNotFound(id.to_string()));
         };
+        validate_pose_update(&update.pose)?;
         let mut resolved_chip_updates = if let Some(chips) = update.chips.take() {
             resolve_chip_updates(id, existing_device, &self.devices, chips)?
         } else {

@@ -18,7 +18,7 @@
 //   I want to create a device
 //   So that I can simulate its behavior
 
-use crate::world::World;
+use crate::world::{NON_FINITE_POSES, World, assert_invalid_input};
 
 // Scenario: Successfully create a device
 //   Given a running Device Actor
@@ -41,4 +41,22 @@ async fn test_create_device_succeeds() {
     let device = world.client.get(device_id).await.unwrap().unwrap();
     assert_eq!(device.name, device_name);
     assert_eq!(device.chips.len(), 1);
+}
+
+// Scenario: Reject creating a device with a non-finite pose
+#[tokio::test]
+async fn test_create_device_rejects_non_finite_pose() {
+    // Given a running Device Actor
+    let world = World::new().await;
+
+    for (case, pose, expected_err) in NON_FINITE_POSES {
+        // When I create a device with a NaN or infinite position or orientation component
+        let err = world.when_try_create_device_at_pose("bad-pose-dev", pose).await.expect_err(case);
+        // Then creation fails with InvalidInput
+        assert_invalid_input(&err, expected_err, case);
+    }
+
+    // Then no device or chip is created
+    assert!(world.client.list().await.unwrap().is_empty());
+    assert!(world.mock_chips.lock().unwrap().is_empty());
 }

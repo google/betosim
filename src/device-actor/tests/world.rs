@@ -64,6 +64,86 @@ pub const UPDATED_MANUFACTURER: &str = "updated-manufacturer";
 pub const UPDATED_PRODUCT_NAME: &str = "updated-product-name";
 pub const MATCHED_MANUFACTURER: &str = "Matched-Vendor";
 
+pub const ERR_NON_FINITE_POSITION: &str = "Device position must be finite";
+pub const ERR_NON_FINITE_ORIENTATION: &str = "Device orientation must be finite";
+const FINITE_TEST_POS: device_api::Position = device_api::Position { x: 1.0, y: 2.0, z: 3.0 };
+const FINITE_TEST_ORIENT: device_api::Orientation =
+    device_api::Orientation { yaw: 0.1, pitch: 0.2, roll: 0.3 };
+
+pub const NON_FINITE_POSES: [(&str, Pose, &str); 8] = [
+    (
+        "x=NaN",
+        Pose {
+            position: device_api::Position { x: f32::NAN, ..FINITE_TEST_POS },
+            orientation: FINITE_TEST_ORIENT,
+        },
+        ERR_NON_FINITE_POSITION,
+    ),
+    (
+        "x=+Inf",
+        Pose {
+            position: device_api::Position { x: f32::INFINITY, ..FINITE_TEST_POS },
+            orientation: FINITE_TEST_ORIENT,
+        },
+        ERR_NON_FINITE_POSITION,
+    ),
+    (
+        "x=-Inf",
+        Pose {
+            position: device_api::Position { x: f32::NEG_INFINITY, ..FINITE_TEST_POS },
+            orientation: FINITE_TEST_ORIENT,
+        },
+        ERR_NON_FINITE_POSITION,
+    ),
+    (
+        "y=NaN",
+        Pose {
+            position: device_api::Position { y: f32::NAN, ..FINITE_TEST_POS },
+            orientation: FINITE_TEST_ORIENT,
+        },
+        ERR_NON_FINITE_POSITION,
+    ),
+    (
+        "z=-Inf",
+        Pose {
+            position: device_api::Position { z: f32::NEG_INFINITY, ..FINITE_TEST_POS },
+            orientation: FINITE_TEST_ORIENT,
+        },
+        ERR_NON_FINITE_POSITION,
+    ),
+    (
+        "yaw=NaN",
+        Pose {
+            position: FINITE_TEST_POS,
+            orientation: device_api::Orientation { yaw: f32::NAN, ..FINITE_TEST_ORIENT },
+        },
+        ERR_NON_FINITE_ORIENTATION,
+    ),
+    (
+        "pitch=+Inf",
+        Pose {
+            position: FINITE_TEST_POS,
+            orientation: device_api::Orientation { pitch: f32::INFINITY, ..FINITE_TEST_ORIENT },
+        },
+        ERR_NON_FINITE_ORIENTATION,
+    ),
+    (
+        "roll=-Inf",
+        Pose {
+            position: FINITE_TEST_POS,
+            orientation: device_api::Orientation { roll: f32::NEG_INFINITY, ..FINITE_TEST_ORIENT },
+        },
+        ERR_NON_FINITE_ORIENTATION,
+    ),
+];
+
+pub fn assert_invalid_input(err: &ClientError, expected: &str, case: &str) {
+    assert!(
+        matches!(DeviceError::downcast_from(err), Some(DeviceError::InvalidInput(msg)) if msg == expected),
+        "case {case}: expected InvalidInput({expected:?}), got {err:?}"
+    );
+}
+
 #[derive(Clone, Default)]
 struct MockChipState {
     chips: Arc<std::sync::Mutex<HashMap<ChipId, netsim_model::Chip>>>,
@@ -797,13 +877,16 @@ impl World {
         position: device_api::Position,
         orientation: device_api::Orientation,
     ) -> DeviceId {
+        self.when_try_create_device_at_pose(name, Pose { position, orientation }).await.unwrap()
+    }
+
+    pub async fn when_try_create_device_at_pose(
+        &self,
+        name: &str,
+        pose: Pose,
+    ) -> Result<DeviceId, ClientError> {
         let params = DeviceCreate {
-            device_config: DeviceConfig::new(
-                name.to_string(),
-                true,
-                Pose { position, orientation },
-                false,
-            ),
+            device_config: DeviceConfig::new(name.to_string(), true, pose, false),
             chip: DeviceChipCreate {
                 name: "beacon".to_string(),
                 manufacturer: "Netsim".to_string(),
@@ -811,7 +894,7 @@ impl World {
                 chip: device_api::ChipCreateVariant::Beacon(Default::default()),
             },
         };
-        self.client.create_device(params).await.unwrap()
+        self.client.create_device(params).await
     }
 
     pub async fn when_add_chip(&self, device_guid: &str, chip_name: &str) -> DeviceId {

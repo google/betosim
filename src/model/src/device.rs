@@ -38,6 +38,11 @@ impl Position {
         let dz = self.z - other.z;
         (dx * dx + dy * dy + dz * dz).sqrt()
     }
+
+    /// Returns whether all position coordinates are finite.
+    pub fn is_finite(&self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -46,6 +51,13 @@ pub struct Orientation {
     pub yaw: f32,
     pub pitch: f32,
     pub roll: f32,
+}
+
+impl Orientation {
+    /// Returns whether all orientation angles are finite.
+    pub fn is_finite(&self) -> bool {
+        self.yaw.is_finite() && self.pitch.is_finite() && self.roll.is_finite()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -482,6 +494,27 @@ mod tests {
         let p3 = Position { x: 0.05, y: 0.0, z: 0.0 };
         assert!((p1.distance(&p2) - 0.03).abs() < 1e-6);
         assert!((p1.distance(&p3) - 0.05).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_position_and_orientation_is_finite() {
+        assert!(Position { x: 1.0, y: -2.0, z: 0.0 }.is_finite());
+        for bad in [
+            Position { x: f32::NAN, y: 0.0, z: 0.0 },
+            Position { x: 0.0, y: f32::INFINITY, z: 0.0 },
+            Position { x: 0.0, y: 0.0, z: f32::NEG_INFINITY },
+        ] {
+            assert!(!bad.is_finite(), "{bad:?}");
+        }
+
+        assert!(Orientation { yaw: 0.0, pitch: 1.5, roll: -1.5 }.is_finite());
+        for bad in [
+            Orientation { yaw: f32::NAN, pitch: 0.0, roll: 0.0 },
+            Orientation { yaw: 0.0, pitch: f32::INFINITY, roll: 0.0 },
+            Orientation { yaw: 0.0, pitch: 0.0, roll: f32::NEG_INFINITY },
+        ] {
+            assert!(!bad.is_finite(), "{bad:?}");
+        }
     }
 
     #[test]
