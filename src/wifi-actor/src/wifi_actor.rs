@@ -252,7 +252,7 @@ impl WifiActor {
         };
         aps.into_iter().find(|(_, ap)| ap.config.bssid == da).map(|(_, ap_state)| ApFtmTarget {
             bssid: ap_state.config.bssid,
-            position: to_wifi_position(&ap_state.config.position),
+            position: ap_position_to_wifi(ap_state.config.position),
             enabled: ap_state.is_enabled(),
             ftm_responder_enabled: ap_state.config.ftm_responder_enabled,
         })
@@ -272,5 +272,9 @@ impl WifiActor {
 }
 
 pub fn to_wifi_position(pos: &netsim_model::Position) -> Position {
+    Position { x: pos.x, y: pos.y, z: pos.z }
+}
+
+pub fn ap_position_to_wifi(pos: ap_actor::Position) -> Position {
     Position { x: pos.x, y: pos.y, z: pos.z }
 }

@@ -72,7 +72,6 @@ netsim_rust_library(
         "@cxx.rs//:cxx",
         "@futures",
         "@parking_lot",
-        "@serde",
         "@thiserror",
         "@tokio",
         "@tokio-stream",

@@ -19,7 +19,7 @@ use tracing::{info, warn};
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::{
-    ApError,
+    core_error::ApError,
     ffi::{AesWrap, DigestType, Hmac},
 };
 
@@ -147,7 +147,7 @@ impl WpaAuthenticator {
                     // Counted to surface guest passphrase mismatches and PTK
                     // derivation bugs in session error stats.
                     warn!(
-                        code = crate::err::Code::WpaM2MicInvalid as u32,
+                        code = crate::core_err::Code::WpaM2MicInvalid as u32,
                         "WPA: MIC verification failed for M2 from {}", self.sta_addr
                     );
                     return Ok(vec![]);
@@ -211,7 +211,7 @@ impl WpaAuthenticator {
                     // Counted to surface post-M2 EAPOL-Key corruption or PTK
                     // state desync in session error stats.
                     warn!(
-                        code = crate::err::Code::WpaM4MicInvalid as u32,
+                        code = crate::core_err::Code::WpaM4MicInvalid as u32,
                         "WPA: MIC verification failed for M4 from {}", self.sta_addr
                     );
                     return Ok(vec![]);
@@ -365,7 +365,7 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt;
 
     use super::*;
-    use crate::err::Code;
+    use crate::core_err::Code;
 
     const AP_BSSID: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
     const STA_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];

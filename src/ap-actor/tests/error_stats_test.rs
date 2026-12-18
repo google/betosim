@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use ap_actor::err::Code;
+use ap_actor::{core_err::Code as CoreCode, err::Code};
 
 use crate::world::ApWorld;
 
@@ -38,7 +38,7 @@ async fn test_force_disconnect_invalid_mac_records_error_stat() {
     world.when_force_disconnect_is_requested_for("not-a-mac").await;
 
     // Then: Error stats record one ForceDisconnectInvalidMac event
-    world.then_error_stats_are(&[(Code::ForceDisconnectInvalidMac as u32, 1)]).await;
+    world.then_error_stats_are(&[(CoreCode::ForceDisconnectInvalidMac as u32, 1)]).await;
 }
 
 // Scenario: Force disconnecting an unknown MAC records
@@ -56,7 +56,7 @@ async fn test_force_disconnect_unknown_mac_records_error_stat() {
     world.when_force_disconnect_is_requested_for(STATION_MAC).await;
 
     // Then: Error stats record one ForceDisconnectUnknownMac event
-    world.then_error_stats_are(&[(Code::ForceDisconnectUnknownMac as u32, 1)]).await;
+    world.then_error_stats_are(&[(CoreCode::ForceDisconnectUnknownMac as u32, 1)]).await;
 }
 
 // Scenario: Deleting a non-existent AP ID records DeleteApNotFound
@@ -73,7 +73,7 @@ async fn test_delete_non_existent_ap_records_error_stat() {
     world.when_non_existent_ap_is_deleted(UNKNOWN_AP_ID).await;
 
     // Then: Error stats record one DeleteApNotFound event
-    world.then_error_stats_are(&[(Code::DeleteApNotFound as u32, 1)]).await;
+    world.then_error_stats_are(&[(CoreCode::DeleteApNotFound as u32, 1)]).await;
 }
 
 // Scenario: Disconnecting an unassociated MAC records DisconnectUnknownMac
@@ -90,7 +90,7 @@ async fn test_disconnect_unknown_mac_records_error_stat() {
     world.when_disconnect_is_requested_for(STATION_MAC).await;
 
     // Then: Error stats record one DisconnectUnknownMac event
-    world.then_error_stats_are(&[(Code::DisconnectUnknownMac as u32, 1)]).await;
+    world.then_error_stats_are(&[(CoreCode::DisconnectUnknownMac as u32, 1)]).await;
 }
 
 // Scenario: Deauth send over a closed output sink records DeauthSendFailed
@@ -127,7 +127,7 @@ async fn test_truncated_auth_frame_records_error_stat() {
     world.when_station_sends_auth_frame_truncated_after_addr2(STATION_MAC).await;
 
     // Then: Error stats record one AuthFrameTooShort event
-    world.then_error_stats_are(&[(Code::AuthFrameTooShort as u32, 1)]).await;
+    world.then_error_stats_are(&[(CoreCode::AuthFrameTooShort as u32, 1)]).await;
 }
 
 // Scenario: Truncated Auth fixed fields record AuthFixedFieldsInvalid
@@ -144,7 +144,7 @@ async fn test_auth_fixed_fields_invalid_records_error_stat() {
     world.when_station_sends_auth_frame_with_truncated_fixed_fields(STATION_MAC).await;
 
     // Then: Error stats record one AuthFixedFieldsInvalid event
-    world.then_error_stats_are(&[(Code::AuthFixedFieldsInvalid as u32, 1)]).await;
+    world.then_error_stats_are(&[(CoreCode::AuthFixedFieldsInvalid as u32, 1)]).await;
 }
 
 // Scenario: SAE Auth when SAE is disabled records AuthSaeNotEnabled
@@ -163,7 +163,7 @@ async fn test_auth_sae_not_enabled_records_error_stat() {
         .await;
 
     // Then: Error stats record one AuthSaeNotEnabled event
-    world.then_error_stats_are(&[(Code::AuthSaeNotEnabled as u32, 1)]).await;
+    world.then_error_stats_are(&[(CoreCode::AuthSaeNotEnabled as u32, 1)]).await;
 }
 
 // Scenario: EAPOL-Start with enterprise disabled records
@@ -182,7 +182,7 @@ async fn test_eapol_start_enterprise_disabled_records_error_stat() {
     world.when_station_sends_eapol_start(STATION_MAC.parse().expect("valid station MAC")).await;
 
     // Then: Error stats record one EapolStartEnterpriseDisabled event
-    world.then_error_stats_are(&[(Code::EapolStartEnterpriseDisabled as u32, 1)]).await;
+    world.then_error_stats_are(&[(CoreCode::EapolStartEnterpriseDisabled as u32, 1)]).await;
 }
 
 // Scenario: Unparseable stream packet records StreamFrameParseFailed
@@ -199,7 +199,7 @@ async fn test_stream_frame_parse_failed_records_error_stat() {
     world.when_malformed_raw_bytes_sent(&SHORT_RAW_FRAME).await;
 
     // Then: Error stats record one StreamFrameParseFailed event
-    world.then_error_stats_are(&[(Code::StreamFrameParseFailed as u32, 1)]).await;
+    world.then_error_stats_are(&[(CoreCode::StreamFrameParseFailed as u32, 1)]).await;
 }
 
 // Scenario: Truncated EAPOL-Key on WPA2 AP records WpaHandleEapolFailed
@@ -219,7 +219,7 @@ async fn test_wpa_handle_eapol_failed_records_error_stat() {
         .await;
 
     // Then: Error stats record one WpaHandleEapolFailed event
-    world.then_error_stats_are(&[(Code::WpaHandleEapolFailed as u32, 1)]).await;
+    world.then_error_stats_are(&[(CoreCode::WpaHandleEapolFailed as u32, 1)]).await;
 }
 
 // Scenario: Closed output sink on beacon tick records BeaconSinkClosed

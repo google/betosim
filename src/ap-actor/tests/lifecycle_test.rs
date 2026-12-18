@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use netsim_model::WifiMode;
+use ap_actor::{Position, WifiMode};
 use netsim_packets::MacAddr;
 
 use crate::world::ApWorld;
@@ -81,7 +81,7 @@ async fn test_create_duplicate_bssid() {
         mac_acl_mode: 0,
         mac_acl_list: vec![],
         ftm_responder_enabled: true,
-        position: netsim_model::Position::default(),
+        position: Position::default(),
     };
 
     // Create AP2 (Same BSSID)
@@ -101,7 +101,7 @@ async fn test_create_duplicate_bssid() {
         mac_acl_mode: 0,
         mac_acl_list: vec![],
         ftm_responder_enabled: true,
-        position: netsim_model::Position::default(),
+        position: Position::default(),
     };
 
     // Direct client usage as ApWorld helpers might mask IDs or return types

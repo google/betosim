@@ -510,7 +510,7 @@ impl RestServer {
 
     async fn create_ap(&self, body: &[u8]) -> Result<Created<netsim_model::Ap>, HttpError> {
         let req: netsim_model::ApCreate = parse_json_body(body)?;
-        let config = ap_actor::ApConfig::try_from(req).map_err(HttpError::bad_request)?;
+        let config = ap_actor::ap_config_from_create(req).map_err(HttpError::bad_request)?;
         let id = self.ap_client.create_ap(None, config).await?;
         let state = self.ap_client.get_ap(id).await?.ok_or_else(|| {
             HttpError::new(
@@ -518,7 +518,7 @@ impl RestServer {
                 format!("Access point {id} missing after creation"),
             )
         })?;
-        Ok(Created(state.into()))
+        Ok(Created(ap_actor::ap_state_to_model(state)))
     }
 
     async fn patch_ap(
@@ -532,7 +532,7 @@ impl RestServer {
             .ap_client
             .update_ap_config(id, req.ssid, req.channel, Some(req.force_disconnect), None)
             .await?;
-        Ok(state.into())
+        Ok(ap_actor::ap_state_to_model(state))
     }
 
     async fn delete_ap(&self, params: &[(&str, &str)]) -> Result<NoContent, HttpError> {

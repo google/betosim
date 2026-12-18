@@ -16,7 +16,11 @@ use actor_framework::ResourceClient;
 use futures::TryFutureExt;
 use netsim_model::{ClientError, Position};
 
-use crate::ap_actor::{ApActor, ApConfig, ApDownlinkFrame, ApId, ApReq, ApState};
+use crate::{
+    ap_actor::{ApActor, ApActorUpdate, ApReq, ApState, ApUpdate},
+    model_adapter::to_ap_position,
+    types::{ApConfig, ApDownlinkFrame, ApId},
+};
 
 #[cfg(feature = "testing")]
 type PacketInterceptor =
@@ -121,10 +125,8 @@ impl ApClient {
         ssid: Option<String>,
         position: Option<Position>,
     ) -> Result<ApState, ClientError> {
-        use crate::ap_actor::{ApActorUpdate, ApUpdate};
-
         let patch = ApActorUpdate {
-            position,
+            position: position.map(to_ap_position),
             enabled: None,
             ap_update: Some(ApUpdate {
                 ssid: ssid.clone(),
@@ -144,8 +146,6 @@ impl ApClient {
         force_disconnect: Option<Vec<String>>,
         enabled: Option<bool>,
     ) -> Result<ApState, ClientError> {
-        use crate::ap_actor::{ApActorUpdate, ApUpdate};
-
         let force_disconnect_macs = force_disconnect.unwrap_or_default();
 
         let patch = ApActorUpdate {

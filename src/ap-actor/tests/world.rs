@@ -15,9 +15,11 @@
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use actor_framework::ResourceActor;
-use ap_actor::{ApActor, ApClient, ApConfig, ApDownlinkFrame, DownlinkPortAction, SharedKeyStore};
+use ap_actor::{
+    ApActor, ApClient, ApConfig, ApDownlinkFrame, DownlinkPortAction, Position, SharedKeyStore,
+    WifiMode,
+};
 use common::util::netsim_logger::{ErrorStatsLayer, ErrorStatsTable};
-use netsim_model::WifiMode;
 use netsim_packets::{
     ActionHeader, AssociationRequestFixedFields, AssociationResponseFixedFields, BeaconFixedFields,
     BeaconFrameHeader, EAPOL_TYPE_KEY, EAPOL_VERSION, FRAME_CONTROL_ACTION, FineTimingMeasurement,
@@ -137,7 +139,7 @@ impl ApWorld {
             mac_acl_mode: 0,
             mac_acl_list: vec![],
             ftm_responder_enabled: true,
-            position: netsim_model::Position::default(),
+            position: Position::default(),
         }
     }
 

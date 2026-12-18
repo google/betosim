@@ -719,7 +719,7 @@ impl World {
             ssid: "TestAP".to_string(),
             bssid: MacAddr::from(bssid),
             channel: 1,
-            hw_mode: netsim_model::WifiMode::G,
+            hw_mode: ap_actor::WifiMode::G,
             wpa_passphrase: None,
             beacon_interval: 100,
             country_code: None,
@@ -731,7 +731,7 @@ impl World {
             mac_acl_mode: 0,
             mac_acl_list: vec![],
             ftm_responder_enabled: true,
-            position: Position::default(),
+            position: ap_actor::Position::default(),
         }
     }
 
@@ -3417,7 +3417,7 @@ impl World {
     ) -> [u8; 6] {
         let ap_config = ap_actor::ApConfig {
             ftm_responder_enabled,
-            position,
+            position: ap_actor::to_ap_position(position),
             ..Self::base_ap_config(AP_BSSID)
         };
         self.ap_client.create_ap(Some(TEST_AP_ID.0), ap_config).await.expect("Failed to create AP");

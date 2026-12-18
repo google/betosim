@@ -15,7 +15,7 @@
 use netsim_packets::{tags, write_ie_fixed};
 use zerocopy::{Immutable, IntoBytes, LittleEndian, U16};
 
-use crate::ap_actor::ApConfig;
+use crate::types::ApConfig;
 
 #[repr(C)]
 #[derive(IntoBytes, Immutable)]

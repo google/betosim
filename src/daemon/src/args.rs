@@ -14,6 +14,7 @@
 
 use std::env;
 
+use ap_actor::WifiMode as ApWifiMode;
 use clap::Parser;
 use serde::Serialize;
 use serde_json::Value;
@@ -250,20 +251,18 @@ pub enum ClapWifiMode {
     Ax,
 }
 
-use netsim_model::WifiMode as ModelWifiMode;
-
 // We define a local WifiMode enum here to derive clap::ValueEnum,
-// as the `netsim-model` crate should not depend on `clap` (UI concern).
-// We then implement From to convert the CLI argument into the Model type.
-impl From<ClapWifiMode> for ModelWifiMode {
+// as the `ap-actor` crate should not depend on `clap` (UI concern).
+// We then implement From to convert the CLI argument into the AP type.
+impl From<ClapWifiMode> for ApWifiMode {
     fn from(mode: ClapWifiMode) -> Self {
         match mode {
-            ClapWifiMode::A => ModelWifiMode::A,
-            ClapWifiMode::B => ModelWifiMode::B,
-            ClapWifiMode::G => ModelWifiMode::G,
-            ClapWifiMode::N => ModelWifiMode::N,
-            ClapWifiMode::Ac => ModelWifiMode::Ac,
-            ClapWifiMode::Ax => ModelWifiMode::Ax,
+            ClapWifiMode::A => Self::A,
+            ClapWifiMode::B => Self::B,
+            ClapWifiMode::G => Self::G,
+            ClapWifiMode::N => Self::N,
+            ClapWifiMode::Ac => Self::Ac,
+            ClapWifiMode::Ax => Self::Ax,
         }
     }
 }
@@ -572,5 +571,20 @@ mod tests {
         let formatted = parsed.format_for_log();
         assert!(formatted.contains(r#"wifi_password: "<redacted>""#));
         assert!(!formatted.contains("s3cr3tPass"));
+    }
+
+    #[test]
+    fn test_clap_wifi_mode_converts_all_variants_to_ap_wifi_mode() {
+        let cases = [
+            (ClapWifiMode::A, ApWifiMode::A),
+            (ClapWifiMode::B, ApWifiMode::B),
+            (ClapWifiMode::G, ApWifiMode::G),
+            (ClapWifiMode::N, ApWifiMode::N),
+            (ClapWifiMode::Ac, ApWifiMode::Ac),
+            (ClapWifiMode::Ax, ApWifiMode::Ax),
+        ];
+        for (cli_mode, expected) in cases {
+            assert_eq!(ApWifiMode::from(cli_mode), expected);
+        }
     }
 }

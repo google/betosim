@@ -86,7 +86,7 @@ impl SaeStateMachine {
             self.pwe = ffi::EcP256CalculatePwe(&self.password, &self.own_addr, &self.peer_addr);
             if self.pwe.is_empty() {
                 error!(
-                    code = crate::err::Code::SaePweDeriveFailed as u32,
+                    code = crate::core_err::Code::SaePweDeriveFailed as u32,
                     "SAE: Failed to derive PWE"
                 );
                 return None;
@@ -145,7 +145,7 @@ impl SaeStateMachine {
 
         if self.own_commit_scalar.is_empty() || self.own_commit_element.is_empty() {
             error!(
-                code = crate::err::Code::SaeCommitGenerateFailed as u32,
+                code = crate::core_err::Code::SaeCommitGenerateFailed as u32,
                 "SAE: Failed to generate commit values"
             );
             return None;
@@ -183,7 +183,7 @@ impl SaeStateMachine {
             body.extend_from_slice(&self.own_commit_element);
         } else {
             error!(
-                code = crate::err::Code::SaeOwnElementLenInvalid as u32,
+                code = crate::core_err::Code::SaeOwnElementLenInvalid as u32,
                 "SAE: Invalid element length {}",
                 self.own_commit_element.len()
             );
@@ -200,7 +200,7 @@ impl SaeStateMachine {
     pub fn parse_commit(&mut self, body: &[u8]) -> Option<()> {
         if body.len() < 2 + 32 + 64 {
             error!(
-                code = crate::err::Code::SaeCommitTooShort as u32,
+                code = crate::core_err::Code::SaeCommitTooShort as u32,
                 "SAE: Commit body too short: {}",
                 body.len()
             );
@@ -211,7 +211,7 @@ impl SaeStateMachine {
         let group = u16::from_le_bytes(*group_bytes);
         if group != SaeGroup::EccP256 as u16 {
             error!(
-                code = crate::err::Code::SaeUnsupportedGroup as u32,
+                code = crate::core_err::Code::SaeUnsupportedGroup as u32,
                 "SAE: Unsupported group {}", group
             );
             return None;
@@ -229,7 +229,7 @@ impl SaeStateMachine {
             self.peer_commit_element.extend_from_slice(element_raw);
         } else {
             error!(
-                code = crate::err::Code::SaePeerElementLenInvalid as u32,
+                code = crate::core_err::Code::SaePeerElementLenInvalid as u32,
                 "SAE: Unexpected element length {}",
                 element_raw.len()
             );
@@ -260,7 +260,7 @@ impl SaeStateMachine {
         let tmp1 = ffi::EcP256PointMul(&self.pwe, &self.peer_commit_scalar);
         if tmp1.is_empty() {
             error!(
-                code = crate::err::Code::SaePeerScalarMulFailed as u32,
+                code = crate::core_err::Code::SaePeerScalarMulFailed as u32,
                 "SAE: Failed to compute peer_scalar * PWE. PWE len: {}, Scalar len: {}",
                 self.pwe.len(),
                 self.peer_commit_scalar.len()
@@ -272,7 +272,7 @@ impl SaeStateMachine {
         let tmp2 = ffi::EcP256PointAdd(&tmp1, &self.peer_commit_element);
         if tmp2.is_empty() {
             error!(
-                code = crate::err::Code::SaePointAddFailed as u32,
+                code = crate::core_err::Code::SaePointAddFailed as u32,
                 "SAE: Failed to compute tmp1 + peer_element"
             );
             return None;
@@ -281,7 +281,10 @@ impl SaeStateMachine {
         // 3. K_point = rand * tmp2
         let k_point = ffi::EcP256PointMul(&tmp2, &self.rand);
         if k_point.is_empty() {
-            error!(code = crate::err::Code::SaeKComputeFailed as u32, "SAE: Failed to compute K");
+            error!(
+                code = crate::core_err::Code::SaeKComputeFailed as u32,
+                "SAE: Failed to compute K"
+            );
             return None;
         }
 
@@ -298,7 +301,7 @@ impl SaeStateMachine {
             x.to_vec()
         } else {
             error!(
-                code = crate::err::Code::SaeKPointLenInvalid as u32,
+                code = crate::core_err::Code::SaeKPointLenInvalid as u32,
                 "SAE: K point invalid length {}",
                 k_point.len()
             );
@@ -337,7 +340,7 @@ impl SaeStateMachine {
         let Some((kck, pmk)) = kdf_out.split_first_chunk::<32>().filter(|(_, pmk)| pmk.len() == 32)
         else {
             error!(
-                code = crate::err::Code::SaeKdfOutputLenInvalid as u32,
+                code = crate::core_err::Code::SaeKdfOutputLenInvalid as u32,
                 "SAE: KDF output invalid length {}",
                 kdf_out.len()
             );
@@ -391,7 +394,7 @@ impl SaeStateMachine {
     pub fn build_confirm(&mut self) -> Option<Vec<u8>> {
         if self.kck.is_empty() {
             error!(
-                code = crate::err::Code::SaeKckMissing as u32,
+                code = crate::core_err::Code::SaeKckMissing as u32,
                 "SAE: KCK not derived, cannot build confirm"
             );
             return None;
@@ -415,7 +418,7 @@ impl SaeStateMachine {
         if body.len() < 2 + 32 {
             // counter + 32-byte hash
             error!(
-                code = crate::err::Code::SaeConfirmTooShort as u32,
+                code = crate::core_err::Code::SaeConfirmTooShort as u32,
                 "SAE: Confirm body too short"
             );
             return None;
@@ -440,7 +443,7 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt;
 
     use super::*;
-    use crate::err::Code;
+    use crate::core_err::Code;
 
     const OWN_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
     const PEER_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];

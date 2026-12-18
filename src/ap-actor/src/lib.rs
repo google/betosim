@@ -14,6 +14,8 @@
 
 mod ap_actor;
 mod ap_client;
+pub mod core_err;
+mod core_error;
 mod eap_auth;
 pub mod err;
 mod error;
@@ -22,26 +24,29 @@ pub mod ffi;
 mod ftm;
 mod ieee802_11;
 mod lifecycle;
+mod model_adapter;
 mod rsn;
 mod sae;
 mod service;
 mod shared;
+mod types;
 mod wpa_auth;
 
 use actor_framework::ResourceActor;
 
 pub use crate::{
-    ap_actor::{
-        ApActor, ApActorUpdate, ApConfig, ApDownlinkFrame, ApId, ApReq, ApResponse, ApState,
-        ApUpdate, DEFAULT_AP_BSSID, EXPECTED_DEFAULT_AP_BSSID, expected_default_ap_bssid,
-    },
+    ap_actor::{ApActor, ApState},
     ap_client::ApClient,
     error::ApError,
+    model_adapter::{ap_config_from_create, ap_state_to_model, to_ap_position},
     sae::SaeStateMachine,
-    service::channel_to_freq,
     shared::{
         ApStationInfo, DownlinkPortAction, HostedRxPolicy, MAX_BUFFERED_FRAMES_PER_STATION,
         PortAuthorizedEvent, SharedKeyStore,
+    },
+    types::{
+        ApConfig, ApDownlinkFrame, ApId, DEFAULT_AP_BSSID, EXPECTED_DEFAULT_AP_BSSID, Position,
+        WifiMode, channel_to_freq, expected_default_ap_bssid,
     },
 };
 

@@ -20,7 +20,8 @@ pub use crate::{DisconnectApRequest, ListApResponse};
 
 impl From<Vec<(u32, ap_actor::ApState)>> for ListApResponse {
     fn from(aps: Vec<(u32, ap_actor::ApState)>) -> Self {
-        let mut aps: Vec<Ap> = aps.into_iter().map(|(_, state)| Ap::from(state)).collect();
+        let mut aps: Vec<Ap> =
+            aps.into_iter().map(|(_, state)| ap_actor::ap_state_to_model(state)).collect();
         aps.sort_by_key(|ap| ap.id);
         Self { aps }
     }

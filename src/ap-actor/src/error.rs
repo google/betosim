@@ -28,3 +28,40 @@ pub enum ApError {
     #[error("Internal error: {0}")]
     Internal(Box<dyn std::error::Error + Send + Sync>),
 }
+
+impl From<crate::core_error::ApError> for ApError {
+    fn from(err: crate::core_error::ApError) -> Self {
+        match err {
+            crate::core_error::ApError::ApNotFound(id) => Self::ApNotFound(id.into()),
+            crate::core_error::ApError::ApAlreadyExists(id) => Self::ApAlreadyExists(id.into()),
+            crate::core_error::ApError::InvalidFrame => Self::InvalidFrame,
+            crate::core_error::ApError::Internal(inner) => Self::Internal(inner),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::*;
+    use crate::{core_error::ApError as CoreApError, types::ApId};
+
+    #[test]
+    fn test_from_core_ap_error_preserves_all_variants() {
+        assert!(matches!(ApError::from(CoreApError::ApNotFound(ApId(7))), ApError::ApNotFound(7)));
+        assert!(matches!(
+            ApError::from(CoreApError::ApAlreadyExists(ApId(42))),
+            ApError::ApAlreadyExists(42)
+        ));
+        assert!(matches!(ApError::from(CoreApError::InvalidFrame), ApError::InvalidFrame));
+
+        let converted =
+            ApError::from(CoreApError::Internal(Box::new(io::Error::other("crypto failure"))));
+        let ApError::Internal(inner) = converted else {
+            panic!("expected ApError::Internal, got {converted:?}");
+        };
+        let io_err = inner.downcast_ref::<io::Error>().expect("inner io::Error preserved");
+        assert_eq!(io_err.to_string(), "crypto failure");
+    }
+}

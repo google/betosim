@@ -12,16 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use actor_framework::{ActorService, DynContext};
 use tracing::{error, info, warn};
 
 use crate::{
-    ap_actor::{
-        ApActor, ApConfig, ApDownlinkFrame, ApId, ApReq, ApResponse, ApState, DEFAULT_AP_ID,
-        WIFI_STREAM_ID,
-    },
+    ap_actor::{ApActor, ApActorUpdate, ApReq, ApResponse, ApState, WIFI_STREAM_ID},
     error::ApError,
+    types::{ApConfig, ApDownlinkFrame, ApId, DEFAULT_AP_ID, channel_to_freq},
 };
+
+fn initial_tx_sequence() -> u16 {
+    (SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().subsec_micros() % 4096) as u16
+}
 
 // 1024 microseconds per Time Unit (TU)
 const TU_INTERVAL_US: u128 = 1024;
@@ -29,33 +33,10 @@ const TU_INTERVAL_US: u128 = 1024;
 // Reason Code 3: deauthenticated because sending STA is leaving (or has left) IBSS or ESS.
 const DEAUTH_REASON_STA_LEAVING: u16 = 3;
 
-const BAND_24GHZ_BASE_MHZ: u32 = 2407;
-const BAND_24GHZ_CH14_MHZ: u32 = 2484;
-const BAND_5GHZ_BASE_MHZ: u32 = 5000;
-const CHANNEL_SPACING_MHZ: u32 = 5;
-const MIN_24GHZ_CHANNEL: u8 = 1;
-const MAX_24GHZ_LINEAR_CHANNEL: u8 = 13;
-const CHANNEL_14: u8 = 14;
-const MIN_5GHZ_CHANNEL: u8 = 32;
-const MAX_5GHZ_CHANNEL: u8 = 177;
-
-pub const fn channel_to_freq(channel: u8) -> Option<u32> {
-    match channel {
-        MIN_24GHZ_CHANNEL..=MAX_24GHZ_LINEAR_CHANNEL => {
-            Some(BAND_24GHZ_BASE_MHZ + CHANNEL_SPACING_MHZ * (channel as u32))
-        }
-        CHANNEL_14 => Some(BAND_24GHZ_CH14_MHZ),
-        MIN_5GHZ_CHANNEL..=MAX_5GHZ_CHANNEL => {
-            Some(BAND_5GHZ_BASE_MHZ + CHANNEL_SPACING_MHZ * (channel as u32))
-        }
-        _ => None,
-    }
-}
-
 impl ActorService for ApActor {
     type Id = ApId;
-    type Create = crate::ap_actor::ApConfig;
-    type Update = crate::ap_actor::ApActorUpdate;
+    type Create = ApConfig;
+    type Update = ApActorUpdate;
     type Action = ApReq;
     type ActionResult = ApResponse;
 
@@ -84,7 +65,7 @@ impl ActorService for ApActor {
             return Err(ApError::ApAlreadyExists(id_val.0));
         }
 
-        let state = ApState::new(id_val, params);
+        let state = ApState::new(id_val, params, self.now(), initial_tx_sequence());
         if id_val == DEFAULT_AP_ID {
             self.default_ap_config = Some(state.config.clone());
         }
@@ -124,7 +105,7 @@ impl ActorService for ApActor {
                 // Find MAC for this string
                 let Ok(mac) = mac_str.parse::<netsim_packets::MacAddr>() else {
                     warn!(
-                        code = crate::err::Code::ForceDisconnectInvalidMac as u32,
+                        code = crate::core_err::Code::ForceDisconnectInvalidMac as u32,
                         "Invalid MAC address in force_disconnect: {}", mac_str
                     );
                     continue;
@@ -132,7 +113,7 @@ impl ActorService for ApActor {
 
                 if !ap_state.associations.contains(&mac) {
                     warn!(
-                        code = crate::err::Code::ForceDisconnectUnknownMac as u32,
+                        code = crate::core_err::Code::ForceDisconnectUnknownMac as u32,
                         "Requested force disconnect for unknown MAC: {}", mac
                     );
                     continue;
@@ -184,7 +165,7 @@ impl ActorService for ApActor {
             info!("Deleted AP with ID: {}", id);
         } else {
             warn!(
-                code = crate::err::Code::DeleteApNotFound as u32,
+                code = crate::core_err::Code::DeleteApNotFound as u32,
                 "Attempted to delete non-existent AP with ID: {}", id
             );
         }
@@ -242,7 +223,7 @@ impl ActorService for ApActor {
                     send_deauth(self.sink.as_ref(), &self.manager, ap_state, mac);
                 } else {
                     warn!(
-                        code = crate::err::Code::DisconnectUnknownMac as u32,
+                        code = crate::core_err::Code::DisconnectUnknownMac as u32,
                         "ApActor: Requested disconnect for unknown MAC {} on AP {}", mac, id
                     );
                 }
@@ -278,10 +259,14 @@ impl ApActor {
             enterprise,
             channel_to_freq(base_config.channel),
         );
+        let now = self.now();
         if let Some(default_ap) = self.aps.get_mut(&DEFAULT_AP_ID) {
-            default_ap.reset(base_config);
+            default_ap.reset(base_config, now);
         } else {
-            self.aps.insert(DEFAULT_AP_ID, ApState::new(DEFAULT_AP_ID, base_config));
+            self.aps.insert(
+                DEFAULT_AP_ID,
+                ApState::new(DEFAULT_AP_ID, base_config, now, initial_tx_sequence()),
+            );
         }
         self.next_ap_id = DEFAULT_AP_ID.0 + 1;
     }
@@ -317,10 +302,7 @@ fn send_deauth(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::Arc,
-        time::{Duration, Instant},
-    };
+    use std::{sync::Arc, time::Duration};
 
     use netsim_packets::{
         FrameControl, Ieee80211, MacAddr, MacHeader3Addr, SequenceControl, management_subtype,
@@ -364,7 +346,7 @@ mod tests {
         // Seed associations directly because unicast dispatch in lifecycle.rs stops at the first
         // matching AP in randomized HashMap iteration order.
         for (id, stas) in [(SURVIVOR_AP_ID, survivor_stas), (DELETED_AP_ID, deleted_stas)] {
-            let mut ap = ApState::new(id, config.clone());
+            let mut ap = ApState::new(id, config.clone(), Duration::ZERO, 0);
             ap.associations.extend(stas.iter().copied());
             actor.aps.insert(id, ap);
         }
@@ -400,27 +382,6 @@ mod tests {
             deauths.push(DeauthFrame { da: hdr.addr1, sa: hdr.addr2, bssid: hdr.addr3, reason });
         }
         (shared_keys, deauths)
-    }
-
-    #[test]
-    fn test_channel_to_freq_converts_24ghz_5ghz_and_rejects_invalid() {
-        let valid = [
-            (1, 2412),
-            (6, 2437),
-            (11, 2462),
-            (13, 2472),
-            (14, 2484),
-            (32, 5160),
-            (36, 5180),
-            (149, 5745),
-            (177, 5885),
-        ];
-        for (ch, mhz) in valid {
-            assert_eq!(channel_to_freq(ch), Some(mhz), "channel {ch}");
-        }
-        for ch in [0, 15, 31, 178, 255] {
-            assert_eq!(channel_to_freq(ch), None, "channel {ch}");
-        }
     }
 
     #[tokio::test]
@@ -482,7 +443,7 @@ mod tests {
         if id == DEFAULT_AP_ID {
             actor.default_ap_config = Some(config.clone());
         }
-        let mut ap = ApState::new(id, config);
+        let mut ap = ApState::new(id, config, Duration::ZERO, 0);
         if let Some(mac) = sta {
             ap.associations.insert(mac);
         }
@@ -607,9 +568,9 @@ mod tests {
         let shared_keys = Arc::new(SharedKeyStore::new());
         let mut actor = ApActor::new(Arc::clone(&shared_keys));
         let config = ApConfig { bssid: SHARED_BSSID, channel: CH_11, ..ApConfig::default() };
-        let mut state = ApState::new(SURVIVOR_AP_ID, config);
+        let mut state = ApState::new(SURVIVOR_AP_ID, config, Duration::ZERO, 0);
         state.delayed_frames.push_back((
-            Instant::now(),
+            Duration::ZERO,
             ApDownlinkFrame::from_channel(bytes::Bytes::from_static(b"m1"), CH_11),
         ));
         actor.aps.insert(SURVIVOR_AP_ID, state);

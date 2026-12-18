@@ -13,13 +13,12 @@
 // limitations under the License.
 
 use actor_framework::{ActorLifecycle, DynContext};
-use netsim_model::ChipId;
 use netsim_packets::{Ieee80211, management_subtype};
 use tracing::{debug, info, warn};
 
 use crate::{
-    ap_actor::{ApActor, ApDownlinkFrame, ApId, WIFI_STREAM_ID},
-    service::channel_to_freq,
+    ap_actor::{ApActor, WIFI_STREAM_ID},
+    types::{ApDownlinkFrame, ApId, channel_to_freq},
 };
 
 impl ActorLifecycle for ApActor {
@@ -28,9 +27,9 @@ impl ActorLifecycle for ApActor {
     }
 
     async fn on_tick(&mut self, ctx: &mut DynContext<Self>) {
+        let now = self.now();
         if let Some(sink) = &self.sink {
             let interval = self.beacon_interval.unwrap_or(200);
-            let now = std::time::Instant::now();
             for ap in self.aps.values_mut() {
                 if !ap.enabled {
                     continue;
@@ -56,7 +55,7 @@ impl ActorLifecycle for ApActor {
                 }
 
                 // Beacon generation logic
-                if let Ok(frames) = self.manager.generate_beacon(ap, interval) {
+                if let Ok(frames) = self.manager.generate_beacon(ap, interval, now) {
                     let channel = ap.config.channel;
                     for frame in frames {
                         if sink.send(ApDownlinkFrame::from_channel(frame, channel)).is_err() {
@@ -83,12 +82,12 @@ impl ActorLifecycle for ApActor {
             );
             return;
         }
-        let source_id = ChipId(0); // Placeholder until we lookup by MAC
+        let now = self.now();
 
         // Parse frame to get Destination Address (Addr1)
         let Ok(ieee_frame) = Ieee80211::decode(&msg) else {
             warn!(
-                code = crate::err::Code::StreamFrameParseFailed as u32,
+                code = crate::core_err::Code::StreamFrameParseFailed as u32,
                 "Failed to parse IEEE 802.11 frame"
             );
             return;
@@ -101,14 +100,9 @@ impl ActorLifecycle for ApActor {
             if let Some(sink) = &self.sink {
                 let interval = self.beacon_interval.unwrap_or(200);
                 for ap in self.aps.values_mut() {
-                    if let Ok(frames) = self.manager.handle_frame(
-                        ap,
-                        &msg,
-                        &self.shared_keys,
-                        interval,
-                        source_id,
-                        ctx,
-                    ) {
+                    if let Ok(frames) =
+                        self.manager.handle_frame(ap, &msg, &self.shared_keys, interval, now)
+                    {
                         for frame in frames {
                             let _ =
                                 sink.send(ApDownlinkFrame::from_channel(frame, ap.config.channel));
@@ -133,14 +127,9 @@ impl ActorLifecycle for ApActor {
                 let interval = self.beacon_interval.unwrap_or(200);
                 for ap in self.aps.values_mut() {
                     if ap.config.bssid == dest {
-                        if let Ok(frames) = self.manager.handle_frame(
-                            ap,
-                            &msg,
-                            &self.shared_keys,
-                            interval,
-                            source_id,
-                            ctx,
-                        ) {
+                        if let Ok(frames) =
+                            self.manager.handle_frame(ap, &msg, &self.shared_keys, interval, now)
+                        {
                             // Infer AssocReq/ReassocReq acceptance from post-state; rejected
                             // requests leave target AP associations and SharedKeyStore binding
                             // unchanged.

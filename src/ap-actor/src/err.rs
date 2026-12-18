@@ -12,7 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Typed error codes for the `ap-actor` crate (`70000..=79999`).
+//! Typed error codes for the `ap-actor` crate (`70_001..=79_999`).
+//!
+//! `ap-actor` shares the `AP` subsystem block (`70_000` fallback in
+//! `common::util::netsim_logger::err_bases::AP`) with `ap`: legacy codes are
+//! partitioned by variant without renumbering, and new codes use
+//! `code % 1000` sub-band `+000..=+499` (`+500..=+999` is reserved for `ap`).
 //!
 //! Pass these as `code = crate::err::Code::Variant as u32` to `error!` /
 //! `warn!` so `ErrorStatsLayer` counts them in `NetsimStats.error_stats`.
@@ -21,47 +26,44 @@
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum Code {
-    // +0001..+1999: Config & Input
-    FrameDecodeFailed = 70001,
-    AuthFrameTooShort = 70002,
-    AuthFixedFieldsInvalid = 70003,
-    AuthSaeNotEnabled = 70004,
-    AuthSaePayloadMissing = 70005,
-    EapolStartEnterpriseDisabled = 70006,
-    StreamFrameParseFailed = 70007,
-    SaeCommitTooShort = 70008,
-    SaeUnsupportedGroup = 70009,
-    SaePeerElementLenInvalid = 70010,
-    SaeConfirmTooShort = 70011,
-    ForceDisconnectInvalidMac = 70012,
-    ForceDisconnectUnknownMac = 70013,
-    DeleteApNotFound = 70014,
-    DisconnectUnknownMac = 70015,
-
     // +4000..+5999: Client & Transport
     DelayedFrameSinkClosed = 74001,
     BeaconSinkClosed = 74002,
     StreamUnknownId = 74003,
     UnicastResponseSinkClosed = 74004,
     DeauthSendFailed = 74005,
+}
 
-    // +6000..+7999: Internal & State
-    EapStartFailed = 76001,
-    EapHandleFailed = 76002,
-    WpaHandleEapolFailed = 76003,
-    SaeOwnElementLenInvalid = 76004,
-    SaeKPointLenInvalid = 76005,
-    SaeKdfOutputLenInvalid = 76006,
-    SaeKckMissing = 76007,
-    // Counted to surface guest passphrase mismatches and PTK/EAPOL bugs.
-    WpaM2MicInvalid = 76008,
-    WpaM4MicInvalid = 76009,
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
 
-    // +8000..+9999: External Backend / FFI
-    SaePweDeriveFailed = 78001,
-    SaeCommitGenerateFailed = 78002,
-    SaePeerScalarMulFailed = 78003,
-    SaePointAddFailed = 78004,
-    SaeKComputeFailed = 78005,
-    CcmpDecryptFailed = 78006,
+    use super::*;
+
+    const ALL_CODES: &[Code] = &[
+        Code::DelayedFrameSinkClosed,
+        Code::BeaconSinkClosed,
+        Code::StreamUnknownId,
+        Code::UnicastResponseSinkClosed,
+        Code::DeauthSendFailed,
+    ];
+
+    #[test]
+    fn test_codes_disjoint_from_core_and_in_band() {
+        let core_codes: HashSet<u32> =
+            crate::core_err::ALL_CODES.iter().map(|&c| c as u32).collect();
+        for &code in ALL_CODES {
+            match code {
+                Code::DelayedFrameSinkClosed
+                | Code::BeaconSinkClosed
+                | Code::StreamUnknownId
+                | Code::UnicastResponseSinkClosed
+                | Code::DeauthSendFailed => {}
+            }
+            let val = code as u32;
+            assert!((70_001..=79_999).contains(&val), "{code:?} ({val}) out of AP band");
+            assert!((val % 1000) < 500, "{code:?} ({val}) out of ap-actor sub-band (+000..=+499)");
+            assert!(!core_codes.contains(&val), "{code:?} ({val}) collides with core_err::Code");
+        }
+    }
 }

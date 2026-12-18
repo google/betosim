@@ -64,6 +64,8 @@ impl FtmResponder {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use netsim_packets::{
         ActionHeader, FineTimingMeasurement, SIFS_DURATION_PICOSECONDS, category,
         decode_timestamp_48bit, public_action,
@@ -71,7 +73,7 @@ mod tests {
     use zerocopy::FromBytes;
 
     use super::*;
-    use crate::ap_actor::{ApConfig, ApId};
+    use crate::types::{ApConfig, ApId};
 
     fn parse_ftm_frame(
         frame: &[u8],
@@ -93,7 +95,7 @@ mod tests {
 
     #[test]
     fn test_handle_ftm_request() {
-        let mut ap = ApState::new(ApId(1), ApConfig::default());
+        let mut ap = ApState::new(ApId(1), ApConfig::default(), Duration::ZERO, 0);
         let src = MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
         const DIALOG_TOKEN: u8 = 42;
 

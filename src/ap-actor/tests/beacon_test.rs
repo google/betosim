@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use netsim_model::WifiMode;
+use ap_actor::{Position, WifiMode};
 use netsim_packets::{
     FrameControl, Ieee80211, MacAddr, MacHeader3Addr, SequenceControl, management_subtype,
 };
@@ -383,7 +383,7 @@ async fn test_create_ap_with_country_and_tim() {
         mac_acl_mode: 0,
         mac_acl_list: vec![],
         ftm_responder_enabled: true,
-        position: netsim_model::Position::default(),
+        position: Position::default(),
     };
 
     world.given_a_registered_ap_with_config(config).await;
@@ -459,7 +459,7 @@ async fn test_hidden_ssid() {
         mac_acl_mode: 0,
         mac_acl_list: vec![],
         ftm_responder_enabled: true,
-        position: netsim_model::Position::default(),
+        position: Position::default(),
     };
 
     world.given_a_registered_ap_with_config(config).await;
@@ -574,7 +574,7 @@ async fn test_wmm_ie_presence() {
         mac_acl_mode: 0,
         mac_acl_list: vec![],
         ftm_responder_enabled: true,
-        position: netsim_model::Position::default(),
+        position: Position::default(),
     };
 
     world.given_a_registered_ap_with_config(config).await;

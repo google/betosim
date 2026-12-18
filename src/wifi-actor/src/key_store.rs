@@ -42,7 +42,7 @@ impl KeyStore for SharedKeyStoreAdapter {
                 .map(|info| ApStationInfo {
                     id: info.id.0,
                     bssid: info.bssid,
-                    position: crate::wifi_actor::to_wifi_position(&info.position),
+                    position: crate::wifi_actor::ap_position_to_wifi(info.position),
                     freq_mhz: ap_actor::channel_to_freq(info.channel).unwrap_or(0),
                 })
                 .collect();

@@ -14,20 +14,22 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    fmt,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
 
-use netsim_model::Position;
 use netsim_packets::{CcmpHeader, Ieee80211, MacAddress};
 use parking_lot::RwLock;
-use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, error};
 use zerocopy::IntoBytes;
 
-use crate::ffi::{AesCcmDecrypt, AesCcmEncrypt};
+use crate::{
+    ffi::{AesCcmDecrypt, AesCcmEncrypt},
+    types::{ApId, Position},
+};
 
 const CCMP_HDR_LEN: usize = 8;
 pub(crate) const FC_PROTECTED_BIT: u8 = 0x40;
@@ -86,19 +88,27 @@ pub struct PortAuthorizedEvent {
 /// Metadata for a hosted Access Point mirrored into the Wi-Fi medium.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ApStationInfo {
-    pub id: crate::ap_actor::ApId,
+    pub id: ApId,
     pub bssid: MacAddress,
     pub position: Position,
     pub channel: u8,
 }
 
-type AuthTx = UnboundedSender<PortAuthorizedEvent>;
+#[derive(Clone)]
+struct PortAuthorizedListener(Arc<dyn Fn(PortAuthorizedEvent) + Send + Sync>);
 
-fn notify_port_authorized(tx: Option<AuthTx>, event: Option<PortAuthorizedEvent>) {
-    if let (Some(tx), Some(event)) = (tx, event)
-        && tx.send(event).is_err()
-    {
-        debug!(sta_addr = %event.sta_addr, "port_authorized_tx receiver closed");
+impl fmt::Debug for PortAuthorizedListener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PortAuthorizedListener(..)")
+    }
+}
+
+fn notify_port_authorized(
+    listener: Option<PortAuthorizedListener>,
+    event: Option<PortAuthorizedEvent>,
+) {
+    if let (Some(listener), Some(event)) = (listener, event) {
+        (listener.0)(event);
     }
 }
 
@@ -176,12 +186,12 @@ struct KeyStoreState {
     secure_bssids: HashSet<MacAddress>,
     controlled_port_bssids: HashSet<MacAddress>,
     bssid_freqs: HashMap<MacAddress, u32>,
-    ap_stations: HashMap<crate::ap_actor::ApId, ApStationInfo>,
+    ap_stations: HashMap<ApId, ApStationInfo>,
     ap_stations_version: u64,
     stations: HashMap<MacAddress, StationState>,
     hwsim_aliases: HashMap<MacAddress, MacAddress>,
     pending_hwsim_aliases: HashMap<MacAddress, PendingHwsimAlias>,
-    port_authorized_tx: Option<AuthTx>,
+    port_authorized_listener: Option<PortAuthorizedListener>,
     gtks: HashMap<MacAddress, [u8; 16]>,
     next_epoch: u64,
 }
@@ -374,7 +384,7 @@ impl SharedKeyStore {
     }
 
     #[cfg(any(test, feature = "testing"))]
-    pub fn remove_ap_station(&self, id: crate::ap_actor::ApId) {
+    pub fn remove_ap_station(&self, id: ApId) {
         self.remove_ap_station_by_id(id);
     }
 
@@ -418,13 +428,13 @@ impl SharedKeyStore {
         #[cfg(any(test, feature = "testing"))]
         if entry.session.is_some() {
             let epoch = state.alloc_epoch();
-            let tx = state.port_authorized_tx.clone();
+            let listener = state.port_authorized_listener.clone();
             let entry = state.stations.get_mut(&sta_addr).expect("inserted above");
             entry.port_state = Some(PortState::Authorized);
             entry.eap_flush = EapFlushState::Idle;
             entry.epoch = epoch;
             drop((state, bssids));
-            notify_port_authorized(tx, Some(PortAuthorizedEvent { sta_addr, bssid, epoch }));
+            notify_port_authorized(listener, Some(PortAuthorizedEvent { sta_addr, bssid, epoch }));
             return;
         }
         drop((state, bssids));
@@ -501,8 +511,15 @@ impl SharedKeyStore {
         self.state.read().active_station_bssid(addr)
     }
 
-    pub fn set_port_authorized_sender(&self, sender: AuthTx) {
-        self.state.write().port_authorized_tx = Some(sender);
+    /// Registers a callback invoked synchronously on the caller's thread after
+    /// `SharedKeyStore` drops its internal lock; callbacks must not block or
+    /// re-enter `SharedKeyStore`.
+    pub fn set_port_authorized_listener(
+        &self,
+        listener: impl Fn(PortAuthorizedEvent) + Send + Sync + 'static,
+    ) {
+        self.state.write().port_authorized_listener =
+            Some(PortAuthorizedListener(Arc::new(listener)));
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -545,7 +562,7 @@ impl SharedKeyStore {
         state.ap_stations_version += 1;
     }
 
-    pub(crate) fn remove_ap_station_by_id(&self, id: crate::ap_actor::ApId) {
+    pub(super) fn remove_ap_station_by_id(&self, id: ApId) {
         let mut state = self.state.write();
         if state.ap_stations.remove(&id).is_some() {
             state.ap_stations_version += 1;
@@ -647,9 +664,9 @@ impl SharedKeyStore {
             state.promote_pending_hwsim_alias(sta_addr, bssid, false);
         }
         let event = has_tk.then_some(PortAuthorizedEvent { sta_addr, bssid, epoch });
-        let tx = has_tk.then(|| state.port_authorized_tx.clone()).flatten();
+        let listener = if has_tk { state.port_authorized_listener.clone() } else { None };
         drop(state);
-        notify_port_authorized(tx, event);
+        notify_port_authorized(listener, event);
     }
 
     /// Returns `true` if non-EAPOL uplink data from `sta_addr` toward `frame_bssid` must drop.
@@ -759,7 +776,7 @@ impl SharedKeyStore {
             entry.bssid.is_some() && entry.port_state != Some(PortState::Authorized)
         });
         let epoch = promote.then(|| state.alloc_epoch());
-        let tx = epoch.and_then(|_| state.port_authorized_tx.clone());
+        let listener = epoch.and_then(|_| state.port_authorized_listener.clone());
         let entry = state.stations.entry(sta_addr).or_default();
         entry.session = Some(SessionKeys::new(tk));
         if entry.bssid.is_some() {
@@ -771,7 +788,7 @@ impl SharedKeyStore {
             PortAuthorizedEvent { sta_addr, bssid, epoch }
         });
         drop(state);
-        notify_port_authorized(tx, event);
+        notify_port_authorized(listener, event);
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -858,12 +875,12 @@ impl SharedKeyStore {
         let mut state = self.state.write();
         self.gtk_tx_pn.store(1, Ordering::SeqCst);
         *bssids = HashSet::from([default_bssid]);
-        let port_authorized_tx = state.port_authorized_tx.take();
+        let port_authorized_listener = state.port_authorized_listener.take();
         let next_epoch = state.next_epoch;
         let ap_stations_version = state.ap_stations_version + 1;
         *state = KeyStoreState {
             ap_stations_version,
-            port_authorized_tx,
+            port_authorized_listener,
             next_epoch,
             ..Default::default()
         };
@@ -953,7 +970,7 @@ impl SharedKeyStore {
         let mut out_plain = Vec::with_capacity(data.len() - CCMP_MIC_LEN);
         if !AesCcmDecrypt(&tk, &nonce, &aad, data, &mut out_plain, CCMP_MIC_LEN) {
             error!(
-                code = crate::err::Code::CcmpDecryptFailed as u32,
+                code = crate::core_err::Code::CcmpDecryptFailed as u32,
                 "CCMP DECRYPT FAILED! hdr_len: {}, msg_len: {}, aad_len: {}",
                 hdr_len,
                 data.len(),
@@ -983,13 +1000,13 @@ mod tests {
         let other_bssid = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
         let sta = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x55]);
         let post_reset_sta = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x56]);
-        let mut rx = with_auth_rx(&store);
+        let rx = with_auth_rx(&store);
 
         store.add_bssid(default_bssid);
         store.register_bssid(other_bssid, true, true, None);
         store.associate_station(sta, other_bssid);
         store.add_session(sta, vec![0x42; 16]);
-        let prior_epoch = assert_auth_event(&mut rx, sta, other_bssid);
+        let prior_epoch = assert_auth_event(&rx, sta, other_bssid);
         store.set_gtk(default_bssid, [0x11; 16]);
         store.set_gtk(other_bssid, [0x24; 16]);
 
@@ -1009,7 +1026,7 @@ mod tests {
         assert!(store.requires_controlled_port(&default_bssid));
         store.associate_station(post_reset_sta, default_bssid);
         store.authorize_station(post_reset_sta, default_bssid, vec![0x99; 16]);
-        assert!(assert_auth_event(&mut rx, post_reset_sta, default_bssid) > prior_epoch);
+        assert!(assert_auth_event(&rx, post_reset_sta, default_bssid) > prior_epoch);
     }
 
     use netsim_packets::{
@@ -1200,7 +1217,7 @@ mod tests {
 
     #[test]
     fn test_try_decrypt_corrupted_ciphertext_records_error_stats() {
-        use crate::err::Code;
+        use crate::core_err::Code;
 
         // Given
         let store = SharedKeyStore::new();
@@ -1310,7 +1327,7 @@ mod tests {
         // Given
         let store = SharedKeyStore::new();
         store.add_bssid(TEST_BSSID_1);
-        let mut rx = with_auth_rx(&store);
+        let rx = with_auth_rx(&store);
 
         // When
         store.authorize_station(TEST_STA_MAC, TEST_BSSID_1, vec![0x42; CCMP_TK_LEN]);
@@ -1335,7 +1352,7 @@ mod tests {
     fn test_authorize_station_ignores_mismatched_bssid() {
         // Given
         let store = associated_store();
-        let mut rx = with_auth_rx(&store);
+        let rx = with_auth_rx(&store);
 
         // When
         store.authorize_station(TEST_STA_MAC, TEST_BSSID_2, vec![0x42; CCMP_TK_LEN]);
@@ -1352,7 +1369,7 @@ mod tests {
 
         // Then
         assert!(!store.is_uplink_port_blocked(&TEST_STA_MAC, &TEST_BSSID_1));
-        assert_auth_event(&mut rx, TEST_STA_MAC, TEST_BSSID_1);
+        assert_auth_event(&rx, TEST_STA_MAC, TEST_BSSID_1);
         assert!(
             store.try_encrypt(&dummy_from_ap_frame(TEST_BSSID_1, TEST_STA_MAC, 1, b"x")).is_some()
         );
@@ -1696,7 +1713,7 @@ mod tests {
 
     #[test]
     fn test_session_for_rejects_mismatched_bssid_on_encrypt_and_decrypt() {
-        use crate::err::Code;
+        use crate::core_err::Code;
 
         // Given
         let store = associated_store();
@@ -1793,9 +1810,9 @@ mod tests {
         frames
     }
 
-    type AuthRx = tokio::sync::mpsc::UnboundedReceiver<PortAuthorizedEvent>;
+    type AuthRx = std::sync::mpsc::Receiver<PortAuthorizedEvent>;
 
-    fn assert_auth_event(rx: &mut AuthRx, sta_addr: MacAddress, bssid: MacAddress) -> u64 {
+    fn assert_auth_event(rx: &AuthRx, sta_addr: MacAddress, bssid: MacAddress) -> u64 {
         let event = rx.try_recv().expect("port authorized event");
         assert_eq!(event.sta_addr, sta_addr);
         assert_eq!(event.bssid, bssid);
@@ -1804,8 +1821,10 @@ mod tests {
     }
 
     fn with_auth_rx(store: &SharedKeyStore) -> AuthRx {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        store.set_port_authorized_sender(tx);
+        let (tx, rx) = std::sync::mpsc::channel();
+        store.set_port_authorized_listener(move |event| {
+            let _ = tx.send(event);
+        });
         rx
     }
 
@@ -1978,7 +1997,7 @@ mod tests {
     #[test]
     fn test_downlink_gate_buffers_after_eap_success_until_flush_drains() {
         let store = associated_store();
-        let mut rx = with_auth_rx(&store);
+        let rx = with_auth_rx(&store);
         gate_and_expect_buffered(&store, TEST_BSSID_1, 1, b"early");
         store.authorize_eap_station(TEST_STA_MAC, TEST_BSSID_1, 1);
         assert!(rx.try_recv().is_err());
@@ -2105,12 +2124,12 @@ mod tests {
     fn test_set_station_bssid_promotes_existing_session_to_authorized() {
         let store = SharedKeyStore::new();
         store.add_bssid(TEST_BSSID_2);
-        let mut rx = with_auth_rx(&store);
+        let rx = with_auth_rx(&store);
         store.add_session(TEST_STA_MAC, vec![0x42; CCMP_TK_LEN]);
         assert!(rx.try_recv().is_err());
         store.set_station_bssid(TEST_STA_MAC, TEST_BSSID_2);
         assert_eq!(store.get_station_bssid(&TEST_STA_MAC), Some(TEST_BSSID_2));
-        assert_auth_event(&mut rx, TEST_STA_MAC, TEST_BSSID_2);
+        assert_auth_event(&rx, TEST_STA_MAC, TEST_BSSID_2);
         assert!(!store.is_uplink_port_blocked(&TEST_STA_MAC, &TEST_BSSID_2));
         assert!(deliver(gate(&store, TEST_BSSID_2, b"ok")).is_empty());
     }
@@ -2279,7 +2298,7 @@ mod tests {
 
     fn ap_info(id: u32, bssid: MacAddress, channel: u8) -> ApStationInfo {
         let position = Position { x: 1.0, y: 2.0, z: 3.0 };
-        ApStationInfo { id: crate::ap_actor::ApId(id), bssid, position, channel }
+        ApStationInfo { id: ApId(id), bssid, position, channel }
     }
 
     #[test]
@@ -2328,7 +2347,7 @@ mod tests {
         let (store, _) = store_with_ap(0, TEST_BSSID_1, 36);
         store.register_ap(ap_info(1, TEST_BSSID_1, 1), false, false, None);
         let v1 = store.ap_stations_if_changed(0).unwrap().0;
-        store.remove_ap_station(crate::ap_actor::ApId(0));
+        store.remove_ap_station(ApId(0));
         let (_, st) = store.ap_stations_if_changed(v1).unwrap();
         assert_eq!((st.len(), st[0].id.0), (1, 1));
     }

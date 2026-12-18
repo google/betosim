@@ -12,10 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::ops::RangeInclusive;
+use std::{ops::RangeInclusive, time::Duration};
 
-use actor_framework::DynContext;
-use netsim_model::{ChipId, WifiMode};
 use netsim_packets::{
     ActionHeader, AssociationResponseFixedFields, AuthenticationFixedFields, BeaconFixedFields,
     BeaconFrameHeader, CountrySubbandTriplet, EAPOL_TYPE_KEY, EAPOL_TYPE_PACKET, EAPOL_TYPE_START,
@@ -27,10 +25,12 @@ use tracing::{debug, error, info, warn};
 use zerocopy::{FromBytes, IntoBytes, U16};
 
 use crate::{
-    ApActor, ApError, ApState,
+    ApState,
+    core_error::ApError,
     eap_auth::{EapAuthenticator, EapOutput},
     sae::SaeStateMachine,
     shared::SharedKeyStore,
+    types::WifiMode,
     wpa_auth::{WpaAuthenticator, WpaOutput},
 };
 
@@ -122,16 +122,18 @@ impl Ieee80211Manager {
         Self {}
     }
 
-    pub(crate) fn generate_beacon(
+    pub fn generate_beacon(
         &self,
         ap: &mut ApState,
         beacon_interval: u16,
+        now: Duration,
     ) -> Result<Vec<bytes::Bytes>, ApError> {
         let frame = self.build_beacon_or_probe_resp(
             ap,
             FrameControl::new(0x0080), /* Mgmt (00), Beacon (1000) -> 0x0080 (LE: 80 00) */
             netsim_packets::MacAddr { bytes: [0xFF; 6] },
             beacon_interval,
+            now,
         )?;
         Ok(vec![bytes::Bytes::from(frame)])
     }
@@ -142,6 +144,7 @@ impl Ieee80211Manager {
         frame_control: FrameControl,
         dest: netsim_packets::MacAddr,
         beacon_interval: u16,
+        now: Duration,
     ) -> Result<Vec<u8>, ApError> {
         let header = BeaconFrameHeader {
             frame_control,
@@ -160,7 +163,7 @@ impl Ieee80211Manager {
             caps |= 0x0010; // Privacy
         }
         let fixed = BeaconFixedFields {
-            timestamp: (ap.start_time.elapsed().as_micros() as u64).to_le_bytes(),
+            timestamp: ap.tsf_micros(now).to_le_bytes(),
             beacon_interval: U16::new(beacon_interval),
             capabilities: U16::new(caps),
         };
@@ -249,20 +252,19 @@ impl Ieee80211Manager {
     }
 
     /// Handles an incoming Management Frame
-    pub(crate) fn handle_frame(
+    pub fn handle_frame(
         &mut self,
         ap: &mut ApState,
         frame: &[u8],
         shared_keys: &SharedKeyStore,
         beacon_interval: u16,
-        source_id: ChipId,
-        _ctx: &mut DynContext<ApActor>,
+        now: Duration,
     ) -> Result<Vec<bytes::Bytes>, ApError> {
         let ieee80211_frame = match Ieee80211::decode(frame) {
             Ok(f) => f,
             Err(error) => {
                 warn!(
-                    code = crate::err::Code::FrameDecodeFailed as u32,
+                    code = crate::core_err::Code::FrameDecodeFailed as u32,
                     %error,
                     "ApActor: Failed to decode 802.11 frame"
                 );
@@ -285,10 +287,10 @@ impl Ieee80211Manager {
                 self.handle_auth(ap, &ieee80211_frame, frame, shared_keys)
             }
             management_subtype::ASSOCIATION_REQUEST | management_subtype::REASSOCIATION_REQUEST => {
-                self.handle_assoc(ap, &ieee80211_frame, shared_keys, source_id)
+                self.handle_assoc(ap, &ieee80211_frame, shared_keys, now)
             }
             management_subtype::PROBE_REQUEST => {
-                self.handle_probe_req(ap, &ieee80211_frame, frame, beacon_interval)
+                self.handle_probe_req(ap, &ieee80211_frame, frame, beacon_interval, now)
             }
             management_subtype::DEAUTHENTICATION | management_subtype::DISASSOCIATION => {
                 self.handle_deauth(ap, &ieee80211_frame, shared_keys)
@@ -375,7 +377,7 @@ impl Ieee80211Manager {
         // Mgmt Header is usually 24 bytes (FC+Duration+3Addr+SC)
         let Some(body) = raw_frame.get(24..) else {
             warn!(
-                code = crate::err::Code::AuthFrameTooShort as u32,
+                code = crate::core_err::Code::AuthFrameTooShort as u32,
                 "ApActor: Auth frame too short"
             );
             return Ok(vec![]);
@@ -383,7 +385,7 @@ impl Ieee80211Manager {
 
         let Ok((fixed, _)) = AuthenticationFixedFields::read_from_prefix(body) else {
             warn!(
-                code = crate::err::Code::AuthFixedFieldsInvalid as u32,
+                code = crate::core_err::Code::AuthFixedFieldsInvalid as u32,
                 "ApActor: Auth frame fixed fields invalid"
             );
             return Ok(vec![]);
@@ -407,7 +409,7 @@ impl Ieee80211Manager {
         if alg == 3 {
             if !ap.config.sae {
                 warn!(
-                    code = crate::err::Code::AuthSaeNotEnabled as u32,
+                    code = crate::core_err::Code::AuthSaeNotEnabled as u32,
                     "ApActor: SAE requested but not enabled"
                 );
                 // Should return Auth reject? (Status 13 - not supported alg?)
@@ -431,7 +433,7 @@ impl Ieee80211Manager {
 
             let Some(sae_payload) = body.get(6..) else {
                 warn!(
-                    code = crate::err::Code::AuthSaePayloadMissing as u32,
+                    code = crate::core_err::Code::AuthSaePayloadMissing as u32,
                     "ApActor: Auth frame missing SAE payload"
                 );
                 return Ok(vec![]);
@@ -603,7 +605,7 @@ impl Ieee80211Manager {
         ap: &mut ApState,
         frame: &Ieee80211,
         shared_keys: &SharedKeyStore,
-        _source_id: ChipId,
+        now: Duration,
     ) -> Result<Vec<bytes::Bytes>, ApError> {
         let src = frame.get_source();
         let is_reassoc = frame.stype() == management_subtype::REASSOCIATION_REQUEST;
@@ -655,10 +657,10 @@ impl Ieee80211Manager {
                 // 150ms buffer prevents EAPOL M1 from racing via AF_PACKET against the
                 // asynchronous Netlink Association event. Without it,
                 // wpa_supplicant drops M1 before reaching ASSOCIATED state.
-                let delay = std::time::Instant::now() + std::time::Duration::from_millis(150);
+                let delay = now + Duration::from_millis(150);
                 ap.delayed_frames.push_back((
                     delay,
-                    crate::ap_actor::ApDownlinkFrame::from_channel(
+                    crate::types::ApDownlinkFrame::from_channel(
                         bytes::Bytes::from(m1_frame),
                         ap.config.channel,
                     ),
@@ -680,6 +682,7 @@ impl Ieee80211Manager {
         frame: &Ieee80211,
         raw_frame: &[u8],
         beacon_interval: u16,
+        now: Duration,
     ) -> Result<Vec<bytes::Bytes>, ApError> {
         // Filter by Destination Address (DA)
         // Must be Broadcast (FF:...) or match our BSSID.
@@ -727,6 +730,7 @@ impl Ieee80211Manager {
             FrameControl::new(0x0050), // Mgmt(00), ProbeResp(0101) -> 0x0050
             src,
             beacon_interval,
+            now,
         )?;
 
         Ok(vec![bytes::Bytes::from(resp)])
@@ -824,7 +828,7 @@ impl Ieee80211Manager {
         if eapol_type == EAPOL_TYPE_START {
             if !ap.config.enterprise_enabled {
                 warn!(
-                    code = crate::err::Code::EapolStartEnterpriseDisabled as u32,
+                    code = crate::core_err::Code::EapolStartEnterpriseDisabled as u32,
                     "ApActor: Received EAPOL-Start but enterprise not enabled"
                 );
                 return Ok(vec![]);
@@ -844,7 +848,7 @@ impl Ieee80211Manager {
                 }
                 Err(error) => {
                     error!(
-                        code = crate::err::Code::EapStartFailed as u32,
+                        code = crate::core_err::Code::EapStartFailed as u32,
                         ?error,
                         "ApActor: Failed to start EAP"
                     );
@@ -892,7 +896,11 @@ impl Ieee80211Manager {
                     return Ok(frames);
                 }
                 Err(error) => {
-                    warn!(code = crate::err::Code::EapHandleFailed as u32, ?error, "EAP Error");
+                    warn!(
+                        code = crate::core_err::Code::EapHandleFailed as u32,
+                        ?error,
+                        "EAP Error"
+                    );
                     return Ok(vec![]);
                 }
             }
@@ -907,7 +915,7 @@ impl Ieee80211Manager {
 
             let Ok(outputs) = wpa.handle_eapol(payload) else {
                 warn!(
-                    code = crate::err::Code::WpaHandleEapolFailed as u32,
+                    code = crate::core_err::Code::WpaHandleEapolFailed as u32,
                     "ApActor: WPA handle_eapol failed"
                 );
                 return Ok(vec![]);
@@ -958,9 +966,12 @@ mod tests {
         let manager = Ieee80211Manager::new();
         let mut ap = ApState::default();
 
-        let b1 = manager.generate_beacon(&mut ap, 100).expect("first beacon should build");
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        let b2 = manager.generate_beacon(&mut ap, 100).expect("second beacon should build");
+        let b1 = manager
+            .generate_beacon(&mut ap, 100, Duration::from_millis(10))
+            .expect("first beacon should build");
+        let b2 = manager
+            .generate_beacon(&mut ap, 100, Duration::from_millis(12))
+            .expect("second beacon should build");
 
         let ts1 = extract_tsf(&b1[0]);
         let ts2 = extract_tsf(&b2[0]);
@@ -985,11 +996,10 @@ mod tests {
         let parsed_req = Ieee80211::decode(&raw_req).expect("probe request should decode");
 
         let r1 = manager
-            .handle_probe_req(&mut ap, &parsed_req, &raw_req, 100)
+            .handle_probe_req(&mut ap, &parsed_req, &raw_req, 100, Duration::from_millis(10))
             .expect("first probe response should build");
-        std::thread::sleep(std::time::Duration::from_millis(2));
         let r2 = manager
-            .handle_probe_req(&mut ap, &parsed_req, &raw_req, 100)
+            .handle_probe_req(&mut ap, &parsed_req, &raw_req, 100, Duration::from_millis(12))
             .expect("second probe response should build");
 
         let ts1 = extract_tsf(&r1[0]);
@@ -1003,8 +1013,9 @@ mod tests {
 
         let mut ap_2g = ApState::default();
         ap_2g.config.channel = 6;
-        let beacon_2g =
-            manager.generate_beacon(&mut ap_2g, 100).expect("2.4 GHz beacon should build");
+        let beacon_2g = manager
+            .generate_beacon(&mut ap_2g, 100, Duration::ZERO)
+            .expect("2.4 GHz beacon should build");
         let ds_ie_2g = IeIterator::new(&beacon_2g[0][36..])
             .find(|ie| ie.id == tags::DS_PARAMETER_SET)
             .map(|ie| ie.body);
@@ -1012,8 +1023,9 @@ mod tests {
 
         let mut ap_5g = ApState::default();
         ap_5g.config.channel = 36;
-        let beacon_5g =
-            manager.generate_beacon(&mut ap_5g, 100).expect("5 GHz beacon should build");
+        let beacon_5g = manager
+            .generate_beacon(&mut ap_5g, 100, Duration::ZERO)
+            .expect("5 GHz beacon should build");
         let has_ds_ie_5g =
             IeIterator::new(&beacon_5g[0][36..]).any(|ie| ie.id == tags::DS_PARAMETER_SET);
         assert!(!has_ds_ie_5g, "5 GHz channel 36 must omit DS_PARAMETER_SET IE");
@@ -1037,7 +1049,7 @@ mod tests {
         let manager = Ieee80211Manager::new();
         let mut ap = ApState::default();
         ap.config.ssid = "A".repeat(u8::MAX as usize + 1);
-        assert!(manager.generate_beacon(&mut ap, 100).is_err());
+        assert!(manager.generate_beacon(&mut ap, 100, Duration::ZERO).is_err());
     }
 
     #[test]
@@ -1061,7 +1073,8 @@ mod tests {
         for &(country_code, expected) in cases {
             let mut ap = ApState::default();
             ap.config.country_code = Some(country_code.to_string());
-            let beacon = manager.generate_beacon(&mut ap, 100).expect("beacon should build");
+            let beacon =
+                manager.generate_beacon(&mut ap, 100, Duration::ZERO).expect("beacon should build");
             let country_ie = IeIterator::new(&beacon[0][36..])
                 .find(|ie| ie.id == tags::COUNTRY)
                 .map(|ie| ie.body);
@@ -1086,7 +1099,8 @@ mod tests {
             let mut ap = ApState::default();
             ap.config.channel = channel;
             ap.config.country_code = Some("US".to_string());
-            let beacon = manager.generate_beacon(&mut ap, 100).expect("beacon should build");
+            let beacon =
+                manager.generate_beacon(&mut ap, 100, Duration::ZERO).expect("beacon should build");
             let country_ie = IeIterator::new(&beacon[0][36..])
                 .find(|ie| ie.id == tags::COUNTRY)
                 .map(|ie| ie.body);
@@ -1103,7 +1117,9 @@ mod tests {
         let mut ap = ApState::default();
         ap.config.channel = 6;
 
-        let beacon = manager.generate_beacon(&mut ap, 100).expect("2.4 GHz beacon should build");
+        let beacon = manager
+            .generate_beacon(&mut ap, 100, Duration::ZERO)
+            .expect("2.4 GHz beacon should build");
         assert_rate_ies(&beacon[0][36..], &EXPECTED_SUPPORTED, Some(&EXPECTED_EXTENDED));
     }
 
@@ -1129,7 +1145,9 @@ mod tests {
         let mut ap = ApState::default();
         ap.config.channel = 36;
 
-        let beacon = manager.generate_beacon(&mut ap, 100).expect("5 GHz beacon should build");
+        let beacon = manager
+            .generate_beacon(&mut ap, 100, Duration::ZERO)
+            .expect("5 GHz beacon should build");
         assert_rate_ies(&beacon[0][36..], &EXPECTED_SUPPORTED, None);
     }
 
@@ -1146,32 +1164,6 @@ mod tests {
         assert_rate_ies(&resp[30..], &EXPECTED_SUPPORTED, None);
     }
 
-    struct NoopContext;
-
-    impl actor_framework::Context<ApActor> for NoopContext {
-        fn set_interval(&mut self, _duration: std::time::Duration) {}
-        fn add_stream(&mut self, _id: crate::ap_actor::ApId, _stream: actor_framework::BoxStream) {}
-        fn remove_stream(&mut self, _id: crate::ap_actor::ApId) {}
-        fn add_typed_stream(&mut self, _id: usize, _stream: actor_framework::BoxTypedStream<()>) {}
-        fn remove_typed_stream(&mut self, _id: usize) {}
-        fn spawn(
-            &mut self,
-            _id: crate::ap_actor::ApId,
-            _task: futures::future::BoxFuture<'static, crate::ap_actor::ApId>,
-        ) {
-        }
-        fn abort(&mut self, _id: crate::ap_actor::ApId) {}
-        fn shutdown(&mut self) {}
-        fn run_later(
-            &mut self,
-            _duration: std::time::Duration,
-            _f: actor_framework::TimerCallback<ApActor>,
-        ) -> actor_framework::TimerKey {
-            unimplemented!()
-        }
-        fn cancel_timer(&mut self, _key: actor_framework::TimerKey) {}
-    }
-
     #[test]
     fn test_handle_frame_decode_failed_records_error_stat() {
         use std::sync::Arc;
@@ -1179,7 +1171,7 @@ mod tests {
         use common::util::netsim_logger::{ErrorStatsLayer, ErrorStatsTable};
         use tracing_subscriber::layer::SubscriberExt;
 
-        use crate::err::Code;
+        use crate::core_err::Code;
 
         let table = Arc::new(ErrorStatsTable::new());
         let subscriber =
@@ -1187,12 +1179,11 @@ mod tests {
         let mut manager = Ieee80211Manager::new();
         let mut ap = ApState::default();
         let shared_keys = SharedKeyStore::new();
-        let mut ctx = NoopContext;
 
         let _multi_dispatch_guard = tracing::Dispatch::new(tracing_subscriber::registry());
         tracing::subscriber::with_default(subscriber, || {
             let out = manager
-                .handle_frame(&mut ap, &[0x01, 0x02], &shared_keys, 100, ChipId(0), &mut ctx)
+                .handle_frame(&mut ap, &[0x01, 0x02], &shared_keys, 100, Duration::ZERO)
                 .expect("short frame returns empty Ok");
             assert!(out.is_empty());
         });

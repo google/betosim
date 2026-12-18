@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use netsim_model::WifiMode;
+use ap_actor::{Position, WifiMode};
 
 use crate::world::ApWorld;
 
@@ -85,7 +85,7 @@ async fn test_create_hidden_ap() {
         mac_acl_mode: 0,
         mac_acl_list: vec![],
         ftm_responder_enabled: true,
-        position: netsim_model::Position::default(),
+        position: Position::default(),
     };
     world.given_a_registered_ap_with_config(config).await;
     let id = world.ap_id.expect("AP ID missing");

@@ -12,9 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use ap_actor::{ApClient, ApConfig};
+use ap_actor::{ApClient, ApConfig, WifiMode};
 use grpcio::{RpcContext, UnarySink};
-use netsim_model::WifiMode;
 use netsim_proto::{
     access_point::{
         AccessPoint, CreateAccessPointRequest, DeleteAccessPointRequest, ExecuteAccessPointRequest,
