@@ -22,9 +22,9 @@ use tracing::info;
 
 use crate::world::{
     AP_BSSID, BROADCAST_MAC, MDNS_IPV6_MULTICAST_MAC, MDNS_MULTICAST_MAC, P2P_GROUP_CAP_GO,
-    P2P_GROUP_CAP_NONE, TEST_PTK_KEY, TestApId, WIFI_CHANNEL_1_FREQ_MHZ, WIFI_CHANNEL_6_FREQ_MHZ,
-    WIFI_CHANNEL_11_FREQ_MHZ, WIFI_CHANNEL_36_FREQ_MHZ, WRONG_PTK_KEY, World,
-    recv_next_tx_info_ack,
+    P2P_GROUP_CAP_NONE, Raw3AddrDataFrame, TEST_PTK_KEY, TestApId, WIFI_CHANNEL_1_FREQ_MHZ,
+    WIFI_CHANNEL_6_FREQ_MHZ, WIFI_CHANNEL_11_FREQ_MHZ, WIFI_CHANNEL_36_FREQ_MHZ, WRONG_PTK_KEY,
+    World, recv_next_tx_info_ack,
 };
 
 // ============================================================================
@@ -2102,4 +2102,93 @@ async fn test_controlled_port_drops_plaintext_uplink_data_on_secure_ap_when_auth
     world.when_chip_transmits_data_to_gateway(0, "PlaintextOnWpa2", None).await;
     // Then the gateway receives no packet
     world.then_gateway_receives_no_packet(DROP_WAIT).await;
+}
+
+// ============================================================================
+// Feature: Guest-Hosted Access Point (Hotspot / Wi-Fi Direct GO) Routing
+// ============================================================================
+
+const GUEST_AP_MAC: [u8; 6] = [0x02, 0x20, 0xAA, 0x00, 0x00, 0x01];
+const GUEST_STA_A_MAC: [u8; 6] = [0x02, 0x20, 0xAA, 0x00, 0x00, 0x02];
+const GUEST_STA_B_MAC: [u8; 6] = [0x02, 0x20, 0xAA, 0x00, 0x00, 0x03];
+const GUEST_EXTERNAL_MAC: [u8; 6] = [0x02, 0x20, 0xAA, 0x00, 0x00, 0xFE];
+const GUEST_CIPHER_PAYLOAD: [u8; 8] = [0xCA, 0xFE, 0xBA, 0xBE, 0x01, 0x02, 0x03, 0x04];
+const GUEST_AP_CHIP_ID: u32 = 1;
+const GUEST_STA_A_CHIP_ID: u32 = 2;
+const GUEST_STA_B_CHIP_ID: u32 = 3;
+
+async fn given_guest_hotspot_and_two_clients() -> World {
+    let mut world = World::new().await;
+    let freq = WIFI_CHANNEL_36_FREQ_MHZ;
+    world.given_raw_chip(GUEST_AP_CHIP_ID, GUEST_AP_MAC).await;
+    world.given_raw_chip(GUEST_STA_A_CHIP_ID, GUEST_STA_A_MAC).await;
+    world.given_raw_chip(GUEST_STA_B_CHIP_ID, GUEST_STA_B_MAC).await;
+    world.when_raw_chip_probes(ChipId(GUEST_AP_CHIP_ID), GUEST_AP_MAC, freq).await;
+    world.when_raw_chip_probes(ChipId(GUEST_STA_A_CHIP_ID), GUEST_STA_A_MAC, freq).await;
+    world.when_raw_chip_probes(ChipId(GUEST_STA_B_CHIP_ID), GUEST_STA_B_MAC, freq).await;
+    world.when_raw_chip_rx_drained(GUEST_AP_CHIP_ID);
+    world.when_raw_chip_rx_drained(GUEST_STA_A_CHIP_ID);
+    world.when_raw_chip_rx_drained(GUEST_STA_B_CHIP_ID);
+    world
+}
+
+// Scenario: Guest hotspot ToDS=1 unicast, broadcast, and mDNS frames deliver only to the guest AP without peer bypass or frame mutation
+#[tokio::test]
+async fn test_guest_hotspot_tods_routes_only_to_guest_ap() {
+    // Given a guest AP radio and two client stations on 5180 MHz with no built-in ap-actor BSSID
+    let mut world = given_guest_hotspot_and_two_clients().await;
+    let freq = WIFI_CHANNEL_36_FREQ_MHZ;
+
+    for dst in [GUEST_STA_B_MAC, BROADCAST_MAC, MDNS_MULTICAST_MAC] {
+        let frame = Raw3AddrDataFrame {
+            direction: FrameDirection::ToAp,
+            protected: true,
+            addrs: [GUEST_AP_MAC, GUEST_STA_A_MAC, dst],
+            payload: &GUEST_CIPHER_PAYLOAD,
+        };
+        // When client A transmits a protected ToDS=1 frame addressed to the guest AP
+        world.when_raw_chip_sends_3addr_data(ChipId(GUEST_STA_A_CHIP_ID), freq, &frame).await;
+
+        // Then the guest AP receives the untouched ToDS=1 frame and peer client B receives nothing
+        world.then_raw_chip_receives_exact_data(ChipId(GUEST_AP_CHIP_ID), &frame).await;
+    }
+    world.then_raw_chip_receives_no_frames(GUEST_STA_B_CHIP_ID).await;
+}
+
+// Scenario: Guest hotspot bridged FromDS=1 unicast, broadcast, and protected mDNS frames resolve transmitter by Addr2 and preserve Addr1 without self-loopback
+#[tokio::test]
+async fn test_guest_hotspot_fromds_bridges_and_preserves_protected_mdns() {
+    // Given a guest AP radio and two client stations on 5180 MHz
+    let mut world = given_guest_hotspot_and_two_clients().await;
+    let freq = WIFI_CHANNEL_36_FREQ_MHZ;
+
+    // When the guest AP bridges a FromDS=1 unicast frame from an external MAC to client A
+    let bridged = Raw3AddrDataFrame {
+        direction: FrameDirection::FromAp,
+        protected: false,
+        addrs: [GUEST_STA_A_MAC, GUEST_AP_MAC, GUEST_EXTERNAL_MAC],
+        payload: &GUEST_CIPHER_PAYLOAD,
+    };
+    world.when_raw_chip_sends_3addr_data(ChipId(GUEST_AP_CHIP_ID), freq, &bridged).await;
+    // Then client A receives the untouched FromDS=1 unicast frame
+    world.then_raw_chip_receives_exact_data(ChipId(GUEST_STA_A_CHIP_ID), &bridged).await;
+
+    // When the guest AP reflects broadcast and protected IPv4/IPv6 mDNS FromDS=1 frames
+    for (protected, dst) in
+        [(false, BROADCAST_MAC), (true, MDNS_MULTICAST_MAC), (true, MDNS_IPV6_MULTICAST_MAC)]
+    {
+        let frame = Raw3AddrDataFrame {
+            direction: FrameDirection::FromAp,
+            protected,
+            addrs: [dst, GUEST_AP_MAC, GUEST_STA_A_MAC],
+            payload: &GUEST_CIPHER_PAYLOAD,
+        };
+        world.when_raw_chip_sends_3addr_data(ChipId(GUEST_AP_CHIP_ID), freq, &frame).await;
+
+        // Then both client A and client B receive the untouched FromDS=1 frames and the AP receives no self-loopback
+        for client_id in [GUEST_STA_A_CHIP_ID, GUEST_STA_B_CHIP_ID] {
+            world.then_raw_chip_receives_exact_data(ChipId(client_id), &frame).await;
+        }
+    }
+    world.then_raw_chip_receives_no_frames(GUEST_AP_CHIP_ID).await;
 }

@@ -325,6 +325,7 @@ const FTM_TRIGGER_STOP: u8 = 0;
 const FTM_TRIGGER_START: u8 = 1;
 const FC_TYPE_SHIFT: u16 = 2;
 const FC_SUBTYPE_SHIFT: u16 = 4;
+const FC_TO_DS_BIT: u16 = 1 << 8;
 const FC_FROM_DS_BIT: u16 = 1 << 9;
 pub const FC_PROTECTED_BIT: u16 = 1 << 14;
 const RTM_NEWLINK: u16 = 16;
@@ -367,6 +368,35 @@ fn build_p2p_ie(attrs: &[u8]) -> Vec<u8> {
 fn build_p2p_mgmt_with_fixed_params_body(group_cap: u8) -> Vec<u8> {
     let cap_attr = [P2P_ATTR_CAPABILITY, P2P_CAP_ATTR_LEN, 0, P2P_DEV_CAP_NONE, group_cap];
     [&[0u8; size_of::<BeaconFixedFields>()][..], &build_p2p_ie(&cap_attr)].concat()
+}
+
+fn build_3addr_ieee_frame(
+    [addr1, addr2, addr3]: [MacAddress; 3],
+    frame_type: FrameType,
+    subtype: u8,
+    fc_flags: u16,
+    body: &[u8],
+) -> Ieee80211 {
+    let fc_val = ((frame_type as u16) << FC_TYPE_SHIFT)
+        | (u16::from(subtype) << FC_SUBTYPE_SHIFT)
+        | fc_flags;
+    let header = MacHeader3Addr::new(
+        FrameControl::new(fc_val),
+        0,
+        addr1,
+        addr2,
+        addr3,
+        SequenceControl::new(0),
+    );
+    Ieee80211::decode(&[header.as_bytes(), body].concat())
+        .expect("Failed to decode 3-addr Ieee80211 frame")
+}
+
+pub struct Raw3AddrDataFrame<'a> {
+    pub direction: FrameDirection,
+    pub protected: bool,
+    pub addrs: [[u8; 6]; 3],
+    pub payload: &'a [u8],
 }
 
 impl World {
@@ -1762,20 +1792,9 @@ impl World {
         fc_flags: u16,
         body: &[u8],
     ) {
-        let [addr1, addr2, addr3] = addrs;
+        let [addr1, _, _] = addrs;
         let hwsim_tx = MacAddress::new(self.chips[sender_idx].mac);
-
-        let fc_val = ((frame_type as u16) << FC_TYPE_SHIFT)
-            | (u16::from(subtype) << FC_SUBTYPE_SHIFT)
-            | fc_flags;
-        let fc = FrameControl::new(fc_val);
-        let header = MacHeader3Addr::new(fc, 0, addr1, addr2, addr3, SequenceControl::new(0));
-
-        let mut frame_bytes =
-            Vec::with_capacity(std::mem::size_of::<MacHeader3Addr>() + body.len());
-        frame_bytes.extend_from_slice(header.as_bytes());
-        frame_bytes.extend_from_slice(body);
-        let ieee80211 = Ieee80211::decode(&frame_bytes).expect("Failed to decode Ieee80211");
+        let ieee80211 = build_3addr_ieee_frame(addrs, frame_type, subtype, fc_flags, body);
 
         let msg = wifi::create_hwsim_msg_from_frame(
             &ieee80211,
@@ -2395,6 +2414,101 @@ impl World {
         if let Some(chip) = self.raw_chips.get_mut(&id_val) {
             while chip.stream_rx.try_recv().is_ok() {}
         }
+    }
+
+    pub async fn when_raw_chip_sends_3addr_data(
+        &mut self,
+        chip_id: ChipId,
+        freq: u32,
+        spec: &Raw3AddrDataFrame<'_>,
+    ) {
+        let chip = self.raw_chips.get_mut(&chip_id.0).expect("Chip not found");
+        let dir_bits = match spec.direction {
+            FrameDirection::ToAp => FC_TO_DS_BIT,
+            FrameDirection::FromAp => FC_FROM_DS_BIT,
+        };
+        let fc_flags = dir_bits | if spec.protected { FC_PROTECTED_BIT } else { 0 };
+        let ieee80211 = build_3addr_ieee_frame(
+            [
+                MacAddress::new(spec.addrs[0]),
+                MacAddress::new(spec.addrs[1]),
+                MacAddress::new(spec.addrs[2]),
+            ],
+            FrameType::Data,
+            u8::from(DataSubType::Data),
+            fc_flags,
+            spec.payload,
+        );
+        let hwsim_tx = MacAddress::new(chip.mac);
+        let msg = create_hwsim_msg_from_frame(
+            &ieee80211,
+            &MacAddress::new(spec.addrs[0]),
+            freq,
+            Some(&hwsim_tx),
+        )
+        .expect("Failed to wrap 3-addr Data frame");
+        chip.sink_tx.send(Bytes::from(msg.encode_to_vec().unwrap())).await.unwrap();
+        assert!(
+            recv_next_tx_info_ack(chip).await,
+            "Expected ACK on Data frame from chip {chip_id}"
+        );
+    }
+
+    pub async fn then_raw_chip_receives_exact_data(
+        &mut self,
+        chip_id: ChipId,
+        expected: &Raw3AddrDataFrame<'_>,
+    ) {
+        let (expected_to_ds, expected_from_ds) = match expected.direction {
+            FrameDirection::ToAp => (true, false),
+            FrameDirection::FromAp => (false, true),
+        };
+        let chip = self.raw_chips.get_mut(&chip_id.0).expect("Chip not found");
+        let deadline = Self::dl_3s();
+        while let Ok(Some(bytes)) = tokio::time::timeout_at(deadline, chip.stream_rx.recv()).await {
+            let Some(frame) = Self::decode_rx_hwsim_frame(&bytes) else {
+                continue;
+            };
+            if frame.ieee80211.is_data() {
+                assert_eq!(
+                    frame.ieee80211.is_to_ds(),
+                    expected_to_ds,
+                    "ToDS mismatch on chip {chip_id}"
+                );
+                assert_eq!(
+                    frame.ieee80211.is_from_ds(),
+                    expected_from_ds,
+                    "FromDS mismatch on chip {chip_id}"
+                );
+                assert_eq!(
+                    frame.ieee80211.needs_decryption(),
+                    expected.protected,
+                    "Protected bit mismatch on chip {chip_id}"
+                );
+                assert_eq!(
+                    frame.ieee80211.get_addr1(),
+                    MacAddress::new(expected.addrs[0]),
+                    "Addr1 mismatch on chip {chip_id}"
+                );
+                assert_eq!(
+                    frame.ieee80211.get_addr2(),
+                    MacAddress::new(expected.addrs[1]),
+                    "Addr2 mismatch on chip {chip_id}"
+                );
+                assert_eq!(
+                    frame.ieee80211.get_addr3(),
+                    MacAddress::new(expected.addrs[2]),
+                    "Addr3 mismatch on chip {chip_id}"
+                );
+                assert_eq!(
+                    frame.ieee80211.get_payload(),
+                    expected.payload,
+                    "Payload mismatch on chip {chip_id}"
+                );
+                return;
+            }
+        }
+        panic!("Timeout waiting for Data frame on raw chip {chip_id}");
     }
 
     pub async fn when_raw_chip_sends_nullfunc(

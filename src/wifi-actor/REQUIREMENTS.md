@@ -283,7 +283,11 @@ WiFi-Actor sits at the center of the Wi-Fi simulation subsystem inside `netsim`:
   gating uses `is_reachable_on_freq` (with `0` MHz treated as unset); hosted-AP
   `ToDS` reflection deduplicates non-M2U multicast per `(client_id, hwsim_addr)`
   when the AP frequency is known. P2P TX/RX counters increment for
-  non-infrastructure payload data frames between distinct chips.
+  non-infrastructure payload data frames between distinct chips. Non-hosted
+  `ToDS=1` frames whose `Addr1` BSSID is a known guest radio station route
+  exclusively to that guest AP station without peer bypass or frame mutation.
+  Guest-hosted `FromDS=1` multicast frames are deduplicated per receiving radio
+  and not looped back to the guest AP.
 - **RQ-MED-04 (AP Management & EAPOL Routing)**: Management/control frames
   addressed to an active AP BSSID (or broadcast/multicast) and ToDS EAPOL data
   frames (`is_eapol` and `is_to_ap`) on a hosted BSSID to it or PAE
@@ -301,12 +305,13 @@ WiFi-Actor sits at the center of the Wi-Fi simulation subsystem inside `netsim`:
   multicast frames are deduplicated per `(client_id, hwsim_addr)` when the AP
   frequency is known.
 - **RQ-MED-05 (AP Reflection & Infrastructure M2U)**: When
-  `simulate_ap_reflection` is enabled, `ToDS` frames on an infrastructure BSSID
-  that also target stations shall be reflected as `FromDS` frames. Multicast
-  mDNS frames (`01:00:5E:00:00:FB` / `33:33:00:00:00:FB`) and unknown-unicast
-  flooded frames on infrastructure networks shall undergo Multicast-to-Unicast
-  (M2U) destination MAC rewriting per recipient station so protected networks
-  encrypt each copy with the recipient's pairwise key (PTK).
+  `simulate_ap_reflection` is enabled, `ToDS` frames on a hosted `KeyStore`
+  BSSID that also target stations shall be reflected as `FromDS` frames.
+  Multicast mDNS frames (`01:00:5E:00:00:FB` / `33:33:00:00:00:FB`) and
+  unknown-unicast flooded frames on hosted infrastructure networks shall undergo
+  Multicast-to-Unicast (M2U) destination MAC rewriting per recipient station so
+  protected networks encrypt each copy with the recipient's pairwise key (PTK);
+  guest-hosted `FromDS=1` frames are preserved without M2U rewriting.
 - **RQ-MED-06 (Unknown Unicast Flooding & `hwsim_addr` Fallback)**: When an
   infrastructure frame targets an unknown unicast MAC, `resolve_targets` shall
   first fall back to matching `station.hwsim_addr` (preserving DHCP replies)

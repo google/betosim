@@ -420,12 +420,6 @@ impl<K: KeyStore> Medium<K> {
         })
     }
 
-    pub(super) fn get_station_mut(&mut self, addr: &MacAddress) -> WifiResult<&mut Station> {
-        self.stations.get_mut(addr).ok_or_else(|| {
-            WifiError::Internal(Box::from(format!("Station not found for address: {addr}")))
-        })
-    }
-
     pub(super) fn find_station_by_hwsim(
         &self,
         client_id: u32,
@@ -456,11 +450,13 @@ impl<K: KeyStore> Medium<K> {
     }
 
     pub(super) fn upsert_station(&mut self, client_id: u32, frame: &HwsimFrame) -> WifiResult<()> {
-        let src_addr = frame.ieee80211.get_source();
+        let tx_addr = frame.ieee80211.get_addr2();
         let hwsim_addr = frame.transmitter.ok_or(WifiError::Internal(Box::from(format!(
             "Missing transmitter attribute in frame for client: {client_id}"
         ))))?;
-        self.insert_guest_station(client_id, src_addr, hwsim_addr);
+        if !self.stations.contains_key(&tx_addr) && !self.key_store.has_bssid(&tx_addr) {
+            self.insert_guest_station(client_id, tx_addr, hwsim_addr);
+        }
         if !self.contains_client(client_id) {
             warn!(code = Code::MediumClientMissing as u32, "Client {client_id} is missing");
             self.add(client_id);

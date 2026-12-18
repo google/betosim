@@ -86,20 +86,14 @@ impl<K: KeyStore> Medium<K> {
         })?;
 
         if let Some(freq) = frame.attrs.freq.filter(|&freq| freq != 0) {
-            self.get_station_mut(&frame.ieee80211.get_source())
-                .map(|sta| sta.update_freq(freq))
-                .map_err(|e| self.wifi_stats.log_and_incr_err_count(&e))
-                .ok();
+            let tx_addr = frame.ieee80211.get_addr2();
+            if let Some(sta) = self.stations.get_mut(&tx_addr) {
+                sta.update_freq(freq);
+            }
             if let Some(activity) = self.classify_tx_activity(&frame.ieee80211)
                 && let Some(client) = self.clients.get_mut(&client_id)
             {
-                client.record_tx_for(
-                    frame.attrs.transmitter,
-                    frame.ieee80211.get_addr2(),
-                    activity,
-                    freq,
-                    now,
-                );
+                client.record_tx_for(frame.attrs.transmitter, tx_addr, activity, freq, now);
             }
         }
 
@@ -1007,6 +1001,7 @@ mod tests {
             (state.infra_target, state.stations, state.is_hosted_ap_nullfunc),
             (InfraTarget::None, false, false),
         );
+        assert!(!medium.contains_station(&HOSTED_BSSID));
         assert!(key_store.take_calls().is_empty());
     }
 
@@ -1711,5 +1706,54 @@ mod tests {
         assert_eq!(report.hwsim_hdr.hwsim_cmd, HwsimCmd::ReportPmsr);
         let (_, peers) = decode_report_pmsr_peers(&report);
         assert_eq!((peers[0].0.status, peers[0].1), (STATUS_FAILURE, Some(FAILURE_NO_RESPONSE)));
+    }
+
+    #[test]
+    fn test_guest_hotspot_fromds_tracks_transmitter_addr2_not_addr3() {
+        const GUEST_AP_MAC: MacAddress = MacAddress::new([0x02, 0x20, 0x30, 0x40, 0x60, 0x01]);
+        const GUEST_AP_HWSIM_MAC: MacAddress =
+            MacAddress::new([0x02, 0x20, 0x30, 0x40, 0x60, 0x10]);
+        const CLIENT_A_MAC: MacAddress = MacAddress::new([0x02, 0x20, 0x30, 0x40, 0x60, 0x02]);
+        const EXTERNAL_MAC: MacAddress = MacAddress::new([0x02, 0x20, 0x30, 0x40, 0x60, 0xFE]);
+        const FREQ_5180: u32 = 5180;
+        const IPV4_SNAP_BODY: [u8; 8] = [0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00];
+
+        let (mut medium, _) = test_medium_with_debug(DebugArgs::default());
+        medium.add(1);
+        medium.add(2);
+        medium
+            .resolve_tx_packet(
+                2,
+                &build_nodata_bytes(&CLIENT_A_MAC, &OTHER_BSSID, &CLIENT_A_MAC),
+                Duration::ZERO,
+            )
+            .unwrap();
+        assert_eq!(medium.get_station(&CLIENT_A_MAC).unwrap().freq, FREQ_2412);
+
+        let from_ds_cases = [
+            ("bridged_external_sa", CLIENT_A_MAC, EXTERNAL_MAC),
+            ("reflected_client_sa", BROADCAST_ADDR, CLIENT_A_MAC),
+        ];
+        for (label, addr1, addr3) in from_ds_cases {
+            let ieee = raw_ieee_3addr(
+                fc_data(DataSubType::Data, FC_FROM_DS),
+                [addr1, GUEST_AP_MAC, addr3],
+                &IPV4_SNAP_BODY,
+            );
+            let msg =
+                create_hwsim_msg_from_frame(&ieee, &addr1, FREQ_5180, Some(&GUEST_AP_HWSIM_MAC))
+                    .unwrap();
+            let state = medium
+                .resolve_tx_packet(1, &Bytes::from(msg.encode_to_vec().unwrap()), Duration::ZERO)
+                .unwrap();
+            assert_eq!((state.infra_target, state.stations), (InfraTarget::None, true), "{label}");
+        }
+
+        assert!(medium.contains_station(&GUEST_AP_MAC));
+        assert!(!medium.contains_station(&GUEST_AP_HWSIM_MAC));
+        assert_eq!(medium.get_station(&GUEST_AP_MAC).unwrap().hwsim_addr, GUEST_AP_HWSIM_MAC);
+        assert_eq!(medium.get_station(&GUEST_AP_MAC).unwrap().freq, FREQ_5180);
+        assert!(!medium.contains_station(&EXTERNAL_MAC));
+        assert_eq!(medium.get_station(&CLIENT_A_MAC).unwrap().freq, FREQ_2412);
     }
 }

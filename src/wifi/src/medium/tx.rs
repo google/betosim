@@ -436,19 +436,18 @@ impl<K: KeyStore> Medium<K> {
         now: Duration,
     ) -> WifiResult<bool> {
         self.parse_action_frame(ieee80211);
-        let source_addr = ieee80211.get_source();
+        let source_addr = ieee80211.get_addr2();
         let source = self.get_station(&source_addr)?.clone();
-        let addr2_sta =
-            ieee80211.is_from_ds().then(|| self.stations.get(&ieee80211.get_addr2())).flatten();
-        let cid = addr2_sta.map_or(source.client_id, |s| s.client_id);
         let tx_radio = frame
             .transmitter
-            .and_then(|tx| self.find_station_by_hwsim(cid, tx))
-            .or(addr2_sta)
+            .and_then(|tx| self.find_station_by_hwsim(source.client_id, tx))
             .unwrap_or(&source)
             .clone();
-        let dest_addr = ieee80211.get_destination();
         let via_infra_ap = self.is_hosted_ap_frame(ieee80211);
+        let is_guest_ap_to_ds =
+            !via_infra_ap && ieee80211.is_to_ap() && self.contains_station(&ieee80211.get_addr1());
+        let dest_addr =
+            if is_guest_ap_to_ds { ieee80211.get_addr1() } else { ieee80211.get_destination() };
         let is_hosted_to_ap = via_infra_ap && ieee80211.is_to_ap();
         let src_enabled = self.enabled(source.client_id)?;
 
@@ -486,9 +485,9 @@ impl<K: KeyStore> Medium<K> {
             self.wifi_stats.incr_wmedium_unicast_frames_tx();
         }
 
-        // Consider a frame as infra if it is coming from an AP (FromDS=1)
-        // OR if it aligns with a hosted AP in key_store.
-        let is_infra = ieee80211.is_from_ds() || via_infra_ap;
+        // Treat only frames on a hosted KeyStore BSSID as infrastructure so guest-hosted
+        // FromDS=1 multicast frames preserve their destination MAC and ciphertext.
+        let is_infra = via_infra_ap;
 
         // RESTRICT: Only run M2U optimizations for infrastructure networks
         let is_m2u_conversion = is_infra
@@ -508,15 +507,22 @@ impl<K: KeyStore> Medium<K> {
             None
         };
 
-        let dedup_mcast =
-            is_hosted_to_ap && ap_freq.is_some() && dest_addr.is_multicast() && !is_m2u_conversion;
+        let is_guest_from_ds_mcast =
+            !via_infra_ap && ieee80211.is_from_ds() && dest_addr.is_multicast();
+        let dedup_mcast = (is_hosted_to_ap
+            && ap_freq.is_some()
+            && dest_addr.is_multicast()
+            && !is_m2u_conversion)
+            || is_guest_from_ds_mcast;
         let mut delivered_radios = HashSet::new();
         for dest in targets {
-            // Drop unicast packets destined to the sender itself (invalid for hwsim)
-            // But ALLOW multicast packets to reach the sender (AP Reflection) if enabled
-            if dest.addr == source.addr
-                && (!dest_addr.is_multicast() || !self.simulate_ap_reflection)
-            {
+            // Drop unicast self-delivery (invalid for hwsim) and guest FromDS=1 multicast
+            // loopback on the originating radio; allow other multicast when AP reflection is on.
+            let skip_self_delivery = (is_guest_from_ds_mcast
+                && (dest.client_id, dest.hwsim_addr) == (tx_radio.client_id, tx_radio.hwsim_addr))
+                || (dest.addr == source.addr
+                    && (!dest_addr.is_multicast() || !self.simulate_ap_reflection));
+            if skip_self_delivery {
                 continue;
             }
             let dst_enabled = self.enabled(dest.client_id)?;
@@ -529,17 +535,16 @@ impl<K: KeyStore> Medium<K> {
                 }
 
                 // 1. Apply AP Reflection first on the original broadcast frame
-                let reflected_frame =
-                    if self.simulate_ap_reflection && ieee80211.is_to_ap() && is_infra {
-                        ieee80211
-                            .clone()
-                            .into_from_ap()
-                            .map_err(|e: String| WifiError::Internal(Box::from(e)))?
-                            .try_into()
-                            .map_err(|e: String| WifiError::Internal(Box::from(e)))?
-                    } else {
-                        ieee80211.clone()
-                    };
+                let reflected_frame = if self.simulate_ap_reflection && is_hosted_to_ap {
+                    ieee80211
+                        .clone()
+                        .into_from_ap()
+                        .map_err(|e: String| WifiError::Internal(Box::from(e)))?
+                        .try_into()
+                        .map_err(|e: String| WifiError::Internal(Box::from(e)))?
+                } else {
+                    ieee80211.clone()
+                };
 
                 // 2. Create the targeted frame (rewrite MAC if M2U)
                 let mut target_frame = reflected_frame.clone();
@@ -2202,12 +2207,12 @@ mod tests {
     }
 
     #[test]
-    fn test_transmit_non_hosted_from_ds_mdns_prefers_non_hosted_vif_over_newer_wlan0() {
+    fn test_resolve_targets_non_hosted_from_ds_mdns_prefers_non_hosted_vif_over_newer_wlan0() {
         const NON_HOSTED_BSSID: [u8; 6] = [0x02, 0x99, 0x88, 0x77, 0x66, 0x55];
 
         let wlan0_mac = MacAddress::new([0x02, 0x10, 0x00, 0x00, 0x01, 0x01]);
         let p2p_mac = MacAddress::new([0x02, 0x15, 0xb2, 0x00, 0x01, 0x10]);
-        let mut medium = setup_medium_with_same_freq_vifs(
+        let medium = setup_medium_with_same_freq_vifs(
             p2p_mac,
             TxActivity::Other,
             wlan0_mac,
@@ -2225,8 +2230,166 @@ mod tests {
         );
         let fromds_mdns = Ieee80211::decode(header.as_bytes()).unwrap();
 
-        let dst =
-            transmit_from_peer_and_expect_client1_dst(&mut medium, &fromds_mdns, NON_HOSTED_BSSID);
-        assert_eq!(dst, p2p_mac);
+        let resolved = medium.resolve_targets(
+            &MacAddress::new(MAC_MDNS_IPV4),
+            Medium::<TestKeyStore>::multicast_target_preference(&fromds_mdns, false),
+        );
+        assert_eq!(resolved.len(), 1);
+        assert_eq!((resolved[0].client_id, resolved[0].addr), (1, p2p_mac));
+    }
+
+    #[test]
+    fn test_transmit_non_hosted_from_ds_mdns_preserves_multicast_destination() {
+        const NON_HOSTED_BSSID: [u8; 6] = [0x02, 0x99, 0x88, 0x77, 0x66, 0x55];
+
+        let p2p_mac = MacAddress::new([0x02, 0x15, 0xb2, 0x00, 0x01, 0x10]);
+        let wlan0_mac = MacAddress::new([0x02, 0x10, 0x00, 0x00, 0x01, 0x01]);
+        let mut medium = setup_medium_with_same_freq_vifs(
+            p2p_mac,
+            TxActivity::Other,
+            wlan0_mac,
+            TxActivity::HostedAp,
+        );
+        add_station(&mut medium, 2, NON_HOSTED_BSSID, Some(FREQ_2437));
+
+        let (acked, out_queue) = tx_data(
+            &mut medium,
+            FC_FROM_DS_BIT,
+            MacAddress::new(MAC_MDNS_IPV4),
+            MacAddress::new(NON_HOSTED_BSSID),
+            MacAddress::new(PEER_MAC),
+            FREQ_2437,
+        );
+        assert!(acked);
+        assert_eq!(out_queue.len(), 1);
+        assert_eq!(out_queue[0].0, 1);
+        let decoded = HwsimFrame::parse(&HwsimMsg::decode_full(&out_queue[0].1).unwrap()).unwrap();
+        assert_eq!(decoded.ieee80211.get_destination(), MacAddress::new(MAC_MDNS_IPV4));
+    }
+
+    #[test]
+    fn test_guest_hotspot_tods_ack_and_routing() {
+        const GUEST_AP_MAC: [u8; 6] = [0x02, 0x30, 0x40, 0x50, 0x01, 0x01];
+        const GUEST_CLIENT_A_MAC: [u8; 6] = [0x02, 0x30, 0x40, 0x50, 0x01, 0x02];
+        const GUEST_CLIENT_B_MAC: [u8; 6] = [0x02, 0x30, 0x40, 0x50, 0x01, 0x03];
+        const GUEST_EXTERNAL_MAC: [u8; 6] = [0x02, 0x30, 0x40, 0x50, 0x01, 0xFE];
+
+        let cases = [
+            ("unicast_peer_on_channel", GUEST_CLIENT_B_MAC, true, FREQ_5180, true, vec![1]),
+            ("unknown_unicast_on_channel", GUEST_EXTERNAL_MAC, true, FREQ_5180, true, vec![1]),
+            ("disabled_ap_nacks", BROADCAST_MAC, false, FREQ_5180, false, vec![]),
+            ("off_channel_ap_nacks", BROADCAST_MAC, true, FREQ_2412, false, vec![1]),
+        ];
+
+        for (label, addr3, ap_enabled, ap_freq, expected_ack, expected_rx) in cases {
+            let mut medium = mock_medium();
+            add_station(&mut medium, 1, GUEST_AP_MAC, Some(ap_freq));
+            add_station(&mut medium, 2, GUEST_CLIENT_A_MAC, Some(FREQ_5180));
+            add_station(&mut medium, 3, GUEST_CLIENT_B_MAC, Some(FREQ_5180));
+            medium.set_enabled(1, ap_enabled);
+
+            let (acked, out) = tx_data(
+                &mut medium,
+                FC_TO_DS_BIT | FC_PROTECTED_BIT,
+                MacAddress::new(GUEST_AP_MAC),
+                MacAddress::new(GUEST_CLIENT_A_MAC),
+                MacAddress::new(addr3),
+                FREQ_5180,
+            );
+            assert_eq!(acked, expected_ack, "{label}");
+            let actual_rx: Vec<u32> = out.iter().map(|(id, _)| *id).collect();
+            assert_eq!(actual_rx, expected_rx, "{label}");
+        }
+    }
+
+    #[test]
+    fn test_guest_hotspot_fromds_multicast_skips_sibling_vif_on_same_radio() {
+        let mut medium = mock_medium();
+        add_dual_mac_client(
+            &mut medium,
+            1,
+            [(STA_A_MAC, FREQ_2412), (STA_B_MAC, FREQ_5180)],
+            FREQ_5180,
+        );
+        add_station(&mut medium, 2, STA_C_MAC, Some(FREQ_5180));
+
+        for (label, dst) in [("broadcast", BROADCAST_MAC), ("mdns_ipv4", MAC_MDNS_IPV4)] {
+            let (acked, out) = tx_data(
+                &mut medium,
+                FC_FROM_DS_BIT,
+                MacAddress::new(dst),
+                MacAddress::new(STA_B_MAC),
+                MacAddress::new(STA_C_MAC),
+                FREQ_5180,
+            );
+            assert!(acked, "{label}");
+            assert_eq!(out.len(), 1, "{label}");
+            assert_eq!(out[0].0, 2, "{label}");
+        }
+    }
+
+    #[test]
+    fn test_guest_hotspot_fromds_multicast_dedups_dual_freq_receiver_radio() {
+        let mut medium = mock_medium();
+        add_station(&mut medium, 1, STA_C_MAC, Some(FREQ_5180));
+        add_dual_mac_client(
+            &mut medium,
+            2,
+            [(STA_A_MAC, FREQ_2412), (STA_B_MAC, FREQ_5180)],
+            FREQ_5180,
+        );
+
+        for (label, dst) in [("broadcast", BROADCAST_MAC), ("mdns_ipv4", MAC_MDNS_IPV4)] {
+            let (acked, out) = tx_data(
+                &mut medium,
+                FC_FROM_DS_BIT,
+                MacAddress::new(dst),
+                MacAddress::new(STA_C_MAC),
+                MacAddress::new(STA_B_MAC),
+                FREQ_5180,
+            );
+            assert!(acked, "{label}");
+            assert_single_rx(&out, 2, FREQ_5180);
+        }
+    }
+
+    #[test]
+    fn test_guest_hotspot_fromds_multicast_skips_tx_radio_on_addr2_reuse() {
+        const RADIO_A_HWSIM: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x22, 0x01];
+        const RADIO_B_HWSIM: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x22, 0x02];
+        let mut medium = mock_medium();
+        medium.add(1);
+        for (addr, hwsim) in [(STA_A_MAC, RADIO_A_HWSIM), (STA_B_MAC, RADIO_B_HWSIM)] {
+            let mut sta = Station::new(1, MacAddress::new(addr), MacAddress::new(hwsim));
+            sta.update_freq(FREQ_5180);
+            medium.stations.insert(sta.addr, sta);
+        }
+
+        let radio_b = MacAddress::new(RADIO_B_HWSIM);
+        let fc = ((FrameType::Data as u16) << 2)
+            | (u16::from(u8::from(DataSubType::Data)) << FC_SUBTYPE_SHIFT)
+            | FC_FROM_DS_BIT;
+        for (label, dst) in [("broadcast", BROADCAST_MAC), ("mdns_ipv4", MAC_MDNS_IPV4)] {
+            let ieee = make_hdr(fc, dst, STA_A_MAC, STA_C_MAC);
+            let msg = create_hwsim_msg_from_frame(
+                &ieee,
+                &MacAddress::new(dst),
+                FREQ_5180,
+                Some(&radio_b),
+            )
+            .unwrap();
+            let frame = HwsimFrame::parse(&msg).unwrap();
+            let acked = medium.transmit(&frame, &ieee, TX_TEST_CLOCK_BASE).unwrap();
+            let out: Vec<_> = medium.drain_guest_packets().collect();
+            assert!(acked, "{label}");
+            assert_eq!(out.len(), 1, "{label}");
+            let rx_msg = HwsimMsg::decode_full(&out[0].1).unwrap();
+            let attrs = netsim_packets::HwsimAttrSet::parse(&rx_msg.attributes).unwrap();
+            assert_eq!(
+                (out[0].0, attrs.receiver, attrs.freq),
+                (1, Some(MacAddr::new(RADIO_A_HWSIM)), Some(FREQ_5180)),
+                "{label}"
+            );
+        }
     }
 }
