@@ -30,17 +30,14 @@ use std::{
 };
 
 use bytes::Bytes;
+use common::util::net::ReservedClosedPort;
 use futures::{SinkExt, StreamExt};
 use packet_stream::{
     ChipInfo, ChipKind, ListenerConfig, PacketStreamError, StreamAddress, Streams, TransportType,
     error::Result as PacketStreamResult,
     transport::traits::{PacketSink, PacketStream, TransportListener},
 };
-use tokio::{
-    io::AsyncWriteExt,
-    net::{TcpSocket, TcpStream},
-    time::timeout,
-};
+use tokio::{io::AsyncWriteExt, net::TcpStream, time::timeout};
 
 #[cfg(unix)]
 static UDS_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -113,7 +110,7 @@ pub(crate) struct World {
     listener_targets: HashMap<String, TransportType>,
     #[cfg(unix)]
     uds_paths: Vec<PathBuf>,
-    reserved_sockets: Vec<TcpSocket>,
+    reserved_ports: Vec<ReservedClosedPort>,
     clients: HashMap<String, Endpoint>,
     servers: HashMap<String, Endpoint>,
     raw_tcp_streams: HashMap<String, TcpStream>,
@@ -129,7 +126,7 @@ impl World {
             listener_targets: HashMap::new(),
             #[cfg(unix)]
             uds_paths: Vec::new(),
-            reserved_sockets: Vec::new(),
+            reserved_ports: Vec::new(),
             clients: HashMap::new(),
             servers: HashMap::new(),
             raw_tcp_streams: HashMap::new(),
@@ -204,10 +201,9 @@ impl World {
     }
 
     pub(crate) fn given_unreachable_tcp_transport(&mut self) -> TransportType {
-        let socket = TcpSocket::new_v4().expect("create TCP socket");
-        socket.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).expect("bind loopback socket");
-        let port = socket.local_addr().expect("socket local_addr").port();
-        self.reserved_sockets.push(socket);
+        let reserved = ReservedClosedPort::try_new().expect("reserve closed TCP port");
+        let port = reserved.port();
+        self.reserved_ports.push(reserved);
         TransportType::tcp("127.0.0.1", port)
     }
 

@@ -155,22 +155,29 @@ where
 #[must_use = "Dropping the guard releases the reserved loopback port."]
 #[derive(Debug)]
 pub struct LoopbackPortGuard {
-    _client_stream: tokio::net::TcpStream,
-    _server_stream: tokio::net::TcpStream,
+    _client_stream: std::net::TcpStream,
+    _server_stream: std::net::TcpStream,
 }
 
-// Stays below the 128-entry backlog in `create_listener` so polling probes
-// cannot fill the queue and stall `connect()`, while allowing up to 5s for
-// slow sandboxed subprocess spawns on macOS to release a duplicated fd.
+// Stays below the 128-entry backlog in `create_listener` and
+// `CLOSED_PORT_LISTENER_BACKLOG` so polling probes cannot fill the queue and
+// stall `connect()`, while allowing up to 5s for slow sandboxed subprocess
+// spawns on macOS to release a duplicated fd.
 #[cfg(any(test, all(feature = "testing", target_os = "macos")))]
 const LISTENER_CLOSE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 #[cfg(any(test, all(feature = "testing", target_os = "macos")))]
 const LISTENER_CLOSE_MAX_ATTEMPTS: usize = 100;
+// Exceeds Windows' ~2s loopback RST delay so refused probes return
+// `ConnectionRefused` instead of timing out.
+#[cfg(any(test, all(feature = "testing", target_os = "macos")))]
+const LOOPBACK_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(all(target_os = "macos", any(test, feature = "testing")))]
+const CLOSED_PORT_LISTENER_BACKLOG: i32 = 128;
 
 #[cfg(any(test, all(feature = "testing", target_os = "macos")))]
-async fn wait_until_listener_closed(addr: SocketAddr) -> std::io::Result<()> {
+fn wait_until_listener_closed_sync(addr: SocketAddr) -> std::io::Result<()> {
     for _ in 0..LISTENER_CLOSE_MAX_ATTEMPTS {
-        match tokio::net::TcpStream::connect(addr).await {
+        match std::net::TcpStream::connect_timeout(&addr, LOOPBACK_CONNECT_TIMEOUT) {
             Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => return Ok(()),
             Ok(_) => {}
             // Treat reset/aborted mid-handshake probes as still closing:
@@ -182,14 +189,19 @@ async fn wait_until_listener_closed(addr: SocketAddr) -> std::io::Result<()> {
                 ) => {}
             Err(err) => return Err(err),
         }
-        tokio::task::spawn_blocking(|| std::thread::sleep(LISTENER_CLOSE_POLL_INTERVAL))
-            .await
-            .map_err(std::io::Error::other)?;
+        std::thread::sleep(LISTENER_CLOSE_POLL_INTERVAL);
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::TimedOut,
         format!("loopback listener on {addr} remained open after dropping"),
     ))
+}
+
+#[cfg(any(test, all(feature = "testing", target_os = "macos")))]
+async fn wait_until_listener_closed(addr: SocketAddr) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || wait_until_listener_closed_sync(addr))
+        .await
+        .map_err(std::io::Error::other)?
 }
 
 /// Releases a loopback TCP `listener` on non-Windows platforms while holding an
@@ -215,10 +227,11 @@ async fn wait_until_listener_closed(addr: SocketAddr) -> std::io::Result<()> {
 /// # Errors
 ///
 /// Returns an `io::Error` if reading `local_addr`, establishing the loopback
-/// guard connection, or (on Linux) shutting down the listener fails. On macOS,
-/// also returns [`std::io::ErrorKind::TimedOut`] if a duplicated listener
-/// descriptor keeps the port open past the 5-second polling window, or
-/// propagates unexpected probe `connect` or blocking-task join errors.
+/// guard connection, converting the guard streams into standard sockets, or (on
+/// Linux) shutting down the listener fails. On macOS, also returns
+/// [`std::io::ErrorKind::TimedOut`] if a duplicated listener descriptor keeps
+/// the port open past the 5-second polling window, or propagates unexpected
+/// probe `connect` or blocking-task join errors.
 #[cfg(all(not(windows), any(test, feature = "testing")))]
 pub async fn release_loopback_listener(
     listener: TcpListener,
@@ -226,13 +239,179 @@ pub async fn release_loopback_listener(
     let addr = listener.local_addr()?;
     let (client_stream, (server_stream, _)) =
         tokio::try_join!(tokio::net::TcpStream::connect(addr), listener.accept())?;
+    let guard = LoopbackPortGuard {
+        _client_stream: client_stream.into_std()?,
+        _server_stream: server_stream.into_std()?,
+    };
     // Non-Linux platforms return `ENOTCONN` on `shutdown` for unconnected listeners.
     #[cfg(target_os = "linux")]
     socket2::SockRef::from(&listener).shutdown(std::net::Shutdown::Both)?;
     drop(listener);
     #[cfg(target_os = "macos")]
     wait_until_listener_closed(addr).await?;
-    Ok((addr, LoopbackPortGuard { _client_stream: client_stream, _server_stream: server_stream }))
+    Ok((addr, guard))
+}
+
+// Allows ample retries if another parallel test already occupies the matching
+// IPv6 loopback port chosen for an ephemeral IPv4 bind.
+#[cfg(any(test, feature = "testing"))]
+const DUAL_STACK_BIND_MAX_ATTEMPTS: usize = 32;
+
+#[cfg(any(test, feature = "testing"))]
+#[derive(Debug)]
+struct ReservedLoopbackSocket {
+    addr: SocketAddr,
+    #[cfg(not(target_os = "macos"))]
+    _socket: Socket,
+    #[cfg(target_os = "macos")]
+    _guard: LoopbackPortGuard,
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl ReservedLoopbackSocket {
+    fn try_new(socket: Socket, addr: SocketAddr) -> std::io::Result<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            socket.listen(CLOSED_PORT_LISTENER_BACKLOG)?;
+            let listener: std::net::TcpListener = socket.into();
+            let client_stream =
+                std::net::TcpStream::connect_timeout(&addr, LOOPBACK_CONNECT_TIMEOUT)?;
+            let (server_stream, _) = listener.accept()?;
+            let guard =
+                LoopbackPortGuard { _client_stream: client_stream, _server_stream: server_stream };
+            drop(listener);
+            wait_until_listener_closed_sync(addr)?;
+            Ok(Self { addr, _guard: guard })
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        Ok(Self { addr, _socket: socket })
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn bind_unlistening(domain: Domain, addr: SocketAddr) -> std::io::Result<(Socket, SocketAddr)> {
+    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    if domain == Domain::IPV6 {
+        let _ = socket.set_only_v6(true);
+    }
+    socket.set_reuse_address(false)?;
+    socket.bind(&addr.into())?;
+    let bound_addr = socket
+        .local_addr()?
+        .as_socket()
+        .ok_or_else(|| std::io::Error::other("bound loopback socket has no IP address"))?;
+    Ok((socket, bound_addr))
+}
+
+/// Reserves an unlistening loopback TCP port until dropped.
+///
+/// On non-macOS platforms (Linux and Windows), keeping the socket bound without
+/// `SO_REUSEADDR` and without calling `listen` blocks parallel rebinds while
+/// incoming connections fail with connection refused. (On Windows Winsock,
+/// dropping the listener and holding only an accepted 4-tuple still allows
+/// another socket without `SO_REUSEADDR` to bind the same address.)
+///
+/// On macOS, binding without calling `listen` leaves the socket in
+/// `TCPS_CLOSED`, where XNU silently drops incoming `SYN` packets instead of
+/// sending `RST`. To get an immediate `RST` while keeping the ephemeral port
+/// occupied, macOS briefly listens with a 128-entry backlog, accepts one
+/// loopback guard stream pair, drops the listener, and waits until `connect`
+/// returns `ConnectionRefused` so any concurrent subprocess fd copy has closed.
+#[cfg(any(test, feature = "testing"))]
+#[derive(Debug)]
+#[must_use = "Dropping the guard releases the reserved loopback port."]
+pub struct ReservedClosedPort {
+    primary: ReservedLoopbackSocket,
+    _secondary: Option<ReservedLoopbackSocket>,
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl ReservedClosedPort {
+    /// Binds and reserves an ephemeral IPv4 loopback port with no listener.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if creating or binding the loopback socket fails,
+    /// or (on macOS) if listening, establishing the guard connection, or
+    /// waiting for listener teardown fails.
+    pub fn try_new() -> std::io::Result<Self> {
+        let (socket, addr) =
+            bind_unlistening(Domain::IPV4, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+        let primary = ReservedLoopbackSocket::try_new(socket, addr)?;
+        Ok(Self { primary, _secondary: None })
+    }
+
+    /// Binds and reserves the same ephemeral loopback port on both `127.0.0.1`
+    /// and `[::1]` with no listener.
+    ///
+    /// Use this when the code under test resolves `localhost` or probes both
+    /// loopback address families. Falls back gracefully to a single family when
+    /// IPv6 or IPv4 loopback is unsupported on the host.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if binding fails on the supported address families,
+    /// if matching IPv4 and IPv6 ports collide with `AddrInUse` across all
+    /// retry attempts, or (on macOS) if listening, establishing the guard
+    /// connection, or waiting for listener teardown fails.
+    pub fn try_new_dual_stack() -> std::io::Result<Self> {
+        Self::try_new_dual_stack_with_bind_fn(bind_unlistening)
+    }
+
+    fn try_new_dual_stack_with_bind_fn<F>(mut bind_fn: F) -> std::io::Result<Self>
+    where
+        F: FnMut(Domain, SocketAddr) -> std::io::Result<(Socket, SocketAddr)>,
+    {
+        let mut last_addr_in_use = None;
+        for _ in 0..DUAL_STACK_BIND_MAX_ATTEMPTS {
+            let (v4_socket, v4_addr) =
+                match bind_fn(Domain::IPV4, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))) {
+                    Ok(bound) => bound,
+                    Err(err) if is_addr_family_unsupported(&err) => {
+                        let (v6_socket, v6_addr) =
+                            bind_fn(Domain::IPV6, SocketAddr::from((Ipv6Addr::LOCALHOST, 0)))?;
+                        let primary = ReservedLoopbackSocket::try_new(v6_socket, v6_addr)?;
+                        return Ok(Self { primary, _secondary: None });
+                    }
+                    Err(err) => return Err(err),
+                };
+            let v6_target = SocketAddr::from((Ipv6Addr::LOCALHOST, v4_addr.port()));
+            match bind_fn(Domain::IPV6, v6_target) {
+                Ok((v6_socket, v6_addr)) => {
+                    let primary = ReservedLoopbackSocket::try_new(v4_socket, v4_addr)?;
+                    let secondary = ReservedLoopbackSocket::try_new(v6_socket, v6_addr)?;
+                    return Ok(Self { primary, _secondary: Some(secondary) });
+                }
+                Err(err) if is_addr_family_unsupported(&err) => {
+                    let primary = ReservedLoopbackSocket::try_new(v4_socket, v4_addr)?;
+                    return Ok(Self { primary, _secondary: None });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                    last_addr_in_use = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_addr_in_use.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                "failed to reserve matching IPv4 and IPv6 loopback ports",
+            )
+        }))
+    }
+
+    /// Returns the primary reserved unlistening loopback socket address.
+    #[must_use]
+    pub const fn addr(&self) -> SocketAddr {
+        self.primary.addr
+    }
+
+    /// Returns the reserved unlistening loopback TCP port.
+    #[must_use]
+    pub const fn port(&self) -> u16 {
+        self.primary.addr.port()
+    }
 }
 
 #[cfg(test)]
@@ -509,5 +688,176 @@ mod tests {
                 (crate::err::Code::LoopbackPortInUseFallback as u32, 1),
             ]
         );
+    }
+
+    #[test]
+    fn test_reserved_closed_port_refuses_connections() {
+        let port = ReservedClosedPort::try_new().expect("reserve closed port");
+        let err = std::net::TcpStream::connect_timeout(&port.addr(), LOOPBACK_CONNECT_TIMEOUT)
+            .expect_err("reserved port must refuse connections");
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+    }
+
+    #[test]
+    fn test_reserved_closed_port_blocks_rebind_while_held() {
+        let port = ReservedClosedPort::try_new().expect("reserve closed port");
+        let rebind = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
+            .expect("create rebind socket");
+        let err = rebind.bind(&port.addr().into()).expect_err("reserved port must block rebind");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_reserved_closed_port_blocks_reuseaddr_rebind_on_linux() {
+        let port = ReservedClosedPort::try_new().expect("reserve closed port");
+        let reuse_rebind = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
+            .expect("create reuseaddr rebind socket");
+        reuse_rebind.set_reuse_address(true).expect("enable SO_REUSEADDR");
+        let err = reuse_rebind
+            .bind(&port.addr().into())
+            .expect_err("reserved port must block SO_REUSEADDR rebind on Linux");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+    }
+
+    fn expected_secondary_loopback_addr(primary: SocketAddr) -> Option<SocketAddr> {
+        let (other_domain, other_probe, other_addr) = if primary.is_ipv4() {
+            (
+                Domain::IPV6,
+                SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+                SocketAddr::from((Ipv6Addr::LOCALHOST, primary.port())),
+            )
+        } else {
+            (
+                Domain::IPV4,
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                SocketAddr::from((Ipv4Addr::LOCALHOST, primary.port())),
+            )
+        };
+        match bind_unlistening(other_domain, other_probe) {
+            Ok(_) => {
+                assert!(
+                    primary.is_ipv4(),
+                    "dual-stack reservation must prefer IPv4 primary when IPv4 is supported"
+                );
+                Some(other_addr)
+            }
+            Err(err) => {
+                assert!(
+                    is_addr_family_unsupported(&err),
+                    "unexpected error probing {other_probe}: {err}"
+                );
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn test_reserved_closed_port_dual_stack_refuses_bound_families() {
+        let reserved =
+            ReservedClosedPort::try_new_dual_stack().expect("reserve dual-stack closed port");
+        let primary_err =
+            std::net::TcpStream::connect_timeout(&reserved.addr(), LOOPBACK_CONNECT_TIMEOUT)
+                .expect_err("primary loopback address must refuse connections");
+        assert_eq!(primary_err.kind(), std::io::ErrorKind::ConnectionRefused);
+
+        if let Some(secondary_addr) = expected_secondary_loopback_addr(reserved.addr()) {
+            let secondary_err =
+                std::net::TcpStream::connect_timeout(&secondary_addr, LOOPBACK_CONNECT_TIMEOUT)
+                    .expect_err("secondary loopback address must refuse connections");
+            assert_eq!(secondary_err.kind(), std::io::ErrorKind::ConnectionRefused);
+        }
+    }
+
+    #[test]
+    fn test_reserved_closed_port_dual_stack_blocks_rebind_on_bound_families() {
+        let reserved =
+            ReservedClosedPort::try_new_dual_stack().expect("reserve dual-stack closed port");
+        let primary_err = bind_unlistening(Domain::for_address(reserved.addr()), reserved.addr())
+            .expect_err("primary loopback address must block rebind");
+        assert_eq!(primary_err.kind(), std::io::ErrorKind::AddrInUse);
+
+        if let Some(secondary_addr) = expected_secondary_loopback_addr(reserved.addr()) {
+            let secondary_err =
+                bind_unlistening(Domain::for_address(secondary_addr), secondary_addr)
+                    .expect_err("secondary loopback address must block rebind");
+            assert_eq!(secondary_err.kind(), std::io::ErrorKind::AddrInUse);
+        }
+    }
+
+    #[test]
+    fn test_reserved_closed_port_dual_stack_retries_on_ipv6_addr_in_use() {
+        let mut v4_ports = Vec::new();
+        let mut v6_requested_ports = Vec::new();
+        let mut secondary_addr = None;
+        let reserved = ReservedClosedPort::try_new_dual_stack_with_bind_fn(|domain, addr| {
+            if domain == Domain::IPV4 {
+                let (socket, bound_addr) = bind_unlistening(domain, addr)?;
+                v4_ports.push(bound_addr.port());
+                return Ok((socket, bound_addr));
+            }
+            assert!(addr.is_ipv6(), "expected IPv6 probe address, got {addr}");
+            v6_requested_ports.push(addr.port());
+            if v6_requested_ports.len() == 1 {
+                return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "busy"));
+            }
+            // Bind an IPv4 loopback socket so this test still runs on IPv4-only hosts.
+            let (socket, bound_addr) =
+                bind_unlistening(Domain::IPV4, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+            secondary_addr = Some(bound_addr);
+            Ok((socket, bound_addr))
+        })
+        .expect("retry after IPv6 AddrInUse");
+        assert_eq!(v6_requested_ports.len(), 2);
+        assert_eq!(v6_requested_ports, v4_ports);
+        assert_eq!(Some(&reserved.port()), v4_ports.last());
+        let secondary_addr = secondary_addr.expect("second IPv6 attempt should bind");
+        let secondary_err = bind_unlistening(Domain::IPV4, secondary_addr)
+            .expect_err("reserved dual-stack guard must keep secondary socket bound");
+        assert_eq!(secondary_err.kind(), std::io::ErrorKind::AddrInUse);
+    }
+
+    #[test]
+    fn test_reserved_closed_port_dual_stack_falls_back_when_ipv6_unsupported() {
+        let mut v6_attempts = 0;
+        let reserved = ReservedClosedPort::try_new_dual_stack_with_bind_fn(|domain, addr| {
+            if domain == Domain::IPV6 {
+                v6_attempts += 1;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "ipv6 disabled",
+                ));
+            }
+            bind_unlistening(domain, addr)
+        })
+        .expect("fall back to IPv4 when IPv6 is unsupported");
+        assert_eq!(v6_attempts, 1);
+        assert!(reserved.addr().is_ipv4());
+        let primary_err = bind_unlistening(Domain::IPV4, reserved.addr())
+            .expect_err("fallback IPv4 address must stay bound");
+        assert_eq!(primary_err.kind(), std::io::ErrorKind::AddrInUse);
+    }
+
+    #[test]
+    fn test_reserved_closed_port_dual_stack_falls_back_when_ipv4_unsupported() {
+        let mut attempted_v6 = None;
+        let mut fallback_addr = None;
+        let reserved = ReservedClosedPort::try_new_dual_stack_with_bind_fn(|domain, addr| {
+            if domain == Domain::IPV4 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "ipv4 disabled",
+                ));
+            }
+            attempted_v6 = Some(addr);
+            // Bind an IPv4 loopback socket so this test still runs on IPv4-only hosts.
+            let (socket, bound_addr) =
+                bind_unlistening(Domain::IPV4, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+            fallback_addr = Some(bound_addr);
+            Ok((socket, bound_addr))
+        })
+        .expect("fall back to IPv6 when IPv4 is unsupported");
+        assert_eq!(attempted_v6, Some(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))));
+        assert_eq!(Some(reserved.addr()), fallback_addr);
     }
 }

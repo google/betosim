@@ -437,7 +437,7 @@ mod tests {
     #[tokio::test]
     async fn test_try_connect_stream_io_error_preserves_kind() {
         const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-        let reserved_port = ReservedClosedPort::try_new().await.expect("reserve closed port");
+        let reserved_port = ReservedClosedPort::try_new().expect("reserve closed port");
         let proxy_addr = reserved_port.addr();
 
         let (_tx, rx) = mpsc::channel();

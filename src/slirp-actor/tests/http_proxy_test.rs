@@ -53,12 +53,12 @@ async fn test_http_proxy_wiring() {
 
 #[tokio::test]
 async fn test_unreachable_ambient_loopback_http_proxy_falls_back_to_direct_egress() {
-    let reserved_socket = tokio::net::TcpSocket::new_v4().unwrap();
-    reserved_socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let closed_port = reserved_socket.local_addr().unwrap().port();
+    let reserved = netsim_testing::ReservedClosedPort::try_new().unwrap();
+    let closed_port = reserved.port();
 
     let validated =
         slirp_actor::validate_ambient_http_proxy(Some(format!("http://127.0.0.1:{closed_port}")));
+    drop(reserved);
     assert_eq!(validated, None);
 
     let actor = SlirpActor::new_with_backend(

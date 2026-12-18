@@ -212,11 +212,12 @@ fn test_malformed_responses() {
 
 #[test]
 fn test_connect_error() {
-    let port = TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr").port();
-    let err = NetsimRestClient::new("127.0.0.1", port)
+    let reserved = common::util::net::ReservedClosedPort::try_new().expect("reserve closed port");
+    let err = NetsimRestClient::new("127.0.0.1", reserved.port())
         .get_version()
         .send_blocking()
         .expect_err("nothing is listening");
+    drop(reserved);
     assert!(matches!(err, RestError::Connect(..)), "{err:?}");
 }
 

@@ -40,6 +40,7 @@ netsim_rust_library(
         ],
     }),
     test_deps = [
+        "//src/testing",
         "@zerocopy",
     ],
     deps = [

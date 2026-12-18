@@ -25,7 +25,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 
 [features]
-testing = []
+testing = ["netsim-common/testing"]
 
 [lints]
 workspace = true

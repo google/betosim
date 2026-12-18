@@ -1566,12 +1566,12 @@ mod tests {
         // to another container's isolated network namespace sharing /tmp) must
         // be rejected by the 100 ms TCP reachability probe without waiting for
         // the 2 x 400 ms gRPC channel deadlines.
-        let closed_listener = std::net::TcpListener::bind("localhost:0").unwrap();
-        let closed_port = closed_listener.local_addr().unwrap().port();
-        drop(closed_listener);
+        let reserved = common::util::net::ReservedClosedPort::try_new_dual_stack().unwrap();
+        let closed_port = reserved.port();
         let closed_probe_start = std::time::Instant::now();
         assert!(!is_netsimd_alive(closed_port).await);
         assert!(closed_probe_start.elapsed() < Duration::from_millis(400));
+        drop(reserved);
 
         // A listener that never completes the HTTP/2 handshake models a
         // wedged netsimd that still holds its port open.

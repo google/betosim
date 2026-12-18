@@ -338,7 +338,7 @@ mod tests {
     #[tokio::test]
     async fn test_unreachable_destination() {
         const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-        let reserved_port = ReservedClosedPort::try_new().await.unwrap();
+        let reserved_port = ReservedClosedPort::try_new().unwrap();
         let result =
             timeout(CONNECT_TIMEOUT, connect_with_header_rewrite(reserved_port.addr(), None))
                 .await

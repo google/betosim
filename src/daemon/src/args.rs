@@ -401,9 +401,8 @@ mod tests {
 
     #[test]
     fn test_unreachable_ambient_loopback_http_proxy_cleared() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed_port = listener.local_addr().unwrap().port();
-        drop(listener);
+        let reserved = common::util::net::ReservedClosedPort::try_new().unwrap();
+        let closed_port = reserved.port();
 
         let mut args = Args {
             http_proxy: Some(format!("http://127.0.0.1:{closed_port}")),
@@ -411,6 +410,7 @@ mod tests {
         };
         args.sanitize();
         args.validate_ambient_http_proxy();
+        drop(reserved);
         assert_eq!(args.http_proxy, None);
     }
 
@@ -428,12 +428,12 @@ mod tests {
 
     #[test]
     fn test_explicit_loopback_http_proxy_flag_not_cleared_by_ambient_check() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed_port = listener.local_addr().unwrap().port();
-        drop(listener);
+        let reserved = common::util::net::ReservedClosedPort::try_new().unwrap();
+        let closed_port = reserved.port();
 
         let proxy = format!("http://127.0.0.1:{closed_port}");
         let parsed = Args::parse_from_with_ambient_proxy(["netsimd", "--http-proxy", &proxy]);
+        drop(reserved);
         assert_eq!(parsed.http_proxy, Some(proxy));
     }
 

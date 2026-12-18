@@ -24,7 +24,7 @@ netsim_rust_library(
     enable_rustfmt = False,
     visibility = ["//src:__subpackages__"],
     deps = [
-        "//src/common",
+        "//src/common:testing",
         "@bytes",
         "@futures",
         "@tokio",

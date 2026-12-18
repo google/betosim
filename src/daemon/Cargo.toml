@@ -74,6 +74,7 @@ websocket-server = { path = "../websocket-server" }
 wifi-actor = { path = "../wifi-actor" }
 
 [dev-dependencies]
+common = { package = "netsim-common", path = "../common", features = ["testing"] }
 daemon = { path = ".", features = ["testing"] }
 netsim-proto = { path = "../../proto/proto-cf" }
 rand = "0.8"

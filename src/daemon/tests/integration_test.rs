@@ -596,9 +596,8 @@ async fn test_startup_evicts_cross_namespace_unreachable_port_and_starts_daemon(
         std::env::temp_dir().join(format!("netsim_cross_ns_lock_{}", rand::random::<u32>()));
     std::fs::create_dir_all(&temp_dir).expect("Failed to create temp dir");
 
-    let ephemeral_listener = std::net::TcpListener::bind("localhost:0").unwrap();
-    let unreachable_port = ephemeral_listener.local_addr().unwrap().port();
-    drop(ephemeral_listener);
+    let reserved = common::util::net::ReservedClosedPort::try_new_dual_stack().unwrap();
+    let unreachable_port = reserved.port();
 
     let foreign_ini = daemon::IniFile::new_for_dir(temp_dir.clone(), 1).unwrap();
     let Ok(daemon::IniFileAccess::Writer(foreign_writer)) = foreign_ini.try_acquire() else {
@@ -615,6 +614,7 @@ async fn test_startup_evicts_cross_namespace_unreachable_port_and_starts_daemon(
 
     let mut world = World::new_with_args_in_dir(temp_dir, args).await;
     world.when_spawn_daemon().await;
+    drop(reserved);
 
     assert!(world.grpc_port != 0);
     assert!(!foreign_guard.still_owns_lock());

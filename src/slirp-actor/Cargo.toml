@@ -44,6 +44,7 @@ tracing = "0.1"
 
 [dev-dependencies]
 actor-framework = { path = "../actor-framework", features = ["testing"] }
+netsim-testing = { path = "../testing", features = ["testing"] }
 slirp-actor = { path = ".", default-features = false, features = ["testing"] }
 zerocopy = "0.8"
 

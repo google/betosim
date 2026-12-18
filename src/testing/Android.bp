@@ -21,7 +21,7 @@ rust_library_host {
     rustlibs: [
         "libbytes",
         "libfutures",
-        "libnetsim_next_common",
+        "libnetsim_next_common_testing",
         "libtokio",
         "libtokio_stream",
     ],

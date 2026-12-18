@@ -366,21 +366,8 @@ mod tests {
             }
         };
 
-        let (reserved_v4, reserved_v6, closed_port) = (0..10)
-            .find_map(|_| {
-                let v4 = tokio::net::TcpSocket::new_v4().unwrap();
-                v4.bind(std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0))).unwrap();
-                let port = v4.local_addr().unwrap().port();
-                match tokio::net::TcpSocket::new_v6().and_then(|v6| {
-                    v6.bind(std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)))
-                        .map(|()| v6)
-                }) {
-                    Ok(v6) => Some((v4, Some(v6), port)),
-                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => None,
-                    Err(_) => Some((v4, None, port)),
-                }
-            })
-            .unwrap();
+        let reserved = crate::util::net::ReservedClosedPort::try_new_dual_stack().unwrap();
+        let closed_port = reserved.port();
 
         assert!(!super::is_server_reachable(&format!("localhost:{closed_port}")));
         assert!(!super::is_server_reachable("invalid:address:port"));
@@ -395,7 +382,7 @@ mod tests {
         assert!(super::get_address_by_key_with_env(&mock_env, 1, "ws.port").is_none());
         assert!(super::get_address_by_key_with_env(&mock_env, 1, "http.port").is_none());
 
-        drop((reserved_v4, reserved_v6));
+        drop(reserved);
     }
 
     fn mock_tmpdir_env(
@@ -448,15 +435,8 @@ mod tests {
 
     #[test]
     fn test_get_address_by_key_unreachable_port_records_error_code() {
-        let reserved = socket2::Socket::new(
-            socket2::Domain::IPV4,
-            socket2::Type::STREAM,
-            Some(socket2::Protocol::TCP),
-        )
-        .unwrap();
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
-        reserved.bind(&addr.into()).unwrap();
-        let reserved_port = reserved.local_addr().unwrap().as_socket().unwrap().port();
+        let reserved = crate::util::net::ReservedClosedPort::try_new().unwrap();
+        let reserved_port = reserved.port();
 
         let temp_dir = tempfile::tempdir().unwrap();
         std::fs::write(
