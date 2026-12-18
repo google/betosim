@@ -27,7 +27,7 @@ actor-framework = { path = "../actor-framework" }
 anyhow = "1"
 async-trait = "0.1"
 bytes = "1"
-casimir = { git = "https://github.com/google/casimir.git", rev = "07774e3972893e4ee55b9c6a0a949ed51e2f5b39" }
+casimir = { git = "https://github.com/google/casimir.git", rev = "02ee05e68c45d6c19f6805c3eb0f6b700494eb5d" }
 device-actor = { path = "../device-actor" }
 device-api = { path = "../device-api" }
 futures = "0.3"
