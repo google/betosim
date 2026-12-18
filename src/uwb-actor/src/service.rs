@@ -781,4 +781,163 @@ mod tests {
         assert_eq!(stats.get(UwbApi::SendData), 0);
         assert_eq!(stats.get(UwbApi::OnDataReceived), 1);
     }
+
+    #[derive(Default)]
+    struct RecordingContext {
+        streams: std::collections::HashSet<ChipId>,
+        tasks: std::collections::HashMap<ChipId, tokio::task::AbortHandle>,
+    }
+
+    impl actor_framework::Context<UwbActor> for RecordingContext {
+        fn set_interval(&mut self, _: std::time::Duration) {}
+
+        fn add_stream(&mut self, id: ChipId, _: actor_framework::BoxStream) {
+            self.streams.insert(id);
+        }
+
+        fn remove_stream(&mut self, id: ChipId) {
+            self.streams.remove(&id);
+        }
+
+        fn add_typed_stream(&mut self, _: usize, _: actor_framework::BoxTypedStream<()>) {}
+
+        fn remove_typed_stream(&mut self, _: usize) {}
+
+        fn spawn(&mut self, id: ChipId, task: futures::future::BoxFuture<'static, ChipId>) {
+            let handle = tokio::spawn(task).abort_handle();
+            if let Some(prev) = self.tasks.insert(id, handle) {
+                prev.abort();
+            }
+        }
+
+        fn abort(&mut self, id: ChipId) {
+            if let Some(handle) = self.tasks.remove(&id) {
+                handle.abort();
+            }
+        }
+
+        fn shutdown(&mut self) {}
+
+        fn run_later(
+            &mut self,
+            _: std::time::Duration,
+            _: actor_framework::TimerCallback<UwbActor>,
+        ) -> actor_framework::TimerKey {
+            unreachable!("run_later is unused without an active ranging session")
+        }
+
+        fn cancel_timer(&mut self, _: actor_framework::TimerKey) {}
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_uwb_crud_and_reset_cycles_clear_state_and_tasks() {
+        const SOAK_CYCLES: u32 = 5;
+        // Reuse constant IDs and anchor MAC so later cycles exercise same-ID and same-MAC reuse.
+        const DEVICE_CHIP_ID: ChipId = ChipId(11);
+        const ANCHOR_CHIP_ID: ChipId = ChipId(12);
+        const DEVICE_ID: netsim_model::DeviceId = netsim_model::DeviceId(7);
+        const ANCHOR_MAC: &str = "12:34";
+        const MAX_DRAIN_YIELDS: usize = 16;
+
+        // Drop the runner so spawned notify_chip_removed calls resolve instead of hanging.
+        let (_, device_client) = device_actor::new();
+        let mut actor = UwbActor::new(device_client);
+        let mut ctx = RecordingContext::default();
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let baseline_tasks = metrics.num_alive_tasks();
+
+        for cycle in 1..=SOAK_CYCLES {
+            let (stream, _stream_tx) = netsim_testing::mock_stream();
+            let (sink, _sink_rx) = netsim_testing::mock_sink();
+            let mut device_chip = Chip::new_test_uwb("uwb-soak-device");
+            device_chip.device_id = DEVICE_ID;
+            actor
+                .handle_create(
+                    Some(DEVICE_CHIP_ID),
+                    ChipCreate {
+                        packet_stream: Some(stream),
+                        packet_sink: Some(sink),
+                        chip: device_chip,
+                        device_name: None,
+                        avd_mac: None,
+                    },
+                    &mut ctx,
+                )
+                .await
+                .unwrap();
+
+            let mut anchor_chip =
+                Chip::new_test_uwb_anchor("uwb-soak-anchor", Some(ANCHOR_MAC.to_string()));
+            anchor_chip.device_id = DEVICE_ID;
+            actor
+                .handle_create(
+                    Some(ANCHOR_CHIP_ID),
+                    ChipCreate {
+                        packet_stream: None,
+                        packet_sink: None,
+                        chip: anchor_chip,
+                        device_name: None,
+                        avd_mac: None,
+                    },
+                    &mut ctx,
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(actor.chip_to_handle.len(), 2, "cycle {cycle}: expected 2 chip handles");
+            assert_eq!(actor.initial_chips.len(), 2, "cycle {cycle}: expected 2 initial chips");
+            assert_eq!(actor.chip_states.read().len(), 2, "cycle {cycle}: expected 2 chip states");
+            assert_eq!(actor.pica.devices().count(), 1, "cycle {cycle}: expected 1 Pica device");
+            assert_eq!(actor.pica.anchors().count(), 1, "cycle {cycle}: expected 1 Pica anchor");
+            assert!(ctx.streams.contains(&DEVICE_CHIP_ID), "cycle {cycle}: missing device stream");
+            assert!(ctx.tasks.contains_key(&DEVICE_CHIP_ID), "cycle {cycle}: missing sink task");
+
+            for chip_id in [DEVICE_CHIP_ID, ANCHOR_CHIP_ID] {
+                let updated = actor
+                    .handle_update(
+                        chip_id,
+                        ChipUpdate { enabled: Some(false), ..Default::default() },
+                        &mut ctx,
+                    )
+                    .await
+                    .unwrap();
+                assert!(!updated.enabled, "cycle {cycle}: chip {chip_id} should be disabled");
+
+                let UwbActionResult::Chip(reset_chip) = actor
+                    .handle_action(None, UwbAction::Reset { id: chip_id }, &mut ctx)
+                    .await
+                    .unwrap()
+                else {
+                    panic!("cycle {cycle}: expected Chip result from reset of {chip_id}");
+                };
+                assert!(reset_chip.enabled, "cycle {cycle}: reset should re-enable chip {chip_id}");
+            }
+
+            for chip_id in [DEVICE_CHIP_ID, ANCHOR_CHIP_ID] {
+                actor.handle_delete(chip_id, &mut ctx).await.unwrap();
+            }
+
+            assert!(actor.chip_to_handle.is_empty(), "cycle {cycle}: chip_to_handle not empty");
+            assert!(actor.initial_chips.is_empty(), "cycle {cycle}: initial_chips not empty");
+            assert!(actor.chip_states.read().is_empty(), "cycle {cycle}: chip_states not empty");
+            assert!(actor.pica.devices().next().is_none(), "cycle {cycle}: Pica devices not empty");
+            assert!(actor.pica.anchors().next().is_none(), "cycle {cycle}: Pica anchors not empty");
+            assert!(actor.ranging_timer.is_none(), "cycle {cycle}: ranging_timer still set");
+            assert!(ctx.streams.is_empty(), "cycle {cycle}: streams not empty");
+            assert!(ctx.tasks.is_empty(), "cycle {cycle}: tasks not empty");
+
+            // Yield so aborted sink and notify_chip_removed tasks finish on this runtime.
+            for _ in 0..MAX_DRAIN_YIELDS {
+                if metrics.num_alive_tasks() == baseline_tasks {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                metrics.num_alive_tasks(),
+                baseline_tasks,
+                "cycle {cycle}: alive task count did not return to baseline"
+            );
+        }
+    }
 }
