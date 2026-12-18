@@ -62,7 +62,7 @@ const EXPECTED_WEBSOCKET_ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
 /// Connects to `http_server` at `path_and_query` over WebSocket and passes
 /// each binary frame payload to `on_frame(&mut state, payload)` until the
 /// server closes the stream or `Ctrl+C` is received.
-pub(crate) fn stream_frames<T, F>(
+pub fn stream_frames<T, F>(
     http_server: &str,
     path_and_query: &str,
     state: T,
@@ -98,7 +98,7 @@ where
 /// Connects to `/v1/capture?chip_id=<chip_id>` over WebSocket and writes raw
 /// binary PCAP frames to `--output <file>` or `stdout` until the server closes
 /// the stream or `Ctrl+C` is received.
-pub(crate) fn stream_capture(http_server: &str, cmd: &StreamCapture) -> Result<()> {
+pub fn stream_capture(http_server: &str, cmd: &StreamCapture) -> Result<()> {
     let writer: Box<dyn Write + Send> = if let Some(path) = &cmd.output {
         let file = File::create(path)
             .map_err(|e| Error::from(format!("Failed to create file {}: {e}", path.display())))?;
@@ -332,7 +332,7 @@ async fn read_error_body(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+pub mod tests {
     use std::{io::Read, net::TcpListener, thread};
 
     use tokio::sync::oneshot;
@@ -358,7 +358,7 @@ pub(crate) mod tests {
         stream_frames_with_state(addr, &path, writer, shutdown, write_and_flush).await
     }
 
-    pub(crate) fn listen() -> (TcpListener, String) {
+    pub fn listen() -> (TcpListener, String) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         (listener, addr)
@@ -377,10 +377,7 @@ pub(crate) mod tests {
 
     /// Accepts one client, validates its upgrade request for `expected_path`,
     /// and returns a server-role WebSocket.
-    pub(crate) fn accept_upgrade(
-        listener: &TcpListener,
-        expected_path: &str,
-    ) -> WebSocket<StdTcpStream> {
+    pub fn accept_upgrade(listener: &TcpListener, expected_path: &str) -> WebSocket<StdTcpStream> {
         let (mut sock, _) = listener.accept().unwrap();
         let req = read_request(&mut sock);
         assert_eq!(req.lines().next().unwrap(), format!("GET {expected_path} HTTP/1.1"));
@@ -407,7 +404,7 @@ pub(crate) mod tests {
     }
 
     /// Reads until tungstenite reports the closing handshake as complete.
-    pub(crate) fn drain_until_closed(ws: &mut WebSocket<StdTcpStream>) {
+    pub fn drain_until_closed(ws: &mut WebSocket<StdTcpStream>) {
         while ws.read().is_ok() {}
     }
 

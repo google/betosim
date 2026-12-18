@@ -79,7 +79,7 @@ pub enum WifiResponse {
     Stations(Box<[wifi::Station]>),
 }
 
-pub(crate) type SlirpPendingRequest = (
+pub type SlirpPendingRequest = (
     tokio::sync::mpsc::UnboundedReceiver<bytes::Bytes>,
     tokio::sync::mpsc::UnboundedSender<bytes::Bytes>,
     tokio::sync::mpsc::UnboundedReceiver<bytes::Bytes>,

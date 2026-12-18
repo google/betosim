@@ -310,7 +310,7 @@ impl MiscService {
         }
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         *self = Self::new(self.quirks, self.clock.clone());
     }
 
@@ -327,7 +327,7 @@ impl MiscService {
         self.ctzv_mode
     }
 
-    pub(crate) fn set_timezone(&mut self, timezone: &str) -> Result<(), String> {
+    pub fn set_timezone(&mut self, timezone: &str) -> Result<(), String> {
         let tz = parse_timezone(timezone)?;
         self.timezone = Some(tz);
         Ok(())

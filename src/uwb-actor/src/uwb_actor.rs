@@ -26,18 +26,18 @@ use pica::{Handle, Pica};
 use tokio::sync::mpsc;
 
 /// State associated with a single UWB chip.
-pub(crate) struct UwbChipState {
+pub struct UwbChipState {
     /// The chip model.
-    pub(crate) chip: Chip,
-    pub(crate) tx_count: AtomicU64,
-    pub(crate) rx_count: AtomicU64,
-    pub(crate) p2p_tx_count: AtomicU64,
-    pub(crate) p2p_rx_count: AtomicU64,
-    pub(crate) packet_tx: Option<mpsc::UnboundedSender<Bytes>>,
+    pub chip: Chip,
+    pub tx_count: AtomicU64,
+    pub rx_count: AtomicU64,
+    pub p2p_tx_count: AtomicU64,
+    pub p2p_rx_count: AtomicU64,
+    pub packet_tx: Option<mpsc::UnboundedSender<Bytes>>,
 }
 
 impl UwbChipState {
-    pub(crate) fn is_anchor(&self) -> bool {
+    pub fn is_anchor(&self) -> bool {
         matches!(self.chip.variant, Some(ChipVariant::Uwb(Uwb { mode: UwbMode::Anchor, .. })))
     }
 }
@@ -61,7 +61,7 @@ pub struct UwbActor {
     pub(super) next_anchor_mac: u16,
 }
 
-pub(super) const MAX_UNICAST_SHORT_MAC: u16 = 0xFFFE;
+pub const MAX_UNICAST_SHORT_MAC: u16 = 0xFFFE;
 
 impl UwbActor {
     pub fn new(device_client: DeviceClient) -> Self {

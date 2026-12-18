@@ -113,12 +113,12 @@ const fn country_string(country_code: &str) -> Option<[u8; 3]> {
 
 /// Handles 802.11 Management Frames
 #[derive(Clone, Debug)]
-pub(crate) struct Ieee80211Manager {
+pub struct Ieee80211Manager {
     // Stateless for now, state passed in methods
 }
 
 impl Ieee80211Manager {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {}
     }
 
@@ -535,7 +535,7 @@ impl Ieee80211Manager {
         frame
     }
 
-    pub(crate) fn build_deauth_frame(
+    pub fn build_deauth_frame(
         &self,
         ap: &mut ApState,
         dest: netsim_packets::MacAddr,

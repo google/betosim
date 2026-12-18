@@ -84,7 +84,7 @@ pub fn given_modem_with_quirks(world: &mut World, name: &str, quirks: Quirks) {
 }
 
 /// Creates a modem with a specific SIM profile and custom quirks.
-pub(crate) fn given_modem_with_profile_and_quirks(
+pub fn given_modem_with_profile_and_quirks(
     world: &mut World,
     name: &str,
     profile: SimProfile,
@@ -98,11 +98,7 @@ pub(crate) fn given_modem_with_profile_and_quirks(
 /// Creates a modem with the default test SIM profile and `quirks`, runs
 /// cold-boot AT init, advances past the attach delay, and verifies initial LTE
 /// attach URCs.
-pub(crate) fn given_attached_cold_boot_modem_with_quirks(
-    world: &mut World,
-    name: &str,
-    quirks: Quirks,
-) {
+pub fn given_attached_cold_boot_modem_with_quirks(world: &mut World, name: &str, quirks: Quirks) {
     given_modem_with_profile_and_quirks(world, name, create_legacy_test_profile(), quirks);
     world.when_cold_boot_init_sequence_runs(name);
     world.when_time_advances_ms(NETWORK_ATTACH_WAIT_MS);
@@ -111,7 +107,7 @@ pub(crate) fn given_attached_cold_boot_modem_with_quirks(
 }
 
 /// Creates an attached LTE modem initialized with the cold-boot AT sequence.
-pub(crate) fn given_attached_cold_boot_modem(world: &mut World, name: &str) {
+pub fn given_attached_cold_boot_modem(world: &mut World, name: &str) {
     given_attached_cold_boot_modem_with_quirks(world, name, Quirks::default());
 }
 

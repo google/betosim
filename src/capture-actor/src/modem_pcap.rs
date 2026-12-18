@@ -79,17 +79,17 @@ fn compute_fcs<I: IntoIterator<Item = u8>>(data: I) -> u8 {
 }
 
 /// PCAP writer for Cellular Modem AT command traffic.
-pub(crate) struct ModemPcapWriter;
+pub struct ModemPcapWriter;
 
 impl ModemPcapWriter {
     /// Creates a new Modem AT PCAP writer using User0 / DLT_USER0 (147).
     #[allow(clippy::new_ret_no_self)]
-    pub(crate) async fn new<P: AsRef<Path>>(path: P) -> io::Result<Box<dyn CaptureWriter>> {
+    pub async fn new<P: AsRef<Path>>(path: P) -> io::Result<Box<dyn CaptureWriter>> {
         let inner = PcapWriter::new(path, DataLinkType::User0).await?;
         Ok(Box::new(inner.with_encoder(Self::encode_packet)))
     }
 
-    pub(crate) fn new_stream() -> (Box<dyn CaptureWriter>, mpsc::Receiver<Bytes>) {
+    pub fn new_stream() -> (Box<dyn CaptureWriter>, mpsc::Receiver<Bytes>) {
         let (inner, rx) = PcapWriter::new_stream(DataLinkType::User0);
         (Box::new(inner.with_encoder(Self::encode_packet)), rx)
     }

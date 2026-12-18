@@ -21,7 +21,7 @@
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
-pub(crate) enum Code {
+pub enum Code {
     // +0001..+1999: Config & Input (`+800..=+999`)
     InvalidUpgradeRequest = 40800,
     TextFrameAfterBinary = 40801,
@@ -45,13 +45,13 @@ pub(crate) enum Code {
 }
 
 #[cfg(test)]
-pub(crate) const EXPECTED_IO_CLOSE_KINDS: [std::io::ErrorKind; 4] = {
+pub const EXPECTED_IO_CLOSE_KINDS: [std::io::ErrorKind; 4] = {
     use std::io::ErrorKind::*;
     [BrokenPipe, ConnectionReset, ConnectionAborted, NotConnected]
 };
 
 #[cfg(test)]
-pub(crate) async fn assert_error_stats_async<F: std::future::Future<Output = ()> + Send>(
+pub async fn assert_error_stats_async<F: std::future::Future<Output = ()> + Send>(
     fut: F,
     expected: Option<Code>,
 ) {
@@ -86,7 +86,7 @@ pub(crate) async fn assert_error_stats_async<F: std::future::Future<Output = ()>
 }
 
 #[cfg(test)]
-pub(crate) fn write_error_cases(
+pub fn write_error_cases(
     code: Code,
 ) -> Vec<(tungstenite::Message, std::io::ErrorKind, Option<Code>)> {
     use tungstenite::Message::*;
@@ -98,7 +98,7 @@ pub(crate) fn write_error_cases(
 }
 
 #[cfg(test)]
-pub(crate) struct ErrWriteStream(pub(crate) std::io::ErrorKind);
+pub struct ErrWriteStream(pub std::io::ErrorKind);
 
 #[cfg(test)]
 impl std::io::Read for ErrWriteStream {

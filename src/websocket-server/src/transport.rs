@@ -41,7 +41,7 @@ use tungstenite::{Message, WebSocket};
 use crate::error::ServerError;
 
 /// Configures and adds a virtual radio chip to the simulation.
-pub(crate) async fn setup_virtual_chip(
+pub async fn setup_virtual_chip(
     device_client: &DeviceClient,
     chip_kind: ChipKind,
     mut query_params: HashMap<String, String>,
@@ -166,7 +166,7 @@ fn build_chip_variant(
 ///
 /// Uses the same stream/sink adapters as a registered chip, so a loopback
 /// stream exercises the same plumbing without creating a device.
-pub(crate) async fn run_loopback(
+pub async fn run_loopback(
     addr: SocketAddr,
     stream_rx: mpsc::Receiver<Result<Bytes, io::Error>>,
     sink_tx: mpsc::Sender<Bytes>,
@@ -195,14 +195,14 @@ fn packet_stream_and_sink(
 }
 
 /// Context for a device registered with the device actor.
-pub(crate) struct RegisteredDevice {
-    pub(crate) device_id: DeviceId,
-    pub(crate) chip_id: ChipId,
-    pub(crate) client: DeviceClient,
+pub struct RegisteredDevice {
+    pub device_id: DeviceId,
+    pub chip_id: ChipId,
+    pub client: DeviceClient,
 }
 
 /// Runs `f` on Tokio's blocking pool, forwarding the active test `tracing` dispatch.
-pub(crate) fn spawn_blocking_traced<F, R>(f: F) -> tokio::task::JoinHandle<R>
+pub fn spawn_blocking_traced<F, R>(f: F) -> tokio::task::JoinHandle<R>
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
@@ -221,7 +221,7 @@ where
     }
 }
 
-pub(crate) fn is_daemon_shutdown_client_error(
+pub fn is_daemon_shutdown_client_error(
     device_client: &DeviceClient,
     error: &netsim_model::ClientError,
 ) -> bool {
@@ -230,7 +230,7 @@ pub(crate) fn is_daemon_shutdown_client_error(
         && device_actor::DeviceError::downcast_from(error).is_none()
 }
 
-pub(crate) fn is_expected_io_close(io_err: &io::Error) -> bool {
+pub fn is_expected_io_close(io_err: &io::Error) -> bool {
     use io::ErrorKind::*;
     matches!(io_err.kind(), BrokenPipe | ConnectionReset | ConnectionAborted | NotConnected)
 }
@@ -244,13 +244,13 @@ fn is_expected_read_close(error: &tungstenite::Error) -> bool {
     }
 }
 
-pub(crate) fn is_expected_write_close(error: &tungstenite::Error) -> bool {
+pub fn is_expected_write_close(error: &tungstenite::Error) -> bool {
     use tungstenite::Error::*;
     matches!(error, ConnectionClosed | AlreadyClosed)
         || matches!(error, Io(e) if is_expected_io_close(e))
 }
 
-pub(crate) fn is_read_poll_timeout(error: &tungstenite::Error) -> bool {
+pub fn is_read_poll_timeout(error: &tungstenite::Error) -> bool {
     matches!(
         error,
         tungstenite::Error::Io(e)
@@ -259,7 +259,7 @@ pub(crate) fn is_read_poll_timeout(error: &tungstenite::Error) -> bool {
 }
 
 // Bounds blocking socket reads so teardown observes shutdown on Windows within one poll.
-pub(crate) const READ_POLL_TIMEOUT: Duration = Duration::from_secs(1);
+pub const READ_POLL_TIMEOUT: Duration = Duration::from_secs(1);
 // Bounds outbound packet/Close flushing on local sockets before forcing Shutdown::Both.
 const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 // Exceeds one READ_POLL_TIMEOUT so the reader exits on its next poll after local_shutdown.
@@ -306,7 +306,7 @@ impl Drop for TransportShutdownGuard {
 /// Spawns threads and tasks to manage WebSocket traffic and chip lifecycle.
 ///
 /// `device` is the registered chip to remove on close; `None` for loopback.
-pub(crate) async fn run_websocket_transport(
+pub async fn run_websocket_transport(
     mut websocket_reader: WebSocket<TcpStream>,
     mut websocket_writer: WebSocket<TcpStream>,
     addr: SocketAddr,

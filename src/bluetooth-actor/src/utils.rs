@@ -24,7 +24,7 @@ use rootcanal::{Rootcanal, error::Error as RadioError};
 use zerocopy::{Immutable, IntoBytes, KnownLayout};
 
 /// Send an HCI command to the controller.
-pub(crate) fn send_hci_command<T: HciCommand + IntoBytes + Immutable + KnownLayout>(
+pub fn send_hci_command<T: HciCommand + IntoBytes + Immutable + KnownLayout>(
     rootcanal: &Rootcanal,
     chip_id: ChipId,
     payload: T,
@@ -34,7 +34,7 @@ pub(crate) fn send_hci_command<T: HciCommand + IntoBytes + Immutable + KnownLayo
 
 /// Send an HCI command with additional trailing payload bytes to the
 /// controller.
-pub(crate) fn send_hci_command_with_payload<T: HciCommand + IntoBytes + Immutable + KnownLayout>(
+pub fn send_hci_command_with_payload<T: HciCommand + IntoBytes + Immutable + KnownLayout>(
     rootcanal: &Rootcanal,
     chip_id: ChipId,
     payload: T,
@@ -57,7 +57,7 @@ pub(crate) fn send_hci_command_with_payload<T: HciCommand + IntoBytes + Immutabl
 
 /// A helper trait to simplify error conversion from `RadioError` to
 /// `ChipError`.
-pub(crate) trait ToChipError<T> {
+pub trait ToChipError<T> {
     fn to_chip_error(self) -> Result<T, ChipError>;
 }
 
@@ -76,7 +76,7 @@ impl<T> ToChipError<T> for Result<T, RadioError> {
 }
 
 #[cfg(test)]
-pub(crate) struct DummyCallbacks;
+pub struct DummyCallbacks;
 
 #[cfg(test)]
 impl rootcanal::Callbacks for DummyCallbacks {
@@ -89,7 +89,7 @@ impl rootcanal::Callbacks for DummyCallbacks {
 }
 
 #[cfg(test)]
-pub(crate) struct NoopContext;
+pub struct NoopContext;
 
 #[cfg(test)]
 impl actor_framework::Context<crate::bluetooth_actor::BluetoothActor> for NoopContext {

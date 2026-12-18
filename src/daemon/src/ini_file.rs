@@ -126,7 +126,7 @@ impl Drop for IniFileUninitialized {
 /// `BY_HANDLE_FILE_INFORMATION` on Windows. While a handle to the original
 /// file stays open, this identity survives same-volume renames and differs for
 /// a file recreated at the original path.
-pub(crate) type FileIdentity = (u64, u64);
+pub type FileIdentity = (u64, u64);
 
 /// Opens or creates a lock file for read/write lock coordination without
 /// truncating it, attaching the path to any I/O error while preserving

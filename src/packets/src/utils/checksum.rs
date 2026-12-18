@@ -33,14 +33,14 @@ pub fn ipv4_checksum(data: &[u8]) -> u16 {
 /// so a calculated one's complement checksum of `0` is transmitted as all
 /// ones (`u16::MAX`, which is equivalent to `0` in one's complement arithmetic).
 #[inline]
-pub(crate) fn normalize_udp_checksum(cksum: u16) -> u16 {
+pub fn normalize_udp_checksum(cksum: u16) -> u16 {
     if cksum == 0 { u16::MAX } else { cksum }
 }
 
 /// Computes the one's-complement pseudo-header checksum over `header` and
 /// `payload` when `src_addr` and `dst_addr` share an IP family, or returns
 /// `None` if their address families differ.
-pub(crate) fn ip_pseudo_header_checksum_parts(
+pub fn ip_pseudo_header_checksum_parts(
     header: &[u8],
     payload: &[u8],
     src_addr: IpAddr,

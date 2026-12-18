@@ -37,7 +37,7 @@ use crate::{
 };
 
 #[derive(Clone)]
-pub(crate) struct FrontendClient {
+pub struct FrontendClient {
     device_client: DeviceClient,
     link_client: Arc<dyn LinkClient>,
     ap_client: ap_actor::ApClient,
@@ -48,7 +48,7 @@ pub(crate) struct FrontendClient {
 }
 
 impl FrontendClient {
-    pub(crate) fn new(
+    pub fn new(
         device_client: DeviceClient,
         link_client: Arc<dyn LinkClient>,
         ap_client: ap_actor::ApClient,

@@ -33,7 +33,7 @@ const FSPL_MULTIPLIER: f32 = 20.0;
 ///
 /// The RSSI that would be measured at that distance, in the range `-120..=20` dBm
 /// (`-120` dBm when `distance` is non-finite).
-pub(crate) fn distance_to_rssi(tx_power: i8, distance: f32) -> i8 {
+pub fn distance_to_rssi(tx_power: i8, distance: f32) -> i8 {
     if !distance.is_finite() {
         return RSSI_MIN_DBM as i8;
     }

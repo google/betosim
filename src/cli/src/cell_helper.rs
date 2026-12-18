@@ -22,7 +22,7 @@ use crate::error::{Error, Result};
 
 /// Trait abstracting the `CellService` gRPC client, enabling mocking in unit
 /// tests.
-pub(crate) trait CellClient {
+pub trait CellClient {
     fn list(&self, req: &ListCellsRequest) -> ::grpcio::Result<ListCellsResponse>;
     fn get(&self, req: &GetCellRequest) -> ::grpcio::Result<Cell>;
     fn execute(&self, req: &ExecuteCellRequest) -> ::grpcio::Result<Empty>;
@@ -47,7 +47,7 @@ impl CellClient for CellServiceClient {
 /// - If exactly one device exists, its ID is automatically returned.
 /// - If no devices or multiple devices exist, an error is returned prompting
 ///   the user to specify an ID.
-pub(crate) fn resolve_cell_id(id: Option<u32>, client: &impl CellClient) -> Result<u32> {
+pub fn resolve_cell_id(id: Option<u32>, client: &impl CellClient) -> Result<u32> {
     if let Some(id_val) = id {
         return Ok(id_val);
     }
@@ -67,7 +67,7 @@ pub(crate) fn resolve_cell_id(id: Option<u32>, client: &impl CellClient) -> Resu
 }
 
 /// Builds and sends an `ExecuteCellRequest` for cellular device `id`.
-pub(crate) fn send_cell_request(
+pub fn send_cell_request(
     id: u32,
     client: &impl CellClient,
     build_req: impl FnOnce(&mut ExecuteCellRequest),
@@ -80,7 +80,7 @@ pub(crate) fn send_cell_request(
 }
 
 /// Resolves `id` (or selects the sole cell) and executes an action request.
-pub(crate) fn execute_cell_action(
+pub fn execute_cell_action(
     id: Option<u32>,
     client: &impl CellClient,
     build_req: impl FnOnce(&mut ExecuteCellRequest),

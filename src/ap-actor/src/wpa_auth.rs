@@ -32,7 +32,7 @@ enum WpaState {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct WpaAuthenticator {
+pub struct WpaAuthenticator {
     bssid: MacAddr,
     sta_addr: MacAddr,
     gtk: [u8; 16],
@@ -57,7 +57,7 @@ const MIC_LEN: usize = 16;
 const MIC_END: usize = MIC_OFFSET + MIC_LEN; // 97
 
 impl WpaAuthenticator {
-    pub(crate) fn new(
+    pub fn new(
         bssid: MacAddr,
         sta_addr: MacAddr,
         ssid: &[u8],
@@ -84,7 +84,7 @@ impl WpaAuthenticator {
         }
     }
 
-    pub(crate) fn initiate_handshake(&mut self) -> Result<Vec<u8>, ApError> {
+    pub fn initiate_handshake(&mut self) -> Result<Vec<u8>, ApError> {
         self.state = WpaState::PtKStart;
         self.replay_counter += 1;
 
@@ -107,7 +107,7 @@ impl WpaAuthenticator {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum WpaOutput {
+pub enum WpaOutput {
     Frame(Vec<u8>),
     InstallKey {
         key_index: u8,
@@ -119,7 +119,7 @@ pub(crate) enum WpaOutput {
 impl WpaAuthenticator {
     // ... new ... initiate_handshake ...
 
-    pub(crate) fn handle_eapol(&mut self, frame_data: &[u8]) -> Result<Vec<WpaOutput>, ApError> {
+    pub fn handle_eapol(&mut self, frame_data: &[u8]) -> Result<Vec<WpaOutput>, ApError> {
         // ...
         // Use zerocopy to parse header
         let Ok((header, body)) = EapolHeader::read_from_prefix(frame_data) else {

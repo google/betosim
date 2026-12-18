@@ -44,7 +44,7 @@ fn header_contains(
     })
 }
 
-pub(super) async fn upgrade<B: Send>(
+pub async fn upgrade<B: Send>(
     device_client: &DeviceClient,
     mut req: Request<B>,
 ) -> Response<Full<Bytes>> {

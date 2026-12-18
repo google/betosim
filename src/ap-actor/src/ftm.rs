@@ -26,7 +26,7 @@ const FALLBACK_FLIGHT_TIME_PS: u64 = 0;
 
 /// FTM Responder Logic
 #[derive(Debug)]
-pub(crate) struct FtmResponder {
+pub struct FtmResponder {
     // Stateless responder: responds immediately to each request.
 }
 
@@ -44,7 +44,7 @@ impl FtmResponder {
     /// in the wireless medium for position-based RTT calculation.
     /// `FtmResponder` is the 0 ps fallback for direct `ApActor` frames when
     /// `wifi-actor` medium position state is unavailable.
-    pub(crate) fn handle_ftm_request(
+    pub fn handle_ftm_request(
         ap: &mut ApState,
         src: MacAddr,
         dialog_token: u8,

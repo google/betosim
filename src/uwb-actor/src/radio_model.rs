@@ -33,7 +33,7 @@ fn round_to_u16(val: f32) -> u16 {
 /// distances. When sampling a distance, exact matches sample uniformly from dataset measurements;
 /// intermediate distances linearly interpolate between adjacent buckets; distances outside the
 /// dataset fall back to distance-scaled zero-mean normal noise.
-pub(crate) struct RangingDataSet {
+pub struct RangingDataSet {
     data: BTreeMap<u16, Vec<f32>>,
 }
 
@@ -96,7 +96,7 @@ impl RangingDataSet {
     /// - Fallback range (d = 20m > 6.5m):
     ///   - sigma_dist = 2 cm * (20m / 5m) = 8 cm -> max jitter is +/-3 sigma = +/-24 cm -> range in [1976, 2024] cm.
     ///   - sigma_angle = 1 deg -> max jitter is +/-3 deg -> angle within +/-3 deg of true.
-    pub(crate) fn sample_ranging(
+    pub fn sample_ranging(
         &self,
         rng: &mut impl Rng,
         range_cm: f32,

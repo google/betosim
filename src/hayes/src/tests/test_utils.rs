@@ -20,7 +20,7 @@ use crate::{
 
 /// Mock implementation of [`CardState`] for unit tests.
 #[derive(Debug, Clone)]
-pub(crate) struct MockCardState {
+pub struct MockCardState {
     pub is_present: bool,
     pub is_ready: bool,
     pub is_fdn_allowed: bool,
@@ -82,7 +82,7 @@ impl SmsStore for MockCardState {
 
 /// Mock implementation of [`RadioAdmission`] for unit tests.
 #[derive(Debug, Clone)]
-pub(crate) struct MockRadioAdmission {
+pub struct MockRadioAdmission {
     pub admission: Result<(), AdmissionDenial>,
 }
 

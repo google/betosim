@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub(crate) mod arp;
-pub(crate) mod arp_builder;
+pub mod arp;
+mod arp_builder;
 pub mod frame;
 pub mod json;
 

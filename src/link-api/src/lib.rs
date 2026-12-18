@@ -41,8 +41,8 @@
 //! let action = LinkAction::NotifyChipAdded(ChipId(0), ChipKind::BLUETOOTH);
 //! ```
 
-pub(crate) mod action;
-pub(crate) mod error;
+mod action;
+mod error;
 pub use action::LinkAction;
 pub use error::LinkError;
 use netsim_model::ClientError;

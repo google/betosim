@@ -15,7 +15,7 @@
 use netsim_model::Ap;
 use netsim_rest_api::ListApResponse;
 
-pub(crate) fn print_list_ap_response(response: &ListApResponse, _verbose: bool) {
+pub fn print_list_ap_response(response: &ListApResponse, _verbose: bool) {
     if response.aps.is_empty() {
         println!("No available Access Points found.");
         return;
@@ -34,7 +34,7 @@ pub(crate) fn print_list_ap_response(response: &ListApResponse, _verbose: bool) 
     }
 }
 
-pub(crate) fn print_ap(ap: &Ap) {
+pub fn print_ap(ap: &Ap) {
     let cfg = &ap.config;
     let security = if cfg.enterprise_enabled {
         "WPA2/WPA3 Enterprise"

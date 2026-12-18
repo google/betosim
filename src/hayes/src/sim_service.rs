@@ -684,13 +684,13 @@ impl SimService {
     }
 
     /// Returns true if a profile is currently provisioned in this SIM slot.
-    pub(crate) fn is_provisioned(&self) -> bool {
+    pub fn is_provisioned(&self) -> bool {
         self.provisioned
     }
 
     /// Returns the CME error corresponding to a non-ready SIM lifecycle state,
     /// or None if the SIM is ready for normal operation.
-    pub(crate) fn gating_error(&self) -> Option<CmeError> {
+    fn gating_error(&self) -> Option<CmeError> {
         if !self.provisioned {
             return Some(CmeError::SimNotInserted);
         }
@@ -810,7 +810,7 @@ impl SimService {
 
     /// Inserts a SIM card by applying the provided profile. Fails if a SIM is
     /// already provisioned.
-    pub(crate) fn insert_sim(&mut self, profile: &SimProfile) -> bool {
+    pub fn insert_sim(&mut self, profile: &SimProfile) -> bool {
         if self.is_provisioned() {
             return false;
         }
@@ -820,13 +820,13 @@ impl SimService {
 
     /// Removes and unprovisions the SIM card, clearing the filesystem and
     /// credentials.
-    pub(crate) fn remove_sim(&mut self) -> bool {
+    pub fn remove_sim(&mut self) -> bool {
         let was_provisioned = self.is_provisioned();
         self.clear_profile();
         was_provisioned
     }
 
-    pub(crate) fn reset(&mut self, profile: &SimProfile, present: bool) {
+    pub fn reset(&mut self, profile: &SimProfile, present: bool) {
         *self = Self::from_profile(profile);
         if !present {
             self.set_present(false);
@@ -835,13 +835,13 @@ impl SimService {
 
     /// Returns the home PLMN (MCC + MNC) derived from the active SIM's EF_IMSI,
     /// or `None` if the SIM is absent or has no valid IMSI.
-    pub(crate) fn home_plmn(&self) -> Option<Plmn> {
+    pub fn home_plmn(&self) -> Option<Plmn> {
         self.get_imsi().and_then(|imsi| Plmn::from_imsi(&imsi, None))
     }
 
     /// Returns summary metadata for the active SIM profile, or `None` if the
     /// SIM is absent.
-    pub(crate) fn get_profile_metadata(&self) -> Option<ProfileMetadata> {
+    pub fn get_profile_metadata(&self) -> Option<ProfileMetadata> {
         if !self.is_present() {
             return None;
         }
@@ -895,26 +895,26 @@ impl SimService {
         adf.csim.iter().find(|m| m.cmd.matches(apdu)).map(|m| m.response.clone())
     }
 
-    pub(crate) fn get_imsi(&self) -> Option<String> {
+    fn get_imsi(&self) -> Option<String> {
         if !self.is_present() {
             return None;
         }
         self.fs.find_ef(UiccFileId::Imsi).and_then(|ef| decode_imsi(&ef.data))
     }
 
-    pub(crate) fn get_iccid(&self) -> Option<String> {
+    fn get_iccid(&self) -> Option<String> {
         if !self.is_present() {
             return None;
         }
         self.fs.find_ef(UiccFileId::Iccid).map(|ef| crate::pdu::bcd::bcd_to_string(&ef.data))
     }
 
-    pub(crate) fn get_msisdn(&self) -> Option<PhoneNumber> {
+    pub fn get_msisdn(&self) -> Option<PhoneNumber> {
         let ef = self.fs.find_ef_in_telecom_or_usim(UiccFileId::Msisdn)?;
         ef.records().find_map(|r| AdnRecord::decode(r).and_then(|adn| adn.number))
     }
 
-    pub(crate) fn set_msisdn(&mut self, msisdn: Option<&PhoneNumber>) {
+    pub fn set_msisdn(&mut self, msisdn: Option<&PhoneNumber>) {
         let record_len = self
             .fs
             .find_ef_in_telecom_or_usim(UiccFileId::Msisdn)
@@ -997,7 +997,7 @@ impl SimService {
         }
     }
 
-    pub(crate) fn get_cpin_urc(&self) -> Option<String> {
+    pub fn get_cpin_urc(&self) -> Option<String> {
         let status = match self.state {
             SimState::Absent => return Some("+CPIN: ABSENT\r\n".to_string()),
             SimState::Ready => RequiredPin::None,
@@ -1008,7 +1008,7 @@ impl SimService {
         Some(format!("{}", SimResponse::PinStatus(status)))
     }
 
-    pub(crate) fn set_present(&mut self, present: bool) -> bool {
+    pub fn set_present(&mut self, present: bool) -> bool {
         if present && !self.provisioned {
             return false;
         }
@@ -1034,7 +1034,7 @@ impl SimService {
 
     // --- Public API for other services ---
 
-    pub(crate) fn get_sms_count(&self) -> usize {
+    pub fn get_sms_count(&self) -> usize {
         if !self.is_present() {
             return 0;
         }
@@ -1777,7 +1777,7 @@ impl SimService {
         }
     }
 
-    pub(crate) fn handle_set_call_barring_lock(
+    fn handle_set_call_barring_lock(
         &mut self,
         facility: Facility,
         mode: FacilityLockMode,
@@ -1832,7 +1832,7 @@ impl SimService {
         Ok(Some(SimResponse::SimAuthentication(response.to_string())))
     }
 
-    pub(crate) fn handle_set_facility_lock(
+    fn handle_set_facility_lock(
         &mut self,
         facility: Facility,
         mode: FacilityLockMode,
@@ -1846,7 +1846,7 @@ impl SimService {
         }
     }
 
-    pub(crate) fn handle_set_pin1_lock(
+    fn handle_set_pin1_lock(
         &mut self,
         mode: FacilityLockMode,
         passwd: Option<QuotedString>,
@@ -1881,7 +1881,7 @@ impl SimService {
         }
     }
 
-    pub(crate) fn handle_set_fdn_lock(
+    fn handle_set_fdn_lock(
         &mut self,
         mode: FacilityLockMode,
         passwd: Option<QuotedString>,
@@ -1912,7 +1912,7 @@ impl SimService {
         }
     }
 
-    pub(crate) fn is_fdn_allowed(&self, number: &PhoneNumber) -> bool {
+    fn is_fdn_allowed(&self, number: &PhoneNumber) -> bool {
         if !self.fdn_enabled {
             return true;
         }
@@ -1950,7 +1950,7 @@ impl SimService {
         Ok(Some(SimResponse::PinRemainingAttempts { pin_type, retries, default_retries }))
     }
 
-    pub(crate) fn execute(&mut self, command: &SimCommand<'_>) -> ExecutionResult {
+    pub fn execute(&mut self, command: &SimCommand<'_>) -> ExecutionResult {
         info!("[SimService] Executing SIM command: {command:?}");
         if self.state == SimState::Absent {
             return ExecutionResult::cme_error(CmeError::SimNotInserted); /* SIM not inserted */

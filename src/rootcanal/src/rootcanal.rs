@@ -163,7 +163,7 @@ unsafe extern "C" fn rootcanal_log_callback(
 ///
 /// This routes rootcanal logs through active tracing subscribers and test
 /// writers, preventing direct stdout/stderr pollution.
-pub(crate) fn init_rootcanal_logging() {
+pub fn init_rootcanal_logging() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         // SAFETY: `ffi_set_log_callback` registers an `unsafe extern "C"` function pointer

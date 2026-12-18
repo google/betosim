@@ -16,7 +16,7 @@
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
-pub(crate) enum Code {
+pub enum Code {
     CasimirRfDecode = 40001,
     CasimirRfEncode = 40002,
     PacketStreamEncode = 40003,
@@ -48,7 +48,7 @@ pub(crate) enum Code {
     CasimirRfWrite = 48001,
 }
 
-pub(crate) fn is_expected_client_disconnect(error: &grpcio::Error) -> bool {
+pub fn is_expected_client_disconnect(error: &grpcio::Error) -> bool {
     use grpcio::{Error as E, RpcStatusCode as Sc};
     match error {
         E::QueueShutdown | E::RemoteStopped | E::RpcFinished(None) => true,
@@ -58,7 +58,7 @@ pub(crate) fn is_expected_client_disconnect(error: &grpcio::Error) -> bool {
     }
 }
 
-pub(crate) fn warn_unless_client_disconnect(error: &grpcio::Error, code: Code, context: &str) {
+pub fn warn_unless_client_disconnect(error: &grpcio::Error, code: Code, context: &str) {
     if is_expected_client_disconnect(error) {
         tracing::debug!(%error, "{context}: disconnected by client");
     } else {
@@ -71,7 +71,7 @@ fn is_caller_chip_error(error: &netsim_model::ClientError) -> bool {
     matches!(error.as_chip_error(), Some(InvalidArguments(_) | ChipNotFound(_)))
 }
 
-pub(crate) fn log_actor_error(e: &netsim_model::ClientError, down: bool, code: Code, ctx: &str) {
+pub fn log_actor_error(e: &netsim_model::ClientError, down: bool, code: Code, ctx: &str) {
     if is_caller_chip_error(e) || down {
         tracing::debug!(%e, "{ctx}");
     } else {
@@ -80,7 +80,7 @@ pub(crate) fn log_actor_error(e: &netsim_model::ClientError, down: bool, code: C
 }
 
 #[cfg(test)]
-pub(crate) use test_support::*;
+pub use test_support::*;
 
 #[cfg(test)]
 mod test_support {
@@ -92,21 +92,21 @@ mod test_support {
 
     use super::Code;
 
-    pub(crate) fn closed_resource_client<T: ActorService>() -> ResourceClient<T> {
+    pub fn closed_resource_client<T: ActorService>() -> ResourceClient<T> {
         ResourceClient::new(mpsc::channel(1).0)
     }
 
-    pub(crate) fn dummy_device_client() -> device_actor::DeviceClient {
+    pub fn dummy_device_client() -> device_actor::DeviceClient {
         device_actor::DeviceClient::new(Box::new(closed_resource_client()))
     }
 
-    pub(crate) async fn shutting_down_device_client() -> device_actor::DeviceClient {
+    pub async fn shutting_down_device_client() -> device_actor::DeviceClient {
         let dc = dummy_device_client();
         let _ = dc.shutdown().await;
         dc
     }
 
-    pub(crate) fn one_shot_client<T: ActorService>(
+    pub fn one_shot_client<T: ActorService>(
         handle: impl FnOnce(ResourceRequest<T>) + Send + 'static,
     ) -> ResourceClient<T> {
         let (tx, mut rx) = mpsc::channel(1);
@@ -118,7 +118,7 @@ mod test_support {
         ResourceClient::new(tx)
     }
 
-    pub(crate) fn start_grpc_service(s: grpcio::Service) -> (grpcio::Server, grpcio::Channel) {
+    pub fn start_grpc_service(s: grpcio::Service) -> (grpcio::Server, grpcio::Channel) {
         use grpcio::{ChannelBuilder as Cb, Environment, ServerBuilder as Sb, ServerCredentials};
         static ENV: OnceLock<std::sync::Arc<Environment>> = OnceLock::new();
         let env = ENV.get_or_init(|| std::sync::Arc::new(Environment::new(1))).clone();
@@ -129,12 +129,12 @@ mod test_support {
         (srv, Cb::new(env).connect(&format!("127.0.0.1:{port}")))
     }
 
-    pub(crate) async fn shutdown_grpc(mut s: grpcio::Server) {
+    pub async fn shutdown_grpc(mut s: grpcio::Server) {
         let _ =
             tokio::time::timeout(std::time::Duration::from_secs(5), s.shutdown()).await.unwrap();
     }
 
-    pub(crate) async fn send_undecodable_duplex_frame(client: &grpcio::Client, name: &'static str) {
+    pub async fn send_undecodable_duplex_frame(client: &grpcio::Client, name: &'static str) {
         use futures::{SinkExt, StreamExt};
         use grpcio::{CallOption as Opt, GrpcSlice, Marshaller, Method, MethodType, WriteFlags};
         let ser = |(): &(), b: &mut GrpcSlice| {
@@ -151,7 +151,7 @@ mod test_support {
         let _ = rx.next().await;
     }
 
-    pub(crate) fn check_isolated_error_stats<F: Future>(expected: Option<Code>, fut: F) {
+    pub fn check_isolated_error_stats<F: Future>(expected: Option<Code>, fut: F) {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let (table, _guard) = isolated_error_stats();
         rt.block_on(fut);
@@ -163,20 +163,20 @@ mod test_support {
     }
 
     // grpcio handler threads do not inherit scoped tracing subscribers; serialize global checks.
-    pub(crate) async fn lock_global_error_stats() -> (MutexGuard<'static, ()>, BTreeMap<u32, u32>) {
+    pub async fn lock_global_error_stats() -> (MutexGuard<'static, ()>, BTreeMap<u32, u32>) {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         let guard = LOCK.get_or_init(|| Mutex::new(())).lock().await;
         init_for_test();
         (guard, snapshot_error_stats().into_iter().collect())
     }
 
-    pub(crate) async fn assert_locked_error_stats<F: Future + Send>(exp: Option<Code>, fut: F) {
+    pub async fn assert_locked_error_stats<F: Future + Send>(exp: Option<Code>, fut: F) {
         let (_guard, before) = lock_global_error_stats().await;
         fut.await;
         assert_error_delta(exp, &before);
     }
 
-    pub(crate) fn assert_error_delta(expected: Option<Code>, before: &BTreeMap<u32, u32>) {
+    pub fn assert_error_delta(expected: Option<Code>, before: &BTreeMap<u32, u32>) {
         let target = expected.map(|c| c as u32);
         let after: BTreeMap<u32, u32> = snapshot_error_stats().into_iter().collect();
         for c in after.keys().chain(target.iter()).copied() {

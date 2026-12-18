@@ -19,7 +19,7 @@ mod physical_channel;
 use std::iter::once;
 
 use netsim_model::{Quirks, RegistrationStatus};
-pub(crate) use physical_channel::PhysicalChannelToken;
+pub use physical_channel::PhysicalChannelToken;
 use physical_channel::{CellConnectionStatus, PhysicalChannelConfig, PhysicalChannelTimer};
 use tracing::{info, warn};
 
@@ -278,7 +278,7 @@ impl std::fmt::Display for NetworkResponse {
 type NetworkResult = Result<Option<NetworkResponse>, ExecutionResult>;
 
 // Holds all state related to the network.
-pub(crate) struct NetworkService {
+pub struct NetworkService {
     host_enabled: bool,
     voice_registration: RegistrationStatus,
     data_registration: RegistrationStatus,
@@ -299,7 +299,7 @@ pub(crate) struct NetworkService {
 }
 
 impl NetworkService {
-    pub(crate) fn new(quirks: Quirks, home_plmn: Option<Plmn>) -> Self {
+    pub fn new(quirks: Quirks, home_plmn: Option<Plmn>) -> Self {
         Self {
             host_enabled: true,
             voice_registration: RegistrationStatus::NotRegistered,
@@ -331,7 +331,7 @@ impl NetworkService {
 }
 
 impl NetworkService {
-    pub(crate) fn is_attached(&self) -> bool {
+    pub fn is_attached(&self) -> bool {
         self.is_attached
     }
 
@@ -360,7 +360,7 @@ impl NetworkService {
     /// detach URCs for previously registered domains while preserving guest
     /// `+CREG`/`+CGREG`/`+CEREG` subscriptions so Android RIL observes the
     /// detach and subsequent re-attach without re-bootstrapping).
-    pub(crate) fn reset(&mut self) -> Vec<NetworkUrc> {
+    pub fn reset(&mut self) -> Vec<NetworkUrc> {
         self.host_enabled = true;
         self.radio_power = RadioPowerLevel::Full;
         self.signal_quality = SignalQuality::default();
@@ -374,11 +374,11 @@ impl NetworkService {
 
     /// Returns whether RF is on: the host has not disabled the radio and the
     /// guest has set full functionality (`AT+CFUN=1`).
-    pub(crate) fn is_radio_on(&self) -> bool {
+    pub fn is_radio_on(&self) -> bool {
         self.host_enabled && self.radio_power == RadioPowerLevel::Full
     }
 
-    pub(crate) fn is_host_radio_enabled(&self) -> bool {
+    pub fn is_host_radio_enabled(&self) -> bool {
         self.host_enabled
     }
 
@@ -388,7 +388,7 @@ impl NetworkService {
     /// Disabling detaches from the network, reporting only registration
     /// changes the guest can observe. Re-enabling only lifts the gate; the
     /// caller re-attaches through the same path as `AT+CFUN=1`.
-    pub(crate) fn set_host_radio_enabled(&mut self, enabled: bool) -> Vec<NetworkUrc> {
+    pub fn set_host_radio_enabled(&mut self, enabled: bool) -> Vec<NetworkUrc> {
         if enabled == self.host_enabled {
             return Vec::new();
         }
@@ -399,26 +399,26 @@ impl NetworkService {
         self.detach_and_format_urcs()
     }
 
-    pub(crate) fn voice_registration(&self) -> RegistrationStatus {
+    pub fn voice_registration(&self) -> RegistrationStatus {
         self.voice_registration
     }
-    pub(crate) fn data_registration(&self) -> RegistrationStatus {
+    pub fn data_registration(&self) -> RegistrationStatus {
         self.data_registration
     }
-    pub(crate) fn signal_quality(&self) -> SignalQuality {
+    pub fn signal_quality(&self) -> SignalQuality {
         self.signal_quality
     }
 
-    pub(crate) fn detach_network(&mut self) {
+    pub fn detach_network(&mut self) {
         self.is_attached = false;
         self.phys_chan_timer.cancel();
     }
 
-    pub(crate) fn set_home_plmn(&mut self, plmn: Option<Plmn>) {
+    pub fn set_home_plmn(&mut self, plmn: Option<Plmn>) {
         self.plmn = plmn;
     }
 
-    pub(crate) fn set_operator_manual(
+    pub fn set_operator_manual(
         &mut self,
         mode: CopsMode,
         oper: Option<&str>,
@@ -428,7 +428,7 @@ impl NetworkService {
         self.handle_set_operator(mode, Some(CopsFormat::LongAlphanumeric), oper, None, sim, data)
     }
 
-    pub(crate) fn attach_network(
+    pub fn attach_network(
         &mut self,
         sim: &impl CardState,
         data: &impl DataBearerState,
@@ -472,7 +472,7 @@ impl NetworkService {
         self.voice_registration.is_registered() || self.data_registration.is_registered()
     }
 
-    pub(crate) fn physical_channel_config_urcs(
+    pub fn physical_channel_config_urcs(
         &self,
         data: &impl DataBearerState,
     ) -> impl Iterator<Item = NetworkUrc> {
@@ -494,14 +494,14 @@ impl NetworkService {
         self.is_radio_on() && self.is_normal_registered() && data.has_active_contexts()
     }
 
-    pub(crate) fn sync_physical_channel_timer(&mut self, data: &impl DataBearerState) {
+    pub fn sync_physical_channel_timer(&mut self, data: &impl DataBearerState) {
         if self.phys_chan_timer.is_pending() && !self.can_report_physical_channels(data) {
             self.phys_chan_timer.cancel();
         }
     }
 
     #[must_use]
-    pub(crate) fn schedule_physical_channel_update(
+    pub fn schedule_physical_channel_update(
         &mut self,
         data: &impl DataBearerState,
     ) -> Option<PhysicalChannelToken> {
@@ -512,7 +512,7 @@ impl NetworkService {
         self.phys_chan_timer.schedule()
     }
 
-    pub(crate) fn handle_physical_channel_timeout(
+    pub fn handle_physical_channel_timeout(
         &mut self,
         token: PhysicalChannelToken,
         data: &impl DataBearerState,
@@ -522,7 +522,7 @@ impl NetworkService {
         matched.then(|| this.physical_channel_config_urcs(data)).into_iter().flatten()
     }
 
-    pub(crate) fn set_registration(
+    pub fn set_registration(
         &mut self,
         reg_type: RegistrationType,
         status: RegistrationStatus,
@@ -573,7 +573,7 @@ impl NetworkService {
         urcs
     }
 
-    pub(crate) fn set_network_technology(
+    pub fn set_network_technology(
         &mut self,
         tech: netsim_model::RadioTechnology,
         data: &impl DataBearerState,
@@ -608,7 +608,7 @@ impl NetworkService {
     }
 
     /// Sets the signal strength and bit error rate.
-    pub(crate) fn set_signal_strength(&mut self, rssi: u8, ber: u8) -> Option<String> {
+    pub fn set_signal_strength(&mut self, rssi: u8, ber: u8) -> Option<String> {
         self.signal_quality = SignalQuality::new(rssi, ber);
         if self.is_radio_on() {
             Some(NetworkUrc::SignalQuality(self.current_signal_strength()).to_string())
@@ -831,7 +831,7 @@ impl NetworkService {
     }
 
     #[must_use]
-    pub(crate) fn registration_status(&self, reg_type: RegistrationType) -> RegistrationStatus {
+    pub fn registration_status(&self, reg_type: RegistrationType) -> RegistrationStatus {
         match reg_type {
             RegistrationType::Voice => self.voice_registration,
             RegistrationType::Data | RegistrationType::Lte => self.data_registration,
@@ -1006,15 +1006,15 @@ impl NetworkService {
         urcs
     }
 
-    pub(crate) fn cops_format(&self) -> CopsFormat {
+    pub fn cops_format(&self) -> CopsFormat {
         self.cops_format
     }
 
-    pub(crate) fn set_cops_format(&mut self, format: CopsFormat) {
+    pub fn set_cops_format(&mut self, format: CopsFormat) {
         self.cops_format = format;
     }
 
-    pub(crate) fn execute_compound_query_operator(&self) -> ExecutionResult {
+    pub fn execute_compound_query_operator(&self) -> ExecutionResult {
         if self.quirks.goldfish_ril_37_or_earlier && !self.has_selected_operator() {
             // Empty `""` in compound `AT+COPS?` crashes API 36-37.2 AIDL RIL at `substr(3)`
             // (b/585933678). Gate `+CME ERROR: 3` (`RADIO_NOT_AVAILABLE`) on `radio_power != Full`
@@ -1029,7 +1029,7 @@ impl NetworkService {
         }
     }
 
-    pub(crate) fn execute(
+    pub fn execute(
         &mut self,
         command: &NetworkCommand<'_>,
         sim_service: &impl CardState,

@@ -42,14 +42,14 @@ const FC_MGMT_REASSOC_REQ: u16 = 0x0020;
 const FC_MGMT_PROBE_REQ: u16 = 0x0040;
 const FC_MGMT_DISASSOC: u16 = 0x00A0;
 const FC_MGMT_DEAUTH: u16 = 0x00C0;
-pub(crate) const FC_DATA_TO_DS: u16 = 0x0108;
+pub const FC_DATA_TO_DS: u16 = 0x0108;
 const AUTH_ALG_OPEN_SYSTEM: u16 = 0;
-pub(crate) const DEAUTH_REASON_STA_LEAVING: u16 = 3;
+pub const DEAUTH_REASON_STA_LEAVING: u16 = 3;
 const DISASSOC_REASON_STA_LEAVING: u16 = 8;
 const BARRIER_TIMEOUT_SECS: u64 = 2;
 const ASSOC_REQ_CAPABILITIES: u16 = 0x0100;
 const ASSOC_REQ_LISTEN_INTERVAL: u16 = 0x000A;
-pub(crate) const ASSOC_STATUS_SUCCESS: u16 = 0;
+pub const ASSOC_STATUS_SUCCESS: u16 = 0;
 const MGMT_HEADER_LEN: usize = 24;
 
 pub fn generate_random_mac() -> [u8; 6] {
@@ -57,7 +57,7 @@ pub fn generate_random_mac() -> [u8; 6] {
     [0x02, 0x00, 0x00, 0x00, rng.random(), rng.random()]
 }
 
-pub(crate) fn create_downlink_data_frame(sta_addr: MacAddr, bssid: MacAddr) -> Ieee80211 {
+pub fn create_downlink_data_frame(sta_addr: MacAddr, bssid: MacAddr) -> Ieee80211 {
     use netsim_packets::{EthernetFrame, FrameDirection, ether_type};
     const MIN_ETHERNET_LEN: usize = 60;
     const DEFAULT_SEQ_NUM: u16 = 1;
@@ -67,7 +67,7 @@ pub(crate) fn create_downlink_data_frame(sta_addr: MacAddr, bssid: MacAddr) -> I
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct TestApId(u32);
+pub struct TestApId(u32);
 
 pub struct ApWorld {
     pub client: ApClient,
@@ -230,10 +230,7 @@ impl ApWorld {
         self.given_a_registered_ap_with_config(config).await;
     }
 
-    pub(crate) async fn given_a_registered_ftm_ap(
-        &mut self,
-        ftm_responder_enabled: bool,
-    ) -> MacAddr {
+    pub async fn given_a_registered_ftm_ap(&mut self, ftm_responder_enabled: bool) -> MacAddr {
         let config = ApConfig {
             channel: 6,
             hw_mode: WifiMode::G,
@@ -321,11 +318,8 @@ impl ApWorld {
         tx.send(bytes::Bytes::from(frame)).expect("Failed to send Assoc/Reassoc Req");
     }
 
-    pub(crate) async fn when_station_sends_assoc_req_to_bssid<M>(
-        &mut self,
-        src_mac: M,
-        bssid: MacAddr,
-    ) where
+    pub async fn when_station_sends_assoc_req_to_bssid<M>(&mut self, src_mac: M, bssid: MacAddr)
+    where
         M: TryInto<MacAddr>,
         M::Error: std::fmt::Debug,
     {
@@ -334,7 +328,7 @@ impl ApWorld {
         self.send_assoc_req_frame(FC_MGMT_ASSOC_REQ, src_mac, bssid, &[]);
     }
 
-    pub(crate) async fn when_station_sends_reassoc_req_to_bssid<M>(
+    pub async fn when_station_sends_reassoc_req_to_bssid<M>(
         &mut self,
         src_mac: M,
         bssid: MacAddr,
@@ -384,7 +378,7 @@ impl ApWorld {
         assert_eq!(fixed.status.get(), expected_status);
     }
 
-    pub(crate) async fn then_station_receives_assoc_resp_status<M>(
+    pub async fn then_station_receives_assoc_resp_status<M>(
         &mut self,
         dst_mac: M,
         expected_status: u16,
@@ -400,7 +394,7 @@ impl ApWorld {
         .await;
     }
 
-    pub(crate) async fn then_station_receives_reassoc_resp_status<M>(
+    pub async fn then_station_receives_reassoc_resp_status<M>(
         &mut self,
         dst_mac: M,
         expected_status: u16,
@@ -434,11 +428,7 @@ impl ApWorld {
         self.send_open_auth(src_mac, self.ap_bssid);
     }
 
-    pub(crate) async fn when_station_sends_open_auth_to_bssid(
-        &mut self,
-        src_mac: &str,
-        bssid: MacAddr,
-    ) {
+    pub async fn when_station_sends_open_auth_to_bssid(&mut self, src_mac: &str, bssid: MacAddr) {
         let src: MacAddr = src_mac.parse().expect("Invalid MAC address");
         self.send_open_auth(src, bssid);
         self.await_probe_barrier(src, true).await;
@@ -483,21 +473,17 @@ impl ApWorld {
         self.send_mgmt_reason_frame(FC_MGMT_DEAUTH, station_mac, self.ap_bssid, reason_code);
     }
 
-    pub(crate) async fn when_station_deauthenticates(&mut self, mac: &str) {
+    pub async fn when_station_deauthenticates(&mut self, mac: &str) {
         self.when_station_deauthenticates_from_bssid(mac, self.ap_bssid).await;
     }
 
-    pub(crate) async fn when_station_deauthenticates_from_bssid(
-        &mut self,
-        mac: &str,
-        bssid: MacAddr,
-    ) {
+    pub async fn when_station_deauthenticates_from_bssid(&mut self, mac: &str, bssid: MacAddr) {
         let src: MacAddr = mac.parse().expect("valid MAC");
         self.send_mgmt_reason_frame(FC_MGMT_DEAUTH, src, bssid, DEAUTH_REASON_STA_LEAVING);
         self.await_probe_barrier(src, true).await;
     }
 
-    pub(crate) async fn when_station_disassociates(&mut self, mac: &str) {
+    pub async fn when_station_disassociates(&mut self, mac: &str) {
         let src: MacAddr = mac.parse().expect("valid MAC");
         self.send_mgmt_reason_frame(
             FC_MGMT_DISASSOC,
@@ -508,7 +494,7 @@ impl ApWorld {
         self.await_probe_barrier(src, true).await;
     }
 
-    pub(crate) async fn await_probe_barrier(&mut self, sta: MacAddr, allow_eapol: bool) {
+    pub async fn await_probe_barrier(&mut self, sta: MacAddr, allow_eapol: bool) {
         let mut req =
             self.header_to_bssid(FC_MGMT_PROBE_REQ, sta, self.ap_bssid).as_bytes().to_vec();
         write_ie(&mut req, tags::SSID, &[]).unwrap();
@@ -547,7 +533,7 @@ impl ApWorld {
         )
     }
 
-    pub(crate) fn build_eapol_frame_with_header(
+    pub fn build_eapol_frame_with_header(
         &self,
         header: MacHeader3Addr,
         version: u8,
@@ -567,7 +553,7 @@ impl ApWorld {
         [header.as_bytes(), llc.as_bytes(), eapol.as_bytes(), body].concat()
     }
 
-    pub(crate) fn build_eapol_frame_with_bssid(
+    pub fn build_eapol_frame_with_bssid(
         &self,
         bssid: MacAddr,
         client_mac: MacAddr,
@@ -659,16 +645,12 @@ impl ApWorld {
         tx.send(bytes::Bytes::from(frame)).expect("Failed to send FTM Request frame");
     }
 
-    pub(crate) async fn when_station_sends_ftm_request(
-        &mut self,
-        station_mac: MacAddr,
-        trigger: u8,
-    ) {
+    pub async fn when_station_sends_ftm_request(&mut self, station_mac: MacAddr, trigger: u8) {
         let ftm_req = FtmRequest { trigger };
         self.send_ftm_request_payload(station_mac, ftm_req.as_bytes()).await;
     }
 
-    pub(crate) async fn when_station_sends_truncated_ftm_request(&mut self, station_mac: MacAddr) {
+    pub async fn when_station_sends_truncated_ftm_request(&mut self, station_mac: MacAddr) {
         self.send_ftm_request_payload(station_mac, &[]).await;
     }
 
@@ -766,7 +748,7 @@ impl ApWorld {
         *ftm_meas
     }
 
-    pub(crate) async fn then_station_receives_initial_ftm_frame(
+    pub async fn then_station_receives_initial_ftm_frame(
         &mut self,
         station_mac: MacAddr,
         expected_dialog_token: u8,
@@ -779,7 +761,7 @@ impl ApWorld {
         assert_eq!(decode_timestamp_48bit(&ftm_meas.toa), 0);
     }
 
-    pub(crate) async fn then_station_receives_ftm_measurement(
+    pub async fn then_station_receives_ftm_measurement(
         &mut self,
         station_mac: MacAddr,
         expected_dialog_token: u8,
@@ -796,7 +778,7 @@ impl ApWorld {
         assert_eq!(toa.checked_sub(tod), Some(expected_elapsed_ps));
     }
 
-    pub(crate) async fn then_no_ftm_frame_is_received(&mut self) {
+    pub async fn then_no_ftm_frame_is_received(&mut self) {
         self.assert_no_frame_within(
             Duration::from_millis(250),
             is_ftm_measurement_frame,
@@ -805,7 +787,7 @@ impl ApWorld {
         .await;
     }
 
-    pub(crate) fn primary_ap_id(&self) -> TestApId {
+    pub fn primary_ap_id(&self) -> TestApId {
         TestApId(self.ap_id.expect("AP not registered"))
     }
 
@@ -814,11 +796,7 @@ impl ApWorld {
         self.when_force_disconnect_is_requested_on(id, mac).await;
     }
 
-    pub(crate) async fn when_force_disconnect_is_requested_on(
-        &mut self,
-        ap_id: TestApId,
-        mac: &str,
-    ) {
+    async fn when_force_disconnect_is_requested_on(&mut self, ap_id: TestApId, mac: &str) {
         info!("When a force disconnect is requested for '{}' on AP {}", mac, ap_id.0);
         self.client
             .update_ap_config(ap_id.0, None, None, Some(vec![mac.to_string()]), None)
@@ -872,49 +850,49 @@ impl ApWorld {
         self.when_disconnect_is_requested_on(id, mac).await;
     }
 
-    pub(crate) async fn when_disconnect_is_requested_on(&mut self, ap_id: TestApId, mac: &str) {
+    async fn when_disconnect_is_requested_on(&mut self, ap_id: TestApId, mac: &str) {
         self.client
             .disconnect(ap_id.0, mac.to_string())
             .await
             .expect("Failed to disconnect station");
     }
 
-    pub(crate) async fn when_ap_service_is_reset(&mut self) {
+    pub async fn when_ap_service_is_reset(&mut self) {
         self.client.reset().await.expect("Failed to reset AP service");
     }
 
-    pub(crate) async fn given_extra_ap(&mut self, config: ApConfig) -> TestApId {
+    pub async fn given_extra_ap(&mut self, config: ApConfig) -> TestApId {
         let id = self.next_ap_id;
         self.next_ap_id += 1;
         self.client.create_ap(Some(id), config).await.expect("Failed to create AP");
         TestApId(id)
     }
 
-    pub(crate) async fn then_ap_associations_are(&self, ap_id: TestApId, expected: &[&str]) {
+    pub async fn then_ap_associations_are(&self, ap_id: TestApId, expected: &[&str]) {
         let expected_set: HashSet<MacAddr> =
             expected.iter().map(|m| m.parse().expect("valid MAC")).collect();
         let ap = self.client.get_ap(ap_id.0).await.expect("get_ap").expect("AP exists");
         assert_eq!(ap.associations, expected_set);
     }
 
-    pub(crate) fn then_station_buffered_frame_count_is(&self, sta_mac: &str, expected: usize) {
+    pub fn then_station_buffered_frame_count_is(&self, sta_mac: &str, expected: usize) {
         let sta = sta_mac.parse().expect("valid MAC");
         assert_eq!(self.shared_keys.buffered_frame_count(&sta), expected);
     }
 
-    pub(crate) fn then_station_state_is(&self, sta: &str, expected_bssid: MacAddr) {
+    pub fn then_station_state_is(&self, sta: &str, expected_bssid: MacAddr) {
         let mac: MacAddr = sta.parse().expect("valid MAC");
         assert!(self.shared_keys.has_station(&mac));
         assert_eq!(self.shared_keys.get_station_bssid(&mac), Some(expected_bssid));
     }
 
-    pub(crate) fn then_station_port_state_is(&self, sta: &str, bssid: MacAddr, blocked: bool) {
+    pub fn then_station_port_state_is(&self, sta: &str, bssid: MacAddr, blocked: bool) {
         self.then_station_state_is(sta, bssid);
         let mac: MacAddr = sta.parse().expect("valid MAC");
         assert_eq!(self.shared_keys.is_uplink_port_blocked(&mac, &bssid), blocked);
     }
 
-    pub(crate) async fn given_station_completed_eap_auth(&mut self, sta_addr: &str) -> u16 {
+    pub async fn given_station_completed_eap_auth(&mut self, sta_addr: &str) -> u16 {
         let client_mac: MacAddr = sta_addr.try_into().expect("valid MAC");
         self.given_station_is_associated(sta_addr).await;
         self.when_station_sends_eapol_start(client_mac).await;
@@ -923,32 +901,28 @@ impl ApWorld {
         self.then_station_receives_eap_success(req_id.wrapping_add(1)).await
     }
 
-    pub(crate) fn when_downlink_frame_is_gated(&self, sta_addr: &str) -> DownlinkPortAction {
+    pub fn when_downlink_frame_is_gated(&self, sta_addr: &str) -> DownlinkPortAction {
         let mac: MacAddr = sta_addr.parse().expect("valid MAC");
         let frame = create_downlink_data_frame(mac, self.ap_bssid);
         self.shared_keys.gate_downlink_frame(mac, &self.ap_bssid, &frame)
     }
 
-    pub(crate) fn when_station_flushes_eap_success_buffer(
-        &self,
-        sta_addr: &str,
-        seq_ctrl: u16,
-    ) -> usize {
+    pub fn when_station_flushes_eap_success_buffer(&self, sta_addr: &str, seq_ctrl: u16) -> usize {
         let mac: MacAddr = sta_addr.parse().expect("valid MAC");
         let epoch =
             self.shared_keys.take_eap_success_epoch(&mac, &self.ap_bssid, seq_ctrl).unwrap();
         self.shared_keys.take_authorized_buffered_frames(&mac, &self.ap_bssid, epoch).len()
     }
 
-    pub(crate) fn then_eap_flush_drained_frames(&self, drained: usize, expected: usize) {
+    pub fn then_eap_flush_drained_frames(&self, drained: usize, expected: usize) {
         assert_eq!(drained, expected);
     }
 
-    pub(crate) fn then_downlink_action_is_buffered(&self, action: &DownlinkPortAction) {
+    pub fn then_downlink_action_is_buffered(&self, action: &DownlinkPortAction) {
         assert!(matches!(action, DownlinkPortAction::Buffered));
     }
 
-    pub(crate) fn then_downlink_action_delivers_empty(&self, action: &DownlinkPortAction) {
+    pub fn then_downlink_action_delivers_empty(&self, action: &DownlinkPortAction) {
         assert!(matches!(action, DownlinkPortAction::Deliver(queue) if queue.is_empty()));
     }
 

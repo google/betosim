@@ -152,7 +152,7 @@ impl fmt::Debug for SlirpCreate {
 // Bounded to libslirp's global `NDP_TABLE_SIZE` (16), which caps active neighbor resolutions.
 const MAX_LEARNED_IPV6_PER_CLIENT: usize = 16;
 
-pub(crate) struct ClientInfo {
+pub struct ClientInfo {
     sink: tokio_mpsc::UnboundedSender<bytes::Bytes>,
     notifier: Option<tokio_mpsc::UnboundedSender<netsim_model::ChipId>>,
     isolated: bool,
@@ -160,7 +160,7 @@ pub(crate) struct ClientInfo {
 }
 
 impl ClientInfo {
-    pub(crate) fn new(
+    pub fn new(
         sink: tokio_mpsc::UnboundedSender<bytes::Bytes>,
         notifier: Option<tokio_mpsc::UnboundedSender<netsim_model::ChipId>>,
         isolated: bool,
@@ -168,17 +168,17 @@ impl ClientInfo {
         Self { sink, notifier, isolated, learned_ipv6: VecDeque::new() }
     }
 
-    pub(crate) fn send(&self, msg: bytes::Bytes) {
+    pub fn send(&self, msg: bytes::Bytes) {
         let _ = self.sink.send(msg);
     }
 
-    pub(crate) fn notify_disconnected(&self, id: u32) {
+    pub fn notify_disconnected(&self, id: u32) {
         if let Some(notifier) = &self.notifier {
             let _ = notifier.send(netsim_model::ChipId(id));
         }
     }
 
-    pub(crate) fn is_isolated(&self) -> bool {
+    pub fn is_isolated(&self) -> bool {
         self.isolated
     }
 
@@ -202,7 +202,7 @@ impl ClientInfo {
     }
 }
 
-pub(crate) enum SlirpBackendInstance {
+pub enum SlirpBackendInstance {
     #[cfg(not(feature = "cuttlefish"))]
     CFfi(libslirp_rs::LibSlirp),
     Native {
@@ -211,7 +211,7 @@ pub(crate) enum SlirpBackendInstance {
 }
 
 impl SlirpBackendInstance {
-    pub(crate) fn input(&self, msg: bytes::Bytes) {
+    pub fn input(&self, msg: bytes::Bytes) {
         match self {
             #[cfg(not(feature = "cuttlefish"))]
             SlirpBackendInstance::CFfi(slirp) => {
@@ -223,7 +223,7 @@ impl SlirpBackendInstance {
         }
     }
 
-    pub(crate) fn shutdown(self) {
+    pub fn shutdown(self) {
         match self {
             #[cfg(not(feature = "cuttlefish"))]
             SlirpBackendInstance::CFfi(slirp) => {

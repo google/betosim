@@ -21,14 +21,14 @@ const NR_CELL_BANDWIDTH_KHZ: u32 = 50_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub(super) enum CellConnectionStatus {
+pub enum CellConnectionStatus {
     None = 0,
     PrimaryServing = 1,
     SecondaryServing = 2,
 }
 
 impl CellConnectionStatus {
-    pub(super) const SERVING: [Self; 2] = [Self::PrimaryServing, Self::SecondaryServing];
+    pub const SERVING: [Self; 2] = [Self::PrimaryServing, Self::SecondaryServing];
 }
 
 impl From<CellConnectionStatus> for u8 {
@@ -92,7 +92,7 @@ pub struct PhysicalChannelConfig {
 
 impl PhysicalChannelConfig {
     #[must_use]
-    pub(super) const fn for_serving_cell(
+    pub const fn for_serving_cell(
         status: CellConnectionStatus,
         tech: CtecTechnology,
         cid: u8,
@@ -139,19 +139,19 @@ impl PhysicalChannelToken {
 
 /// State for the coalesced post-`AT+CGCONTRDP` `%CGFPCCFG` timer.
 #[derive(Debug, Default)]
-pub(super) struct PhysicalChannelTimer {
+pub struct PhysicalChannelTimer {
     pending: Option<PhysicalChannelToken>,
     next: PhysicalChannelToken,
 }
 
 impl PhysicalChannelTimer {
     #[must_use]
-    pub(super) const fn is_pending(&self) -> bool {
+    pub const fn is_pending(&self) -> bool {
         self.pending.is_some()
     }
 
     #[must_use]
-    pub(super) fn schedule(&mut self) -> Option<PhysicalChannelToken> {
+    pub fn schedule(&mut self) -> Option<PhysicalChannelToken> {
         if self.is_pending() {
             return None;
         }
@@ -160,12 +160,12 @@ impl PhysicalChannelTimer {
         Some(token)
     }
 
-    pub(super) fn cancel(&mut self) {
+    pub fn cancel(&mut self) {
         self.pending = None;
     }
 
     #[must_use]
-    pub(super) fn take_if_matching(&mut self, token: PhysicalChannelToken) -> bool {
+    pub fn take_if_matching(&mut self, token: PhysicalChannelToken) -> bool {
         if self.pending == Some(token) {
             self.pending = None;
             true

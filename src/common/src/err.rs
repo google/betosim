@@ -30,7 +30,7 @@
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
-pub(crate) enum Code {
+pub enum Code {
     // +0001..+1999: Config & Input
     CommonIniNotFound = 10500,
     /// Fires on startup if `TMPDIR` and discovery env are unset (headless/CI).

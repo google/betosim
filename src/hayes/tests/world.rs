@@ -58,7 +58,7 @@ pub struct World {
     /// Map of modem names to their IDs and handlers.
     pub modems: HashMap<String, (ModemId, MockModemHandler)>,
     /// Raw outbound packets captured before `MockModemHandler` line splitting.
-    pub(crate) raw_packets: HashMap<String, mpsc::Receiver<Bytes>>,
+    pub raw_packets: HashMap<String, mpsc::Receiver<Bytes>>,
     /// Counter for generating unique ModemIds.
     pub modem_id_counter: usize,
     /// Keep the host event receiver alive to prevent channel closure.
@@ -104,12 +104,7 @@ impl World {
 
     /// Allocates a modem ID, wraps `ModemSink` to capture raw outbound packets,
     /// registers the modem via `create`, and stores its handler under `name`.
-    pub(crate) fn register_modem_with<F>(
-        &mut self,
-        name: &str,
-        quirks: Quirks,
-        create: F,
-    ) -> ModemId
+    pub fn register_modem_with<F>(&mut self, name: &str, quirks: Quirks, create: F) -> ModemId
     where
         F: FnOnce(&mut ModemNetworkSimulator, ModemId, ModemSink) -> Result<(), ModemError>,
     {
@@ -142,31 +137,27 @@ impl World {
     }
 
     /// Creates a modem with custom quirks.
-    pub(crate) fn given_modem_with_quirks(&mut self, name: &str, quirks: Quirks) {
+    pub fn given_modem_with_quirks(&mut self, name: &str, quirks: Quirks) {
         given_modem_with_quirks(self, name, quirks);
     }
 
     /// Creates an attached LTE modem initialized with the cold-boot AT sequence.
-    pub(crate) fn given_attached_cold_boot_modem(&mut self, name: &str) {
+    pub fn given_attached_cold_boot_modem(&mut self, name: &str) {
         given_attached_cold_boot_modem(self, name);
     }
 
     /// Creates an attached LTE modem with `quirks` initialized via cold-boot AT init.
-    pub(crate) fn given_attached_cold_boot_modem_with_quirks(
-        &mut self,
-        name: &str,
-        quirks: Quirks,
-    ) {
+    pub fn given_attached_cold_boot_modem_with_quirks(&mut self, name: &str, quirks: Quirks) {
         given_attached_cold_boot_modem_with_quirks(self, name, quirks);
     }
 
     /// Sets the shared simulator clock from an RFC 9557 zoned timestamp.
-    pub(crate) fn given_zoned_clock(&mut self, zoned_timestamp: &str) {
+    pub fn given_zoned_clock(&mut self, zoned_timestamp: &str) {
         when_zoned_clock_set(self, zoned_timestamp);
     }
 
     /// Creates a modem with an explicit startup `phone_number`.
-    pub(crate) fn given_modem_with_phone(&mut self, name: &str, phone_number: &str) {
+    pub fn given_modem_with_phone(&mut self, name: &str, phone_number: &str) {
         self.register_modem_with(name, Quirks::default(), |manager, id, sink| {
             manager.new_modem_with_options(
                 id,
@@ -263,12 +254,12 @@ impl World {
     }
 
     /// Runs the Goldfish RIL cold-boot AT initialization sequence on `name`.
-    pub(crate) fn when_cold_boot_init_sequence_runs(&mut self, name: &str) {
+    pub fn when_cold_boot_init_sequence_runs(&mut self, name: &str) {
         when_cold_boot_init_sequence_runs(self, name);
     }
 
     /// Sets the shared simulator clock during a When step.
-    pub(crate) fn when_zoned_clock_set(&mut self, zoned_timestamp: &str) {
+    pub fn when_zoned_clock_set(&mut self, zoned_timestamp: &str) {
         when_zoned_clock_set(self, zoned_timestamp);
     }
 
@@ -298,7 +289,7 @@ impl World {
     }
 
     /// Resets the modem instance from the host.
-    pub(crate) fn when_reset_modem(&mut self, name: &str) {
+    pub fn when_reset_modem(&mut self, name: &str) {
         when_reset_modem(self, name);
     }
 
@@ -337,7 +328,7 @@ impl World {
     }
 
     /// Asserts that `name` emits home LTE registration URCs and default signal quality.
-    pub(crate) fn then_location_attach_urcs_are(&mut self, name: &str) {
+    pub fn then_location_attach_urcs_are(&mut self, name: &str) {
         then_location_attach_urcs_are(self, name);
     }
 
@@ -366,7 +357,7 @@ impl World {
     /// Drains prior raw packets, sends `command`, asserts the exact raw
     /// `ModemSink` packets emitted, and drains the matching line-split
     /// `MockModemHandler` queue so both queues remain synchronized.
-    pub(crate) fn send_and_expect_raw_packets(
+    pub fn send_and_expect_raw_packets(
         &mut self,
         name: &str,
         command: &str,
@@ -407,7 +398,7 @@ impl World {
 
     /// Verifies that `name` has no pending URCs and remains powered off
     /// (`+CFUN: 0`) with location URC modes (`2`) and numeric `CMEE` (`1`).
-    pub(crate) fn send_and_expect_powered_off_reset_state(&mut self, name: &str) {
+    pub fn send_and_expect_powered_off_reset_state(&mut self, name: &str) {
         self.then_no_response(name);
         self.send_and_expect(name, "AT+CFUN?", &["+CFUN: 0", "OK"]);
         self.send_and_expect(name, "AT+CREG?", &["+CREG: 2,0", "OK"]);

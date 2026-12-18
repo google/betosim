@@ -41,7 +41,7 @@ const EVENT_MASK_ALL: u64 = u64::MAX;
 const LE_EVENT_MASK_LOW_OCTET: u64 = 0x0000_0000_0000_00FF;
 
 /// Creates a new `ScannerChip`.
-pub(crate) fn create(
+pub fn create(
     rootcanal: &Rootcanal,
     chip_id: ChipId,
     params: &ScannerParams,

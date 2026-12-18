@@ -37,15 +37,15 @@ use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
 const DEVICE_ID: DeviceId = DeviceId(1);
 const RECV_TIMEOUT: Duration = Duration::from_secs(2);
 const NO_PACKET_TIMEOUT: Duration = Duration::from_millis(50);
-pub(crate) const SLIRP_FIRST_V4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 32);
-pub(crate) const SLIRP_SECOND_V4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 33);
-pub(crate) const SLIRP_FIRST_V6: Ipv6Addr = Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0x20);
-pub(crate) const AT_CMEE_NUMERIC_CMD: &str = "AT+CMEE=1\r\n";
-pub(crate) const AT_CREG_ENABLE_CMD: &str = "AT+CREG=1\r\n";
-pub(crate) const OK_RESP: &str = "OK\r\n";
-pub(crate) const CREG_DETACH_URC: &str = "+CREG: 0\r\n";
+pub const SLIRP_FIRST_V4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 32);
+pub const SLIRP_SECOND_V4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 33);
+pub const SLIRP_FIRST_V6: Ipv6Addr = Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0x20);
+const AT_CMEE_NUMERIC_CMD: &str = "AT+CMEE=1\r\n";
+pub const AT_CREG_ENABLE_CMD: &str = "AT+CREG=1\r\n";
+pub const OK_RESP: &str = "OK\r\n";
+pub const CREG_DETACH_URC: &str = "+CREG: 0\r\n";
 /// Prefix of the attach URCs sent to the guest on network attach with `AT+CREG=1`.
-pub(crate) const ATTACH_URC_PREFIX: &str = "+CREG: 1\r\n+CSQ:";
+pub const ATTACH_URC_PREFIX: &str = "+CREG: 1\r\n+CSQ:";
 
 type TestSink = (PacketSink, Option<fmpsc::Receiver<Bytes>>);
 
@@ -54,7 +54,7 @@ struct GuestChannel {
     sink_rx: Option<fmpsc::Receiver<Bytes>>,
 }
 
-pub(crate) struct World {
+pub struct World {
     client: CellClient,
     slirp_client: slirp_actor::SlirpClient,
     device_server_rx: mpsc::Receiver<ResourceRequest<DeviceActor>>,
@@ -80,7 +80,7 @@ impl Drop for World {
 }
 
 impl World {
-    pub(crate) async fn new() -> Self {
+    pub async fn new() -> Self {
         let _ = tracing_subscriber::fmt().with_test_writer().try_init();
         let (device_server_tx, device_server_rx) = mpsc::channel(100);
         let resource_client = ResourceClient::new(device_server_tx);
@@ -144,15 +144,11 @@ impl World {
         let _ = respond_to.send(Ok(DeviceActionResult::Success));
     }
 
-    pub(crate) async fn given_cell_chip(&mut self, id: u32) {
+    pub async fn given_cell_chip(&mut self, id: u32) {
         self.given_cell_chip_with_quirks(id, Quirks::default(), Vec::new()).await;
     }
 
-    pub(crate) async fn given_cell_chip_with_configs(
-        &mut self,
-        id: u32,
-        configs: Vec<CellNetworkConfig>,
-    ) {
+    pub async fn given_cell_chip_with_configs(&mut self, id: u32, configs: Vec<CellNetworkConfig>) {
         self.given_cell_chip_with_quirks(id, Quirks::default(), configs).await;
     }
 
@@ -190,7 +186,7 @@ impl World {
         }
     }
 
-    pub(crate) async fn given_cell_chip_with_quirks(
+    pub async fn given_cell_chip_with_quirks(
         &mut self,
         id: u32,
         quirks: Quirks,
@@ -201,11 +197,7 @@ impl World {
             .expect("given_cell_chip create");
     }
 
-    pub(crate) async fn given_cell_chip_with_phone_number(
-        &mut self,
-        id: u32,
-        phone_number: Option<&str>,
-    ) {
+    pub async fn given_cell_chip_with_phone_number(&mut self, id: u32, phone_number: Option<&str>) {
         self.try_create_chip(
             id,
             true,
@@ -218,7 +210,7 @@ impl World {
         .expect("given_cell_chip_with_phone_number create");
     }
 
-    pub(crate) async fn given_cell_chip_with_broken_sink(&mut self, id: u32) {
+    pub async fn given_cell_chip_with_broken_sink(&mut self, id: u32) {
         self.try_create_chip(
             id,
             true,
@@ -231,7 +223,7 @@ impl World {
         .expect("given_cell_chip_with_broken_sink create");
     }
 
-    pub(crate) async fn given_cell_chip_with_enabled_and_radio_state(
+    pub async fn given_cell_chip_with_enabled_and_radio_state(
         &mut self,
         id: u32,
         enabled: bool,
@@ -252,7 +244,7 @@ impl World {
         self.guests.insert(chip_id, GuestChannel { stream_tx, sink_rx: Some(sink_rx) });
     }
 
-    pub(crate) async fn given_disabled_cell_chip(&mut self, id: u32) {
+    pub async fn given_disabled_cell_chip(&mut self, id: u32) {
         let chip_id = ChipId(id);
         let (stream, sink, stream_tx, sink_rx) = create_dummy_stream_sink();
         let mut params =
@@ -262,24 +254,24 @@ impl World {
         self.guests.insert(chip_id, GuestChannel { stream_tx, sink_rx: Some(sink_rx) });
     }
 
-    pub(crate) async fn given_guest_cme_errors_numeric(&mut self, id: u32) {
+    pub async fn given_guest_cme_errors_numeric(&mut self, id: u32) {
         self.when_guest_sends(id, AT_CMEE_NUMERIC_CMD).await;
         self.then_guest_receives_exact_packet(id, OK_RESP).await;
     }
 
-    pub(crate) async fn given_guest_registered(&mut self, id: u32) {
+    pub async fn given_guest_registered(&mut self, id: u32) {
         self.when_guest_sends(id, AT_CREG_ENABLE_CMD).await;
         self.then_guest_receives_exact_packet(id, OK_RESP).await;
         self.then_guest_receives_packet_starting_with(id, ATTACH_URC_PREFIX).await;
     }
 
-    pub(crate) async fn given_registered_chip_disabled(&mut self, id: u32) {
+    pub async fn given_registered_chip_disabled(&mut self, id: u32) {
         self.given_guest_registered(id).await;
         self.when_set_chip_enabled(id, false).await;
         self.then_guest_receives_exact_packet(id, CREG_DETACH_URC).await;
     }
 
-    pub(crate) async fn given_voice_registered_home(&self, id: u32) {
+    pub async fn given_voice_registered_home(&self, id: u32) {
         self.perform_cell_action(
             id,
             CellAction::SetVoiceRegistration { status: RegistrationStatus::RegisteredHome },
@@ -287,45 +279,45 @@ impl World {
         .await;
     }
 
-    pub(crate) async fn when_guest_sends_packet(&mut self, id: u32, data: &[u8]) {
+    pub async fn when_guest_sends_packet(&mut self, id: u32, data: &[u8]) {
         let guest = self.guests.get_mut(&ChipId(id)).expect("guest not found");
         guest.stream_tx.send(Bytes::copy_from_slice(data)).await.expect("send guest packet");
     }
 
-    pub(crate) async fn when_delete_chip(&self, id: u32) {
+    pub async fn when_delete_chip(&self, id: u32) {
         timeout(RECV_TIMEOUT, self.client.delete(ChipId(id)))
             .await
             .expect("delete chip timeout")
             .expect("delete chip");
     }
 
-    pub(crate) fn when_start_delete_chip(&mut self, id: u32) {
+    pub fn when_start_delete_chip(&mut self, id: u32) {
         let client = self.client.clone();
         self.pending_delete = Some(tokio::spawn(async move { client.delete(ChipId(id)).await }));
     }
 
-    pub(crate) fn when_device_acks_chip_removed(&mut self) {
+    pub fn when_device_acks_chip_removed(&mut self) {
         self.ack_pending_device_reply();
     }
 
-    pub(crate) fn when_guest_stream_closes(&mut self, id: u32) {
+    pub fn when_guest_stream_closes(&mut self, id: u32) {
         let guest = self.guests.get_mut(&ChipId(id)).expect("guest not found");
         guest.stream_tx.close_channel();
     }
 
-    pub(crate) fn when_host_emits_sink_error(&self, id: u32) {
+    pub fn when_host_emits_sink_error(&self, id: u32) {
         self.event_tx.send(hayes::HostEvent::SinkError(id)).expect("send HostEvent::SinkError");
     }
 
-    pub(crate) async fn when_set_signal_strength(&self, id: u32, rssi: u32, ber: u32) {
+    pub async fn when_set_signal_strength(&self, id: u32, rssi: u32, ber: u32) {
         self.perform_cell_action(id, CellAction::SetSignalStrength { rssi, ber }).await;
     }
 
-    pub(crate) async fn when_try_set_signal_strength(&mut self, id: u32, rssi: u32, ber: u32) {
+    pub async fn when_try_set_signal_strength(&mut self, id: u32, rssi: u32, ber: u32) {
         self.try_perform_cell_action(id, CellAction::SetSignalStrength { rssi, ber }).await;
     }
 
-    pub(crate) async fn when_set_registrations(
+    pub async fn when_set_registrations(
         &self,
         id: u32,
         voice: RegistrationStatus,
@@ -335,15 +327,15 @@ impl World {
         self.perform_cell_action(id, CellAction::SetDataRegistration { status: data }).await;
     }
 
-    pub(crate) async fn when_receive_pdu(&self, id: u32, pdu: &str) {
+    pub async fn when_receive_pdu(&self, id: u32, pdu: &str) {
         self.perform_cell_action(id, CellAction::ReceivePdu { pdu: pdu.to_string() }).await;
     }
 
-    pub(crate) async fn when_try_receive_pdu(&mut self, id: u32, pdu: &str) {
+    pub async fn when_try_receive_pdu(&mut self, id: u32, pdu: &str) {
         self.try_perform_cell_action(id, CellAction::ReceivePdu { pdu: pdu.to_string() }).await;
     }
 
-    pub(crate) async fn when_receive_sms(&self, id: u32, sender: &str, text: &str) {
+    pub async fn when_receive_sms(&self, id: u32, sender: &str, text: &str) {
         self.perform_cell_action(
             id,
             CellAction::ReceiveSms { sender: sender.to_string(), text: text.to_string() },
@@ -351,7 +343,7 @@ impl World {
         .await;
     }
 
-    pub(crate) async fn when_try_receive_sms(&mut self, id: u32, sender: &str, text: &str) {
+    pub async fn when_try_receive_sms(&mut self, id: u32, sender: &str, text: &str) {
         self.try_perform_cell_action(
             id,
             CellAction::ReceiveSms { sender: sender.to_string(), text: text.to_string() },
@@ -359,32 +351,32 @@ impl World {
         .await;
     }
 
-    pub(crate) async fn when_incoming_call(&self, id: u32, number: &str) {
+    pub async fn when_incoming_call(&self, id: u32, number: &str) {
         self.perform_cell_action(id, CellAction::IncomingCall { number: number.to_string() }).await;
     }
 
-    pub(crate) async fn when_try_incoming_call(&mut self, id: u32, number: &str) {
+    pub async fn when_try_incoming_call(&mut self, id: u32, number: &str) {
         self.try_perform_cell_action(id, CellAction::IncomingCall { number: number.to_string() })
             .await;
     }
 
-    pub(crate) async fn when_remote_answer(&self, id: u32) {
+    pub async fn when_remote_answer(&self, id: u32) {
         self.perform_cell_action(id, CellAction::RemoteAnswer).await;
     }
 
-    pub(crate) async fn when_remote_hold(&self, id: u32, on_hold: bool) {
+    pub async fn when_remote_hold(&self, id: u32, on_hold: bool) {
         self.perform_cell_action(id, CellAction::RemoteHold { on_hold }).await;
     }
 
-    pub(crate) async fn when_update_call(&self, id: u32) {
+    pub async fn when_update_call(&self, id: u32) {
         self.perform_cell_action(id, CellAction::UpdateCall).await;
     }
 
-    pub(crate) async fn when_end_call(&self, id: u32) {
+    pub async fn when_end_call(&self, id: u32) {
         self.perform_cell_action(id, CellAction::EndCall).await;
     }
 
-    pub(crate) async fn when_inject_cell_broadcast(
+    pub async fn when_inject_cell_broadcast(
         &self,
         id: u32,
         serial_number: u16,
@@ -404,29 +396,29 @@ impl World {
         .await;
     }
 
-    pub(crate) async fn when_set_operator(&self, id: u32, operator: &str) {
+    pub async fn when_set_operator(&self, id: u32, operator: &str) {
         self.perform_cell_action(id, CellAction::SetOperator { operator: operator.to_string() })
             .await;
     }
 
-    pub(crate) async fn when_set_network_technology(&self, id: u32, tech: RadioTechnology) {
+    pub async fn when_set_network_technology(&self, id: u32, tech: RadioTechnology) {
         self.perform_cell_action(id, CellAction::SetNetworkTechnology { tech }).await;
     }
 
-    pub(crate) async fn when_set_sim_status(&self, id: u32, present: bool) {
+    pub async fn when_set_sim_status(&self, id: u32, present: bool) {
         self.perform_cell_action(id, CellAction::SetSimStatus { present }).await;
     }
 
-    pub(crate) async fn when_set_phone_number(&self, id: u32, number: &str) {
+    pub async fn when_set_phone_number(&self, id: u32, number: &str) {
         self.perform_cell_action(id, CellAction::SetPhoneNumber { number: number.to_string() })
             .await;
     }
 
-    pub(crate) async fn when_guest_dials(&mut self, id: u32, number: &str) {
+    pub async fn when_guest_dials(&mut self, id: u32, number: &str) {
         self.when_guest_sends(id, &format!("ATD{number};\r\n")).await;
     }
 
-    pub(crate) async fn when_set_network_timezone(&self, id: u32, timezone: &str) {
+    pub async fn when_set_network_timezone(&self, id: u32, timezone: &str) {
         self.perform_cell_action(
             id,
             CellAction::SetNetworkTimezone { timezone: timezone.to_string() },
@@ -434,12 +426,12 @@ impl World {
         .await;
     }
 
-    pub(crate) async fn when_set_chip_enabled(&self, id: u32, enabled: bool) {
+    pub async fn when_set_chip_enabled(&self, id: u32, enabled: bool) {
         let update = ChipUpdate { enabled: Some(enabled), ..Default::default() };
         self.client.update(ChipId(id), update).await.expect("update chip enabled");
     }
 
-    pub(crate) async fn when_set_cell_state(&self, id: u32, state: &str) {
+    pub async fn when_set_cell_state(&self, id: u32, state: &str) {
         let update = ChipUpdate {
             variant: Some(ChipVariantUpdate::Cell(CellUpdate {
                 state: Some(state.to_string()),
@@ -450,7 +442,7 @@ impl World {
         self.client.update(ChipId(id), update).await.expect("update cell state");
     }
 
-    pub(crate) async fn when_set_cell_radio_state(&self, id: u32, enabled: bool) {
+    pub async fn when_set_cell_radio_state(&self, id: u32, enabled: bool) {
         let update = ChipUpdate {
             variant: Some(ChipVariantUpdate::Cell(CellUpdate {
                 radio: RadioUpdate { state: Some(enabled) },
@@ -461,7 +453,7 @@ impl World {
         self.client.update(ChipId(id), update).await.expect("update cell radio state");
     }
 
-    pub(crate) async fn when_set_chip_enabled_and_cell_radio_state(
+    pub async fn when_set_chip_enabled_and_cell_radio_state(
         &self,
         id: u32,
         enabled: bool,
@@ -481,25 +473,21 @@ impl World {
             .expect("update chip enabled and cell radio state");
     }
 
-    pub(crate) async fn when_reset_chip(&mut self, id: u32) {
+    pub async fn when_reset_chip(&mut self, id: u32) {
         self.last_error = None;
         self.last_reset_chip = Some(self.client.reset(ChipId(id)).await.expect("reset chip"));
     }
 
-    pub(crate) async fn when_try_reset_chip(&mut self, id: u32) {
+    pub async fn when_try_reset_chip(&mut self, id: u32) {
         self.last_reset_chip = None;
         self.last_error = self.client.reset(ChipId(id)).await.err();
     }
 
-    pub(crate) async fn when_guest_sends(&mut self, id: u32, command: &str) {
+    pub async fn when_guest_sends(&mut self, id: u32, command: &str) {
         self.when_guest_sends_packet(id, command.as_bytes()).await;
     }
 
-    pub(crate) async fn when_update_network_configs(
-        &self,
-        id: u32,
-        configs: Vec<CellNetworkConfig>,
-    ) {
+    pub async fn when_update_network_configs(&self, id: u32, configs: Vec<CellNetworkConfig>) {
         let update = ChipUpdate {
             variant: Some(ChipVariantUpdate::Cell(CellUpdate {
                 network_configs: Some(configs),
@@ -510,12 +498,7 @@ impl World {
         self.client.update(ChipId(id), update).await.expect("update network configs");
     }
 
-    pub(crate) async fn when_try_create_chip(
-        &mut self,
-        id: u32,
-        with_stream: bool,
-        with_sink: bool,
-    ) {
+    pub async fn when_try_create_chip(&mut self, id: u32, with_stream: bool, with_sink: bool) {
         self.last_error = self
             .try_create_chip(
                 id,
@@ -529,7 +512,7 @@ impl World {
             .err();
     }
 
-    pub(crate) async fn when_try_create_chip_with_phone_number(
+    pub async fn when_try_create_chip_with_phone_number(
         &mut self,
         id: u32,
         quirks: Quirks,
@@ -548,22 +531,22 @@ impl World {
             .err();
     }
 
-    pub(crate) async fn when_try_action_on_chip(&mut self, id: u32, action: CellAction) {
+    pub async fn when_try_action_on_chip(&mut self, id: u32, action: CellAction) {
         self.try_perform_cell_action(id, action).await;
     }
 
-    pub(crate) async fn when_try_update_chip_enabled(&mut self, id: u32, enabled: bool) {
+    pub async fn when_try_update_chip_enabled(&mut self, id: u32, enabled: bool) {
         let update = ChipUpdate { enabled: Some(enabled), ..Default::default() };
         self.last_error = self.client.update(ChipId(id), update).await.err();
     }
 
-    pub(crate) fn then_last_error_contains(&self, substr: &str) {
+    pub fn then_last_error_contains(&self, substr: &str) {
         let err = self.last_error.as_ref().expect("expected error, got Ok");
         let msg = err.to_string();
         assert!(msg.contains(substr), "expected error containing '{substr}', got '{msg}'");
     }
 
-    pub(crate) fn then_last_error_is_chip_not_found(&self, expected_id: u32) {
+    pub fn then_last_error_is_chip_not_found(&self, expected_id: u32) {
         let err = self.last_error.as_ref().expect("expected error, got Ok");
         let Some(NetsimChipError::ChipNotFound(actual_id)) = err.as_chip_error() else {
             panic!("expected ChipNotFound({expected_id}), got {err:?}");
@@ -571,7 +554,7 @@ impl World {
         assert_eq!(*actual_id, ChipId(expected_id));
     }
 
-    pub(crate) fn then_last_error_is_invalid_arguments(&self) {
+    pub fn then_last_error_is_invalid_arguments(&self) {
         let err = self.last_error.as_ref().expect("expected error, got Ok");
         match err.as_chip_error() {
             Some(NetsimChipError::InvalidArguments(_)) => {}
@@ -579,7 +562,7 @@ impl World {
         }
     }
 
-    pub(crate) fn then_last_error_is_invalid_config(&self) {
+    pub fn then_last_error_is_invalid_config(&self) {
         let err = self.last_error.as_ref().expect("expected error, got Ok");
         let Some(modem_err) =
             std::iter::successors(Some(err as &(dyn std::error::Error + 'static)), |e| e.source())
@@ -593,7 +576,7 @@ impl World {
         );
     }
 
-    pub(crate) fn then_failed_create_closed_guest_stream(&self) {
+    pub fn then_failed_create_closed_guest_stream(&self) {
         assert_eq!(
             self.last_create_stream_closed,
             Some(true),
@@ -601,12 +584,12 @@ impl World {
         );
     }
 
-    pub(crate) async fn then_device_notified_chip_removed(&mut self, expected_id: u32) {
+    pub async fn then_device_notified_chip_removed(&mut self, expected_id: u32) {
         self.then_device_receives_chip_removed_unacked(expected_id).await;
         self.ack_pending_device_reply();
     }
 
-    pub(crate) async fn then_device_receives_chip_removed_unacked(&mut self, expected_id: u32) {
+    pub async fn then_device_receives_chip_removed_unacked(&mut self, expected_id: u32) {
         let msg = timeout(RECV_TIMEOUT, self.device_server_rx.recv())
             .await
             .expect("timed out waiting for device message")
@@ -624,12 +607,12 @@ impl World {
         self.pending_device_reply = Some(respond_to);
     }
 
-    pub(crate) async fn then_read_does_not_block(&self, id: u32) {
+    pub async fn then_read_does_not_block(&self, id: u32) {
         let read_res = timeout(RECV_TIMEOUT, self.client.read(ChipId(id))).await;
         assert!(read_res.is_ok(), "read call was blocked by pending delete notification!");
     }
 
-    pub(crate) async fn then_pending_delete_succeeds(&mut self) {
+    pub async fn then_pending_delete_succeeds(&mut self) {
         let handle = self.pending_delete.take().expect("no pending delete task");
         timeout(RECV_TIMEOUT, handle)
             .await
@@ -638,7 +621,7 @@ impl World {
             .expect("delete chip should succeed");
     }
 
-    pub(crate) async fn then_chip_not_found(&self, expected_id: u32) {
+    pub async fn then_chip_not_found(&self, expected_id: u32) {
         let res = self.client.read(ChipId(expected_id)).await;
         match res {
             Err(ClientError::Chip(NetsimChipError::ChipNotFound(id))) => {
@@ -648,21 +631,21 @@ impl World {
         }
     }
 
-    pub(crate) async fn then_cell_state_is(&self, id: u32, expected_state: &str) {
+    pub async fn then_cell_state_is(&self, id: u32, expected_state: &str) {
         assert_eq!(self.read_cell(id).await.state, expected_state);
     }
 
-    pub(crate) async fn then_chip_count_is(&self, expected: usize) {
+    pub async fn then_chip_count_is(&self, expected: usize) {
         let count = self.client.read_count_for_testing().await.expect("read chip count");
         assert_eq!(count, expected);
     }
 
-    pub(crate) async fn then_reset_chip_returns_state(&self, id: u32, expected_state: &str) {
+    pub async fn then_reset_chip_returns_state(&self, id: u32, expected_state: &str) {
         let chip = self.client.reset(ChipId(id)).await.expect("reset cell chip");
         assert_eq!(extract_cell(chip).state, expected_state);
     }
 
-    pub(crate) async fn then_listed_cell_states_are(&self, expected: &[(u32, bool, &str)]) {
+    pub async fn then_listed_cell_states_are(&self, expected: &[(u32, bool, &str)]) {
         let mut chips = self.client.list().await.expect("list cell chips");
         chips.sort_by_key(|chip| chip.id);
         let actual: Vec<(u32, bool, String)> = chips
@@ -682,11 +665,11 @@ impl World {
         assert_eq!(actual, expected_vec);
     }
 
-    pub(crate) async fn then_active_calls_are(&self, id: u32, expected: &[Call]) {
+    pub async fn then_active_calls_are(&self, id: u32, expected: &[Call]) {
         assert_eq!(self.read_cell(id).await.active_calls, expected);
     }
 
-    pub(crate) async fn then_mt_call_state_is(&self, id: u32, number: &str, state: CallState) {
+    pub async fn then_mt_call_state_is(&self, id: u32, number: &str, state: CallState) {
         let expected = [Call {
             number: number.to_string(),
             state,
@@ -695,7 +678,7 @@ impl World {
         self.then_active_calls_are(id, &expected).await;
     }
 
-    pub(crate) async fn then_mo_call_state_is(&self, id: u32, number: &str, state: CallState) {
+    pub async fn then_mo_call_state_is(&self, id: u32, number: &str, state: CallState) {
         let expected = [Call {
             number: number.to_string(),
             state,
@@ -704,7 +687,7 @@ impl World {
         self.then_active_calls_are(id, &expected).await;
     }
 
-    pub(crate) async fn then_cell_registrations_are(
+    pub async fn then_cell_registrations_are(
         &self,
         id: u32,
         voice: RegistrationStatus,
@@ -714,11 +697,11 @@ impl World {
         assert_eq!((cell.voice_registration, cell.data_registration), (voice, data));
     }
 
-    pub(crate) async fn then_cell_sms_count_is(&self, id: u32, expected: u32) {
+    pub async fn then_cell_sms_count_is(&self, id: u32, expected: u32) {
         assert_eq!(self.read_cell(id).await.sms_count, expected);
     }
 
-    pub(crate) async fn then_cell_status_is(
+    pub async fn then_cell_status_is(
         &self,
         id: u32,
         rssi: u32,
@@ -733,16 +716,16 @@ impl World {
         assert_eq!(cell.data_registration, data);
     }
 
-    pub(crate) async fn then_guest_receives_exact_packet(&mut self, id: u32, expected: &str) {
+    pub async fn then_guest_receives_exact_packet(&mut self, id: u32, expected: &str) {
         let packet = self.recv_guest_packet(id).await;
         assert_eq!(packet.as_ref(), expected.as_bytes());
     }
 
-    pub(crate) async fn then_guest_receives_packet_starting_with(&mut self, id: u32, prefix: &str) {
+    pub async fn then_guest_receives_packet_starting_with(&mut self, id: u32, prefix: &str) {
         self.then_guest_receives_packet_starting_and_ending_with(id, prefix, "").await;
     }
 
-    pub(crate) async fn then_guest_receives_packet_starting_and_ending_with(
+    pub async fn then_guest_receives_packet_starting_and_ending_with(
         &mut self,
         id: u32,
         prefix: &str,
@@ -757,7 +740,7 @@ impl World {
         assert!(packet_str.ends_with(suffix), "packet '{packet_str}' does not end with '{suffix}'");
     }
 
-    pub(crate) async fn then_guest_receives_cell_broadcast(
+    pub async fn then_guest_receives_cell_broadcast(
         &mut self,
         id: u32,
         serial_number: u16,
@@ -786,7 +769,7 @@ impl World {
         assert_eq!(parsed.decode_content().expect("decode CBS content"), text);
     }
 
-    pub(crate) async fn then_guest_receives_no_packet(&mut self, id: u32) {
+    pub async fn then_guest_receives_no_packet(&mut self, id: u32) {
         let guest = self.guests.get_mut(&ChipId(id)).expect("guest not found");
         let sink_rx = guest.sink_rx.as_mut().expect("guest has no mock sink receiver");
         match timeout(NO_PACKET_TIMEOUT, sink_rx.next()).await {
@@ -801,7 +784,7 @@ impl World {
         }
     }
 
-    pub(crate) async fn then_guest_receives_lowercase_packet_framing(
+    pub async fn then_guest_receives_lowercase_packet_framing(
         &mut self,
         id: u32,
         prefix: &str,
@@ -816,15 +799,11 @@ impl World {
         assert!(packet_str.ends_with(suffix), "packet '{packet_str}' does not end with '{suffix}'");
     }
 
-    pub(crate) async fn then_cell_network_configs_are(
-        &self,
-        id: u32,
-        expected: &[CellNetworkConfig],
-    ) {
+    pub async fn then_cell_network_configs_are(&self, id: u32, expected: &[CellNetworkConfig]) {
         assert_eq!(self.read_cell(id).await.network_configs, expected);
     }
 
-    pub(crate) fn then_reset_chip_is(&self, id: u32, expected_enabled: bool, expected_state: &str) {
+    pub fn then_reset_chip_is(&self, id: u32, expected_enabled: bool, expected_state: &str) {
         let chip = self.last_reset_chip.as_ref().expect("expected reset chip");
         assert_eq!(chip.id, id);
         assert_eq!(chip.enabled, expected_enabled);
@@ -833,17 +812,13 @@ impl World {
         assert_eq!(cell.state, expected_state);
     }
 
-    pub(crate) fn then_reset_chip_network_configs_are(
-        &self,
-        id: u32,
-        expected: &[CellNetworkConfig],
-    ) {
+    pub fn then_reset_chip_network_configs_are(&self, id: u32, expected: &[CellNetworkConfig]) {
         let chip = self.last_reset_chip.as_ref().expect("expected reset chip");
         assert_eq!(chip.id, id);
         assert_eq!(extract_cell_ref(chip).network_configs, expected);
     }
 
-    pub(crate) fn then_reset_chip_has_dual_stack_lease(
+    pub fn then_reset_chip_has_dual_stack_lease(
         &self,
         id: u32,
         expected_v4: Ipv4Addr,
@@ -854,7 +829,7 @@ impl World {
         assert_dual_stack_lease(extract_cell_ref(chip), expected_v4, expected_v6);
     }
 
-    pub(crate) async fn then_cell_has_dual_stack_lease(
+    pub async fn then_cell_has_dual_stack_lease(
         &self,
         id: u32,
         expected_v4: Ipv4Addr,
@@ -864,7 +839,7 @@ impl World {
         assert_dual_stack_lease(&cell, expected_v4, expected_v6);
     }
 
-    pub(crate) async fn then_slirp_allocates_ipv4_lease(&self, id: u32, expected_v4: Ipv4Addr) {
+    pub async fn then_slirp_allocates_ipv4_lease(&self, id: u32, expected_v4: Ipv4Addr) {
         let lease = self
             .slirp_client
             .allocate_lease(ChipId(id))

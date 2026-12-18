@@ -177,17 +177,17 @@
 //! }
 //! ```
 #![allow(missing_docs)]
-pub(crate) mod ethernet;
-pub(crate) mod hci;
-pub(crate) mod icmp;
-pub(crate) mod ieee80211;
-pub(crate) mod ip;
-pub(crate) mod llc;
-pub(crate) mod netlink;
-pub(crate) mod packet;
-pub(crate) mod pcap;
-pub(crate) mod transport;
-pub(crate) mod utils;
+mod ethernet;
+mod hci;
+mod icmp;
+mod ieee80211;
+mod ip;
+mod llc;
+mod netlink;
+mod packet;
+mod pcap;
+mod transport;
+mod utils;
 
 // Facade
 pub use ethernet::{

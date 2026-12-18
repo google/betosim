@@ -24,7 +24,7 @@
 
 #[derive(Clone, Copy, Debug)]
 #[repr(u32)]
-pub(crate) enum Code {
+pub enum Code {
     // +8000..+9999: External Backend / FFI band (`+700..=+799`)
     /// Unknown physical layer (PHY) type supplied by outbound C++ FFI callback.
     UnknownPhy = 58700,

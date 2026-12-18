@@ -73,7 +73,7 @@ impl RootcanalTestClient {
     }
 }
 
-pub(crate) struct World {
+pub struct World {
     daemon: Option<NetsimDaemon>,
     daemon_task: Option<tokio::task::JoinHandle<()>>,
     temp_dir: PathBuf,
@@ -96,7 +96,7 @@ impl Drop for World {
 }
 
 impl World {
-    pub(crate) async fn new() -> Self {
+    pub async fn new() -> Self {
         let args =
             Args { logtostderr: true, no_shutdown: true, hci_port: Some(0), ..Default::default() };
 
@@ -143,7 +143,7 @@ impl World {
         bt_chips
     }
 
-    pub(crate) async fn given_running_daemon(&mut self) {
+    pub async fn given_running_daemon(&mut self) {
         let daemon = self.daemon.take().expect("Daemon already spawned");
         let task = tokio::spawn(async move {
             let _ = daemon.run_daemon().await;
@@ -152,12 +152,12 @@ impl World {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    pub(crate) async fn given_connected_client(&mut self) {
+    pub async fn given_connected_client(&mut self) {
         self.when_client_connects().await;
         self.then_welcome_received().await;
     }
 
-    pub(crate) async fn given_concurrent_clients(&mut self, count: usize) {
+    pub async fn given_concurrent_clients(&mut self, count: usize) {
         self.concurrent_clients.clear();
         for _ in 0..count {
             let mut client = RootcanalTestClient::connect(self.test_port).await;
@@ -166,7 +166,7 @@ impl World {
         }
     }
 
-    pub(crate) async fn given_device_with_bluetooth(
+    pub async fn given_device_with_bluetooth(
         &mut self,
         device_guid: &str,
         chip_address: &str,
@@ -207,31 +207,23 @@ impl World {
         device_id.0
     }
 
-    pub(crate) async fn given_added_device(
-        &mut self,
-        device_type: &str,
-        address: Option<&str>,
-    ) -> u32 {
+    pub async fn given_added_device(&mut self, device_type: &str, address: Option<&str>) -> u32 {
         let id = self.when_add_device(device_type, address).await;
         self.then_add_device_succeeded(id);
         self.then_bluetooth_preset_is(id, None).await;
         id
     }
 
-    pub(crate) async fn when_client_connects(&mut self) {
+    pub async fn when_client_connects(&mut self) {
         self.client = Some(RootcanalTestClient::connect(self.test_port).await);
     }
 
-    pub(crate) async fn when_send_command(&mut self, name: &str, args: &[&str]) {
+    pub async fn when_send_command(&mut self, name: &str, args: &[&str]) {
         self.last_response =
             self.client.as_mut().expect("Client not connected").send_command(name, args).await;
     }
 
-    pub(crate) async fn when_add_device(
-        &mut self,
-        device_type: &str,
-        address: Option<&str>,
-    ) -> u32 {
+    pub async fn when_add_device(&mut self, device_type: &str, address: Option<&str>) -> u32 {
         let args = match address {
             Some(addr) => vec![device_type, addr],
             None => vec![device_type],
@@ -247,7 +239,7 @@ impl World {
         id
     }
 
-    pub(crate) async fn when_delete_device(&mut self, id: u32) {
+    pub async fn when_delete_device(&mut self, id: u32) {
         self.last_response = self
             .client
             .as_mut()
@@ -256,12 +248,12 @@ impl World {
             .await;
     }
 
-    pub(crate) async fn when_reset(&mut self) {
+    pub async fn when_reset(&mut self) {
         self.last_response =
             self.client.as_mut().expect("Client not connected").send_command("reset", &[]).await;
     }
 
-    pub(crate) async fn when_toggle_phy(&mut self, device_id: u32, phy_index: &str, enable: bool) {
+    pub async fn when_toggle_phy(&mut self, device_id: u32, phy_index: &str, enable: bool) {
         let cmd = if enable { "add_device_to_phy" } else { "del_device_from_phy" };
         self.last_response = self
             .client
@@ -271,7 +263,7 @@ impl World {
             .await;
     }
 
-    pub(crate) async fn when_set_device_configuration(&mut self, device_id: u32, preset: &str) {
+    pub async fn when_set_device_configuration(&mut self, device_id: u32, preset: &str) {
         self.last_response = self
             .client
             .as_mut()
@@ -280,13 +272,13 @@ impl World {
             .await;
     }
 
-    pub(crate) async fn when_send_close_test_channel(&mut self) {
+    pub async fn when_send_close_test_channel(&mut self) {
         let client = self.client.as_mut().expect("Client not connected");
         let payload = RootcanalTestClient::encode_command("CLOSE_TEST_CHANNEL", &[]);
         client.write_raw(&payload).await;
     }
 
-    pub(crate) async fn when_client_abruptly_disconnects_mid_command(&mut self) {
+    pub async fn when_client_abruptly_disconnects_mid_command(&mut self) {
         let mut client = RootcanalTestClient::connect(self.test_port).await;
         client.expect_welcome().await;
         client.write_raw(&[5u8]).await;
@@ -294,7 +286,7 @@ impl World {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    pub(crate) async fn when_send_pipelined_commands(&mut self, commands: &[(&str, &[&str])]) {
+    pub async fn when_send_pipelined_commands(&mut self, commands: &[(&str, &[&str])]) {
         let client = self.client.as_mut().expect("Client not connected");
         let mut pipeline = Vec::new();
         for (name, args) in commands {
@@ -308,7 +300,7 @@ impl World {
         }
     }
 
-    pub(crate) async fn when_concurrent_clients_send_command(&mut self, name: &str, args: &[&str]) {
+    pub async fn when_concurrent_clients_send_command(&mut self, name: &str, args: &[&str]) {
         let clients = std::mem::take(&mut self.concurrent_clients);
         let name = name.to_string();
         let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
@@ -333,15 +325,15 @@ impl World {
         }
     }
 
-    pub(crate) async fn then_welcome_received(&mut self) {
+    pub async fn then_welcome_received(&mut self) {
         self.client.as_mut().expect("Client not connected").expect_welcome().await;
     }
 
-    pub(crate) fn then_response_is(&self, expected: &str) {
+    pub fn then_response_is(&self, expected: &str) {
         assert_eq!(self.last_response, expected);
     }
 
-    pub(crate) fn then_response_starts_with(&self, prefix: &str) {
+    pub fn then_response_starts_with(&self, prefix: &str) {
         assert!(
             self.last_response.starts_with(prefix),
             "Expected response to start with '{}', got '{}'",
@@ -350,7 +342,7 @@ impl World {
         );
     }
 
-    pub(crate) fn then_add_device_succeeded(&self, device_id: u32) {
+    pub fn then_add_device_succeeded(&self, device_id: u32) {
         assert!(
             self.last_response.starts_with(&format!("{device_id}:hci_device_")),
             "Unexpected add response: {}",
@@ -358,19 +350,14 @@ impl World {
         );
     }
 
-    pub(crate) fn then_delete_device_response_is(&self, id: u32) {
+    pub fn then_delete_device_response_is(&self, id: u32) {
         assert_eq!(
             self.last_response,
             format!("TestCommandHandler 'del' called with device at index {id}")
         );
     }
 
-    pub(crate) fn then_toggle_phy_response_is(
-        &self,
-        device_id: u32,
-        phy_index: &str,
-        enable: bool,
-    ) {
+    pub fn then_toggle_phy_response_is(&self, device_id: u32, phy_index: &str, enable: bool) {
         let cmd = if enable { "add_device_to_phy" } else { "del_device_from_phy" };
         let expected = format!(
             "TestCommandHandler '{cmd}' called with device {device_id} and phy {phy_index}"
@@ -378,7 +365,7 @@ impl World {
         assert_eq!(self.last_response, expected);
     }
 
-    pub(crate) fn then_list_contains_device(&self, device_id: u32) {
+    pub fn then_list_contains_device(&self, device_id: u32) {
         let expected_device_row = format!("{device_id}:hci_device_{device_id}");
         assert!(self.last_response.contains("Devices:"), "Response missing Devices: category");
         assert!(
@@ -388,7 +375,7 @@ impl World {
         assert!(self.last_response.contains("Phys:"), "Response missing Phys: category");
     }
 
-    pub(crate) fn then_list_phy_contains_device(&self, phy_prefix: &str, device_id: u32) {
+    pub fn then_list_phy_contains_device(&self, phy_prefix: &str, device_id: u32) {
         let phy_line = self
             .last_response
             .lines()
@@ -402,7 +389,7 @@ impl World {
         );
     }
 
-    pub(crate) async fn then_client_stream_is_closed(&mut self) {
+    pub async fn then_client_stream_is_closed(&mut self) {
         let client = self.client.as_mut().expect("Client not connected");
         let mut buf = [0u8; 1];
         let read_result = client.stream.read(&mut buf).await;
@@ -410,7 +397,7 @@ impl World {
         assert_eq!(read_result.unwrap(), 0, "Expected EOF (connection closed by server)");
     }
 
-    pub(crate) fn then_pipelined_responses_contain(&self, expected_count: usize, substring: &str) {
+    pub fn then_pipelined_responses_contain(&self, expected_count: usize, substring: &str) {
         assert_eq!(self.pipelined_responses.len(), expected_count);
         for resp in &self.pipelined_responses {
             assert!(
@@ -420,14 +407,14 @@ impl World {
         }
     }
 
-    pub(crate) fn then_all_concurrent_responses_contain(&self, substring: &str) {
+    pub fn then_all_concurrent_responses_contain(&self, substring: &str) {
         assert!(!self.concurrent_responses.is_empty(), "No concurrent responses recorded");
         for (i, resp) in self.concurrent_responses.iter().enumerate() {
             assert!(resp.contains(substring), "Client {i} got invalid response: {resp}");
         }
     }
 
-    pub(crate) async fn then_bluetooth_le_enabled_is(&mut self, device_id: u32, expected: bool) {
+    pub async fn then_bluetooth_le_enabled_is(&mut self, device_id: u32, expected: bool) {
         for chip in self.bluetooth_chips(device_id).await {
             assert_eq!(
                 chip.is_le_enabled(),
@@ -440,11 +427,7 @@ impl World {
         }
     }
 
-    pub(crate) async fn then_bluetooth_classic_enabled_is(
-        &mut self,
-        device_id: u32,
-        expected: bool,
-    ) {
+    pub async fn then_bluetooth_classic_enabled_is(&mut self, device_id: u32, expected: bool) {
         for chip in self.bluetooth_chips(device_id).await {
             assert_eq!(
                 chip.is_classic_enabled(),
@@ -457,7 +440,7 @@ impl World {
         }
     }
 
-    pub(crate) async fn then_bluetooth_chip_enabled_is(&mut self, device_id: u32, expected: bool) {
+    pub async fn then_bluetooth_chip_enabled_is(&mut self, device_id: u32, expected: bool) {
         for chip in self.bluetooth_chips(device_id).await {
             assert_eq!(
                 chip.enabled, expected,
@@ -467,11 +450,7 @@ impl World {
         }
     }
 
-    pub(crate) async fn then_bluetooth_preset_is(
-        &mut self,
-        device_id: u32,
-        expected: Option<&str>,
-    ) {
+    pub async fn then_bluetooth_preset_is(&mut self, device_id: u32, expected: Option<&str>) {
         for chip in self.bluetooth_chips(device_id).await {
             if let Some(ChipVariant::Bluetooth(bluetooth)) = &chip.variant {
                 assert_eq!(
@@ -486,7 +465,7 @@ impl World {
         }
     }
 
-    pub(crate) async fn then_device_is_deleted(&mut self, id: u32) {
+    pub async fn then_device_is_deleted(&mut self, id: u32) {
         let device = self.device_client.get(DeviceId(id)).await.unwrap();
         assert!(device.is_none(), "Expected device {id} to be fully deleted");
     }

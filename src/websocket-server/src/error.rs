@@ -16,7 +16,7 @@ use http::header::ToStrError;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
-pub(crate) enum ServerError {
+pub enum ServerError {
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
     #[error("HTTP parse error: {0}")]

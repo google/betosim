@@ -31,7 +31,7 @@ const HWSIM_TX_STAT_ACK: u32 = 1 << 2;
 // and `mac80211` clears `count` to 0 (`struct ieee80211_tx_rate`).
 const UNUSED_TX_RATE: TxRate = TxRate { idx: (-1i8).cast_unsigned(), count: 0 };
 
-pub(super) fn create_hwsim_msg_with_attrs(
+pub fn create_hwsim_msg_with_attrs(
     frame: &HwsimFrame,
     ieee80211: &Ieee80211,
     dest_hwsim_addr: &MacAddress,
@@ -58,7 +58,7 @@ pub(super) fn create_hwsim_msg_with_attrs(
     Ok(hwsim_msg)
 }
 
-pub(super) fn parse_hwsim_frame(packet: &[u8], client_id: u32) -> WifiResult<HwsimFrame> {
+pub fn parse_hwsim_frame(packet: &[u8], client_id: u32) -> WifiResult<HwsimFrame> {
     let hwsim_msg = HwsimMsg::decode_full(packet).map_err(|e| WifiError::Internal(Box::from(e)))?;
     match hwsim_msg.hwsim_hdr.hwsim_cmd {
         HwsimCmd::Frame => {
@@ -105,7 +105,7 @@ pub fn create_hwsim_msg_from_frame(
     )
 }
 
-pub(super) fn create_hwsim_msg_from_frame_with_signal(
+pub fn create_hwsim_msg_from_frame_with_signal(
     ieee80211: &Ieee80211,
     dest_hwsim_addr: &MacAddress,
     freq: u32,
@@ -184,7 +184,7 @@ fn construct_hwsim_msg(
     Ok(HwsimMsg { nl_hdr, hwsim_hdr, attributes })
 }
 
-pub(super) fn build_tx_info(hwsim_msg: &HwsimMsg, acked: bool) -> WifiResult<HwsimMsg> {
+pub fn build_tx_info(hwsim_msg: &HwsimMsg, acked: bool) -> WifiResult<HwsimMsg> {
     let attrs = HwsimAttrSet::parse(&hwsim_msg.attributes)
         .map_err(|e| WifiError::Internal(Box::from(e.to_string())))?;
 
@@ -242,7 +242,7 @@ pub(super) fn build_tx_info(hwsim_msg: &HwsimMsg, acked: bool) -> WifiResult<Hws
 
 // mac80211_hwsim_config_mac_nl always populates ADDR_TRANSMITTER (radio)
 // and ADDR_RECEIVER (vif/scan).
-pub(super) fn parse_mac_addr_attrs(
+pub fn parse_mac_addr_attrs(
     cmd: HwsimCmd,
     raw_attrs: &[u8],
     client_id: u32,

@@ -37,7 +37,7 @@ use crate::{
 static STREAM_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BleStreamKind {
+pub enum BleStreamKind {
     Scan,
     Sniff,
 }
@@ -64,7 +64,7 @@ fn parse_query(query: Option<&str>, kind: BleStreamKind) -> Result<(Position, bo
     Ok((pos, active))
 }
 
-pub(super) async fn upgrade(
+pub async fn upgrade(
     device_client: &DeviceClient,
     mut req: Request<hyper::body::Incoming>,
     kind: BleStreamKind,

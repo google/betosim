@@ -36,17 +36,17 @@ fn encode_h4_packet(direction: Direction, data: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// PCAP writer for Bluetooth H4 packets.
-pub(crate) struct BluetoothH4Writer;
+pub struct BluetoothH4Writer;
 
 impl BluetoothH4Writer {
     /// Creates a new Bluetooth H4 PCAP writer.
     #[allow(clippy::new_ret_no_self)]
-    pub(crate) async fn new<P: AsRef<Path>>(path: P) -> io::Result<Box<dyn CaptureWriter>> {
+    pub async fn new<P: AsRef<Path>>(path: P) -> io::Result<Box<dyn CaptureWriter>> {
         let inner = PcapWriter::new(path, DataLinkType::BluetoothH4).await?;
         Ok(Box::new(inner.with_encoder(encode_h4_packet)))
     }
 
-    pub(crate) fn new_stream() -> (Box<dyn CaptureWriter>, mpsc::Receiver<Bytes>) {
+    pub fn new_stream() -> (Box<dyn CaptureWriter>, mpsc::Receiver<Bytes>) {
         let (inner, rx) = PcapWriter::new_stream(DataLinkType::BluetoothH4);
         (Box::new(inner.with_encoder(encode_h4_packet)), rx)
     }

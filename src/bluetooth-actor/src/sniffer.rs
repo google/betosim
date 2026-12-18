@@ -24,7 +24,7 @@ use rootcanal::Rootcanal;
 use tracing::debug;
 
 /// Creates a new `SnifferChip`.
-pub(crate) fn create(
+pub fn create(
     _rootcanal: &Rootcanal,
     chip_id: ChipId,
     _params: &SnifferParams,

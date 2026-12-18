@@ -407,7 +407,7 @@ impl World {
     }
 
     /// BDD Step: Invokes `ResourceClient::create` without a `ChipId` to exercise missing-ID validation.
-    pub(crate) async fn when_create_without_chip_id(
+    pub async fn when_create_without_chip_id(
         &self,
         kind: ChipKind,
         device_name: &str,
@@ -425,17 +425,17 @@ impl World {
     }
 
     /// BDD Step: Subscribes to the live stream and drains the initial PCAP global header.
-    pub(crate) async fn when_stream_capture_started(&self, chip_id: u32) -> mpsc::Receiver<Bytes> {
+    pub async fn when_stream_capture_started(&self, chip_id: u32) -> mpsc::Receiver<Bytes> {
         self.open_stream_and_read_header(chip_id).await.0
     }
 
     /// BDD Step: Subscribes to the live stream and returns the initial PCAP global header bytes.
-    pub(crate) async fn when_stream_header_received(&self, chip_id: u32) -> Bytes {
+    pub async fn when_stream_header_received(&self, chip_id: u32) -> Bytes {
         self.open_stream_and_read_header(chip_id).await.1
     }
 
     /// BDD Step: Sends a packet with an explicit timestamp through the chip's packet sender.
-    pub(crate) async fn when_timed_packet_is_sent(
+    pub async fn when_timed_packet_is_sent(
         &self,
         chip_id: u32,
         timestamp: SystemTime,
@@ -448,10 +448,7 @@ impl World {
     }
 
     /// BDD Step: Asserts a client call failed with `ChipError::InvalidArguments`.
-    pub(crate) fn then_error_is_invalid_arguments<T: std::fmt::Debug>(
-        &self,
-        res: Result<T, ClientError>,
-    ) {
+    pub fn then_error_is_invalid_arguments<T: std::fmt::Debug>(&self, res: Result<T, ClientError>) {
         let err = res.expect_err("Expected ClientError with ChipError::InvalidArguments");
         assert!(
             matches!(err.as_chip_error(), Some(ChipError::InvalidArguments(_))),
@@ -460,7 +457,7 @@ impl World {
     }
 
     /// BDD Step: Asserts the PCAP global header advertises the expected data link type.
-    pub(crate) fn then_pcap_header_dlt_is(&self, header_bytes: &[u8], expected_dlt: DataLinkType) {
+    pub fn then_pcap_header_dlt_is(&self, header_bytes: &[u8], expected_dlt: DataLinkType) {
         use zerocopy::FromBytes;
 
         let header = PcapHeader::read_from_bytes(header_bytes).unwrap();
@@ -468,7 +465,7 @@ impl World {
     }
 
     /// BDD Step: Asserts the next Bluetooth stream record carries the expected H4-sent payload.
-    pub(crate) async fn then_next_stream_bt_payload_is(
+    pub async fn then_next_stream_bt_payload_is(
         &self,
         rx: &mut mpsc::Receiver<Bytes>,
         expected_payload: &[u8],

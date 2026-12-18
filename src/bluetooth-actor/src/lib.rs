@@ -143,7 +143,7 @@ mod utils;
 mod beacon_utils;
 mod client;
 
-pub(crate) use actions::{BluetoothAction, BluetoothActionResult};
+use actions::{BluetoothAction, BluetoothActionResult};
 pub use beacon_utils::{REPORT_ADDR_OFFSET, REPORT_NUM_REPORTS_OFFSET, is_le_advertising_report};
 pub use bluetooth_actor::BluetoothActor;
 pub use client::BluetoothClient;

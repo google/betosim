@@ -45,12 +45,12 @@ enum ConnectorTarget {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct PlatformTasks {
+pub struct PlatformTasks {
     test_task: Option<JoinHandle<()>>,
 }
 
 impl PlatformTasks {
-    pub(crate) fn abort(&self) {
+    pub fn abort(&self) {
         if let Some(task) = &self.test_task {
             task.abort();
         }
@@ -63,14 +63,11 @@ impl Drop for PlatformTasks {
     }
 }
 
-pub(crate) fn preflight_check(_args: &Args) -> Result<(), RunResult> {
+pub fn preflight_check(_args: &Args) -> Result<(), RunResult> {
     Ok(())
 }
 
-pub(crate) fn init_transport_listeners(
-    args: &Args,
-    streams: &mut Streams,
-) -> std::future::Ready<()> {
+pub fn init_transport_listeners(args: &Args, streams: &mut Streams) -> std::future::Ready<()> {
     #[cfg(unix)]
     if let Some(fd_startup_str) = &args.fd_startup_str {
         init_dualfd_listener(fd_startup_str, streams);
@@ -104,7 +101,7 @@ fn init_dualfd_listener(fd_startup_str: &str, streams: &mut Streams) {
     }
 }
 
-pub(crate) fn start_servers(
+pub fn start_servers(
     args: &Args,
     instance_num: u16,
     device_client: &DeviceClient,
@@ -136,12 +133,12 @@ pub(crate) fn start_servers(
 }
 
 #[must_use]
-pub(crate) const fn should_start_tcp_listener(_resolved_tcp_port: Option<u16>) -> bool {
+pub const fn should_start_tcp_listener(_resolved_tcp_port: Option<u16>) -> bool {
     true
 }
 
 #[must_use]
-pub(crate) const fn default_test_beacons() -> bool {
+pub const fn default_test_beacons() -> bool {
     true
 }
 
@@ -158,7 +155,7 @@ pub(crate) const fn default_test_beacons() -> bool {
 ///
 /// As a side effect on Cuttlefish, this redirects daemon logs for the connector
 /// instance before establishing packet bridges.
-pub(crate) async fn run_connector_mode_if_requested(args: &Args) -> Option<RunResult> {
+pub async fn run_connector_mode_if_requested(args: &Args) -> Option<RunResult> {
     let connector_instance = args.connector_instance?;
     crate::netsimd::NetsimDaemon::redirect_daemon_logs(args, Some(connector_instance));
     info!("netsim startup (Connector mode)");

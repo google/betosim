@@ -168,7 +168,7 @@ pub const DEFAULT_BEARER_ID: u32 = 5;
 
 // Boot & Chained Radio Reset Constants
 // Mirrors initSequence in device/generic/goldfish/hals/radio/main.cpp.
-pub(crate) const COLD_BOOT_INIT_COMMANDS: &[&str] = &[
+pub const COLD_BOOT_INIT_COMMANDS: &[&str] = &[
     "ATE0Q0V1",
     "AT+CMEE=1",
     "AT+CREG=2",
@@ -184,6 +184,6 @@ pub(crate) const COLD_BOOT_INIT_COMMANDS: &[&str] = &[
     "AT+CGEREP=1,0",
     "AT+CMGF=0",
 ];
-pub(crate) const INVALID_CTEC_CMD: &str = "AT+CTEC=99";
-pub(crate) const NETWORK_ATTACH_WAIT_MS: u64 = 15;
-pub(crate) const LTE_ACT_EUTRAN: u8 = 7;
+pub const INVALID_CTEC_CMD: &str = "AT+CTEC=99";
+pub const NETWORK_ATTACH_WAIT_MS: u64 = 15;
+pub const LTE_ACT_EUTRAN: u8 = 7;

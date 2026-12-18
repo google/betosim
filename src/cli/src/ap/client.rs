@@ -25,11 +25,7 @@ fn parse_channel(ch: u32) -> Result<u8> {
         .map_err(|_err| crate::error::Error::from(format!("Invalid channel {ch}: must be 0..=255")))
 }
 
-pub(crate) fn execute(
-    cmd: &ApCommand,
-    rest_client: &NetsimRestClient,
-    verbose: bool,
-) -> Result<()> {
+pub fn execute(cmd: &ApCommand, rest_client: &NetsimRestClient, verbose: bool) -> Result<()> {
     match cmd {
         ApCommand::List(args) => {
             crate::repeat(args.continuous, || {

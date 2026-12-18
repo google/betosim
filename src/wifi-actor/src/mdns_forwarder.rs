@@ -39,7 +39,7 @@ fn resolve_mdns_source_ip(_src_ip: Ipv4Addr) -> Ipv4Addr {
     SLIRP_GATEWAY_IP
 }
 
-pub(crate) fn create_mdns_frame(packet: &[u8], ip_addr: Ipv4Addr) -> Vec<u8> {
+pub fn create_mdns_frame(packet: &[u8], ip_addr: Ipv4Addr) -> Vec<u8> {
     let src_ip = resolve_mdns_source_ip(ip_addr);
     PacketBuilder::new(MDNS_MULTICAST_MAC, MDNS_SRC_MAC, ether_type::IPV4)
         .ipv4(src_ip.octets(), MDNS_IP.octets(), IP_P_UDP)
@@ -163,7 +163,7 @@ fn to_nonblocking_tokio_udp(socket: socket2::Socket) -> Result<tokio::net::UdpSo
         .map_err(|e| format!("Failed to convert to tokio socket: {e:?}"))
 }
 
-pub(crate) async fn run_mdns_forwarder(tx: UnboundedSender<Bytes>) -> Result<(), String> {
+pub async fn run_mdns_forwarder(tx: UnboundedSender<Bytes>) -> Result<(), String> {
     // Setup socket using socket2 for REUSEPORT/REUSEADDR and JoinMulticast
     let domain = socket2::Domain::IPV4;
     let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
@@ -189,7 +189,7 @@ pub(crate) async fn run_mdns_forwarder(tx: UnboundedSender<Bytes>) -> Result<(),
 }
 
 #[cfg(any(test, feature = "testing"))]
-pub(crate) async fn run_mdns_forwarder_on_socket(
+pub async fn run_mdns_forwarder_on_socket(
     mut socket: tokio::net::UdpSocket,
     tx: UnboundedSender<Bytes>,
 ) -> Result<(), String> {

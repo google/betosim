@@ -20,10 +20,10 @@ use netsim_packets::{
 };
 use serde::Serialize;
 
-pub(super) const H4_EVENT_PACKET_TYPE: u8 = 0x04;
+pub const H4_EVENT_PACKET_TYPE: u8 = 0x04;
 const SCAN_RSP_KEY_OFFSET: u16 = 0x0100;
 
-pub(super) struct BleEvent {
+pub struct BleEvent {
     timestamp_str: String,
     addr_display: String,
     event_type_str: String,
@@ -39,7 +39,7 @@ struct AdPayload {
     decoded_val: String,
 }
 
-pub(super) fn parse_scan_packet(
+pub fn parse_scan_packet(
     packet: &[u8],
     duration: std::time::Duration,
     verbose: bool,
@@ -185,7 +185,7 @@ fn format_hex_data(data: &[u8]) -> String {
     out
 }
 
-pub(super) fn write_json_event(
+pub fn write_json_event(
     writer: &mut impl Write,
     event: &BleEvent,
     verbose: bool,
@@ -239,7 +239,7 @@ pub(super) fn write_json_event(
     }
 }
 
-pub(super) fn write_sniff_packet(
+pub fn write_sniff_packet(
     writer: &mut impl Write,
     packet: &[u8],
     duration: std::time::Duration,

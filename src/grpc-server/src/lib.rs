@@ -14,21 +14,21 @@
 
 #![deny(unsafe_code)]
 
-pub(crate) mod frontend;
+mod frontend;
 
-pub(crate) mod access_point;
-pub(crate) mod ble_service;
+mod access_point;
+mod ble_service;
 pub mod casimir;
-pub(crate) mod cell;
+mod cell;
 mod err;
-pub(crate) mod frontend_converter;
+mod frontend_converter;
 pub mod nfc;
-pub(crate) mod packet_stream_converter;
-pub(crate) mod reflection;
-pub(crate) mod wifi;
+mod packet_stream_converter;
+mod reflection;
+mod wifi;
 
-pub(crate) mod packet_streamer;
-pub(crate) mod server;
+mod packet_streamer;
+mod server;
 
 pub use packet_streamer::{ChannelTransportListener, PacketStreamerService};
 pub use server::{start, start_ephemeral_loopback_server};

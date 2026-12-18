@@ -17,7 +17,7 @@ use std::sync::Arc;
 use common::util::netsim_logger::{ErrorStatsLayer, ErrorStatsTable};
 use tracing_subscriber::layer::SubscriberExt;
 
-pub(crate) fn setup_error_stats_test()
+pub fn setup_error_stats_test()
 -> (Arc<ErrorStatsTable>, impl tracing::Subscriber + Send + Sync, tracing::Dispatch) {
     let table = Arc::new(ErrorStatsTable::new());
     let subscriber =

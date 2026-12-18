@@ -82,20 +82,20 @@ pub trait Context<T: ActorService>: Send + 'static {
     fn cancel_timer(&mut self, key: TimerKey);
 }
 
-pub(crate) struct FrameworkContext<T: ActorService> {
-    pub(crate) interval: tokio::time::Interval,
-    pub(crate) streams: StreamMap<T::Id, StreamNotifyClose<BoxStream>>,
-    pub(crate) typed_streams: StreamMap<usize, StreamNotifyClose<BoxTypedStream<T::TypedStream>>>,
-    pub(crate) shutdown_tx: Option<oneshot::Sender<()>>,
-    pub(crate) tasks: tokio::task::JoinSet<T::Id>,
-    pub(crate) task_handles: std::collections::HashMap<T::Id, tokio::task::AbortHandle>,
-    pub(crate) timers: DelayQueue<TimerCallback<T>>,
+pub struct FrameworkContext<T: ActorService> {
+    pub interval: tokio::time::Interval,
+    pub streams: StreamMap<T::Id, StreamNotifyClose<BoxStream>>,
+    pub typed_streams: StreamMap<usize, StreamNotifyClose<BoxTypedStream<T::TypedStream>>>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    pub tasks: tokio::task::JoinSet<T::Id>,
+    pub task_handles: std::collections::HashMap<T::Id, tokio::task::AbortHandle>,
+    pub timers: DelayQueue<TimerCallback<T>>,
 }
 
 impl<T: ActorService> FrameworkContext<T> {
     /// Creates a new FrameworkContext with default settings.
     /// Returns the FrameworkContext and a shutdown receiver.
-    pub(crate) fn new() -> (Self, oneshot::Receiver<()>) {
+    pub fn new() -> (Self, oneshot::Receiver<()>) {
         // Default interval is effectively "never" (10 years)
         let mut interval =
             tokio::time::interval(std::time::Duration::from_secs(365 * 10 * 24 * 60 * 60));
@@ -117,7 +117,7 @@ impl<T: ActorService> FrameworkContext<T> {
         )
     }
 
-    pub(crate) fn take_task_result(
+    pub fn take_task_result(
         &mut self,
         res: Result<(tokio::task::Id, T::Id), JoinError>,
     ) -> Option<T::Id> {

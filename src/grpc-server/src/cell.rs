@@ -25,13 +25,13 @@ use protobuf::well_known_types::empty::Empty;
 use crate::err::{Code, log_actor_error};
 
 #[derive(Clone)]
-pub(crate) struct CellServiceImpl {
+pub struct CellServiceImpl {
     client: CellClient,
     device_client: DeviceClient,
 }
 
 impl CellServiceImpl {
-    pub(crate) fn new(client: CellClient, device_client: DeviceClient) -> Self {
+    pub fn new(client: CellClient, device_client: DeviceClient) -> Self {
         Self { client, device_client }
     }
 }

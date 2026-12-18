@@ -227,7 +227,7 @@ impl MockClientState {
 }
 
 #[must_use]
-pub(crate) struct WorldBuilder {
+pub struct WorldBuilder {
     failing_chip: Option<(ChipKind, FailingChipMode)>,
     missing_chip: Option<ChipKind>,
     startup_timeout: Option<time::Duration>,
@@ -238,12 +238,12 @@ pub(crate) struct WorldBuilder {
 }
 
 impl WorldBuilder {
-    pub(crate) fn stats_path(mut self, path: std::path::PathBuf) -> Self {
+    pub fn stats_path(mut self, path: std::path::PathBuf) -> Self {
         self.stats_path = Some(path);
         self
     }
 
-    pub(crate) fn frontend_stats(mut self, stats: Arc<netsim_model::FrontendStats>) -> Self {
+    pub fn frontend_stats(mut self, stats: Arc<netsim_model::FrontendStats>) -> Self {
         self.frontend_stats = Some(stats);
         self
     }
@@ -258,7 +258,7 @@ impl WorldBuilder {
         self
     }
 
-    pub(crate) async fn spawn(self) -> World {
+    pub async fn spawn(self) -> World {
         let (link_client, link_state) = World::create_default_link_client_and_state();
         let state = MockClientState::new(link_state);
         let mut chip_clients = World::create_default_chip_clients_with_stats(
@@ -335,7 +335,7 @@ impl World {
         self.stats_file_to_cleanup = None;
     }
 
-    pub(crate) async fn new_with_cellular() -> Self {
+    pub async fn new_with_cellular() -> Self {
         let (link_client, link_state) = Self::create_default_link_client_and_state();
         let state = MockClientState::new(link_state);
         let chip_state = MockChipState {
@@ -508,7 +508,7 @@ impl World {
         }
     }
 
-    pub(crate) fn builder() -> WorldBuilder {
+    pub fn builder() -> WorldBuilder {
         WorldBuilder {
             failing_chip: None,
             missing_chip: None,
@@ -584,12 +584,12 @@ impl World {
         Self::with_clients(Self::create_default_chip_clients(), mock_link).await
     }
 
-    pub(crate) fn given_isolated_error_stats()
+    pub fn given_isolated_error_stats()
     -> (Arc<ErrorStatsTable>, common::util::netsim_logger::IsolatedErrorStatsGuard) {
         common::util::netsim_logger::isolated_error_stats()
     }
 
-    pub(crate) fn wifi_variant() -> device_api::ChipCreateVariant {
+    pub fn wifi_variant() -> device_api::ChipCreateVariant {
         device_api::ChipCreateVariant::Wifi(Default::default())
     }
 
@@ -614,7 +614,7 @@ impl World {
         );
     }
 
-    pub(crate) fn then_error_stats_recorded(table: &ErrorStatsTable, codes: &[u32]) {
+    pub fn then_error_stats_recorded(table: &ErrorStatsTable, codes: &[u32]) {
         assert_eq!(table.snapshot(), codes.iter().map(|&c| (c, 1)).collect::<Vec<_>>());
     }
 
@@ -630,7 +630,7 @@ impl World {
         assert_eq!(table.snapshot(), expected.into_iter().collect::<Vec<_>>());
     }
 
-    pub(crate) async fn then_stats_file_written(&self) {
+    pub async fn then_stats_file_written(&self) {
         let path = self.stats_path.as_ref().expect("Stats path not set in World");
         assert!(Self::get_stats_from_file(path).await.is_object());
     }
@@ -675,7 +675,7 @@ impl World {
         clients
     }
 
-    pub(crate) fn create_default_mock_chip(
+    fn create_default_mock_chip(
         radio_stats: Arc<std::sync::Mutex<Vec<netsim_model::NetsimRadioStats>>>,
         wifi_stats: Arc<std::sync::Mutex<HashMap<u32, netsim_proto::stats::WifiStats>>>,
         mock_chips: Arc<std::sync::Mutex<HashMap<netsim_model::ChipId, netsim_model::Chip>>>,
@@ -1172,7 +1172,7 @@ impl World {
         self.when_add_stream_chip(device_guid, chip_name, ChipKind::WIFI).await
     }
 
-    pub(crate) async fn given_stream_chip_with_device_name(
+    pub async fn given_stream_chip_with_device_name(
         &self,
         g: &str,
         device_name: &str,
@@ -1184,16 +1184,16 @@ impl World {
         (dev_id, chip_id, tx)
     }
 
-    pub(crate) async fn given_stream_chip(&self, g: &str, n: &str, k: ChipKind) -> StreamChip {
+    pub async fn given_stream_chip(&self, g: &str, n: &str, k: ChipKind) -> StreamChip {
         self.given_stream_chip_with_device_name(g, "test-dev", n, k).await
     }
 
-    pub(crate) async fn given_wifi_id(&self, guid: &str, name: &str) -> (DeviceId, ChipId) {
+    pub async fn given_wifi_id(&self, guid: &str, name: &str) -> (DeviceId, ChipId) {
         let dev_id = self.when_add_wifi_chip(guid, name).await;
         (dev_id, self.given_first_chip_id(dev_id).await)
     }
 
-    pub(crate) async fn when_add_stream_chip_with_device_name(
+    pub async fn when_add_stream_chip_with_device_name(
         &self,
         g: &str,
         device_name: &str,
@@ -1204,35 +1204,35 @@ impl World {
         (dev_id, tx)
     }
 
-    pub(crate) async fn when_add_stream_chip(&self, g: &str, n: &str, k: ChipKind) -> StreamAdd {
+    pub async fn when_add_stream_chip(&self, g: &str, n: &str, k: ChipKind) -> StreamAdd {
         let (dev_id, _, tx) = self.given_stream_chip(g, n, k).await;
         (dev_id, tx)
     }
 
-    pub(crate) async fn when_try_add_stream_chip(&self, guid: &str, name: &str, kind: ChipKind) {
+    pub async fn when_try_add_stream_chip(&self, guid: &str, name: &str, kind: ChipKind) {
         let (params, _tx) =
             Self::create_stream_params_with_device_name(guid, "test-dev", name, kind);
         *self.last_error.lock().unwrap() = self.client.add_chip(params).await.err();
     }
 
-    pub(crate) async fn when_try_add_chip_by_guid(&self, guid: &str, name: &str, kind: ChipKind) {
+    pub async fn when_try_add_chip_by_guid(&self, guid: &str, name: &str, kind: ChipKind) {
         let params = Self::create_chip_params_with_device_name(guid, "test-dev", name, kind);
         *self.last_error.lock().unwrap() = self.client.add_chip(params).await.err();
     }
 
-    pub(crate) fn given_cellular_create_will_fail(&self) {
+    pub fn given_cellular_create_will_fail(&self) {
         self.cellular_fail_create.store(true, Ordering::Relaxed);
     }
 
-    pub(crate) fn when_restore_cellular_create(&self) {
+    pub fn when_restore_cellular_create(&self) {
         self.cellular_fail_create.store(false, Ordering::Relaxed);
     }
 
-    pub(crate) fn then_device_ids_match(&self, a: DeviceId, b: DeviceId) {
+    pub fn then_device_ids_match(&self, a: DeviceId, b: DeviceId) {
         assert_eq!(a, b, "Expected device IDs {a:?} and {b:?} to match");
     }
 
-    pub(crate) async fn then_chip_ok(&self, dev: DeviceId, old: ChipId, n: &str, k: ChipKind) {
+    pub async fn then_chip_ok(&self, dev: DeviceId, old: ChipId, n: &str, k: ChipKind) {
         let d = self.client.get(dev).await.unwrap().unwrap();
         assert_eq!(d.chips.len(), 1);
         let new_id = ChipId(d.chips[0].id);
@@ -1242,7 +1242,7 @@ impl World {
         self.then_device_has_chip(dev, new_id, n, k).await;
     }
 
-    pub(crate) async fn then_coexists(&self, dev: DeviceId, other: ChipId, n: &str, k: ChipKind) {
+    pub async fn then_coexists(&self, dev: DeviceId, other: ChipId, n: &str, k: ChipKind) {
         let d = self.client.get(dev).await.unwrap().unwrap();
         let chip = d.chips.iter().find(|c| c.kind == k && c.name == n).unwrap();
         let id = ChipId(chip.id);
@@ -1251,11 +1251,11 @@ impl World {
         assert_eq!(chip.kind, k);
     }
 
-    pub(crate) async fn when_record_last_modified(&self) -> std::time::SystemTime {
+    pub async fn when_record_last_modified(&self) -> std::time::SystemTime {
         self.given_recorded_last_modified().await
     }
 
-    pub(crate) async fn when_advance_modification_clock(&self) {
+    pub async fn when_advance_modification_clock(&self) {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 
@@ -1537,7 +1537,7 @@ impl World {
         );
     }
 
-    pub(crate) async fn then_radio_stats_are(&self, dev: DeviceId, arch: u64, act: u64) {
+    pub async fn then_radio_stats_are(&self, dev: DeviceId, arch: u64, act: u64) {
         let path = self.stats_path.as_ref().expect("Stats path not set in World");
         let expected = vec![Some(arch), Some(act)];
         let mut last_actual = Vec::new();
@@ -1558,7 +1558,7 @@ impl World {
         assert_eq!(last_actual, expected, "radio_stats mismatch for device {dev}");
     }
 
-    pub(crate) async fn given_tx(&self, dev: DeviceId, tx: &StreamTx, n: usize, p: &'static [u8]) {
+    pub async fn given_tx(&self, dev: DeviceId, tx: &StreamTx, n: usize, p: &'static [u8]) {
         for _ in 0..n {
             tx.send(Bytes::from_static(p)).expect("send packet");
         }
@@ -1780,7 +1780,7 @@ impl World {
         wifi_stats_map.insert(chip_id, stats);
     }
 
-    pub(crate) async fn given_wifi_tx_frames_primed(&self, frames_tx: i32) {
+    pub async fn given_wifi_tx_frames_primed(&self, frames_tx: i32) {
         let device_id = self.current_device_id.expect("No current device set in World");
         let device =
             self.client.get(device_id).await.expect("RPC failed").expect("Device not found");
@@ -2638,11 +2638,7 @@ impl World {
         );
     }
 
-    pub(crate) fn then_error_is_duplicate_chip_of(
-        &self,
-        expected_kind: ChipKind,
-        expected_name: &str,
-    ) {
+    pub fn then_error_is_duplicate_chip_of(&self, expected_kind: ChipKind, expected_name: &str) {
         self.assert_duplicate_chip(Some(expected_kind), expected_name);
     }
 
@@ -2682,7 +2678,7 @@ impl World {
         self.then_error_is_actor_communication_with("");
     }
 
-    pub(crate) fn then_error_is_actor_communication_with(&self, expected_msg: &str) {
+    pub fn then_error_is_actor_communication_with(&self, expected_msg: &str) {
         let err_guard = self.last_error.lock().unwrap();
         let err = err_guard.as_ref().expect("Expected error, but last_error was None");
         assert!(

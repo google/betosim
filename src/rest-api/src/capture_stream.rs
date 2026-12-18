@@ -47,7 +47,7 @@ fn parse_chip_id(query: Option<&str>) -> Option<u32> {
 /// Handles `GET /v1/capture`: validates the RFC 6455 Section 4.2.1 opening
 /// handshake, subscribes to the chip's capture stream, and spawns the task
 /// that forwards PCAP records over the upgraded connection.
-pub(super) async fn upgrade(
+pub async fn upgrade(
     capture_client: &CaptureClient,
     mut req: Request<hyper::body::Incoming>,
 ) -> Response<Full<Bytes>> {
@@ -76,12 +76,12 @@ pub(super) async fn upgrade(
     resp
 }
 
-pub(super) enum Handshake {
+pub enum Handshake {
     Upgrade(Response<Full<Bytes>>),
     Reject(Response<Full<Bytes>>),
 }
 
-pub(super) fn switching_protocols(headers: &HeaderMap) -> Handshake {
+pub fn switching_protocols(headers: &HeaderMap) -> Handshake {
     let key = match validate_upgrade_request(
         headers.iter().map(|(name, value)| (name.as_str(), value.as_bytes())),
     ) {

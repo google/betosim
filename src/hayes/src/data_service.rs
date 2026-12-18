@@ -295,7 +295,7 @@ impl crate::DataBearerState for DataService {
 impl DataService {
     // --- Pure command handlers ---
 
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.pdp_contexts.clear();
         self.ps_attached = true;
     }
@@ -372,7 +372,7 @@ impl DataService {
         Ok(())
     }
 
-    pub(crate) fn handle_set_pdp_context_activate(
+    fn handle_set_pdp_context_activate(
         &mut self,
         cid: u8,
         state: bool,
@@ -423,7 +423,7 @@ impl DataService {
         if self.pdp_contexts.contains_key(&cid) { Ok(None) } else { Err(ExecutionResult::error()) }
     }
 
-    pub(crate) fn handle_enter_data_state(
+    fn handle_enter_data_state(
         &self,
         l2p: Option<QuotedString<'_>>,
         cid: Option<u8>,
@@ -502,11 +502,7 @@ impl DataService {
         }
     }
 
-    pub(crate) fn handle_gprs_dial(
-        &mut self,
-        number: &str,
-        radio: &impl RadioAdmission,
-    ) -> DataResult {
+    pub fn handle_gprs_dial(&mut self, number: &str, radio: &impl RadioAdmission) -> DataResult {
         self.check_data_admission(radio)?;
         if let Some(context) =
             parse_cid_from_gprs_dial(number).and_then(|cid| self.pdp_contexts.get_mut(&cid))
@@ -517,7 +513,7 @@ impl DataService {
         Err(ExecutionResult::error())
     }
 
-    pub(crate) fn execute(
+    pub fn execute(
         &mut self,
         command: &DataCommand<'_>,
         radio_service: &impl RadioAdmission,

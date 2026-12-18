@@ -45,17 +45,17 @@ fn encode_wifi_packet(_direction: Direction, data: &[u8]) -> Option<Vec<u8>> {
 /// PCAP writer for Wi-Fi packets.
 ///
 /// Wraps IEEE 802.11 packets with a Radiotap header.
-pub(crate) struct WifiPcapWriter;
+pub struct WifiPcapWriter;
 
 impl WifiPcapWriter {
     /// Creates a new Wi-Fi PCAP writer.
     #[allow(clippy::new_ret_no_self)]
-    pub(crate) async fn new<P: AsRef<Path>>(path: P) -> Result<Box<dyn CaptureWriter>> {
+    pub async fn new<P: AsRef<Path>>(path: P) -> Result<Box<dyn CaptureWriter>> {
         let inner = PcapWriter::new(path, DataLinkType::Ieee80211Radio).await?;
         Ok(Box::new(inner.with_encoder(encode_wifi_packet)))
     }
 
-    pub(crate) fn new_stream() -> (Box<dyn CaptureWriter>, mpsc::Receiver<Bytes>) {
+    pub fn new_stream() -> (Box<dyn CaptureWriter>, mpsc::Receiver<Bytes>) {
         let (inner, rx) = PcapWriter::new_stream(DataLinkType::Ieee80211Radio);
         (Box::new(inner.with_encoder(encode_wifi_packet)), rx)
     }

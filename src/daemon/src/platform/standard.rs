@@ -25,13 +25,13 @@ use packet_stream::{StreamAddress, Streams};
 use crate::{args::Args, netsimd::RunResult};
 
 #[derive(Debug, Default)]
-pub(crate) struct PlatformTasks;
+pub struct PlatformTasks;
 
 impl PlatformTasks {
-    pub(crate) fn abort(&self) {}
+    pub fn abort(&self) {}
 }
 
-pub(crate) fn preflight_check(args: &Args) -> Result<(), RunResult> {
+pub fn preflight_check(args: &Args) -> Result<(), RunResult> {
     #[cfg(target_os = "linux")]
     if let Some(tap_config) = args.wifi.resolved_tap()
         && let Err(error) = wifi_actor::TapGateway::preflight_check(&tap_config)
@@ -43,7 +43,7 @@ pub(crate) fn preflight_check(args: &Args) -> Result<(), RunResult> {
     Ok(())
 }
 
-pub(crate) fn init_transport_listeners(_args: &Args, _streams: &mut Streams) -> Ready<()> {
+pub fn init_transport_listeners(_args: &Args, _streams: &mut Streams) -> Ready<()> {
     ready(())
 }
 
@@ -59,11 +59,11 @@ pub(crate) fn init_transport_listeners(_args: &Args, _streams: &mut Streams) -> 
 /// - `Some(result)`: Connector mode ran to completion and the caller must
 ///   return `result` immediately without starting the primary daemon (never
 ///   returned on standard builds).
-pub(crate) fn run_connector_mode_if_requested(_args: &Args) -> Ready<Option<RunResult>> {
+pub fn run_connector_mode_if_requested(_args: &Args) -> Ready<Option<RunResult>> {
     ready(None)
 }
 
-pub(crate) fn start_servers(
+pub fn start_servers(
     _args: &Args,
     _instance_num: u16,
     _device_client: &DeviceClient,
@@ -74,12 +74,12 @@ pub(crate) fn start_servers(
 }
 
 #[must_use]
-pub(crate) const fn should_start_tcp_listener(resolved_tcp_port: Option<u16>) -> bool {
+pub const fn should_start_tcp_listener(resolved_tcp_port: Option<u16>) -> bool {
     resolved_tcp_port.is_some()
 }
 
 #[must_use]
-pub(crate) const fn default_test_beacons() -> bool {
+pub const fn default_test_beacons() -> bool {
     false
 }
 

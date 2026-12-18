@@ -247,7 +247,7 @@ impl FetchedChipRadioData {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct InternalDevice {
+pub struct InternalDevice {
     device: device_api::Device,
     create_params: Option<DeviceCreate>,
     guid: Option<String>,

@@ -450,7 +450,7 @@ fn run(args: NetsimArgs) -> Result<()> {
 }
 
 /// Runs `f` once, or once a second until it fails when `continuous` is set.
-pub(crate) fn repeat(continuous: bool, mut f: impl FnMut() -> Result<()>) -> Result<()> {
+fn repeat(continuous: bool, mut f: impl FnMut() -> Result<()>) -> Result<()> {
     loop {
         f()?;
         if !continuous {

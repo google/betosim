@@ -46,7 +46,7 @@ use crate::{Connector, Error, Result};
 type RawDescriptor = i32;
 
 /// Proxy configuration
-pub(crate) struct ProxyConfig {
+pub struct ProxyConfig {
     addr: SocketAddr,
     username: Option<String>,
     password: Option<String>,
@@ -54,7 +54,7 @@ pub(crate) struct ProxyConfig {
 
 impl ProxyConfig {
     /// Converts this configuration into a `Connector`.
-    pub(crate) fn into_connector(self) -> Connector {
+    pub fn into_connector(self) -> Connector {
         Connector::new(self.addr, self.username, self.password)
     }
     /// Parses a proxy configuration string and returns a `ProxyConfig` struct.
@@ -80,7 +80,7 @@ impl ProxyConfig {
     /// # Errors
     /// Returns an [Error] if the input string is not in a
     /// valid format or if the hostname/port resolution fails.
-    pub(crate) fn from_string(config_string: &str) -> Result<ProxyConfig> {
+    pub fn from_string(config_string: &str) -> Result<ProxyConfig> {
         let normalized = if config_string.contains("://") {
             config_string.to_string()
         } else {
@@ -128,7 +128,7 @@ impl ProxyConfig {
 }
 
 /// Convert TcpStream to RawDescriptor (i32)
-pub(crate) fn into_raw_descriptor(stream: TcpStream) -> Result<RawDescriptor> {
+pub fn into_raw_descriptor(stream: TcpStream) -> Result<RawDescriptor> {
     let std_stream = stream.into_std()?;
     std_stream.set_nonblocking(false)?;
 

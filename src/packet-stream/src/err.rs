@@ -24,7 +24,7 @@
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 #[cfg_attr(not(all(unix, feature = "cuttlefish")), allow(dead_code))]
-pub(crate) enum Code {
+pub enum Code {
     // +0001..+1999: Config & Input (`+000..=+499`; `30_000` is reserved fallback)
     /// Invalid HCI H4 indicator byte triggered recovery; counted once per
     /// continuous recovery episode until an HCI Reset resyncs the stream.

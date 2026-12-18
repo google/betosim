@@ -51,25 +51,25 @@
 //! By maintaining this structure, we ensure a stable foundation and prevent
 //! circular dependencies.
 
-pub(crate) mod ap;
-pub(crate) mod bluetooth;
-pub(crate) mod cell;
-pub(crate) mod cellular_data;
-pub(crate) mod chip;
-pub(crate) mod chip_error;
-pub(crate) mod client_error;
-pub(crate) mod device;
-pub(crate) mod device_error;
-pub(crate) mod err;
-pub(crate) mod ethernet;
-pub(crate) mod initial_info;
-pub(crate) mod link;
-pub(crate) mod macros;
-pub(crate) mod nfc;
-pub(crate) mod packet_streamer;
-pub(crate) mod stats;
-pub(crate) mod uwb;
-pub(crate) mod wifi;
+mod ap;
+mod bluetooth;
+mod cell;
+mod cellular_data;
+mod chip;
+mod chip_error;
+mod client_error;
+mod device;
+mod device_error;
+mod err;
+mod ethernet;
+mod initial_info;
+mod link;
+mod macros;
+mod nfc;
+mod packet_streamer;
+mod stats;
+mod uwb;
+mod wifi;
 
 // Explicit Facade Exports
 

@@ -62,10 +62,10 @@ const ICMPV6_CODE_NONE: u8 = 0;
 const HWSIM_TX_STAT_ACK: u32 = 1 << 2;
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct TestApId(u32);
+pub struct TestApId(u32);
 
 impl TestApId {
-    pub(crate) const fn new(id: u32) -> Self {
+    pub const fn new(id: u32) -> Self {
         Self(id)
     }
 }
@@ -266,10 +266,7 @@ async fn recv_tx_info_acked(chip: &mut ChipChannels, context: &str) -> bool {
     recv_tx_info_acked_skipping_ap_background(chip, None, context).await
 }
 
-pub(crate) fn decode_ftm_response(
-    frame: &[u8],
-    context: &str,
-) -> (MacHeader3Addr, FineTimingMeasurement) {
+fn decode_ftm_response(frame: &[u8], context: &str) -> (MacHeader3Addr, FineTimingMeasurement) {
     let (mac, action_payload) =
         MacHeader3Addr::read_from_prefix(frame).expect("Valid 802.11 header");
     let (action_hdr, ftm_bytes) =
@@ -447,7 +444,7 @@ impl World {
         Self::new_internal_with_error_stats(None, true).await
     }
 
-    pub(crate) async fn new_with_host_mdns_forwarder() -> Self {
+    pub async fn new_with_host_mdns_forwarder() -> Self {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
             .await
             .expect("Failed to bind loopback host mDNS socket");
@@ -772,7 +769,7 @@ impl World {
         id.0
     }
 
-    pub(crate) async fn given_an_open_ap(&mut self, id: TestApId, bssid: [u8; 6]) {
+    pub async fn given_an_open_ap(&mut self, id: TestApId, bssid: [u8; 6]) {
         let ap_config = Self::base_ap_config(bssid);
         let _ = self.create_test_ap(id, ap_config).await;
     }
@@ -793,7 +790,7 @@ impl World {
         self.ap_client.update_ap_config(ap_id.0, None, Some(channel), None, None).await.unwrap();
     }
 
-    pub(crate) async fn given_a_deny_acl_ap(
+    pub async fn given_a_deny_acl_ap(
         &mut self,
         id: TestApId,
         bssid: [u8; 6],
@@ -1833,7 +1830,7 @@ impl World {
         self.transmit_ftm_request(sender_idx, da, FTM_TRIGGER_START).await;
     }
 
-    pub(crate) async fn when_chip_transmits_ftm_stop_request(
+    pub async fn when_chip_transmits_ftm_stop_request(
         &mut self,
         sender_idx: usize,
         receiver_idx: usize,
@@ -2202,11 +2199,7 @@ impl World {
         assert_eq!(acked, expected_ack, "t={now_ms}ms freq={freq}MHz");
     }
 
-    pub(super) async fn when_chip_sends_hosted_ap_qos_data_pm0(
-        &mut self,
-        sender_idx: usize,
-        freq: u32,
-    ) {
+    pub async fn when_chip_sends_hosted_ap_qos_data_pm0(&mut self, sender_idx: usize, freq: u32) {
         let src_mac = self.chips[sender_idx].mac;
         let frame = Ieee80211ToAp {
             version: 0,
@@ -2230,7 +2223,7 @@ impl World {
         self.when_chip_sends_ieee80211(sender_idx, &ieee, AP_BSSID, freq).await;
     }
 
-    pub(super) async fn when_chip_sends_to_ap_ethernet(
+    pub async fn when_chip_sends_to_ap_ethernet(
         &mut self,
         sender_idx: usize,
         dst_mac: [u8; 6],
@@ -2971,7 +2964,7 @@ impl World {
         );
     }
 
-    pub(crate) async fn when_chip_sends_mgmt_with_hwsim(
+    pub async fn when_chip_sends_mgmt_with_hwsim(
         &mut self,
         chip_idx: usize,
         stype: u8,
@@ -3006,7 +2999,7 @@ impl World {
             .expect("Failed to send management frame");
     }
 
-    pub(crate) async fn when_chip_sends_nodata_with_hwsim(
+    pub async fn when_chip_sends_nodata_with_hwsim(
         &mut self,
         chip_idx: usize,
         sta_mac: [u8; 6],
@@ -3022,7 +3015,7 @@ impl World {
         self.chips[chip_idx].sink_tx.send(bytes).await.expect("Failed to send NullData frame");
     }
 
-    pub(crate) async fn then_chip_receives_mgmt_from_bssid(
+    pub async fn then_chip_receives_mgmt_from_bssid(
         &mut self,
         chip_idx: usize,
         expected_stype: u8,
@@ -3031,7 +3024,7 @@ impl World {
         let _ = self.recv_mgmt_from_bssid(chip_idx, expected_stype, expected_bssid).await;
     }
 
-    pub(crate) async fn then_chip_receives_assoc_resp_status(
+    pub async fn then_chip_receives_assoc_resp_status(
         &mut self,
         chip_idx: usize,
         expected_bssid: [u8; 6],
@@ -3046,7 +3039,7 @@ impl World {
         .await;
     }
 
-    pub(crate) async fn then_chip_receives_reassoc_resp_status(
+    pub async fn then_chip_receives_reassoc_resp_status(
         &mut self,
         chip_idx: usize,
         expected_bssid: [u8; 6],
@@ -3110,7 +3103,7 @@ impl World {
         }
     }
 
-    pub(crate) async fn then_station_removed_from_shared_keys(&self, mac: [u8; 6]) {
+    pub async fn then_station_removed_from_shared_keys(&self, mac: [u8; 6]) {
         let sta_mac = MacAddress::new(mac);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         while self.shared_keys.has_station(&sta_mac) {
@@ -3122,7 +3115,7 @@ impl World {
         }
     }
 
-    pub(crate) fn then_hwsim_alias_maps_to(
+    pub fn then_hwsim_alias_maps_to(
         &self,
         hw_mac: [u8; 6],
         expected_sta: [u8; 6],
@@ -3477,7 +3470,7 @@ impl World {
         });
     }
 
-    pub(crate) async fn when_host_emits_mdns_datagram(&self, payload: &[u8]) {
+    pub async fn when_host_emits_mdns_datagram(&self, payload: &[u8]) {
         let target = self.host_mdns_addr.expect("Host mDNS forwarder not configured");
         let sender = tokio::net::UdpSocket::bind("127.0.0.1:0")
             .await
@@ -3515,7 +3508,7 @@ impl World {
         (frame, chip_mac)
     }
 
-    pub(crate) async fn then_raw_chip_receives_host_mdns_frame(
+    pub async fn then_raw_chip_receives_host_mdns_frame(
         &mut self,
         chip_id: ChipId,
         expected_payload: &[u8],
@@ -3525,7 +3518,7 @@ impl World {
         assert_host_mdns_80211_frame(&ieee, chip_mac, AP_BSSID, expected_payload);
     }
 
-    pub(crate) async fn then_raw_chip_receives_encrypted_host_mdns_frame(
+    pub async fn then_raw_chip_receives_encrypted_host_mdns_frame(
         &mut self,
         chip_id: ChipId,
         tk: &[u8; 16],
@@ -3543,13 +3536,13 @@ impl World {
         assert_host_mdns_80211_frame(&decrypted_ieee, chip_mac, AP_BSSID, expected_payload);
     }
 
-    pub(crate) async fn then_host_mdns_stats_clean(&self) {
+    pub async fn then_host_mdns_stats_clean(&self) {
         let stats = self.wifi_client.get_global_stats_proto().await.unwrap();
         assert_eq!(stats.other_errors(), 0);
         assert_eq!(stats.mdns_count(), 0);
     }
 
-    pub(crate) async fn given_an_ap_with_ftm(
+    pub async fn given_an_ap_with_ftm(
         &mut self,
         ftm_responder_enabled: bool,
         position: Position,
@@ -3563,14 +3556,14 @@ impl World {
         AP_BSSID
     }
 
-    pub(crate) async fn given_ftm_ap_is_disabled(&mut self) {
+    pub async fn given_ftm_ap_is_disabled(&mut self) {
         self.ap_client
             .update_ap_config(TEST_AP_ID.0, None, None, None, Some(false))
             .await
             .expect("Failed to disable FTM AP");
     }
 
-    pub(crate) async fn when_chip_transmits_ftm_request_to_ap(
+    pub async fn when_chip_transmits_ftm_request_to_ap(
         &mut self,
         chip_idx: usize,
         bssid: [u8; 6],
@@ -3579,7 +3572,7 @@ impl World {
         self.transmit_ftm_request(chip_idx, MacAddress::new(bssid), trigger).await;
     }
 
-    pub(crate) async fn when_chip_transmits_truncated_ftm_request_to_ap(
+    pub async fn when_chip_transmits_truncated_ftm_request_to_ap(
         &mut self,
         chip_idx: usize,
         ap_bssid: [u8; 6],
@@ -3590,7 +3583,7 @@ impl World {
         self.transmit_ftm_action_frame(chip_idx, [da, sa, da], 0, &body).await;
     }
 
-    pub(crate) async fn when_chip_transmits_protected_action_frame_to_ap(
+    pub async fn when_chip_transmits_protected_action_frame_to_ap(
         &mut self,
         chip_idx: usize,
         ap_bssid: [u8; 6],
@@ -3601,7 +3594,7 @@ impl World {
         self.transmit_ftm_action_frame(chip_idx, [da, sa, da], FC_PROTECTED_BIT, &body).await;
     }
 
-    pub(crate) async fn when_chip_transmits_broadcast_ftm_request_to_ap(
+    pub async fn when_chip_transmits_broadcast_ftm_request_to_ap(
         &mut self,
         chip_idx: usize,
         ap_bssid: [u8; 6],
@@ -3613,7 +3606,7 @@ impl World {
         self.transmit_ftm_action_frame(chip_idx, addrs, 0, &body).await;
     }
 
-    pub(crate) async fn when_chip_transmits_from_ds_ftm_request_to_ap(
+    pub async fn when_chip_transmits_from_ds_ftm_request_to_ap(
         &mut self,
         chip_idx: usize,
         ap_bssid: [u8; 6],
@@ -3626,7 +3619,7 @@ impl World {
             .await;
     }
 
-    pub(crate) async fn when_chip_transmits_spoofed_ftm_request_to_ap(
+    pub async fn when_chip_transmits_spoofed_ftm_request_to_ap(
         &mut self,
         sender_idx: usize,
         spoofed_source_idx: usize,
@@ -3639,16 +3632,12 @@ impl World {
         self.transmit_ftm_action_frame(sender_idx, [bssid, spoofed_sa, bssid], 0, &body).await;
     }
 
-    pub(crate) async fn then_chip_receives_tx_info_ack(&mut self, chip_idx: usize) {
+    pub async fn then_chip_receives_tx_info_ack(&mut self, chip_idx: usize) {
         let acked = recv_tx_info_acked(&mut self.chips[chip_idx], "TxInfoFrame ACK").await;
         assert!(acked, "Expected TxInfoFrame ACK flag");
     }
 
-    pub(crate) async fn then_chip_receives_ap_tx_info_ack(
-        &mut self,
-        chip_idx: usize,
-        ap_bssid: [u8; 6],
-    ) {
+    pub async fn then_chip_receives_ap_tx_info_ack(&mut self, chip_idx: usize, ap_bssid: [u8; 6]) {
         let acked = recv_tx_info_acked_skipping_ap_background(
             &mut self.chips[chip_idx],
             Some(ap_bssid),
@@ -3658,7 +3647,7 @@ impl World {
         assert!(acked, "Expected TxInfoFrame ACK flag");
     }
 
-    pub(crate) async fn then_chip_receives_tx_info_nack(&mut self, chip_idx: usize) {
+    pub async fn then_chip_receives_tx_info_nack(&mut self, chip_idx: usize) {
         let acked = recv_tx_info_acked(&mut self.chips[chip_idx], "TxInfoFrame NACK").await;
         assert!(
             !acked,
@@ -3666,11 +3655,7 @@ impl World {
         );
     }
 
-    pub(crate) async fn then_chip_receives_ap_tx_info_nack(
-        &mut self,
-        chip_idx: usize,
-        ap_bssid: [u8; 6],
-    ) {
+    pub async fn then_chip_receives_ap_tx_info_nack(&mut self, chip_idx: usize, ap_bssid: [u8; 6]) {
         let acked = recv_tx_info_acked_skipping_ap_background(
             &mut self.chips[chip_idx],
             Some(ap_bssid),
@@ -3683,7 +3668,7 @@ impl World {
         );
     }
 
-    pub(crate) async fn then_chip_receives_nothing_except_ap_beacons(
+    pub async fn then_chip_receives_nothing_except_ap_beacons(
         &mut self,
         chip_idx: usize,
         ap_bssid: [u8; 6],
@@ -3711,7 +3696,7 @@ impl World {
         .await;
     }
 
-    pub(crate) async fn then_chip_receives_beacon(&mut self, chip_idx: usize) {
+    pub async fn then_chip_receives_beacon(&mut self, chip_idx: usize) {
         let hwsim_msg = recv_next_hwsim_msg(&mut self.chips[chip_idx], "beacon frame").await;
         assert_eq!(
             hwsim_msg.hwsim_hdr.hwsim_cmd,
@@ -3727,7 +3712,7 @@ impl World {
         );
     }
 
-    pub(crate) async fn then_chip_receives_ftm_responses_from_ap(
+    pub async fn then_chip_receives_ftm_responses_from_ap(
         &mut self,
         chip_idx: usize,
         ap_bssid: [u8; 6],
@@ -3770,7 +3755,7 @@ impl World {
         ftm
     }
 
-    pub(crate) async fn then_chip_receives_ftm_responses_from_peer(
+    pub async fn then_chip_receives_ftm_responses_from_peer(
         &mut self,
         chip_idx: usize,
         responder_idx: usize,

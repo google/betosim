@@ -27,7 +27,7 @@ const CHIP_LABEL_WIDTH: usize = 9;
 const BEACON_FIELD_WIDTH: usize = 25;
 const WILDCARD_CHIP_ID: ChipId = ChipId(0);
 
-pub(crate) fn format_registration_status(status: RegistrationStatus) -> &'static str {
+pub fn format_registration_status(status: RegistrationStatus) -> &'static str {
     match status {
         RegistrationStatus::NOT_REGISTERED => "unregistered",
         RegistrationStatus::REGISTERED_HOME => "home",
@@ -55,7 +55,7 @@ fn format_model_registration_status(status: ModelRegistrationStatus) -> &'static
     }
 }
 
-pub(crate) fn format_call_state(state: netsim_proto::cell::call::State) -> &'static str {
+pub fn format_call_state(state: netsim_proto::cell::call::State) -> &'static str {
     match state {
         netsim_proto::cell::call::State::UNKNOWN => "unknown",
         netsim_proto::cell::call::State::ACTIVE => "active",
@@ -79,9 +79,7 @@ fn format_model_call_state(state: CallState) -> &'static str {
     }
 }
 
-pub(crate) fn format_call_direction(
-    direction: netsim_proto::cell::call::Direction,
-) -> &'static str {
+pub fn format_call_direction(direction: netsim_proto::cell::call::Direction) -> &'static str {
     match direction {
         netsim_proto::cell::call::Direction::DIR_UNKNOWN => "unknown",
         netsim_proto::cell::call::Direction::MOBILE_ORIGINATED => "outgoing",
@@ -89,29 +87,29 @@ pub(crate) fn format_call_direction(
     }
 }
 
-pub(crate) fn format_link_chip_id(id: ChipId) -> Cow<'static, str> {
+pub fn format_link_chip_id(id: ChipId) -> Cow<'static, str> {
     if id == WILDCARD_CHIP_ID { Cow::Borrowed("ALL") } else { Cow::Owned(id.to_string()) }
 }
 
-pub(crate) fn format_optional_link_chip_id(id: Option<ChipId>) -> Cow<'static, str> {
+pub fn format_optional_link_chip_id(id: Option<ChipId>) -> Cow<'static, str> {
     format_link_chip_id(id.unwrap_or(WILDCARD_CHIP_ID))
 }
 
 /// # Invariants
 /// Displayed values **do not** end in a newline.
-pub(crate) struct Displayer<T> {
-    pub(crate) value: T,
-    pub(crate) verbose: bool,
-    pub(crate) indent: usize,
+pub struct Displayer<T> {
+    pub value: T,
+    pub verbose: bool,
+    pub indent: usize,
 }
 
 impl<T> Displayer<T> {
     /// Returns a new displayer for values of the provided type.
-    pub(crate) fn new(value: T, verbose: bool) -> Self {
+    pub fn new(value: T, verbose: bool) -> Self {
         Displayer { value, verbose, indent: 0 }
     }
 
-    pub(crate) fn indent(&mut self, current_indent: usize) -> &Self {
+    fn indent(&mut self, current_indent: usize) -> &Self {
         self.indent = current_indent + INDENT_WIDTH;
         self
     }
@@ -120,7 +118,7 @@ impl<T> Displayer<T> {
 /// Adds `.display(verbose)` to types that have a `Displayer`, like
 /// [`std::path::Path::display`]. Bounded so it never shadows other `display()`
 /// methods (e.g. `PathBuf` still reaches `Path::display`).
-pub(crate) trait DisplayExt {
+pub trait DisplayExt {
     fn display(&self, verbose: bool) -> Displayer<&Self> {
         Displayer::new(self, verbose)
     }
@@ -143,7 +141,7 @@ impl fmt::Display for Displayer<&ListDeviceResponse> {
     }
 }
 
-pub(crate) fn format_device_label<'a>(name: &'a str, adb_serial: &str) -> Cow<'a, str> {
+pub fn format_device_label<'a>(name: &'a str, adb_serial: &str) -> Cow<'a, str> {
     if !adb_serial.is_empty() && adb_serial != name {
         Cow::Owned(format!("{name} ({adb_serial})"))
     } else {
@@ -462,9 +460,9 @@ impl fmt::Display for Displayer<&bool> {
     }
 }
 
-pub(crate) struct LinkTable<'a> {
-    pub(crate) links: &'a ListLinkResponse,
-    pub(crate) devices: &'a ListDeviceResponse,
+pub struct LinkTable<'a> {
+    pub links: &'a ListLinkResponse,
+    pub devices: &'a ListDeviceResponse,
 }
 
 impl fmt::Display for Displayer<LinkTable<'_>> {

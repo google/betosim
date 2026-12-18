@@ -23,7 +23,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::error::ServerError;
 
-pub(crate) fn handle_websocket_handshake(
+pub fn handle_websocket_handshake(
     req: &httparse::Request,
 ) -> Result<Response<Vec<u8>>, ServerError> {
     let key = validate_upgrade_request(req.headers.iter().map(|h| (h.name, h.value)))?;
@@ -38,9 +38,7 @@ pub(crate) fn handle_websocket_handshake(
 }
 
 /// Builds an HTTP error response corresponding to a WebSocket handshake failure.
-pub(crate) fn handshake_error_response(
-    err: &HandshakeError,
-) -> Result<Response<Vec<u8>>, ServerError> {
+pub fn handshake_error_response(err: &HandshakeError) -> Result<Response<Vec<u8>>, ServerError> {
     let builder = match err {
         HandshakeError::UnsupportedVersion => Response::builder()
             .status(StatusCode::UPGRADE_REQUIRED)
@@ -55,7 +53,7 @@ pub(crate) fn handshake_error_response(
 }
 
 /// Helper to write an http::Response to a tokio TcpStream.
-pub(crate) async fn write_http_response(
+pub async fn write_http_response(
     stream: &mut (impl AsyncWrite + Unpin),
     response: Response<Vec<u8>>,
 ) -> Result<(), ServerError> {

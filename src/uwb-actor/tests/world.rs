@@ -40,7 +40,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use uwb_actor::{UwbActor, UwbClient};
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) enum NotifyBehavior {
+pub enum NotifyBehavior {
     #[default]
     Success,
     DeviceNotFound,
@@ -188,7 +188,7 @@ impl World {
         Self::build(false).await
     }
 
-    pub(crate) async fn with_error_stats() -> Self {
+    pub async fn with_error_stats() -> Self {
         Self::build(true).await
     }
 
@@ -225,21 +225,17 @@ impl World {
         }
     }
 
-    pub(crate) fn given_device_notify_behavior(&self, behavior: NotifyBehavior) {
+    pub fn given_device_notify_behavior(&self, behavior: NotifyBehavior) {
         *self.notify_behavior.lock() = behavior;
     }
 
-    pub(crate) fn given_packet_sink_write_error(
-        &self,
-        chip_id: impl Into<ChipId>,
-        kind: ErrorKind,
-    ) {
+    pub fn given_packet_sink_write_error(&self, chip_id: impl Into<ChipId>, kind: ErrorKind) {
         let chip_id = chip_id.into();
         let sink_state = self.sink_states.get(&chip_id).expect("Chip sink_state not found");
         sink_state.lock().fault = Some(SinkFault::FailWrite(kind));
     }
 
-    pub(crate) fn when_guest_disconnects_on_next_packet(
+    pub fn when_guest_disconnects_on_next_packet(
         &mut self,
         chip_id: impl Into<ChipId>,
         use_grpc_disconnect: bool,
@@ -253,12 +249,12 @@ impl World {
             Some(SinkFault::DisconnectOnNextWrite { packet_tx, packet_rx, use_grpc_disconnect });
     }
 
-    pub(crate) async fn when_device_actor_shuts_down(&self) {
+    pub async fn when_device_actor_shuts_down(&self) {
         self.given_device_notify_behavior(NotifyBehavior::ActorClosed);
         self.device_client.shutdown().await.unwrap();
     }
 
-    pub(crate) async fn then_device_notify_completed(&mut self) {
+    pub async fn then_device_notify_completed(&mut self) {
         tokio::time::timeout(Duration::from_secs(1), self.notify_called_rx.recv())
             .await
             .expect("Timed out waiting for notify_chip_removed")
@@ -266,7 +262,7 @@ impl World {
         tokio::task::yield_now().await;
     }
 
-    pub(crate) async fn then_error_stats_are(&self, expected: &[(u32, u32)]) {
+    pub async fn then_error_stats_are(&self, expected: &[(u32, u32)]) {
         if expected.is_empty() {
             assert_eq!(self.error_stats.snapshot(), expected);
             return;
@@ -436,7 +432,7 @@ impl World {
         assert_eq!(ntf.device_state, uci::DeviceState::DeviceStateReady);
     }
 
-    pub(crate) async fn when_chip_moves_to(&self, chip_id: ChipId, pos: Position) {
+    pub async fn when_chip_moves_to(&self, chip_id: ChipId, pos: Position) {
         let pose = netsim_model::PoseUpdate { position: Some(pos), orientation: None };
         let update = ChipUpdate { pose, ..Default::default() };
         self.client.update(chip_id, update).await.expect("Failed to set chip position");

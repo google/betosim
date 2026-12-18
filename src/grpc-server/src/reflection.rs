@@ -35,7 +35,7 @@ const GRPC_STATUS_NOT_FOUND: i32 = 5;
 const GRPC_STATUS_UNIMPLEMENTED: i32 = 12;
 
 #[derive(Clone)]
-pub(crate) struct ServerReflectionImpl {
+pub struct ServerReflectionImpl {
     inner: Arc<ReflectionData>,
 }
 
@@ -128,9 +128,7 @@ fn index_message(
 }
 
 impl ServerReflectionImpl {
-    pub(crate) fn from_descriptors(
-        descriptors: &[&'static protobuf::reflect::FileDescriptor],
-    ) -> Self {
+    pub fn from_descriptors(descriptors: &[&'static protobuf::reflect::FileDescriptor]) -> Self {
         let mut services = Vec::new();
         let mut symbol_to_file = HashMap::new();
         let mut file_aliases = HashMap::new();

@@ -2314,7 +2314,7 @@ mod cuttlefish_nfc {
 
     static CHILD_INHERITED_FDS_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-    pub(super) struct CuttlefishNfcGuest {
+    pub struct CuttlefishNfcGuest {
         device_name: String,
         tx: tokio::net::UnixStream,
         rx: tokio::net::UnixStream,

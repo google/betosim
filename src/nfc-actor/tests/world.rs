@@ -121,7 +121,7 @@ impl ActorClient<DeviceActor> for MockDeviceActorClient {
 }
 
 #[derive(Default)]
-pub(crate) struct TestContext {
+pub struct TestContext {
     tasks: HashMap<ChipId, tokio::task::JoinHandle<ChipId>>,
     stream_tasks: HashMap<ChipId, tokio::task::JoinHandle<()>>,
     aborted_tasks: Vec<ChipId>,
@@ -237,11 +237,11 @@ enum SinkMode {
 
 // --- BDD World ---
 
-pub(crate) struct NfcWorld {
-    pub(crate) actor: NfcActor,
-    pub(crate) ctx: TestContext,
-    pub(crate) packet_receivers: HashMap<ChipId, mpsc::Receiver<Bytes>>,
-    pub(crate) packet_senders: HashMap<ChipId, mpsc::Sender<Bytes>>,
+pub struct NfcWorld {
+    pub actor: NfcActor,
+    pub ctx: TestContext,
+    pub packet_receivers: HashMap<ChipId, mpsc::Receiver<Bytes>>,
+    pub packet_senders: HashMap<ChipId, mpsc::Sender<Bytes>>,
 }
 
 impl Drop for NfcWorld {
@@ -259,7 +259,7 @@ impl Drop for NfcWorld {
 }
 
 impl NfcWorld {
-    pub(crate) async fn new() -> Self {
+    pub async fn new() -> Self {
         let _ = tracing_subscriber::fmt().with_test_writer().try_init();
 
         let device_client = device_actor::DeviceClient::new(Box::new(MockDeviceActorClient));
@@ -274,13 +274,13 @@ impl NfcWorld {
         }
     }
 
-    pub(crate) async fn set_chip_position(&mut self, chip_id: ChipId, x: f32, y: f32, z: f32) {
+    pub async fn set_chip_position(&mut self, chip_id: ChipId, x: f32, y: f32, z: f32) {
         let pose = PoseUpdate { position: Some(Position { x, y, z }), ..Default::default() };
         let update = ChipUpdate { pose, ..Default::default() };
         self.actor.handle_update(chip_id, update, &mut self.ctx).await.expect("update chip pose");
     }
 
-    pub(crate) async fn given_a_chip(&mut self, id_val: u32) {
+    pub async fn given_a_chip(&mut self, id_val: u32) {
         let chip_id = ChipId(id_val);
         let device_id = DeviceId(id_val);
 
@@ -313,7 +313,7 @@ impl NfcWorld {
         self.packet_senders.insert(chip_id, tx_stream);
     }
 
-    pub(crate) async fn when_casimir_disconnects(&mut self, id_val: u32) {
+    pub async fn when_casimir_disconnects(&mut self, id_val: u32) {
         let chip_id = ChipId(id_val);
         let casimir_device_id = self.actor.active_chips.get(&chip_id).unwrap().casimir_device_id;
 
@@ -332,7 +332,7 @@ impl NfcWorld {
         }
     }
 
-    pub(crate) async fn then_chip_is_cleaned_up(&mut self, id_val: u32) {
+    pub async fn then_chip_is_cleaned_up(&mut self, id_val: u32) {
         let chip_id = ChipId(id_val);
         assert!(!self.actor.active_chips.contains_key(&chip_id), "Chip still active in NfcActor");
         assert!(self.ctx.aborted_tasks.contains(&chip_id), "Task was not aborted");
@@ -358,7 +358,7 @@ const APDU_OK_RESPONSE_DATA_PACKET: [u8; 5] = [0x00, 0x00, 0x02, 0x90, 0x00];
 const C_APDU_SELECT_AID_DATA_PACKET: [u8; 15] =
     [0x00, 0x00, 0x0C, 0x00, 0xA4, 0x04, 0x00, 0x07, 0xF0, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
 
-pub(crate) struct NfcClientWorld {
+pub struct NfcClientWorld {
     client: NfcClient,
     packet_receivers: HashMap<ChipId, mpsc::Receiver<Bytes>>,
     packet_senders: HashMap<ChipId, mpsc::Sender<Bytes>>,
@@ -380,11 +380,11 @@ impl Drop for NfcClientWorld {
 }
 
 impl NfcClientWorld {
-    pub(crate) async fn new() -> Self {
+    pub async fn new() -> Self {
         Self::build(false).await
     }
 
-    pub(crate) async fn with_error_stats() -> Self {
+    pub async fn with_error_stats() -> Self {
         Self::build(true).await
     }
 
@@ -417,7 +417,7 @@ impl NfcClientWorld {
         }
     }
 
-    pub(crate) async fn shutdown(mut self) {
+    pub async fn shutdown(mut self) {
         let _ = self.client.shutdown().await;
         if let Some(task) = self.actor_task.take() {
             let _ = task.await;
@@ -482,7 +482,7 @@ impl NfcClientWorld {
             .expect("statistics entry for chip must exist")
     }
 
-    pub(crate) async fn given_chip_at(
+    pub async fn given_chip_at(
         &mut self,
         chip_id: ChipId,
         device_id: DeviceId,
@@ -494,7 +494,7 @@ impl NfcClientWorld {
         self.create_chip(chip_id, Chip { device_id, pose, ..Default::default() }).await;
     }
 
-    pub(crate) async fn given_named_chip_at(
+    pub async fn given_named_chip_at(
         &mut self,
         chip_id: ChipId,
         device_id: DeviceId,
@@ -508,7 +508,7 @@ impl NfcClientWorld {
         self.create_chip(chip_id, chip).await;
     }
 
-    pub(crate) async fn given_chip_with_metadata(
+    pub async fn given_chip_with_metadata(
         &mut self,
         chip_id: ChipId,
         device_id: DeviceId,
@@ -529,12 +529,12 @@ impl NfcClientWorld {
         .await;
     }
 
-    pub(crate) async fn given_nci_core_initialized(&mut self, chip_id: ChipId) {
+    pub async fn given_nci_core_initialized(&mut self, chip_id: ChipId) {
         self.when_nci_core_reset_completed(chip_id).await;
         self.when_nci_core_init_completed(chip_id).await;
     }
 
-    pub(crate) async fn when_nci_core_reset_completed(&mut self, chip_id: ChipId) {
+    pub async fn when_nci_core_reset_completed(&mut self, chip_id: ChipId) {
         let reset_cmd = CoreResetCommand { reset_type: ResetType::KeepConfig };
         self.send_raw_nci(chip_id, Self::encode_nci_packet(reset_cmd)).await;
 
@@ -549,7 +549,7 @@ impl NfcClientWorld {
 
     /// Route ISO-DEP to the Device Host so Casimir forwards SELECT AID APDUs
     /// to the HCE host instead of answering them itself.
-    pub(crate) async fn given_nci_listen_mode_routing_configured(&mut self, chip_id: ChipId) {
+    pub async fn given_nci_listen_mode_routing_configured(&mut self, chip_id: ChipId) {
         let routing_cmd = RfSetListenModeRoutingCommand {
             more_to_follow: 0,
             routing_entries: vec![ListenModeRoutingEntry {
@@ -572,7 +572,7 @@ impl NfcClientWorld {
         assert_eq!(rsp.status, Status::Ok);
     }
 
-    pub(crate) async fn when_chip_enabled_set(&mut self, chip_id: ChipId, enabled: bool) {
+    pub async fn when_chip_enabled_set(&mut self, chip_id: ChipId, enabled: bool) {
         let updated = self
             .client
             .update(chip_id, ChipUpdate { enabled: Some(enabled), ..Default::default() })
@@ -582,7 +582,7 @@ impl NfcClientWorld {
         assert_eq!(updated.is_nfc_enabled(), enabled);
     }
 
-    pub(crate) async fn when_chip_metadata_and_radio_updated(
+    pub async fn when_chip_metadata_and_radio_updated(
         &mut self,
         chip_id: ChipId,
         name: &str,
@@ -611,16 +611,16 @@ impl NfcClientWorld {
         assert_eq!(updated.is_nfc_enabled(), radio_enabled);
     }
 
-    pub(crate) async fn when_nci_core_init_sent(&mut self, chip_id: ChipId) {
+    pub async fn when_nci_core_init_sent(&mut self, chip_id: ChipId) {
         let init_cmd = CoreInitCommand { feature_enable: FeatureEnable {} };
         self.send_raw_nci(chip_id, Self::encode_nci_packet(init_cmd)).await;
     }
 
-    pub(crate) async fn when_nci_apdu_response_data_sent(&mut self, chip_id: ChipId) {
+    pub async fn when_nci_apdu_response_data_sent(&mut self, chip_id: ChipId) {
         self.send_raw_nci(chip_id, Bytes::from_static(&APDU_OK_RESPONSE_DATA_PACKET)).await;
     }
 
-    pub(crate) async fn when_nci_core_init_completed(&mut self, chip_id: ChipId) {
+    pub async fn when_nci_core_init_completed(&mut self, chip_id: ChipId) {
         self.when_nci_core_init_sent(chip_id).await;
         let init_rsp_bytes = self.recv_nci_packet(chip_id).await;
         let init_rsp =
@@ -628,7 +628,7 @@ impl NfcClientWorld {
         assert_eq!(init_rsp.status, Status::Ok);
     }
 
-    pub(crate) async fn when_nci_discovery_started(&mut self, chip_id: ChipId) {
+    pub async fn when_nci_discovery_started(&mut self, chip_id: ChipId) {
         let discover_cmd = RfDiscoverCommand {
             configurations: vec![DiscoverConfiguration {
                 technology_and_mode: RfTechnologyAndMode::NfcAPassivePollMode,
@@ -642,7 +642,7 @@ impl NfcClientWorld {
         assert_eq!(rsp.status, Status::Ok);
     }
 
-    pub(crate) async fn when_nci_discovery_stopped(&mut self, chip_id: ChipId) {
+    pub async fn when_nci_discovery_stopped(&mut self, chip_id: ChipId) {
         let deactivate_cmd = RfDeactivateCommand { deactivation_type: DeactivationType::IdleMode };
         self.send_raw_nci(chip_id, Self::encode_nci_packet(deactivate_cmd)).await;
 
@@ -652,7 +652,7 @@ impl NfcClientWorld {
         assert_eq!(rsp.status, Status::Ok);
     }
 
-    pub(crate) async fn when_chip_is_reset(&mut self, chip_id: ChipId) {
+    pub async fn when_chip_is_reset(&mut self, chip_id: ChipId) {
         let chip = self.client.reset(chip_id).await.expect("reset NFC chip");
         self.last_reset_chip = Some(chip);
     }
@@ -685,13 +685,13 @@ impl NfcClientWorld {
         );
     }
 
-    pub(crate) async fn then_no_nci_packet_is_received(&mut self, chip_id: ChipId) {
+    pub async fn then_no_nci_packet_is_received(&mut self, chip_id: ChipId) {
         let rx = self.packet_receivers.get_mut(&chip_id).expect("chip receiver must exist");
         let recv_res = tokio::time::timeout(NCI_DROP_OBSERVATION_WINDOW, rx.recv()).await;
         assert!(recv_res.is_err(), "disabled NFC chip must not emit NCI packets");
     }
 
-    pub(crate) async fn then_chip_packet_counts_are(
+    pub async fn then_chip_packet_counts_are(
         &self,
         chip_id: ChipId,
         expected_tx: u64,
@@ -702,7 +702,7 @@ impl NfcClientWorld {
         assert_eq!(stats.rx_count, expected_rx, "unexpected rx_count for chip {chip_id}");
     }
 
-    pub(crate) async fn then_chip_tx_count_at_least(&self, chip_id: ChipId, min_tx: u64) {
+    pub async fn then_chip_tx_count_at_least(&self, chip_id: ChipId, min_tx: u64) {
         let stats = self.radio_stats_for(chip_id).await;
         assert!(
             stats.tx_count >= min_tx,
@@ -711,11 +711,11 @@ impl NfcClientWorld {
         );
     }
 
-    pub(crate) fn then_api_stat_count_is(&self, api: NfcApi, expected: u32) {
+    pub fn then_api_stat_count_is(&self, api: NfcApi, expected: u32) {
         assert_eq!(self.client.stats().get(api), expected, "unexpected count for {api:?}");
     }
 
-    pub(crate) async fn then_rf_polls_transmitted_while_peer_receives_none(&self) {
+    pub async fn then_rf_polls_transmitted_while_peer_receives_none(&self) {
         tokio::time::timeout(PACKET_TIMEOUT, async {
             while self.client.stats().to_proto().rf_taps_tx() < 1 {
                 tokio::time::sleep(POLL_INTERVAL).await;
@@ -732,7 +732,7 @@ impl NfcClientWorld {
         );
     }
 
-    pub(crate) async fn then_rf_tx_remains_unchanged_over_poll_window(&self) {
+    pub async fn then_rf_tx_remains_unchanged_over_poll_window(&self) {
         tokio::time::sleep(RF_FLUSH_SETTLE_DELAY).await;
         let baseline_rf_taps_tx = self.client.stats().to_proto().rf_taps_tx();
         tokio::time::sleep(CASIMIR_POLL_OBSERVATION_WINDOW).await;
@@ -743,7 +743,7 @@ impl NfcClientWorld {
         );
     }
 
-    pub(crate) async fn then_rf_rx_resumes(&self) {
+    pub async fn then_rf_rx_resumes(&self) {
         tokio::time::timeout(PACKET_TIMEOUT, async {
             while self.client.stats().to_proto().rf_taps_rx() < 1 {
                 tokio::time::sleep(POLL_INTERVAL).await;
@@ -753,7 +753,7 @@ impl NfcClientWorld {
         .expect("re-enabled chips in proximity must resume RF packet delivery");
     }
 
-    pub(crate) async fn then_chip_read_matches(
+    pub async fn then_chip_read_matches(
         &self,
         chip_id: ChipId,
         name: &str,
@@ -769,7 +769,7 @@ impl NfcClientWorld {
         assert_eq!(chip.is_nfc_enabled(), enabled);
     }
 
-    pub(crate) async fn then_reset_restored_initial_chip(
+    pub async fn then_reset_restored_initial_chip(
         &self,
         chip_id: ChipId,
         name: &str,
@@ -786,14 +786,14 @@ impl NfcClientWorld {
         self.then_chip_read_matches(chip_id, name, manufacturer, product_name, true).await;
     }
 
-    pub(crate) async fn when_chip_name_updated(&mut self, chip_id: ChipId, name: &str) {
+    pub async fn when_chip_name_updated(&mut self, chip_id: ChipId, name: &str) {
         self.client
             .update(chip_id, ChipUpdate { name: Some(name.to_string()), ..Default::default() })
             .await
             .expect("update chip name");
     }
 
-    pub(crate) async fn then_p2p_traffic_exchanged(&self, chip_a: ChipId, chip_b: ChipId) {
+    pub async fn then_p2p_traffic_exchanged(&self, chip_a: ChipId, chip_b: ChipId) {
         tokio::time::timeout(PACKET_TIMEOUT, async {
             loop {
                 let stats = self.client.read_statistics().await.expect("read NFC radio statistics");
@@ -818,7 +818,7 @@ impl NfcClientWorld {
         .expect("timed out waiting for p2p traffic between chips");
     }
 
-    pub(crate) async fn then_chip_radio_stats(
+    pub async fn then_chip_radio_stats(
         &self,
         chip_id: ChipId,
         expected_name: &str,
@@ -851,12 +851,12 @@ impl NfcClientWorld {
         );
     }
 
-    pub(crate) async fn then_radio_stats_name_is(&self, chip_id: ChipId, expected_name: &str) {
+    pub async fn then_radio_stats_name_is(&self, chip_id: ChipId, expected_name: &str) {
         let stats = self.radio_stats_for(chip_id).await;
         assert_eq!(stats.name, expected_name);
     }
 
-    pub(crate) async fn then_chip_radio_stats_zeroed(&self, chip_id: ChipId, expected_name: &str) {
+    pub async fn then_chip_radio_stats_zeroed(&self, chip_id: ChipId, expected_name: &str) {
         let stats = self.radio_stats_for(chip_id).await;
         assert_eq!(stats.name, expected_name, "unexpected radio stats name for chip {chip_id}");
         assert_eq!(
@@ -941,18 +941,14 @@ impl NfcClientWorld {
         self.given_nci_core_initialized(chip2).await;
     }
 
-    pub(crate) async fn given_two_chips_with_listen_routing(
-        &mut self,
-        reader_id: ChipId,
-        hce_id: ChipId,
-    ) {
+    pub async fn given_two_chips_with_listen_routing(&mut self, reader_id: ChipId, hce_id: ChipId) {
         self.setup_two_chips_proximity_and_core(reader_id, hce_id).await;
         self.given_nci_listen_mode_routing_configured(reader_id).await;
         self.given_nci_listen_mode_routing_configured(hce_id).await;
         self.start_hce_and_reader_discovery(reader_id, hce_id).await;
     }
 
-    pub(crate) async fn given_two_chips_in_hybrid_discovery_from_idle(
+    pub async fn given_two_chips_in_hybrid_discovery_from_idle(
         &mut self,
         reader_id: ChipId,
         hce_id: ChipId,
@@ -981,7 +977,7 @@ impl NfcClientWorld {
         None
     }
 
-    pub(crate) async fn when_hce_apdu_exchanged(&mut self, reader_id: ChipId, hce_id: ChipId) {
+    pub async fn when_hce_apdu_exchanged(&mut self, reader_id: ChipId, hce_id: ChipId) {
         tokio::time::timeout(PACKET_TIMEOUT, async {
             loop {
                 let bytes = self.recv_nci_packet(reader_id).await;
@@ -1026,7 +1022,7 @@ impl NfcClientWorld {
         assert_eq!(rapdu.as_ref(), &APDU_OK_RESPONSE_DATA_PACKET);
     }
 
-    pub(crate) fn then_hce_stats_incremented(&self) {
+    pub fn then_hce_stats_incremented(&self) {
         let stats = self.client.stats();
         assert_eq!(stats.get(NfcApi::CardEmulationProcessCommandApdu), 1);
         assert_eq!(stats.get(NfcApi::CardEmulationSendResponseApdu), 1);
@@ -1035,11 +1031,7 @@ impl NfcClientWorld {
         assert_eq!(stats.to_proto().tag_emulation_count(), 2);
     }
 
-    pub(crate) async fn given_chip_with_closable_sink(
-        &mut self,
-        chip_id: ChipId,
-        device_id: DeviceId,
-    ) {
+    pub async fn given_chip_with_closable_sink(&mut self, chip_id: ChipId, device_id: DeviceId) {
         self.create_chip_with_sink(
             chip_id,
             Chip { device_id, ..Default::default() },
@@ -1048,18 +1040,18 @@ impl NfcClientWorld {
         .await;
     }
 
-    pub(crate) fn when_guest_packet_receiver_closed(&mut self, chip_id: ChipId) {
+    pub fn when_guest_packet_receiver_closed(&mut self, chip_id: ChipId) {
         assert!(
             self.packet_receivers.remove(&chip_id).is_some(),
             "guest packet receiver for chip {chip_id} must exist"
         );
     }
 
-    pub(crate) async fn when_raw_nci_packet_sent(&self, chip_id: ChipId, raw: &'static [u8]) {
+    pub async fn when_raw_nci_packet_sent(&self, chip_id: ChipId, raw: &'static [u8]) {
         self.send_raw_nci(chip_id, Bytes::from_static(raw)).await;
     }
 
-    pub(crate) async fn given_max_casimir_devices_occupied(&mut self) {
+    pub async fn given_max_casimir_devices_occupied(&mut self) {
         for _ in 0..casimir::MAX_DEVICES {
             let channel =
                 self.client.create_control_channel().await.expect("occupy Casimir device slot");
@@ -1067,11 +1059,11 @@ impl NfcClientWorld {
         }
     }
 
-    pub(crate) async fn when_control_channel_create_fails(&mut self) {
+    pub async fn when_control_channel_create_fails(&mut self) {
         self.last_control_channel_error = self.client.create_control_channel().await.err();
     }
 
-    pub(crate) fn then_control_channel_create_failed(&self) {
+    pub fn then_control_channel_create_failed(&self) {
         assert!(
             self.last_control_channel_error.is_some(),
             "expected create_control_channel to fail when Casimir scene is full"
@@ -1079,7 +1071,7 @@ impl NfcClientWorld {
     }
 
     /// Waits up to 2s for recorded error stats to equal `expected`.
-    pub(crate) async fn then_error_stats_are(&self, expected: &[(u32, u32)]) {
+    pub async fn then_error_stats_are(&self, expected: &[(u32, u32)]) {
         let start = std::time::Instant::now();
         while self.error_stats.snapshot() != expected && start.elapsed() < PACKET_TIMEOUT {
             tokio::time::sleep(POLL_INTERVAL).await;

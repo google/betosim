@@ -36,7 +36,7 @@ use zerocopy::{I32, IntoBytes, U16, U32};
 /// Implementations of this trait handle the actual writing of packets to a
 /// specific format.
 #[async_trait]
-pub(crate) trait CaptureWriter: Send + Sync {
+pub trait CaptureWriter: Send + Sync {
     /// Writes a packet to the capture.
     ///
     /// # Arguments
@@ -83,7 +83,7 @@ const STREAM_SUBSCRIBER_CAPACITY: usize = 256;
 
 /// Optional packet encoder function applied before writing to PCAP.
 /// Returning `None` skips writing without incrementing stats or erroring.
-pub(crate) type PacketEncoderFn = fn(Direction, &[u8]) -> Option<Vec<u8>>;
+pub type PacketEncoderFn = fn(Direction, &[u8]) -> Option<Vec<u8>>;
 
 enum PcapSink {
     File(BufWriter<File>),
@@ -95,7 +95,7 @@ enum PcapSink {
 /// Handles writing the PCAP global header and record headers to either a file
 /// or a live subscriber stream.
 #[must_use]
-pub(crate) struct PcapWriter {
+pub struct PcapWriter {
     sink: PcapSink,
     records_written: u64,
     bytes_written: u64,
@@ -108,7 +108,7 @@ impl PcapWriter {
     }
 
     /// Creates a new file-backed PCAP writer.
-    pub(crate) async fn new<P: AsRef<Path>>(path: P, network: DataLinkType) -> io::Result<Self> {
+    pub async fn new<P: AsRef<Path>>(path: P, network: DataLinkType) -> io::Result<Self> {
         let file = File::create(path).await?;
         let mut writer = BufWriter::new(file);
         writer.write_all(Self::header(network).as_bytes()).await?;
@@ -118,7 +118,7 @@ impl PcapWriter {
 
     /// Creates a new stream-backed PCAP writer and returns its receiver with
     /// the PCAP global header queued first.
-    pub(crate) fn new_stream(network: DataLinkType) -> (Self, mpsc::Receiver<Bytes>) {
+    pub fn new_stream(network: DataLinkType) -> (Self, mpsc::Receiver<Bytes>) {
         let (tx, rx) = mpsc::channel(STREAM_SUBSCRIBER_CAPACITY);
         let _ = tx.try_send(Bytes::copy_from_slice(Self::header(network).as_bytes()));
         (Self::new_internal(PcapSink::Stream(tx)), rx)
@@ -127,7 +127,7 @@ impl PcapWriter {
     /// Sets the packet encoder applied before writing each record.
     /// If the encoder returns `None`, writing is skipped without erroring or
     /// incrementing stats.
-    pub(crate) fn with_encoder(mut self, encode_fn: PacketEncoderFn) -> Self {
+    pub fn with_encoder(mut self, encode_fn: PacketEncoderFn) -> Self {
         self.encode_fn = Some(encode_fn);
         self
     }
@@ -242,11 +242,11 @@ impl DataLinkType {
 }
 
 #[cfg(test)]
-pub(crate) struct TempPcapFile(std::path::PathBuf);
+pub struct TempPcapFile(std::path::PathBuf);
 
 #[cfg(test)]
 impl TempPcapFile {
-    pub(crate) fn new(prefix: &str) -> Self {
+    pub fn new(prefix: &str) -> Self {
         static NEXT_TEMP_ID: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
         let id = NEXT_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -255,7 +255,7 @@ impl TempPcapFile {
         Self(path)
     }
 
-    pub(crate) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         &self.0
     }
 }

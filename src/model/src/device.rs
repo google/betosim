@@ -89,7 +89,7 @@ impl fmt::Display for DeviceId {
     }
 }
 
-pub(crate) mod api {
+pub mod api {
     use serde::{Deserialize, Serialize};
 
     use crate::{

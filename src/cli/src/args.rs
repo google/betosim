@@ -21,7 +21,7 @@ use clap::{
 use hex::{FromHexError, decode as hex_to_bytes};
 
 #[derive(Debug, Parser)]
-pub(crate) struct NetsimArgs {
+pub struct NetsimArgs {
     #[command(subcommand)]
     pub command: Command,
     /// Set verbose mode
@@ -40,7 +40,7 @@ pub(crate) struct NetsimArgs {
 
 #[derive(Debug, Subcommand, PartialEq)]
 #[command(infer_subcommands = true)]
-pub(crate) enum Command {
+pub enum Command {
     /// Print Netsim version information
     Version,
     /// Control the radio state of a device
@@ -83,7 +83,7 @@ pub(crate) enum Command {
 }
 
 #[derive(Debug, Args, PartialEq)]
-pub(crate) struct Radio {
+pub struct Radio {
     /// Radio type
     #[arg(value_enum, ignore_case = true)]
     pub radio_type: RadioType,
@@ -95,7 +95,7 @@ pub(crate) struct Radio {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
-pub(crate) enum RadioType {
+pub enum RadioType {
     Ble,
     Classic,
     Wifi,
@@ -122,7 +122,7 @@ impl fmt::Display for RadioType {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
-pub(crate) enum ChipKind {
+pub enum ChipKind {
     #[value(alias("bt"))]
     Bluetooth,
     Wifi,
@@ -148,7 +148,7 @@ impl fmt::Display for ChipKind {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
-pub(crate) enum UpDownStatus {
+pub enum UpDownStatus {
     Up,
     Down,
 }
@@ -160,7 +160,7 @@ impl fmt::Display for UpDownStatus {
 }
 
 #[derive(Debug, Args, PartialEq)]
-pub(crate) struct Move {
+pub struct Move {
     /// Device name
     pub name: String,
     /// x position of device
@@ -172,7 +172,7 @@ pub(crate) struct Move {
 }
 
 #[derive(Debug, Args, PartialEq, Default)]
-pub(crate) struct Devices {
+pub struct Devices {
     /// Continuously print device(s) information every second
     #[arg(short, long)]
     pub continuous: bool,
@@ -182,14 +182,14 @@ pub(crate) struct Devices {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum, Default)]
-pub(crate) enum OnOffState {
+pub enum OnOffState {
     #[default]
     On,
     Off,
 }
 
 #[derive(Debug, Subcommand, PartialEq)]
-pub(crate) enum Beacon {
+pub enum Beacon {
     /// Create a beacon chip
     #[command(subcommand)]
     Create(BeaconCreate),
@@ -202,7 +202,7 @@ pub(crate) enum Beacon {
 }
 
 #[derive(Debug, Subcommand, PartialEq)]
-pub(crate) enum BeaconCreate {
+pub enum BeaconCreate {
     /// Create a Bluetooth low-energy beacon chip
     Ble(BeaconCreateBle),
     /// Create an Ultra-wideband anchor chip
@@ -210,7 +210,7 @@ pub(crate) enum BeaconCreate {
 }
 
 #[derive(Debug, Args, PartialEq, Default)]
-pub(crate) struct BeaconCreateUwb {
+pub struct BeaconCreateUwb {
     /// Name of the device to create
     pub device_name: Option<String>,
     /// Name of the anchor chip to create within the new device
@@ -239,7 +239,7 @@ pub(crate) struct BeaconCreateUwb {
 }
 
 #[derive(Debug, Args, PartialEq, Default)]
-pub(crate) struct BeaconCreateBle {
+pub struct BeaconCreateBle {
     /// Name of the device to create
     pub device_name: Option<String>,
     /// Name of the beacon chip to create within the new device. May only be
@@ -258,13 +258,13 @@ pub(crate) struct BeaconCreateBle {
 }
 
 #[derive(Debug, Subcommand, PartialEq)]
-pub(crate) enum BeaconPatch {
+pub enum BeaconPatch {
     /// Modify a Bluetooth low-energy beacon chip
     Ble(BeaconPatchBle),
 }
 
 #[derive(Debug, Args, PartialEq, Default)]
-pub(crate) struct BeaconPatchBle {
+pub struct BeaconPatchBle {
     /// Name of the device that contains the chip
     pub device_name: String,
     /// Name of the beacon chip to modify
@@ -282,7 +282,7 @@ pub(crate) struct BeaconPatchBle {
 }
 
 #[derive(Debug, Args, PartialEq)]
-pub(crate) struct BeaconRemove {
+pub struct BeaconRemove {
     /// Name of the device to remove
     pub device_name: String,
 }
@@ -305,7 +305,7 @@ pub struct BeaconBleAdvertiseData {
 }
 
 #[derive(Debug, Subcommand, PartialEq)]
-pub(crate) enum Link {
+pub enum Link {
     /// List all current links and their properties
     List,
     /// Create a new link
@@ -317,7 +317,7 @@ pub(crate) enum Link {
 }
 
 #[derive(Debug, Args, PartialEq)]
-pub(crate) struct LinkCreate {
+pub struct LinkCreate {
     /// Chip kind for the link
     #[arg(value_enum, ignore_case = true)]
     pub chip_kind: ChipKind,
@@ -339,7 +339,7 @@ pub(crate) struct LinkCreate {
 }
 
 #[derive(Debug, Args, PartialEq)]
-pub(crate) struct LinkPatch {
+pub struct LinkPatch {
     /// Chip kind for the link.
     #[arg(value_enum, ignore_case = true)]
     pub chip_kind: ChipKind,
@@ -361,7 +361,7 @@ pub(crate) struct LinkPatch {
 }
 
 #[derive(Debug, Args, PartialEq)]
-pub(crate) struct LinkDelete {
+pub struct LinkDelete {
     /// Chip kind for the link.
     #[arg(value_enum, ignore_case = true)]
     pub chip_kind: ChipKind,
@@ -528,7 +528,7 @@ pub enum TxPowerLevel {
 }
 
 #[derive(Debug, Subcommand, PartialEq)]
-pub(crate) enum Capture {
+pub enum Capture {
     /// List currently available Captures (packet captures)
     List(ListCapture),
     /// Patch a Capture source to turn packet capture on/off
@@ -540,7 +540,7 @@ pub(crate) enum Capture {
 }
 
 #[derive(Debug, Args, PartialEq, Default)]
-pub(crate) struct ListCapture {
+pub struct ListCapture {
     /// Optional strings of pattern for captures to list. Possible filter fields
     /// include Capture ID, Device Name, ADB Serial, and Chip Kind
     pub patterns: Vec<String>,
@@ -550,7 +550,7 @@ pub(crate) struct ListCapture {
 }
 
 #[derive(Debug, Args, PartialEq, Default)]
-pub(crate) struct PatchCapture {
+pub struct PatchCapture {
     /// Packet capture state
     #[arg(value_enum, ignore_case = true)]
     pub state: OnOffState,
@@ -560,7 +560,7 @@ pub(crate) struct PatchCapture {
 }
 
 #[derive(Debug, Args, PartialEq, Default)]
-pub(crate) struct GetCapture {
+pub struct GetCapture {
     /// Optional strings of pattern for captures to get. Possible filter fields
     /// include Capture ID, Device Name, ADB Serial, and Chip Kind
     pub patterns: Vec<String>,
@@ -570,12 +570,12 @@ pub(crate) struct GetCapture {
 }
 
 #[derive(Debug, Args, PartialEq, Default)]
-pub(crate) struct StreamCapture {
+pub struct StreamCapture {
     /// Capture chip ID to stream
-    pub(crate) chip_id: u32,
+    pub chip_id: u32,
     /// Optional file path to write the PCAP stream (defaults to stdout)
     #[arg(short = 'o', long, value_name = "FILE")]
-    pub(crate) output: Option<PathBuf>,
+    pub output: Option<PathBuf>,
 }
 
 impl From<&BeaconBleSettings> for netsim_model::AdvertiseSettings {

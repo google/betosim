@@ -32,8 +32,8 @@ use crate::{
 };
 
 const CCMP_HDR_LEN: usize = 8;
-pub(crate) const FC_PROTECTED_BIT: u8 = 0x40;
-pub(crate) const CCMP_TK_LEN: usize = 16;
+pub const FC_PROTECTED_BIT: u8 = 0x40;
+pub const CCMP_TK_LEN: usize = 16;
 const CCMP_MIC_LEN: usize = 8;
 pub const MAX_BUFFERED_FRAMES_PER_STATION: usize = 64;
 

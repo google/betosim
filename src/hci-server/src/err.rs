@@ -23,7 +23,7 @@
 /// Numeric telemetry codes attached to `tracing` error and warning events.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
-pub(crate) enum Code {
+pub enum Code {
     // +2000..+3999: OS & System I/O (`+500..=+699`)
     HciAcceptConnection = 52500,
 

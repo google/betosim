@@ -23,7 +23,7 @@
 /// Numeric telemetry codes attached to `tracing` error and warning events.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
-pub(crate) enum Code {
+pub enum Code {
     // +0001..+1999: Config & Input (`+000..=+499`)
     /// Advertising service UUID length is not 2, 4, or 16 bytes.
     InvalidUuidLength = 50001,

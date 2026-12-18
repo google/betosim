@@ -20,7 +20,7 @@ use crate::error::Result;
 
 // Enum of Grpc Requests holding the request proto as applicable
 #[derive(Debug, PartialEq)]
-pub(crate) enum GrpcRequest {
+pub enum GrpcRequest {
     ListDevice,
     CreateDevice(frontend::CreateDeviceRequest),
     ListLink,
@@ -31,7 +31,7 @@ pub(crate) enum GrpcRequest {
 
 // Enum of Grpc Responses holding the response proto as applicable
 #[derive(Debug, PartialEq)]
-pub(crate) enum GrpcResponse {
+pub enum GrpcResponse {
     ListDevice(frontend::ListDeviceResponse),
     CreateDevice(frontend::CreateDeviceResponse),
     ListLink(frontend::ListLinkResponse),
@@ -40,7 +40,7 @@ pub(crate) enum GrpcResponse {
     DeleteLink,
 }
 
-pub(crate) trait GrpcMethodExecutor {
+pub trait GrpcMethodExecutor {
     fn send_grpc(&self, grpc_request: &GrpcRequest) -> Result<GrpcResponse>;
 }
 
@@ -69,7 +69,7 @@ impl GrpcMethodExecutor for FrontendServiceClient {
     }
 }
 
-pub(crate) fn send_grpc(
+pub fn send_grpc(
     client: &FrontendServiceClient,
     grpc_request: &GrpcRequest,
 ) -> Result<GrpcResponse> {

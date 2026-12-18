@@ -376,11 +376,7 @@ impl StkService {
         Ok(StkExecutionResult { response: Some(StkResponse::UsatTerminalResponse(0)), urcs })
     }
 
-    pub(crate) fn execute(
-        &mut self,
-        command: &StkCommand<'_>,
-        sim: &impl CardState,
-    ) -> ExecutionResult {
+    pub fn execute(&mut self, command: &StkCommand<'_>, sim: &impl CardState) -> ExecutionResult {
         if !sim.is_present() {
             return ExecutionResult::error();
         }

@@ -26,7 +26,7 @@ use crate::{
     grpc_client::{GrpcRequest, GrpcResponse},
 };
 
-pub(crate) fn print_beacon_patch_ble_verbose(args: &args::BeaconPatchBle) {
+pub fn print_beacon_patch_ble_verbose(args: &args::BeaconPatchBle) {
     if let Some(advertise_mode) = &args.settings.advertise_mode {
         match advertise_mode {
             args::Interval::Mode(mode) => {
@@ -65,7 +65,7 @@ pub(crate) fn print_beacon_patch_ble_verbose(args: &args::BeaconPatchBle) {
 }
 
 impl args::Command {
-    pub(crate) fn print_response(
+    pub fn print_response(
         &self,
         response: &GrpcResponse,
         request: Option<&GrpcRequest>,
@@ -165,7 +165,7 @@ impl args::Command {
         Ok(())
     }
 
-    pub(crate) fn on_off_state_to_string(state: OnOffState) -> String {
+    pub fn on_off_state_to_string(state: OnOffState) -> String {
         match state {
             OnOffState::On => "on".to_string(),
             OnOffState::Off => "off".to_string(),
@@ -185,7 +185,7 @@ fn format_capture_state(capture: &CaptureInfo) -> &'static str {
     }
 }
 
-pub(crate) fn print_capture_list(captures: &[CaptureInfo], patterns: &[String], verbose: bool) {
+pub fn print_capture_list(captures: &[CaptureInfo], patterns: &[String], verbose: bool) {
     if captures.is_empty() {
         if verbose {
             println!("No available Capture found.");
@@ -257,7 +257,7 @@ pub(crate) fn print_capture_list(captures: &[CaptureInfo], patterns: &[String], 
     }
 }
 
-pub(crate) fn filter_captures(captures: &mut Vec<CaptureInfo>, keys: &[String]) {
+pub fn filter_captures(captures: &mut Vec<CaptureInfo>, keys: &[String]) {
     let upper_keys: Vec<String> = keys.iter().map(|k| k.to_uppercase()).collect();
     captures.retain(|capture| {
         let chip_id_str = capture.chip_id.0.to_string();

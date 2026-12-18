@@ -41,7 +41,7 @@ const DNS_SERVER_IP: [u8; 4] = [8, 8, 8, 8];
 const GUEST_IP: [u8; 4] = [10, 0, 2, 15];
 
 /// Behavior mode for the in-memory mock HTTP proxy server.
-pub(crate) enum ProxyMode {
+pub enum ProxyMode {
     /// Accepts `CONNECT` requests (optionally requiring an exact `Proxy-Authorization` line),
     /// replies with `200 Connection established`, and relays tunnel traffic bidirectionally.
     ConnectTunnel { expected_auth: Option<String> },
@@ -53,13 +53,13 @@ pub(crate) enum ProxyMode {
 
 /// DNS header QR bit direction for constructing synthetic DNS wire packets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DnsQr {
+pub enum DnsQr {
     Query,
     Response,
 }
 
 /// DNS answer record descriptor for constructing synthetic DNS wire packets.
-pub(crate) enum DnsAnswerRecord<'a> {
+pub enum DnsAnswerRecord<'a> {
     /// Standard `A` record using an `0xC00C` pointer to the question name.
     A(Ipv4Addr),
     /// Standard `AAAA` record using an `0xC00C` pointer to the question name.
@@ -80,7 +80,7 @@ impl ProxyConnect for TestProxyConnect {
 
 /// BDD integration test harness for `http-proxy`.
 #[derive(Default)]
-pub(crate) struct World {
+pub struct World {
     tasks: Vec<JoinHandle<()>>,
     proxy_addr: Option<SocketAddr>,
     target_addr: Option<SocketAddr>,
@@ -113,17 +113,17 @@ impl Drop for World {
 
 impl World {
     /// Creates a new `World` harness.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
     /// Returns the bound mock proxy address.
-    pub(crate) fn proxy_addr(&self) -> SocketAddr {
+    pub fn proxy_addr(&self) -> SocketAddr {
         self.proxy_addr.expect("mock proxy address not initialized")
     }
 
     /// Returns the bound mock target server address.
-    pub(crate) fn target_addr(&self) -> SocketAddr {
+    pub fn target_addr(&self) -> SocketAddr {
         self.target_addr.expect("mock target address not initialized")
     }
 
@@ -156,7 +156,7 @@ impl World {
     }
 
     /// Spawns a mock HTTP proxy server with the specified [`ProxyMode`].
-    pub(crate) async fn given_mock_proxy(&mut self, mode: ProxyMode) {
+    pub async fn given_mock_proxy(&mut self, mode: ProxyMode) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock proxy listener");
         self.proxy_addr = Some(listener.local_addr().expect("mock proxy local_addr"));
 
@@ -241,14 +241,14 @@ impl World {
     }
 
     /// Spawns a mock target server and an HTTP/1.1 `ConnectTunnel` mock proxy.
-    pub(crate) async fn given_connect_tunnel(&mut self, reply: &'static [u8], auth: Option<&str>) {
+    pub async fn given_connect_tunnel(&mut self, reply: &'static [u8], auth: Option<&str>) {
         self.given_mock_target_server(reply).await;
         self.given_mock_proxy(ProxyMode::ConnectTunnel { expected_auth: auth.map(String::from) })
             .await;
     }
 
     /// Spawns a mock proxy in `HttpUpstream` mode and configures a `Connector`.
-    pub(crate) async fn given_http_upstream_proxy_and_connector(
+    pub async fn given_http_upstream_proxy_and_connector(
         &mut self,
         upstream_reply: &[u8],
         username: Option<&str>,
@@ -259,7 +259,7 @@ impl World {
     }
 
     /// Configures a `Connector` pointing at the mock proxy with optional credentials.
-    pub(crate) fn given_connector(&mut self, username: Option<&str>, password: Option<&str>) {
+    pub fn given_connector(&mut self, username: Option<&str>, password: Option<&str>) {
         let proxy_addr = self.proxy_addr();
         let connector =
             Connector::new(proxy_addr, username.map(String::from), password.map(String::from));
@@ -267,7 +267,7 @@ impl World {
     }
 
     /// Configures a `Manager` from a proxy configuration string.
-    pub(crate) fn given_manager_with_config(&mut self, config_str: &str) {
+    pub fn given_manager_with_config(&mut self, config_str: &str) {
         if let Some(prev) = self.manager.take() {
             let _ = std::thread::spawn(move || drop(prev)).join();
         }
@@ -285,32 +285,28 @@ impl World {
     }
 
     /// Initializes a fresh `DnsManager`.
-    pub(crate) fn given_dns_manager(&mut self) {
+    pub fn given_dns_manager(&mut self) {
         self.dns_manager = DnsManager::new();
     }
 
     // --- When Steps ---
 
     /// Connects to the mock target server through `Connector::connect` and exchanges `payload`.
-    pub(crate) async fn when_connector_tunnels_payload(
-        &mut self,
-        payload: &[u8],
-        expected_len: usize,
-    ) {
+    pub async fn when_connector_tunnels_payload(&mut self, payload: &[u8], expected_len: usize) {
         let target = self.target_addr();
         self.when_connector_connects_to(target).await;
         self.when_client_sends_and_receives(payload, expected_len).await;
     }
 
     /// Connects to port 80 (`127.0.0.1:80`) through `Connector::connect` and exchanges `request`.
-    pub(crate) async fn when_port_80_request_sent(&mut self, request: &[u8], expected_len: usize) {
+    pub async fn when_port_80_request_sent(&mut self, request: &[u8], expected_len: usize) {
         let port_80_target: SocketAddr = "127.0.0.1:80".parse().expect("valid port 80 addr");
         self.when_connector_connects_to(port_80_target).await;
         self.when_client_sends_and_receives(request, expected_len).await;
     }
 
     /// Connects to an arbitrary `SocketAddr` through `Connector::connect`.
-    pub(crate) async fn when_connector_connects_to(&mut self, addr: SocketAddr) {
+    pub async fn when_connector_connects_to(&mut self, addr: SocketAddr) {
         let connector = self.connector.as_ref().expect("connector not configured");
         let res = timeout(TEST_TIMEOUT, connector.connect(addr)).await.expect("connect timed out");
         match res {
@@ -342,11 +338,7 @@ impl World {
     }
 
     /// Calls `ProxyManager::try_connect` on `Manager` and waits for the `ProxyConnect` callback.
-    pub(crate) async fn when_manager_try_connect(
-        &mut self,
-        target_addr: SocketAddr,
-        connect_id: usize,
-    ) {
+    pub async fn when_manager_try_connect(&mut self, target_addr: SocketAddr, connect_id: usize) {
         let manager = self.manager.as_ref().expect("manager not configured");
         let (tx, rx) = mpsc::channel();
         self.callback_rx = Some(rx);
@@ -365,13 +357,13 @@ impl World {
     }
 
     /// Calls `ProxyManager::remove` on the configured `Manager`.
-    pub(crate) fn when_manager_removes_connection(&self, connect_id: usize) {
+    pub fn when_manager_removes_connection(&self, connect_id: usize) {
         let manager = self.manager.as_ref().expect("manager not configured");
         manager.remove(connect_id);
     }
 
     /// Feeds a synthetic DNS Ethernet frame into `DnsManager::add_from_ethernet_slice`.
-    pub(crate) fn when_dns_ethernet_slice_received(
+    pub fn when_dns_ethernet_slice_received(
         &self,
         src_port: u16,
         qr: DnsQr,
@@ -383,7 +375,7 @@ impl World {
     }
 
     /// Parses a synthetic port-53 DNS response frame and feeds `DnsManager::add_from_packet`.
-    pub(crate) fn when_dns_parsed_response_packet_received(
+    pub fn when_dns_parsed_response_packet_received(
         &self,
         qname: &str,
         answer: DnsAnswerRecord<'_>,
@@ -395,7 +387,7 @@ impl World {
     }
 
     /// Feeds a non-UDP (TCP) Ethernet frame and a truncated slice into `DnsManager`.
-    pub(crate) fn when_non_udp_and_truncated_frames_received(&self) {
+    pub fn when_non_udp_and_truncated_frames_received(&self) {
         let tcp_frame = PacketBuilder::new(DST_MAC, SRC_MAC, ether_type::IPV4)
             .ipv4(DNS_SERVER_IP, GUEST_IP, IP_P_TCP)
             .tcp(53, 49152, 1, 0, 0x02, 65535)
@@ -409,7 +401,7 @@ impl World {
     // --- Then Steps ---
 
     /// Asserts `Connector::proxy_addr` matches the bound mock proxy address.
-    pub(crate) fn then_connector_proxy_addr_matches(&self) {
+    pub fn then_connector_proxy_addr_matches(&self) {
         let connector = self.connector.as_ref().expect("connector not configured");
         assert_eq!(connector.proxy_addr(), self.proxy_addr());
     }
@@ -425,7 +417,7 @@ impl World {
     }
 
     /// Asserts the proxy received `expected_rewritten` and the client received `expected_response`.
-    pub(crate) async fn then_port_80_exchange_succeeded(
+    pub async fn then_port_80_exchange_succeeded(
         &mut self,
         expected_rewritten: &str,
         expected_response: &[u8],
@@ -435,7 +427,7 @@ impl World {
     }
 
     /// Asserts the proxy received the expected HTTP/1.1 `CONNECT` handshake request.
-    pub(crate) async fn then_manager_connect_handshake_succeeded(
+    pub async fn then_manager_connect_handshake_succeeded(
         &mut self,
         expected_auth_header: Option<&str>,
     ) {
@@ -448,7 +440,7 @@ impl World {
     }
 
     /// Asserts the proxy received the `CONNECT` request and the tunnel round-trip succeeded.
-    pub(crate) async fn then_connect_tunnel_round_trip_succeeded(
+    pub async fn then_connect_tunnel_round_trip_succeeded(
         &mut self,
         expected_auth_header: Option<&str>,
         expected_target_payload: &[u8],
@@ -475,7 +467,7 @@ impl World {
     }
 
     /// Asserts `Connector::connect` failed with `Error::ConnectionError(expected_addr, status)`.
-    pub(crate) fn then_connect_failed_with_connection_error(
+    pub fn then_connect_failed_with_connection_error(
         &self,
         expected_addr: SocketAddr,
         expected_status: &str,
@@ -493,7 +485,7 @@ impl World {
     }
 
     /// Asserts `ProxyManager::try_connect` delivered a valid `fd >= 0` for `expected_addr`.
-    pub(crate) fn then_callback_succeeded_for(&self, expected_addr: SocketAddr) {
+    pub fn then_callback_succeeded_for(&self, expected_addr: SocketAddr) {
         assert_eq!(self.last_try_connect_initiated, Some(true));
         let (fd, addr) = self.last_callback.expect("missing ProxyConnect callback result");
         assert!(fd >= 0, "expected valid raw descriptor fd >= 0, got {fd}");
@@ -501,7 +493,7 @@ impl World {
     }
 
     /// Asserts `ProxyManager::try_connect` delivered `fd == -1` for `expected_addr`.
-    pub(crate) fn then_callback_failed_for(&self, expected_addr: SocketAddr) {
+    pub fn then_callback_failed_for(&self, expected_addr: SocketAddr) {
         assert_eq!(self.last_try_connect_initiated, Some(true));
         let (fd, addr) = self.last_callback.expect("missing ProxyConnect callback result");
         assert_eq!(fd, -1, "expected fd == -1 on failed proxy connection, got {fd}");
@@ -509,7 +501,7 @@ impl World {
     }
 
     /// Asserts `Manager::new` failed with `Error::MalformedConfigString`.
-    pub(crate) fn then_manager_failed_with_malformed_config(&self) {
+    pub fn then_manager_failed_with_malformed_config(&self) {
         let err = self.manager_error.as_ref().expect("expected Manager::new error");
         assert!(
             matches!(err, Error::MalformedConfigString),
@@ -518,7 +510,7 @@ impl World {
     }
 
     /// Asserts `Manager::new` failed with `Error::InvalidPortNumber`.
-    pub(crate) fn then_manager_failed_with_invalid_port(&self) {
+    pub fn then_manager_failed_with_invalid_port(&self) {
         let err = self.manager_error.as_ref().expect("expected Manager::new error");
         assert!(
             matches!(err, Error::InvalidPortNumber(_)),
@@ -527,19 +519,19 @@ impl World {
     }
 
     /// Asserts `Manager::new` failed with `Error::InvalidHost`.
-    pub(crate) fn then_manager_failed_with_invalid_host(&self) {
+    pub fn then_manager_failed_with_invalid_host(&self) {
         let err = self.manager_error.as_ref().expect("expected Manager::new error");
         assert!(matches!(err, Error::InvalidHost(_)), "expected InvalidHost, got {err:?}");
     }
 
     /// Asserts `DnsManager::len` and `DnsManager::is_empty` match `expected_len`.
-    pub(crate) fn then_dns_cache_len_is(&self, expected_len: usize) {
+    pub fn then_dns_cache_len_is(&self, expected_len: usize) {
         assert_eq!(self.dns_manager.len(), expected_len);
         assert_eq!(self.dns_manager.is_empty(), expected_len == 0);
     }
 
     /// Asserts `DnsManager::get(&ip)` returns `expected_fqdn`.
-    pub(crate) fn then_dns_lookup_is(&self, ip: IpAddr, expected_fqdn: Option<&str>) {
+    pub fn then_dns_lookup_is(&self, ip: IpAddr, expected_fqdn: Option<&str>) {
         assert_eq!(self.dns_manager.get(&ip).as_deref(), expected_fqdn);
     }
 }

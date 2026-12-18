@@ -18,7 +18,7 @@
 
 const VERSION: &str = "1.0.37";
 
-pub(crate) fn get_version() -> String {
+pub fn get_version() -> String {
     format_version(VERSION, option_env!("NETSIM_VERSION_SUFFIX"))
 }
 
@@ -27,7 +27,7 @@ fn format_version(base: &str, suffix: Option<&str>) -> String {
     format!("{base}{suffix}")
 }
 
-pub(crate) fn strip_version_suffix(version: &str) -> &str {
+pub fn strip_version_suffix(version: &str) -> &str {
     version.split_once('+').map_or(version, |(v, _)| v)
 }
 

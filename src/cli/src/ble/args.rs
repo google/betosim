@@ -15,7 +15,7 @@
 use clap::{Args, Subcommand};
 
 #[derive(Debug, Subcommand, PartialEq)]
-pub(crate) enum BleCommand {
+pub enum BleCommand {
     /// Start a Bluetooth Low Energy scan
     Scan(BleScan),
     /// Start a baseband packet sniffer
@@ -24,7 +24,7 @@ pub(crate) enum BleCommand {
 }
 
 #[derive(Debug, Args, PartialEq)]
-pub(crate) struct BleScan {
+pub struct BleScan {
     /// X position of the scanner
     #[arg(long, default_value = "0.0")]
     pub x: f32,
@@ -44,7 +44,7 @@ pub(crate) struct BleScan {
 }
 
 #[derive(Debug, Args, PartialEq)]
-pub(crate) struct BleSniff {
+pub struct BleSniff {
     /// X position of the sniffer
     #[arg(long, default_value = "0.0")]
     pub x: f32,
@@ -63,7 +63,7 @@ pub(crate) struct BleSniff {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub(crate) enum LinkTypeOption {
+pub enum LinkTypeOption {
     /// Classic Bluetooth Baseband (LINKTYPE_BLUETOOTH_BREDR_BB)
     Bredr,
     /// Low Energy Link Layer (LINKTYPE_BLUETOOTH_LE_LL)
@@ -71,7 +71,7 @@ pub(crate) enum LinkTypeOption {
 }
 
 impl BleScan {
-    pub(super) fn query_path(&self) -> String {
+    pub fn query_path(&self) -> String {
         format!(
             "{}?x={}&y={}&z={}&active={}",
             netsim_rest_api::path::BLE_SCAN,
@@ -84,13 +84,13 @@ impl BleScan {
 }
 
 impl BleSniff {
-    pub(super) fn query_path(&self) -> String {
+    pub fn query_path(&self) -> String {
         format!("{}?x={}&y={}&z={}", netsim_rest_api::path::BLE_SNIFF, self.x, self.y, self.z)
     }
 }
 
 impl LinkTypeOption {
-    pub(super) const fn link_type_id(self) -> u32 {
+    pub const fn link_type_id(self) -> u32 {
         match self {
             Self::Bredr => 255,
             Self::Le => 251,

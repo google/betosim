@@ -392,7 +392,7 @@ impl ActorService for UserActor {
     }
 }
 
-pub(crate) struct TestWorld {
+pub struct TestWorld {
     client: ResourceClient<UserActor>,
     actor_handle: JoinHandle<()>,
     event_rx: mpsc::UnboundedReceiver<ActorEvent>,
@@ -413,16 +413,16 @@ impl Drop for TestWorld {
 }
 
 impl TestWorld {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         let (actor, client) = ResourceActor::new(16);
         Self::from_actor(actor, client, Duration::ZERO)
     }
 
-    pub(crate) fn with_stall_threshold(stall_threshold: Duration) -> Self {
+    pub fn with_stall_threshold(stall_threshold: Duration) -> Self {
         Self::with_stall_threshold_and_shutdown_delay(stall_threshold, Duration::ZERO)
     }
 
-    pub(crate) fn with_stall_threshold_and_shutdown_delay(
+    pub fn with_stall_threshold_and_shutdown_delay(
         stall_threshold: Duration,
         shutdown_delay: Duration,
     ) -> Self {
@@ -457,7 +457,7 @@ impl TestWorld {
         }
     }
 
-    pub(crate) async fn given_user(&mut self, name: &str) -> u32 {
+    pub async fn given_user(&mut self, name: &str) -> u32 {
         let id = self
             .client
             .create(UserCreate { name: name.to_string() })
@@ -467,7 +467,7 @@ impl TestWorld {
         id
     }
 
-    pub(crate) async fn when_create_user(&mut self, name: &str) -> u32 {
+    pub async fn when_create_user(&mut self, name: &str) -> u32 {
         match self.client.create(UserCreate { name: name.to_string() }).await {
             Ok(id) => {
                 self.last_created_id = Some(id);
@@ -481,7 +481,7 @@ impl TestWorld {
         }
     }
 
-    pub(crate) async fn when_create_user_with_id(&mut self, id: u32, name: &str) -> &mut Self {
+    pub async fn when_create_user_with_id(&mut self, id: u32, name: &str) -> &mut Self {
         match self.client.create_with_id(id, UserCreate { name: name.to_string() }).await {
             Ok(created_id) => {
                 self.last_created_id = Some(created_id);
@@ -494,34 +494,34 @@ impl TestWorld {
         self
     }
 
-    pub(crate) async fn when_update_user_name(&mut self, id: u32, new_name: &str) -> &mut Self {
+    pub async fn when_update_user_name(&mut self, id: u32, new_name: &str) -> &mut Self {
         self.last_error =
             self.client.update(id, UserUpdate { name: Some(new_name.to_string()) }).await.err();
         self
     }
 
-    pub(crate) async fn when_delete_user(&mut self, id: u32) -> &mut Self {
+    pub async fn when_delete_user(&mut self, id: u32) -> &mut Self {
         self.last_error = self.client.delete(id).await.err();
         self
     }
 
-    pub(crate) async fn when_rename_user(&mut self, id: u32, new_name: &str) -> &mut Self {
+    pub async fn when_rename_user(&mut self, id: u32, new_name: &str) -> &mut Self {
         self.run_action(Some(id), UserAction::Rename(new_name.to_string())).await
     }
 
-    pub(crate) async fn when_promote_user(&mut self, id: u32) -> &mut Self {
+    pub async fn when_promote_user(&mut self, id: u32) -> &mut Self {
         self.run_action(Some(id), UserAction::Promote).await
     }
 
-    pub(crate) async fn when_reset_all_users(&mut self) -> &mut Self {
+    pub async fn when_reset_all_users(&mut self) -> &mut Self {
         self.run_action(None, UserAction::ResetAll).await
     }
 
-    pub(crate) async fn when_run_slow_action(&mut self, duration: Duration) -> &mut Self {
+    pub async fn when_run_slow_action(&mut self, duration: Duration) -> &mut Self {
         self.run_action(None, UserAction::SimulateSlowAction(duration)).await
     }
 
-    pub(crate) async fn given_attached_byte_stream(
+    pub async fn given_attached_byte_stream(
         &mut self,
         stream_id: u32,
         handler_delay: Duration,
@@ -533,7 +533,7 @@ impl TestWorld {
         self
     }
 
-    pub(crate) async fn when_send_byte_stream_item(
+    pub async fn when_send_byte_stream_item(
         &mut self,
         stream_id: u32,
         payload: &[u8],
@@ -549,7 +549,7 @@ impl TestWorld {
         self
     }
 
-    pub(crate) async fn given_attached_typed_stream(&mut self, stream_id: usize) -> &mut Self {
+    pub async fn given_attached_typed_stream(&mut self, stream_id: usize) -> &mut Self {
         let (tx, rx) = mpsc::channel(16);
         self.stream_senders.insert(stream_id, tx);
         self.run_action(None, UserAction::AttachTypedStream { stream_id, rx }).await;
@@ -557,64 +557,57 @@ impl TestWorld {
         self
     }
 
-    pub(crate) async fn when_send_typed_stream_item(
-        &mut self,
-        stream_id: usize,
-        item: &str,
-    ) -> &mut Self {
+    pub async fn when_send_typed_stream_item(&mut self, stream_id: usize, item: &str) -> &mut Self {
         let sender =
             self.stream_senders.get(&stream_id).expect("typed stream sender must be registered");
         sender.send(item.to_string()).await.expect("sending item to typed stream should succeed");
         self
     }
 
-    pub(crate) fn when_close_typed_stream(&mut self, stream_id: usize) -> &mut Self {
+    pub fn when_close_typed_stream(&mut self, stream_id: usize) -> &mut Self {
         self.stream_senders
             .remove(&stream_id)
             .expect("typed stream sender must exist before closing");
         self
     }
 
-    pub(crate) async fn when_spawn_completing_task(&mut self, task_id: u32) -> &mut Self {
+    pub async fn when_spawn_completing_task(&mut self, task_id: u32) -> &mut Self {
         self.run_action(None, UserAction::SpawnCompletingTask(task_id)).await
     }
 
-    pub(crate) async fn when_spawn_pending_task(&mut self, task_id: u32) -> &mut Self {
+    pub async fn when_spawn_pending_task(&mut self, task_id: u32) -> &mut Self {
         self.run_action(None, UserAction::SpawnPendingTask(task_id)).await
     }
 
-    pub(crate) async fn given_pending_task_with_drop_guard(&mut self, task_id: u32) -> &mut Self {
+    pub async fn given_pending_task_with_drop_guard(&mut self, task_id: u32) -> &mut Self {
         let (drop_guard, drop_rx) = oneshot::channel();
         self.task_drop_guards.insert(task_id, drop_rx);
         self.run_action(None, UserAction::SpawnPendingTaskWithDropGuard { task_id, drop_guard })
             .await
     }
 
-    pub(crate) async fn when_abort_task(&mut self, task_id: u32) -> &mut Self {
+    pub async fn when_abort_task(&mut self, task_id: u32) -> &mut Self {
         self.run_action(None, UserAction::AbortTask(task_id)).await
     }
 
-    pub(crate) async fn when_abort_completed_task(&mut self, task_id: u32) -> &mut Self {
+    pub async fn when_abort_completed_task(&mut self, task_id: u32) -> &mut Self {
         self.run_action(None, UserAction::AbortCompletedTask(task_id)).await
     }
 
-    pub(crate) async fn when_respawn_after_aborting_completed_task(
-        &mut self,
-        task_id: u32,
-    ) -> &mut Self {
+    pub async fn when_respawn_after_aborting_completed_task(&mut self, task_id: u32) -> &mut Self {
         let (release_tx, release_rx) = oneshot::channel();
         assert!(self.replacement_task_release.replace(release_tx).is_none());
         self.run_action(None, UserAction::RespawnAfterAbortingCompletedTask { task_id, release_rx })
             .await
     }
 
-    pub(crate) async fn when_supersede_completed_task(&mut self, task_id: u32) -> &mut Self {
+    pub async fn when_supersede_completed_task(&mut self, task_id: u32) -> &mut Self {
         let (release_tx, release_rx) = oneshot::channel();
         assert!(self.replacement_task_release.replace(release_tx).is_none());
         self.run_action(None, UserAction::SupersedeCompletedTask { task_id, release_rx }).await
     }
 
-    pub(crate) fn when_release_replacement_task(&mut self) -> &mut Self {
+    pub fn when_release_replacement_task(&mut self) -> &mut Self {
         let release_tx = self
             .replacement_task_release
             .take()
@@ -623,24 +616,20 @@ impl TestWorld {
         self
     }
 
-    pub(crate) async fn when_schedule_timer(
-        &mut self,
-        timer_id: u32,
-        delay: Duration,
-    ) -> &mut Self {
+    pub async fn when_schedule_timer(&mut self, timer_id: u32, delay: Duration) -> &mut Self {
         self.run_action(None, UserAction::ScheduleTimer { timer_id, delay }).await
     }
 
-    pub(crate) async fn when_cancel_timer(&mut self, timer_id: u32) -> &mut Self {
+    pub async fn when_cancel_timer(&mut self, timer_id: u32) -> &mut Self {
         self.run_action(None, UserAction::CancelTimer(timer_id)).await
     }
 
-    pub(crate) async fn when_shutdown(&mut self) -> &mut Self {
+    pub async fn when_shutdown(&mut self) -> &mut Self {
         self.last_error = self.client.shutdown().await.err();
         self
     }
 
-    pub(crate) async fn then_user_matches(
+    pub async fn then_user_matches(
         &self,
         id: u32,
         expected_name: &str,
@@ -652,13 +641,13 @@ impl TestWorld {
         self
     }
 
-    pub(crate) async fn then_user_does_not_exist(&self, id: u32) -> &Self {
+    pub async fn then_user_does_not_exist(&self, id: u32) -> &Self {
         let user = self.client.get(id).await.expect("get missing user should succeed");
         assert!(user.is_none(), "expected user {id} to be absent, got {user:?}");
         self
     }
 
-    pub(crate) async fn then_listed_user_names_are(&self, expected: &[&str]) -> &Self {
+    pub async fn then_listed_user_names_are(&self, expected: &[&str]) -> &Self {
         let mut names: Vec<String> = self
             .client
             .list()
@@ -674,17 +663,17 @@ impl TestWorld {
         self
     }
 
-    pub(crate) fn then_last_created_id_is(&self, expected: u32) -> &Self {
+    pub fn then_last_created_id_is(&self, expected: u32) -> &Self {
         assert_eq!(self.last_created_id, Some(expected));
         self
     }
 
-    pub(crate) fn then_last_action_result_is(&self, expected: usize) -> &Self {
+    pub fn then_last_action_result_is(&self, expected: usize) -> &Self {
         assert_eq!(self.last_action_result, Some(expected));
         self
     }
 
-    pub(crate) fn then_last_error_is_not_found(&self, expected_id: u32) -> &Self {
+    pub fn then_last_error_is_not_found(&self, expected_id: u32) -> &Self {
         let err = self.last_error.as_ref().expect("expected an error to be recorded");
         assert!(
             matches!(err, FrameworkError::ServiceError(UserError::NotFound(id)) if *id == expected_id),
@@ -693,7 +682,7 @@ impl TestWorld {
         self
     }
 
-    pub(crate) fn then_last_error_is_actor_closed(&self) -> &Self {
+    pub fn then_last_error_is_actor_closed(&self) -> &Self {
         let err = self.last_error.as_ref().expect("expected ActorClosed error");
         assert!(
             matches!(err, FrameworkError::ActorClosed(_)),
@@ -702,7 +691,7 @@ impl TestWorld {
         self
     }
 
-    pub(crate) async fn then_byte_stream_item_received(
+    pub async fn then_byte_stream_item_received(
         &mut self,
         expected_stream_id: u32,
         expected_len: usize,
@@ -715,7 +704,7 @@ impl TestWorld {
         self
     }
 
-    pub(crate) async fn then_typed_stream_item_received(
+    pub async fn then_typed_stream_item_received(
         &mut self,
         expected_stream_id: usize,
         expected_item: &str,
@@ -731,7 +720,7 @@ impl TestWorld {
         self
     }
 
-    pub(crate) async fn then_typed_stream_closed_received(
+    pub async fn then_typed_stream_closed_received(
         &mut self,
         expected_stream_id: usize,
     ) -> &mut Self {
@@ -740,13 +729,13 @@ impl TestWorld {
         self
     }
 
-    pub(crate) async fn then_task_closed_received(&mut self, expected_task_id: u32) -> &mut Self {
+    pub async fn then_task_closed_received(&mut self, expected_task_id: u32) -> &mut Self {
         let event = self.next_event().await;
         assert_eq!(event, ActorEvent::TaskClosed(expected_task_id));
         self
     }
 
-    pub(crate) async fn then_pending_task_was_cancelled(&mut self, task_id: u32) -> &mut Self {
+    pub async fn then_pending_task_was_cancelled(&mut self, task_id: u32) -> &mut Self {
         let rx = self
             .task_drop_guards
             .remove(&task_id)
@@ -758,13 +747,13 @@ impl TestWorld {
         self
     }
 
-    pub(crate) async fn then_timer_fired_received(&mut self, expected_timer_id: u32) -> &mut Self {
+    pub async fn then_timer_fired_received(&mut self, expected_timer_id: u32) -> &mut Self {
         let event = self.next_event().await;
         assert_eq!(event, ActorEvent::TimerFired(expected_timer_id));
         self
     }
 
-    pub(crate) async fn then_shutdown_received(&mut self) -> &mut Self {
+    pub async fn then_shutdown_received(&mut self) -> &mut Self {
         let event = self.next_event().await;
         assert_eq!(event, ActorEvent::Shutdown);
         timeout(EVENT_TIMEOUT, &mut self.actor_handle)
@@ -774,7 +763,7 @@ impl TestWorld {
         self
     }
 
-    pub(crate) async fn then_stall_warning_recorded(
+    pub async fn then_stall_warning_recorded(
         &mut self,
         expected_actor_substr: &str,
         expected_event: &str,
@@ -813,7 +802,7 @@ impl TestWorld {
         self
     }
 
-    pub(crate) async fn then_no_stall_warnings_recorded(&mut self) -> &mut Self {
+    pub async fn then_no_stall_warnings_recorded(&mut self) -> &mut Self {
         self.client.list().await.expect("synchronizing list should succeed");
         let recv_result = self.warn_rx.try_recv();
         assert!(
@@ -823,7 +812,7 @@ impl TestWorld {
         self
     }
 
-    pub(crate) async fn then_no_on_shutdown_stall_warning_emitted(&mut self) -> &mut Self {
+    pub async fn then_no_on_shutdown_stall_warning_emitted(&mut self) -> &mut Self {
         assert!(
             self.actor_handle.is_finished(),
             "actor task must exit before draining post-shutdown warnings"

@@ -243,7 +243,7 @@ pub struct SmsService {
     storage3: MessageStorage,
     smsc_address: Option<PhoneNumber>,
     smsc_tosca: TypeOfAddress,
-    pub(crate) message_format: MessageFormat,
+    pub message_format: MessageFormat,
     pub transaction_state: SmsTransactionState,
     broadcast_config: BroadcastConfig,
 }
@@ -273,7 +273,7 @@ impl SmsService {
         Self { quirks, clock, ..Default::default() }
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         *self = Self { quirks: self.quirks, clock: self.clock.clone(), ..Default::default() };
     }
     // --- Pure command handlers ---
@@ -290,7 +290,7 @@ impl SmsService {
 
     /// Allocates the next 8-bit concatenation reference, which ties together
     /// the parts of one multi-part message (3GPP TS 23.040 § 9.2.3.24.1).
-    pub(crate) fn next_concat_reference(&mut self) -> u8 {
+    pub fn next_concat_reference(&mut self) -> u8 {
         let reference = self.concat_reference;
         self.concat_reference = self.concat_reference.wrapping_add(1);
         reference
@@ -362,7 +362,7 @@ impl SmsService {
         ))
     }
 
-    pub(crate) fn handle_prompt_input(
+    pub fn handle_prompt_input(
         &mut self,
         sim: &mut impl SmsStore,
         network_service: &impl RadioAdmission,
@@ -410,7 +410,7 @@ impl SmsService {
         if slot > MAX_ME_SMS_CAPACITY { None } else { Some(slot) }
     }
 
-    pub(crate) fn handle_store_sms(
+    fn handle_store_sms(
         &mut self,
         sim: &mut impl SmsStore,
         pdu: &[u8],
@@ -431,7 +431,7 @@ impl SmsService {
     }
 
     // TS 27.005 §3.2.2: <mem1> (storage1) is for reading and deleting messages
-    pub(crate) fn handle_delete_sms(&mut self, sim: &mut impl SmsStore, index: usize) -> SmsResult {
+    fn handle_delete_sms(&mut self, sim: &mut impl SmsStore, index: usize) -> SmsResult {
         if self.storage1 == MessageStorage::Sim {
             let sim_index = Self::validate_sim_index(index)?;
             sim.delete_sms(sim_index)?;
@@ -444,7 +444,7 @@ impl SmsService {
     }
 
     // TS 27.005 §3.2.2: <mem1> (storage1) is for reading and deleting messages
-    pub(crate) fn handle_read_sms(&mut self, sim: &mut impl SmsStore, index: usize) -> SmsResult {
+    fn handle_read_sms(&mut self, sim: &mut impl SmsStore, index: usize) -> SmsResult {
         if self.storage1 == MessageStorage::Sim {
             let sim_index = Self::validate_sim_index(index)?;
             let msg = sim.read_sms(sim_index)?;
@@ -499,7 +499,7 @@ impl SmsService {
         })))
     }
 
-    pub(crate) fn handle_wait_for_send_sms(
+    fn handle_wait_for_send_sms(
         &mut self,
         args: SendSmsArgs,
         network_service: &impl RadioAdmission,
@@ -550,7 +550,7 @@ impl SmsService {
         Ok(SmsSuccess::new(Some(SmsResponse::BroadcastConfig(self.broadcast_config.clone()))))
     }
 
-    pub(crate) fn accepts_broadcast(&self, message_id: u16, dcs: u8) -> bool {
+    pub fn accepts_broadcast(&self, message_id: u16, dcs: u8) -> bool {
         self.broadcast_config.accepts(message_id, dcs)
     }
 
@@ -580,7 +580,7 @@ impl SmsService {
     }
 
     // Explicit execute method instead of Trait
-    pub(crate) fn execute(
+    pub fn execute(
         &mut self,
         command: &SmsCommand<'_>,
         sim: &mut impl SmsStore,

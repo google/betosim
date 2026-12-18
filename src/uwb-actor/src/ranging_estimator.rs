@@ -24,13 +24,13 @@ use crate::{err::Code, radio_model::RangingDataSet, ranging::Pose, uwb_actor::Uw
 
 /// UWB Ranging Estimator that uses shared chip state to calculate ranging
 /// measurements.
-pub(crate) struct UwbRangingEstimator {
+pub struct UwbRangingEstimator {
     shared_chips: Arc<RwLock<HashMap<Handle, UwbChipState>>>,
     data_set: RangingDataSet,
 }
 
 impl UwbRangingEstimator {
-    pub(crate) fn new(shared_chips: Arc<RwLock<HashMap<Handle, UwbChipState>>>) -> Self {
+    pub fn new(shared_chips: Arc<RwLock<HashMap<Handle, UwbChipState>>>) -> Self {
         Self { shared_chips, data_set: RangingDataSet::default() }
     }
 }

@@ -15,7 +15,7 @@
 const NOISE_FLOOR_DBM: i32 = -91;
 const FSPL_CONSTANT_DB: f64 = 147.55;
 
-pub(super) fn compute_fspl_rssi(tx_power_dbm: i32, distance_m: f64, freq_mhz: u32) -> i32 {
+pub fn compute_fspl_rssi(tx_power_dbm: i32, distance_m: f64, freq_mhz: u32) -> i32 {
     if distance_m.is_infinite() && distance_m.is_sign_positive() {
         return -90;
     }
@@ -26,7 +26,7 @@ pub(super) fn compute_fspl_rssi(tx_power_dbm: i32, distance_m: f64, freq_mhz: u3
     (f64::from(tx_power_dbm) - path_loss_db).round().clamp(-90.0, -1.0) as i32
 }
 
-pub(super) fn snr_to_rssi(snr: i32) -> i32 {
+pub fn snr_to_rssi(snr: i32) -> i32 {
     snr.saturating_add(NOISE_FLOOR_DBM)
 }
 

@@ -27,13 +27,13 @@ use crate::{
 };
 
 #[derive(Clone)]
-pub(crate) struct WifiServiceImpl {
+pub struct WifiServiceImpl {
     client: WifiClient,
     device_client: DeviceClient,
 }
 
 impl WifiServiceImpl {
-    pub(crate) fn new(client: WifiClient, device_client: DeviceClient) -> Self {
+    pub fn new(client: WifiClient, device_client: DeviceClient) -> Self {
         Self { client, device_client }
     }
 }

@@ -209,7 +209,7 @@ mod tests {
         stats::NfcStats,
     };
 
-    pub(crate) struct DummyContext;
+    struct DummyContext;
     impl Context<NfcActor> for DummyContext {
         fn set_interval(&mut self, _duration: std::time::Duration) {}
         fn add_stream(&mut self, _id: ChipId, _stream: actor_framework::BoxStream) {}

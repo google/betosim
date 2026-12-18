@@ -26,15 +26,15 @@
 //!
 //! ![Internal Module Graph](modules.png)
 
-pub(crate) mod args;
-pub(crate) mod avd_config;
-pub(crate) mod cuttlefish;
-pub(crate) mod ini_file;
-pub(crate) mod logger;
-pub(crate) mod netsimd;
-pub(crate) mod platform;
-pub(crate) mod test_beacons;
-pub(crate) mod version;
+mod args;
+mod avd_config;
+mod cuttlefish;
+mod ini_file;
+mod logger;
+mod netsimd;
+mod platform;
+mod test_beacons;
+mod version;
 
 pub use args::{Args, ClapWifiMode};
 pub use avd_config::{

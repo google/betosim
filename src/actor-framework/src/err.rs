@@ -31,7 +31,7 @@
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
-pub(crate) enum Code {
+pub enum Code {
     // +6000..+7999: Internal & State
     MonitoredTaskFailed = 26500,
     ActorLoopStalled = 26501,

@@ -12,6 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub(crate) mod args;
-pub(crate) mod client;
-pub(crate) mod display;
+pub mod args;
+pub mod client;
+pub mod display;

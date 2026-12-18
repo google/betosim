@@ -84,7 +84,7 @@ pub enum RunResult {
     RuntimeError(String),
 }
 
-pub(crate) fn init_error<E: std::fmt::Display>(e: E) -> RunResult {
+pub fn init_error<E: std::fmt::Display>(e: E) -> RunResult {
     RunResult::InitializationError(e.to_string())
 }
 

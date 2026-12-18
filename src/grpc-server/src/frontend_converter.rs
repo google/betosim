@@ -32,7 +32,7 @@ use netsim_proto::{
     protobuf::{EnumOrUnknown, MessageField},
 };
 
-pub(crate) fn to_proto_position(p: ApiPosition) -> ProtoPosition {
+fn to_proto_position(p: ApiPosition) -> ProtoPosition {
     let mut pos = ProtoPosition::new();
     pos.x = p.x;
     pos.y = p.y;
@@ -40,7 +40,7 @@ pub(crate) fn to_proto_position(p: ApiPosition) -> ProtoPosition {
     pos
 }
 
-pub(crate) fn to_proto_orientation(o: ApiOrientation) -> ProtoOrientation {
+fn to_proto_orientation(o: ApiOrientation) -> ProtoOrientation {
     let mut orient = ProtoOrientation::new();
     orient.yaw = o.yaw;
     orient.pitch = o.pitch;
@@ -48,7 +48,7 @@ pub(crate) fn to_proto_orientation(o: ApiOrientation) -> ProtoOrientation {
     orient
 }
 
-pub(crate) fn to_proto_chip_kind(k: ApiChipKind) -> ProtoChipKind {
+pub fn to_proto_chip_kind(k: ApiChipKind) -> ProtoChipKind {
     match k {
         ApiChipKind::BLUETOOTH => ProtoChipKind::BLUETOOTH,
         ApiChipKind::WIFI => ProtoChipKind::WIFI,
@@ -62,7 +62,7 @@ pub(crate) fn to_proto_chip_kind(k: ApiChipKind) -> ProtoChipKind {
     }
 }
 
-pub(crate) fn to_proto_chip(c: netsim_model::Chip) -> ProtoChip {
+pub fn to_proto_chip(c: netsim_model::Chip) -> ProtoChip {
     let mut chip = ProtoChip::new();
     chip.id = c.id;
     chip.kind = EnumOrUnknown::new(to_proto_chip_kind(c.kind));
@@ -202,7 +202,7 @@ fn to_proto_advertise_data(
     proto
 }
 
-pub(crate) fn to_proto_device(d: ApiDevice) -> ProtoDevice {
+pub fn to_proto_device(d: ApiDevice) -> ProtoDevice {
     let mut device = ProtoDevice::new();
     if let Some(serial) = d.adb_serial() {
         device.adb_serial = serial.to_string();
@@ -218,7 +218,7 @@ pub(crate) fn to_proto_device(d: ApiDevice) -> ProtoDevice {
     device
 }
 
-pub(crate) fn from_proto_chip_create(c: ChipCreate) -> Option<DeviceChipCreate> {
+pub fn from_proto_chip_create(c: ChipCreate) -> Option<DeviceChipCreate> {
     // Supports BLE beacons, Bluetooth devices, and UWB anchors.
     if c.has_ble_beacon() {
         let beacon_create = c.ble_beacon();
@@ -355,15 +355,15 @@ fn from_proto_advertise_data_update(
     }
 }
 
-pub(crate) fn from_proto_position(p: ProtoPosition) -> ApiPosition {
+pub fn from_proto_position(p: ProtoPosition) -> ApiPosition {
     ApiPosition { x: p.x, y: p.y, z: p.z }
 }
 
-pub(crate) fn from_proto_orientation(o: ProtoOrientation) -> ApiOrientation {
+pub fn from_proto_orientation(o: ProtoOrientation) -> ApiOrientation {
     ApiOrientation { yaw: o.yaw, pitch: o.pitch, roll: o.roll }
 }
 
-pub(crate) fn from_proto_chip_kind(k: ProtoChipKind) -> Option<ApiChipKind> {
+pub fn from_proto_chip_kind(k: ProtoChipKind) -> Option<ApiChipKind> {
     match k {
         ProtoChipKind::BLUETOOTH | ProtoChipKind::BLUETOOTH_BEACON => Some(ApiChipKind::BLUETOOTH),
         ProtoChipKind::WIFI => Some(ApiChipKind::WIFI),
@@ -376,7 +376,7 @@ pub(crate) fn from_proto_chip_kind(k: ProtoChipKind) -> Option<ApiChipKind> {
     }
 }
 
-pub(crate) fn to_proto_link(l: ApiLink) -> ProtoLink {
+pub fn to_proto_link(l: ApiLink) -> ProtoLink {
     let mut link = ProtoLink::new();
     link.id = l.id.0;
     link.sender_id = l.sender.0;
@@ -392,7 +392,7 @@ pub(crate) fn to_proto_link(l: ApiLink) -> ProtoLink {
     link
 }
 
-pub(crate) fn from_proto_chip_update(c: ProtoChip) -> ChipUpdate {
+pub fn from_proto_chip_update(c: ProtoChip) -> ChipUpdate {
     let variant = if let Some(chip_oneof) = c.chip {
         match chip_oneof {
             netsim_proto::model::chip::Chip::Bt(bt) => {
@@ -495,7 +495,7 @@ fn from_proto_radio_update(r: Option<netsim_proto::model::chip::Radio>) -> Radio
     }
 }
 
-pub(crate) fn from_proto_link(proto: ProtoLink) -> Option<ApiLink> {
+pub fn from_proto_link(proto: ProtoLink) -> Option<ApiLink> {
     let sender = netsim_model::ChipId(proto.sender_id);
     let receiver = netsim_model::ChipId(proto.receiver_id);
     let rssi = proto.rssi as i8;

@@ -673,10 +673,7 @@ pub(crate) mod test_utils {
 
     use super::*;
 
-    pub(crate) fn test_server(
-        device_client: DeviceClient,
-        capture_client: CaptureClient,
-    ) -> RestServer {
+    pub fn test_server(device_client: DeviceClient, capture_client: CaptureClient) -> RestServer {
         let (ap_tx, _) = tokio::sync::mpsc::channel(1);
         let ap_client = ApClient::new(actor_framework::ResourceClient::new(ap_tx));
         RestServer::new(

@@ -102,8 +102,8 @@ impl ChipClient for BlockingActorClosedChipClient {
 ///
 /// Encapsulates the actor runtime, the client interaction, and the mock chip
 /// clients. Dropping this struct terminates the actor task.
-pub(crate) struct World {
-    pub(crate) client: LinkClient,
+pub struct World {
+    pub client: LinkClient,
     update_attempts: Arc<AtomicUsize>,
     shutdown_gate: Option<ShutdownGate>,
     actor_task: tokio::task::JoinHandle<()>,
@@ -117,31 +117,31 @@ impl Drop for World {
 
 impl World {
     /// Creates a new World with default mock clients.
-    pub(crate) async fn new() -> Self {
+    pub async fn new() -> Self {
         Self::build_world(UpdateMockMode::Success).await
     }
 
     /// Creates a World whose chip clients fail update with an unexpected
     /// transport error.
-    pub(crate) async fn new_with_failing_update() -> Self {
+    pub async fn new_with_failing_update() -> Self {
         Self::build_world(UpdateMockMode::UnexpectedFailure).await
     }
 
     /// Creates a World whose chip clients fail update with expected
     /// ChipNotFound.
-    pub(crate) async fn new_with_disconnect_update() -> Self {
+    pub async fn new_with_disconnect_update() -> Self {
         Self::build_world(UpdateMockMode::DisconnectChipNotFound).await
     }
 
     /// Creates a World whose chip clients fail update with ActorClosed while
     /// running.
-    pub(crate) async fn new_with_actor_closed_update() -> Self {
+    pub async fn new_with_actor_closed_update() -> Self {
         Self::build_world(UpdateMockMode::ActorClosed).await
     }
 
     /// Creates a World whose chip update waits for shutdown to begin before
     /// returning ActorClosed.
-    pub(crate) async fn new_with_blocking_shutdown_update() -> Self {
+    pub async fn new_with_blocking_shutdown_update() -> Self {
         let gate = ShutdownGate {
             update_entered: Arc::new(Notify::new()),
             shutdown_initiated: Arc::new(Notify::new()),
@@ -176,7 +176,7 @@ impl World {
     }
 
     /// Creates a new World with injected custom mock clients.
-    pub(crate) async fn with_clients(clients: HashMap<ChipKind, Box<dyn ChipClient>>) -> Self {
+    pub async fn with_clients(clients: HashMap<ChipKind, Box<dyn ChipClient>>) -> Self {
         Self::with_clients_and_state(clients, Arc::new(AtomicUsize::new(0)), None).await
     }
 
@@ -191,12 +191,12 @@ impl World {
         World { client, update_attempts, shutdown_gate, actor_task }
     }
 
-    pub(crate) async fn teardown(mut self) {
+    pub async fn teardown(mut self) {
         self.client.shutdown().await.expect("link actor shutdown should succeed");
         (&mut self.actor_task).await.expect("link actor task should not panic");
     }
 
-    pub(crate) async fn await_actor_exit(mut self) {
+    pub async fn await_actor_exit(mut self) {
         (&mut self.actor_task).await.expect("link actor task should not panic");
     }
 
@@ -208,7 +208,7 @@ impl World {
     }
 
     /// BDD Step: Given default chips are added to the actor.
-    pub(crate) async fn given_default_chips(&self) {
+    pub async fn given_default_chips(&self) {
         link_api::LinkClient::notify_chip_added(&self.client, ChipId(1), ChipKind::BLUETOOTH)
             .await
             .unwrap();
@@ -222,14 +222,14 @@ impl World {
 
     /// BDD Step: Given an existing link between two chips with setup update
     /// attempts cleared.
-    pub(crate) async fn given_link(&self, sender: ChipId, receiver: ChipId, rssi: i8) {
+    pub async fn given_link(&self, sender: ChipId, receiver: ChipId, rssi: i8) {
         self.when_create_link(sender, receiver, rssi).await.expect("setup link should succeed");
         let setup_attempts = self.update_attempts.swap(0, Ordering::SeqCst);
         assert!(setup_attempts > 0, "Expected setup link creation to attempt chip update");
     }
 
     /// BDD Step: When a link is created.
-    pub(crate) async fn when_create_link(
+    pub async fn when_create_link(
         &self,
         sender: ChipId,
         receiver: ChipId,
@@ -241,7 +241,7 @@ impl World {
 
     /// BDD Step: When a link is created while shutdown starts during the chip
     /// update.
-    pub(crate) async fn when_create_link_during_shutdown(
+    pub async fn when_create_link_during_shutdown(
         &self,
         sender: ChipId,
         receiver: ChipId,
@@ -271,17 +271,17 @@ impl World {
     }
 
     /// BDD Step: When a chip is added (notification).
-    pub(crate) async fn when_notify_chip_added(&self, chip_id: ChipId, kind: ChipKind) {
+    pub async fn when_notify_chip_added(&self, chip_id: ChipId, kind: ChipKind) {
         link_api::LinkClient::notify_chip_added(&self.client, chip_id, kind).await.unwrap();
     }
 
     /// BDD Step: When a chip is removed (notification).
-    pub(crate) async fn when_notify_chip_removed(&self, chip_id: ChipId) {
+    pub async fn when_notify_chip_removed(&self, chip_id: ChipId) {
         link_api::LinkClient::notify_chip_removed(&self.client, chip_id).await.unwrap();
     }
 
     /// BDD Step: When a link is updated.
-    pub(crate) async fn when_update_link(
+    pub async fn when_update_link(
         &self,
         id: LinkId,
         rssi: i8,
@@ -322,7 +322,7 @@ impl World {
     ///
     /// The returned guard keeps the table attached and is `!Send`, so the test
     /// holds it instead of `World`.
-    pub(crate) fn given_isolated_error_stats(
+    pub fn given_isolated_error_stats(
         &self,
     ) -> (
         Arc<common::util::netsim_logger::ErrorStatsTable>,
@@ -332,18 +332,18 @@ impl World {
     }
 
     /// BDD Step: Then link creation succeeded.
-    pub(crate) fn then_link_created(&self, result: Result<LinkId, FrameworkError<LinkError>>) {
+    pub fn then_link_created(&self, result: Result<LinkId, FrameworkError<LinkError>>) {
         assert!(result.is_ok(), "Expected link creation to succeed, got: {result:?}");
     }
 
     /// BDD Step: Then at least one chip update was attempted.
-    pub(crate) fn then_update_attempted(&self) {
+    pub fn then_update_attempted(&self) {
         let attempts = self.update_attempts.load(Ordering::SeqCst);
         assert!(attempts > 0, "Expected at least 1 chip update attempt, got 0");
     }
 
     /// BDD Step: Then the error stats table has recorded the code once.
-    pub(crate) fn then_error_stats_recorded_once(
+    pub fn then_error_stats_recorded_once(
         &self,
         table: &common::util::netsim_logger::ErrorStatsTable,
         expected_code: u32,
@@ -352,7 +352,7 @@ impl World {
     }
 
     /// BDD Step: Then no error stats have been recorded.
-    pub(crate) fn then_no_error_stats_recorded(
+    pub fn then_no_error_stats_recorded(
         &self,
         table: &common::util::netsim_logger::ErrorStatsTable,
     ) {

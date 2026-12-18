@@ -135,7 +135,7 @@ fn is_final_result_code(expected: &str) -> bool {
         || expected == "CONNECT"
 }
 
-pub(crate) fn is_unsolicited_response(response: &[u8]) -> bool {
+fn is_unsolicited_response(response: &[u8]) -> bool {
     let s = String::from_utf8_lossy(response);
     s.starts_with("+CMT:")
         || s.starts_with("+CMTI:")
@@ -217,7 +217,7 @@ pub fn then_phone_number_is(world: &mut World, name: &str, expected: &str) {
 /// Unlike `then_response_is`, which inspects line-split frames from
 /// `MockModemHandler`, this checks packet boundaries directly to verify
 /// coalesced multi-command AT replies.
-pub(crate) fn then_raw_packets_are(world: &World, name: &str, expected_packets: &[&[u8]]) {
+pub fn then_raw_packets_are(world: &World, name: &str, expected_packets: &[&[u8]]) {
     let rx = world
         .raw_packets
         .get(name)
@@ -239,7 +239,7 @@ pub(crate) fn then_raw_packets_are(world: &World, name: &str, expected_packets: 
 
 /// Verifies that `name` emits home LTE `+CREG`, `+CGREG`, and `+CEREG`
 /// location registration URCs followed by default LTE `+CSQ` signal quality.
-pub(crate) fn then_location_attach_urcs_are(world: &mut World, name: &str) {
+pub fn then_location_attach_urcs_are(world: &mut World, name: &str) {
     for prefix in ["+CREG", "+CGREG", "+CEREG"] {
         then_response_is(
             world,

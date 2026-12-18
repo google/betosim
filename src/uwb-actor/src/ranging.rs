@@ -18,11 +18,11 @@ use glam::{EulerRot, Quat, Vec3};
 
 use crate::UwbError;
 
-pub(crate) const CM_PER_METER: f32 = 100.0;
+pub const CM_PER_METER: f32 = 100.0;
 const MIN_AZIMUTH_DEGREES: f32 = -180.0;
 const MAX_AZIMUTH_DEGREES: f32 = 180.0;
-pub(crate) const MIN_ELEVATION_DEGREES: f32 = -90.0;
-pub(crate) const MAX_ELEVATION_DEGREES: f32 = 90.0;
+pub const MIN_ELEVATION_DEGREES: f32 = -90.0;
+pub const MAX_ELEVATION_DEGREES: f32 = 90.0;
 
 /// helper function for performing division with zero division check
 fn checked_div(num: f32, den: f32) -> Option<f32> {
@@ -47,7 +47,7 @@ fn elevation(delta: Vec3) -> f32 {
 }
 
 /// Internal Pose struct for mathematical representation.
-pub(crate) struct Pose {
+pub struct Pose {
     position: Vec3,
     orientation: Quat,
 }
@@ -76,7 +76,7 @@ impl Pose {
     /// Computes range, azimuth, and elevation between this pose and a target pose.
     ///
     /// The ranging model is adapted from https://github.com/google/pica.
-    pub(crate) fn compute_ranging(&self, target: &Pose) -> Result<(f32, i16, i8), UwbError> {
+    pub fn compute_ranging(&self, target: &Pose) -> Result<(f32, i16, i8), UwbError> {
         let delta = target.position - self.position;
         let distance = delta.length().clamp(0.0, f32::from(u16::MAX));
         let direction = self.orientation.mul_vec3(delta);

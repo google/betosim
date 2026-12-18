@@ -12,19 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub(crate) mod client;
+mod client;
 pub mod err;
-pub(crate) mod error;
-pub(crate) mod gateway;
+mod error;
+mod gateway;
 mod key_store;
-pub(crate) mod lifecycle;
-pub(crate) mod mdns_forwarder;
-pub(crate) mod service;
-pub(crate) mod slirp_gateway;
-pub(crate) mod stats;
+mod lifecycle;
+mod mdns_forwarder;
+mod service;
+mod slirp_gateway;
+mod stats;
 #[cfg(target_os = "linux")]
-pub(crate) mod tap_gateway;
-pub(crate) mod wifi_actor;
+mod tap_gateway;
+mod wifi_actor;
 
 use actor_framework::ResourceActor;
 pub use client::WifiClient;
@@ -48,10 +48,10 @@ pub fn new() -> (ResourceActor<WifiActor>, WifiClient) {
 // Touch to force clippy rerun
 
 #[cfg(test)]
-pub(crate) mod test_support {
+mod test_support {
     use super::{WifiActor, WifiTypedStream};
 
-    pub(crate) struct NoopContext;
+    pub struct NoopContext;
 
     impl actor_framework::Context<WifiActor> for NoopContext {
         fn set_interval(&mut self, _duration: std::time::Duration) {}

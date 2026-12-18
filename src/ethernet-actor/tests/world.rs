@@ -34,7 +34,7 @@ const QUIET_PERIOD: Duration = Duration::from_millis(500);
 const DEVICE_ID: DeviceId = DeviceId(7);
 const UNLEARNED_MAC: [u8; 6] = [0x02, 0x15, 0xb2, 0x00, 0x00, 0x99];
 const UNLEARNED_IP: [u8; 4] = [10, 0, 2, 99];
-pub(crate) const GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
+pub const GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
 
 const ETHERTYPE_ARP: [u8; 2] = [0x08, 0x06];
 const ARP_OP_REQUEST: [u8; 2] = [0x00, 0x01];
@@ -91,7 +91,7 @@ enum GlobalStats {
     Present(Vec<u8>),
 }
 
-pub(crate) struct World {
+pub struct World {
     client: EthernetClient,
     slirp_client: SlirpClient,
     device_actions: mpsc::UnboundedReceiver<DeviceAction>,
@@ -113,11 +113,11 @@ impl Drop for World {
 }
 
 impl World {
-    pub(crate) async fn new() -> Self {
+    pub async fn new() -> Self {
         Self::with_slirp_backend(SlirpBackend::default()).await
     }
 
-    pub(crate) async fn with_slirp_backend(backend: SlirpBackend) -> Self {
+    pub async fn with_slirp_backend(backend: SlirpBackend) -> Self {
         let slirp = SlirpActor::new_with_backend(Default::default(), None, None, backend).await;
         let (slirp_runner, slirp_client) = slirp_actor::new();
         let slirp_handle = tokio::spawn(slirp_runner.run(slirp));
@@ -143,7 +143,7 @@ impl World {
         }
     }
 
-    pub(crate) async fn given_chip(&mut self, id: u32, kind: ChipKind) -> &mut Self {
+    pub async fn given_chip(&mut self, id: u32, kind: ChipKind) -> &mut Self {
         let params = ChipCreate {
             packet_stream: None,
             packet_sink: None,
@@ -155,7 +155,7 @@ impl World {
         self
     }
 
-    pub(crate) async fn given_guest_chip(
+    pub async fn given_guest_chip(
         &mut self,
         id: u32,
         kind: ChipKind,
@@ -165,7 +165,7 @@ impl World {
         self.register_guest_chip(ChipId(id), mac, ip, chip(kind)).await
     }
 
-    pub(crate) async fn given_disabled_guest_chip(
+    pub async fn given_disabled_guest_chip(
         &mut self,
         id: ChipId,
         mac: [u8; 6],
@@ -202,7 +202,7 @@ impl World {
         self
     }
 
-    pub(crate) async fn when_create_chip(&mut self, id: u32, kind: ChipKind) -> &mut Self {
+    pub async fn when_create_chip(&mut self, id: u32, kind: ChipKind) -> &mut Self {
         let params = ChipCreate {
             packet_stream: None,
             packet_sink: None,
@@ -214,12 +214,12 @@ impl World {
         self
     }
 
-    pub(crate) async fn when_read_chip(&mut self, id: u32) -> &mut Self {
+    pub async fn when_read_chip(&mut self, id: u32) -> &mut Self {
         self.last_error = self.client.read(ChipId(id)).await.err();
         self
     }
 
-    pub(crate) async fn when_update_chip(
+    pub async fn when_update_chip(
         &mut self,
         id: u32,
         name: Option<&str>,
@@ -244,7 +244,7 @@ impl World {
         self
     }
 
-    pub(crate) async fn when_list_chips(&mut self) -> &mut Self {
+    pub async fn when_list_chips(&mut self) -> &mut Self {
         match self.client.list().await {
             Ok(chips) => {
                 self.last_listed_chips = Some(chips);
@@ -258,7 +258,7 @@ impl World {
         self
     }
 
-    pub(crate) async fn when_reset_chip(&mut self, id: u32) -> &mut Self {
+    pub async fn when_reset_chip(&mut self, id: u32) -> &mut Self {
         match self.client.reset(ChipId(id)).await {
             Ok(chip) => {
                 self.last_reset_chip = Some(chip);
@@ -272,12 +272,12 @@ impl World {
         self
     }
 
-    pub(crate) async fn when_delete_chip(&mut self, id: u32) -> &mut Self {
+    pub async fn when_delete_chip(&mut self, id: u32) -> &mut Self {
         self.last_error = self.client.delete(ChipId(id)).await.err();
         self
     }
 
-    pub(crate) async fn when_read_statistics(&mut self) -> &mut Self {
+    pub async fn when_read_statistics(&mut self) -> &mut Self {
         match self.client.read_statistics().await {
             Ok(stats) => {
                 self.last_stats = Some(stats);
@@ -291,7 +291,7 @@ impl World {
         self
     }
 
-    pub(crate) async fn when_get_global_stats(&mut self) -> &mut Self {
+    pub async fn when_get_global_stats(&mut self) -> &mut Self {
         match self.client.get_global_stats().await {
             Ok(stats) => {
                 self.last_global_stats = stats.map_or(GlobalStats::Empty, GlobalStats::Present);
@@ -305,27 +305,23 @@ impl World {
         self
     }
 
-    pub(crate) async fn when_shutdown(&mut self) -> &mut Self {
+    pub async fn when_shutdown(&mut self) -> &mut Self {
         self.last_error = self.client.shutdown().await.err();
         self
     }
 
-    pub(crate) async fn when_guest_sends_arp_request(
-        &mut self,
-        id: u32,
-        target_ip: [u8; 4],
-    ) -> &mut Self {
+    pub async fn when_guest_sends_arp_request(&mut self, id: u32, target_ip: [u8; 4]) -> &mut Self {
         let guest = self.guests.get(&ChipId(id)).expect("guest chip not found");
         guest.send_arp_request(target_ip).await;
         self
     }
 
-    pub(crate) async fn when_unlearned_host_arps_gateway(&mut self) -> &mut Self {
+    pub async fn when_unlearned_host_arps_gateway(&mut self) -> &mut Self {
         self.slirp_client.send_packet(arp_request(UNLEARNED_MAC, UNLEARNED_IP, GATEWAY_IP)).await;
         self
     }
 
-    pub(crate) async fn when_slirp_receives_arp_from_mac(
+    pub async fn when_slirp_receives_arp_from_mac(
         &mut self,
         sender_mac: [u8; 6],
         sender_ip: [u8; 4],
@@ -334,18 +330,18 @@ impl World {
         self
     }
 
-    pub(crate) async fn when_guest_disconnects(&mut self, id: u32) -> &mut Self {
+    pub async fn when_guest_disconnects(&mut self, id: u32) -> &mut Self {
         self.guests.remove(&ChipId(id));
         self
     }
 
-    pub(crate) async fn then_chip_count_is(&self, expected: usize) -> &Self {
+    pub async fn then_chip_count_is(&self, expected: usize) -> &Self {
         let count = self.client.read_count_for_testing().await.expect("read chip count");
         assert_eq!(count, expected);
         self
     }
 
-    pub(crate) fn then_listed_chip_ids_match(&self, expected_ids: &[u32]) -> &Self {
+    pub fn then_listed_chip_ids_match(&self, expected_ids: &[u32]) -> &Self {
         let chips = self.last_listed_chips.as_ref().expect("expected last_listed_chips to be set");
         let mut actual_ids: Vec<u32> = chips.iter().map(|c| c.id).collect();
         actual_ids.sort_unstable();
@@ -355,7 +351,7 @@ impl World {
         self
     }
 
-    pub(crate) async fn then_chip_matches(
+    pub async fn then_chip_matches(
         &self,
         id: u32,
         kind: ChipKind,
@@ -381,7 +377,7 @@ impl World {
         self
     }
 
-    pub(crate) fn then_last_reset_chip_matches(
+    pub fn then_last_reset_chip_matches(
         &self,
         id: u32,
         kind: ChipKind,
@@ -396,7 +392,7 @@ impl World {
         self
     }
 
-    pub(crate) async fn then_chip_not_found(&self, id: u32) -> &Self {
+    pub async fn then_chip_not_found(&self, id: u32) -> &Self {
         let result = self.client.read(ChipId(id)).await;
         assert!(
             matches!(
@@ -408,7 +404,7 @@ impl World {
         self
     }
 
-    pub(crate) fn then_last_error_is_chip_not_found(&self, id: u32) -> &Self {
+    pub fn then_last_error_is_chip_not_found(&self, id: u32) -> &Self {
         assert!(
             matches!(
                 self.last_error,
@@ -420,7 +416,7 @@ impl World {
         self
     }
 
-    pub(crate) fn then_last_error_contains(&self, substring: &str) -> &Self {
+    pub fn then_last_error_contains(&self, substring: &str) -> &Self {
         let err = self.last_error.as_ref().expect("expected an error, but operation succeeded");
         let msg = err.to_string();
         assert!(
@@ -430,15 +426,12 @@ impl World {
         self
     }
 
-    pub(crate) fn then_last_operation_succeeded(&self) -> &Self {
+    pub fn then_last_operation_succeeded(&self) -> &Self {
         assert!(self.last_error.is_none(), "unexpected last error: {:?}", self.last_error);
         self
     }
 
-    pub(crate) async fn then_device_notified_chip_removed(
-        &mut self,
-        expected_id: u32,
-    ) -> &mut Self {
+    pub async fn then_device_notified_chip_removed(&mut self, expected_id: u32) -> &mut Self {
         let action = timeout(RECV_TIMEOUT, self.device_actions.recv())
             .await
             .expect("timed out waiting for a DeviceAction")
@@ -453,14 +446,14 @@ impl World {
         self
     }
 
-    pub(crate) async fn then_no_device_notification(&mut self) -> &mut Self {
+    pub async fn then_no_device_notification(&mut self) -> &mut Self {
         if let Ok(Some(action)) = timeout(QUIET_PERIOD, self.device_actions.recv()).await {
             panic!("unexpected DeviceAction: {action:?}");
         }
         self
     }
 
-    pub(crate) async fn then_guest_receives_arp_reply(
+    pub async fn then_guest_receives_arp_reply(
         &mut self,
         id: u32,
         sender_ip: [u8; 4],
@@ -471,7 +464,7 @@ impl World {
         self
     }
 
-    pub(crate) async fn then_guest_receives_flooded_arp_reply(
+    pub async fn then_guest_receives_flooded_arp_reply(
         &mut self,
         id: u32,
         sender_ip: [u8; 4],
@@ -481,7 +474,7 @@ impl World {
         self
     }
 
-    pub(crate) async fn then_guest_receives_arp_reply_for_mac(
+    pub async fn then_guest_receives_arp_reply_for_mac(
         &mut self,
         id: u32,
         dst_mac: [u8; 6],
@@ -492,7 +485,7 @@ impl World {
         self
     }
 
-    pub(crate) async fn then_guest_receives_no_arp_reply(
+    pub async fn then_guest_receives_no_arp_reply(
         &mut self,
         id: u32,
         sender_ip: [u8; 4],
@@ -502,13 +495,13 @@ impl World {
         self
     }
 
-    pub(crate) fn then_statistics_are_empty(&self) -> &Self {
+    pub fn then_statistics_are_empty(&self) -> &Self {
         let stats = self.last_stats.as_ref().expect("statistics not loaded");
         assert!(stats.is_empty(), "expected empty statistics, got {stats:?}");
         self
     }
 
-    pub(crate) fn then_global_stats_reported(&self) -> &Self {
+    pub fn then_global_stats_reported(&self) -> &Self {
         assert_eq!(self.last_global_stats, GlobalStats::Empty, "expected empty global stats");
         self
     }

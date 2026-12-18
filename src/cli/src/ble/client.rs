@@ -34,7 +34,7 @@ const LINKTYPE_BLUETOOTH_HCI_H4_WITH_PHDR: u32 = 201;
 const H4_PHDR_RX: [u8; 4] = [0, 0, 0, 1];
 const H4_PHDR_RX_WITH_EVENT_TYPE: [u8; 5] = [0, 0, 0, 1, H4_EVENT_PACKET_TYPE];
 
-pub(crate) fn execute(cmd: &BleCommand, http_server: &str, verbose: bool) -> Result<()> {
+pub fn execute(cmd: &BleCommand, http_server: &str, verbose: bool) -> Result<()> {
     match cmd {
         BleCommand::Scan(args) => {
             execute_scan(args, http_server, verbose, io::stdout()).map(|_| ())

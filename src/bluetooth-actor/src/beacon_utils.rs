@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // BLE Constants
-pub(crate) const MAX_AD_PAYLOAD_LEN: usize = 31;
+pub const MAX_AD_PAYLOAD_LEN: usize = 31;
 const AD_HEADER_LEN: usize = 2;
 const TX_POWER_AD_LEN: u8 = 2;
 const TX_POWER_TOTAL_LEN: usize = TX_POWER_AD_LEN as usize + 1;
@@ -37,7 +37,7 @@ const AD_FLAG_BR_EDR_NOT_SUPPORTED: u8 = 0x04;
 const FLAGS_DATA: [u8; 3] = [0x02, AD_TYPE_FLAGS, AD_FLAG_BR_EDR_NOT_SUPPORTED];
 
 /// Resolves the transmit power in dBm from `AdvertiseSettings`.
-pub(crate) fn resolve_tx_power_dbm(settings: Option<&netsim_model::AdvertiseSettings>) -> i8 {
+pub fn resolve_tx_power_dbm(settings: Option<&netsim_model::AdvertiseSettings>) -> i8 {
     match settings.and_then(|s| s.tx_power.as_ref()) {
         Some(netsim_model::TxPower::TxPowerLevel(level)) => match level {
             netsim_model::AdvertiseTxPower::UltraLow => -21,
@@ -58,7 +58,7 @@ pub(crate) fn resolve_tx_power_dbm(settings: Option<&netsim_model::AdvertiseSett
 /// the Flags AD structure (`0x01`) is included in advertising data
 /// (`include_flags = true`) and omitted from Scan Response PDUs
 /// (`include_flags = false`).
-pub(crate) fn construct_data(
+pub fn construct_data(
     adv_data: &netsim_model::AdvertiseData,
     device_name: Option<&str>,
     include_flags: bool,
@@ -146,13 +146,13 @@ pub(crate) fn construct_data(
 /// This matches the legacy C++ behavior and netsim daemon behavior where
 /// the address is derived from the ID.
 /// Example: ID 1000 -> 00:00:00:00:03:e8
-pub(crate) fn generate_legacy_address(chip_id: u32) -> String {
+pub fn generate_legacy_address(chip_id: u32) -> String {
     let [b0, b1] = (chip_id as u16).to_be_bytes();
     format!("00:00:00:00:{b0:02x}:{b1:02x}")
 }
 
 /// Generates a default name for a beacon from a Chip ID.
-pub(crate) fn generate_default_name(chip_id: u32) -> String {
+pub fn generate_default_name(chip_id: u32) -> String {
     format!("Beacon-{chip_id}")
 }
 

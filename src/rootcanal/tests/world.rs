@@ -37,10 +37,10 @@ use tokio::{
 };
 use tracing::error;
 
-pub(crate) const HCI_RESET: u16 = 0x0c03;
-pub(crate) const LE_SET_ADVERTISING_PARAMETERS: u16 = 0x2006;
-pub(crate) const LE_SET_ADVERTISING_DATA: u16 = 0x2008;
-pub(crate) const LE_SET_ADVERTISING_ENABLE: u16 = 0x200a;
+pub const HCI_RESET: u16 = 0x0c03;
+pub const LE_SET_ADVERTISING_PARAMETERS: u16 = 0x2006;
+pub const LE_SET_ADVERTISING_DATA: u16 = 0x2008;
+pub const LE_SET_ADVERTISING_ENABLE: u16 = 0x200a;
 
 const HCI_EVENT_TIMEOUT: Duration = Duration::from_secs(1);
 const LL_PACKET_TIMEOUT: Duration = Duration::from_secs(5);
@@ -110,7 +110,7 @@ impl ControllerCallbacks for DutCallbacks {
     }
 }
 
-pub(crate) struct World {
+pub struct World {
     rootcanal: Arc<Rootcanal>,
     ticker_handle: JoinHandle<()>,
     ll_tx: mpsc::Sender<Vec<u8>>,
@@ -127,7 +127,7 @@ impl Drop for World {
 }
 
 impl World {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         setup();
         let rootcanal = Rootcanal::new(Box::new(TestCallbacks), false, Box::new(|_, _, _, _| {}));
         let (ll_tx, ll_rx) = mpsc::channel(10);
@@ -162,7 +162,7 @@ impl World {
         LlAddress::try_from(u64::from_le_bytes(addr_bytes)).expect("valid 48-bit Bluetooth address")
     }
 
-    pub(crate) fn given_sniffer_controller(&self, id: Id, address_str: &str) {
+    pub fn given_sniffer_controller(&self, id: Id, address_str: &str) {
         let address = Address::from_str(address_str).expect("valid Bluetooth address");
         self.rootcanal
             .new_controller(
@@ -174,7 +174,7 @@ impl World {
             .expect("new controller should succeed");
     }
 
-    pub(crate) fn given_dut_controller(&self, id: Id, address_str: &str) {
+    pub fn given_dut_controller(&self, id: Id, address_str: &str) {
         let address = Address::from_str(address_str).expect("valid Bluetooth address");
         self.rootcanal
             .new_controller(
@@ -186,11 +186,11 @@ impl World {
             .expect("new controller should succeed");
     }
 
-    pub(crate) fn when_send_hci_reset(&self, controller_id: Id) {
+    pub fn when_send_hci_reset(&self, controller_id: Id) {
         self.send_hci_command(controller_id, HCI_RESET, &[]);
     }
 
-    pub(crate) fn when_set_le_advertising_parameters(&self, controller_id: Id) {
+    pub fn when_set_le_advertising_parameters(&self, controller_id: Id) {
         self.send_hci_command(
             controller_id,
             LE_SET_ADVERTISING_PARAMETERS,
@@ -201,7 +201,7 @@ impl World {
         );
     }
 
-    pub(crate) fn when_set_le_advertising_data(&self, controller_id: Id, data: &[u8]) {
+    pub fn when_set_le_advertising_data(&self, controller_id: Id, data: &[u8]) {
         assert!(data.len() <= 31, "LE advertising data must be at most 31 bytes");
         let mut params = Vec::with_capacity(32);
         params.push(u8::try_from(data.len()).expect("advertising data length fits in u8"));
@@ -210,11 +210,11 @@ impl World {
         self.send_hci_command(controller_id, LE_SET_ADVERTISING_DATA, &params);
     }
 
-    pub(crate) fn when_set_le_advertising_enable(&self, controller_id: Id, enable: bool) {
+    pub fn when_set_le_advertising_enable(&self, controller_id: Id, enable: bool) {
         self.send_hci_command(controller_id, LE_SET_ADVERTISING_ENABLE, &[u8::from(enable)]);
     }
 
-    pub(crate) fn when_inject_legacy_advertising_pdu(
+    pub fn when_inject_legacy_advertising_pdu(
         &mut self,
         sender_id: Id,
         advertising_data: &[u8],
@@ -235,7 +235,7 @@ impl World {
         self.last_injected_packet = Some(packet);
     }
 
-    pub(crate) async fn then_command_complete_received(&mut self, expected_opcode: u16) {
+    pub async fn then_command_complete_received(&mut self, expected_opcode: u16) {
         let event = timeout(HCI_EVENT_TIMEOUT, self.hci_rx.recv())
             .await
             .expect("timed out waiting for HCI event")
@@ -251,7 +251,7 @@ impl World {
         assert_eq!(event[6], 0x00, "expected Status OK (0x00)");
     }
 
-    pub(crate) async fn then_sniffer_receives_advertising_pdu(
+    pub async fn then_sniffer_receives_advertising_pdu(
         &mut self,
         expected_sender_id: Id,
         expected_adv_data: &[u8],

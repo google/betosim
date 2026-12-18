@@ -213,33 +213,33 @@ pub struct CallService {
 }
 
 impl CallService {
-    pub(crate) fn calls(&self) -> &[CallStatus] {
+    pub fn calls(&self) -> &[CallStatus] {
         &self.calls
     }
 
-    pub(crate) fn has_calls(&self) -> bool {
+    pub fn has_calls(&self) -> bool {
         !self.calls.is_empty()
     }
 
-    pub(crate) fn clear_calls(&mut self) {
+    pub fn clear_calls(&mut self) {
         self.calls.clear();
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         *self = Self { next_ring_token: self.next_ring_token, ..Self::default() };
     }
 
-    pub(crate) fn has_outbound_to_peer(&self, peer_id: ModemId) -> bool {
+    pub fn has_outbound_to_peer(&self, peer_id: ModemId) -> bool {
         self.calls.iter().any(|c| c.state.is_outbound() && c.peer_id == Some(peer_id))
     }
 
-    pub(crate) fn set_outbound_peer_id(&mut self, peer_id: Option<ModemId>) {
+    pub fn set_outbound_peer_id(&mut self, peer_id: Option<ModemId>) {
         if let Some(call) = self.calls.iter_mut().find(|c| c.state.is_outbound()) {
             call.peer_id = peer_id;
         }
     }
 
-    pub(crate) fn fail_outbound_call(&mut self) -> bool {
+    pub fn fail_outbound_call(&mut self) -> bool {
         if let Some(pos) = self.calls.iter().position(|c| c.state.is_outbound()) {
             self.calls.remove(pos);
             true
@@ -423,7 +423,7 @@ impl CallService {
         }
     }
 
-    pub(crate) fn remote_answer(&mut self) -> bool {
+    pub fn remote_answer(&mut self) -> bool {
         if let Some(call) = self.calls.iter_mut().find(|c| c.state.is_outbound()) {
             call.state = CallState::Active;
             return true;
@@ -439,11 +439,11 @@ impl CallService {
         self.has_call_in_state(CallState::Alerting)
     }
 
-    pub(crate) fn has_outbound(&self) -> bool {
+    pub fn has_outbound(&self) -> bool {
         self.calls.iter().any(|c| c.state.is_outbound())
     }
 
-    pub(crate) fn has_inbound(&self) -> bool {
+    pub fn has_inbound(&self) -> bool {
         self.calls.iter().any(|c| c.state.is_inbound())
     }
 
@@ -451,7 +451,7 @@ impl CallService {
         self.calls.iter().any(|c| c.state.is_foreground())
     }
 
-    pub(crate) fn has_active(&self) -> bool {
+    pub fn has_active(&self) -> bool {
         self.has_call_in_state(CallState::Active)
     }
 
@@ -763,7 +763,7 @@ impl CallService {
         Ok(Some(CallResponse::EmergencyMode(self.emergency_mode)))
     }
 
-    pub(crate) fn execute(
+    pub fn execute(
         &mut self,
         command: &CallCommand,
         id: ModemId,

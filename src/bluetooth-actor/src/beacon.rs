@@ -53,7 +53,7 @@ const HCI_TX_POWER_MIN_DBM: i8 = -127;
 const HCI_TX_POWER_MAX_DBM: i8 = 20;
 
 /// Creates a new `BeaconChip`.
-pub(crate) fn create(
+pub fn create(
     rootcanal: &Arc<Rootcanal>,
     chip_id: ChipId,
     params: &BeaconParams,
@@ -65,7 +65,7 @@ pub(crate) fn create(
 }
 
 /// Updates an existing `BeaconChip` with new advertising parameters and data.
-pub(crate) fn update(
+pub fn update(
     rootcanal: &Arc<Rootcanal>,
     chip_id: ChipId,
     params: &BeaconParams,

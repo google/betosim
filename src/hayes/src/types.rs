@@ -1710,7 +1710,7 @@ impl BroadcastConfig {
     /// Returns `true` if a Cell Broadcast message with `(message_id, dcs)` should be accepted
     /// according to the current `AT+CSCB` `<mode>`, `<mids>`, and `<dcss>` filter configuration
     /// (3GPP TS 27.005 §3.3.4).
-    pub(crate) fn accepts(&self, message_id: u16, dcs: u8) -> bool {
+    pub fn accepts(&self, message_id: u16, dcs: u8) -> bool {
         match self.mode {
             SmsBroadcastMode::Accept => {
                 matches_id_filter(&self.mids, message_id)

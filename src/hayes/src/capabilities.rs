@@ -16,7 +16,7 @@ use netsim_model::RegistrationStatus;
 
 use crate::types::{CmeError, CmsError, ExecutionResult, PhoneNumber, SimSmsMessage};
 
-pub(crate) trait CardState {
+pub trait CardState {
     /// Physically inserted and provisioned. True even for a PIN-locked
     /// card — distinct from `is_ready`.
     fn is_present(&self) -> bool;
@@ -25,13 +25,13 @@ pub(crate) trait CardState {
 }
 
 /// SIM-resident SMS record storage (3GPP TS 51.011 EF_SMS).
-pub(crate) trait SmsStore: CardState {
+pub trait SmsStore: CardState {
     fn store_sms(&mut self, message: SimSmsMessage) -> Result<u8, CmsError>;
     fn read_sms(&mut self, index: u8) -> Result<SimSmsMessage, CmsError>;
     fn delete_sms(&mut self, index: u8) -> Result<(), CmsError>;
 }
 
-pub(crate) trait RadioAdmission {
+pub trait RadioAdmission {
     fn can_originate_voice_call(&self, is_emergency: bool) -> Result<(), AdmissionDenial>;
     fn can_originate_data(&self) -> Result<(), AdmissionDenial>;
     fn can_terminate_voice_call(&self) -> bool;
@@ -39,7 +39,7 @@ pub(crate) trait RadioAdmission {
     fn can_terminate_sms(&self) -> bool;
 }
 
-pub(crate) trait DataBearerState {
+pub trait DataBearerState {
     /// Active PDP context identifiers (`<cid>`) in ascending order.
     fn active_context_ids(&self) -> impl Iterator<Item = u8>;
 
@@ -49,13 +49,13 @@ pub(crate) trait DataBearerState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AdmissionDenial {
+pub enum AdmissionDenial {
     NoNetworkService,
     EmergencyCallsOnly,
 }
 
 impl AdmissionDenial {
-    pub(crate) fn check_registration(reg: RegistrationStatus) -> Result<(), Self> {
+    pub fn check_registration(reg: RegistrationStatus) -> Result<(), Self> {
         if reg.is_emergency_only() {
             Err(Self::EmergencyCallsOnly)
         } else if !reg.is_registered() {

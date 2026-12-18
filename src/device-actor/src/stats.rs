@@ -29,18 +29,18 @@ const STATS_PRINT_OPTIONS: PrintOptions = PrintOptions {
 
 const DEFAULT_STATS_FILENAME: &str = "netsim_session_stats.json";
 
-pub(crate) struct CombinedStatsInputs {
-    pub(crate) active_stats: Vec<netsim_proto::stats::NetsimRadioStats>,
-    pub(crate) wifi_stats: Option<netsim_proto::stats::WifiStats>,
-    pub(crate) wifi_api: Option<netsim_proto::stats::WifiApiStats>,
-    pub(crate) uwb_api: Option<netsim_proto::stats::UwbApiStats>,
-    pub(crate) nfc_api: Option<netsim_proto::stats::NfcApiStats>,
-    pub(crate) nfc_stats: Option<netsim_proto::stats::NfcStats>,
-    pub(crate) nfc_service_stats: Option<netsim_proto::stats::NfcServiceStats>,
+pub struct CombinedStatsInputs {
+    pub active_stats: Vec<netsim_proto::stats::NetsimRadioStats>,
+    pub wifi_stats: Option<netsim_proto::stats::WifiStats>,
+    pub wifi_api: Option<netsim_proto::stats::WifiApiStats>,
+    pub uwb_api: Option<netsim_proto::stats::UwbApiStats>,
+    pub nfc_api: Option<netsim_proto::stats::NfcApiStats>,
+    pub nfc_stats: Option<netsim_proto::stats::NfcStats>,
+    pub nfc_service_stats: Option<netsim_proto::stats::NfcServiceStats>,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Stats {
+pub struct Stats {
     proto: ProtoNetsimStats,
     start_time: Option<Instant>,
     // History of stats for deleted chips.
@@ -48,7 +48,7 @@ pub(crate) struct Stats {
     // For typical usage (< 10,000 devices/session), memory overhead is negligible (~1MB).
     // For long-running stress tests, this may need a cap or disk-offload.
     archived_radio_stats: Vec<netsim_proto::stats::NetsimRadioStats>,
-    pub(crate) stats_path: std::path::PathBuf,
+    pub stats_path: std::path::PathBuf,
     frontend_stats: std::sync::Arc<netsim_model::FrontendStats>,
     error_stats_table: Option<std::sync::Arc<common::util::netsim_logger::ErrorStatsTable>>,
 }
@@ -64,7 +64,7 @@ impl Default for Stats {
 }
 
 impl Stats {
-    pub(crate) fn new(
+    pub fn new(
         version: String,
         path: Option<std::path::PathBuf>,
         frontend_stats: std::sync::Arc<netsim_model::FrontendStats>,
@@ -98,7 +98,7 @@ impl Stats {
         self.error_stats_table = Some(table);
     }
 
-    pub(crate) fn update_device_count(&mut self, current_count: usize, created: bool) {
+    pub fn update_device_count(&mut self, current_count: usize, created: bool) {
         if created {
             let new_total = self.proto.device_count() + 1;
             self.proto.set_device_count(new_total);
@@ -110,14 +110,11 @@ impl Stats {
         }
     }
 
-    pub(crate) fn archive(&mut self, radio_stats: netsim_proto::stats::NetsimRadioStats) {
+    pub fn archive(&mut self, radio_stats: netsim_proto::stats::NetsimRadioStats) {
         self.archived_radio_stats.push(radio_stats);
     }
 
-    pub(crate) fn add_device_stats(
-        &mut self,
-        device_stats: netsim_proto::stats::NetsimDeviceStats,
-    ) {
+    pub fn add_device_stats(&mut self, device_stats: netsim_proto::stats::NetsimDeviceStats) {
         self.proto.device_stats.push(device_stats);
     }
 
@@ -126,7 +123,7 @@ impl Stats {
         self.clone().into_combined_stats(inputs).0
     }
 
-    pub(crate) fn into_combined_stats(
+    pub fn into_combined_stats(
         self,
         inputs: CombinedStatsInputs,
     ) -> (ProtoNetsimStats, std::path::PathBuf) {
@@ -321,7 +318,7 @@ impl Stats {
     }
 }
 
-pub(crate) fn write_combined_stats(
+pub fn write_combined_stats(
     stats_proto: ProtoNetsimStats,
     path: std::path::PathBuf,
 ) -> Result<(), std::io::Error> {

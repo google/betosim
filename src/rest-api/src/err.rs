@@ -22,7 +22,7 @@
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
-pub(crate) enum Code {
+pub enum Code {
     // +2000..+3999: OS & System I/O (`+500..=+799`)
     ListenerLocalAddr = 42500,
     ListenerAccept = 42501,
@@ -33,10 +33,10 @@ pub(crate) enum Code {
 }
 
 #[cfg(test)]
-pub(crate) type ErrorStats = Vec<(u32, u32)>;
+pub type ErrorStats = Vec<(u32, u32)>;
 
 #[cfg(test)]
-pub(crate) fn run_with_error_stats<R>(f: impl std::future::Future<Output = R>) -> (R, ErrorStats) {
+pub fn run_with_error_stats<R>(f: impl std::future::Future<Output = R>) -> (R, ErrorStats) {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let (table, _guard) = common::util::netsim_logger::isolated_error_stats();
     let res = rt.block_on(f);

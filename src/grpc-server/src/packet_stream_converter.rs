@@ -76,7 +76,7 @@ fn proto_to_device_info(proto: proto_startup::DeviceInfo) -> DeviceInfo {
     }
 }
 
-pub(crate) fn proto_to_chip_info(proto: proto_startup::ChipInfo) -> ChipInfo {
+pub fn proto_to_chip_info(proto: proto_startup::ChipInfo) -> ChipInfo {
     ChipInfo {
         name: proto.name,
         chip: proto.chip.into_option().map(proto_to_chip),
@@ -85,7 +85,7 @@ pub(crate) fn proto_to_chip_info(proto: proto_startup::ChipInfo) -> ChipInfo {
 }
 
 /// Converts incoming bytes into a `PacketResponse` protobuf message.
-pub(crate) fn bytes_to_packet_response(bytes: Bytes, is_bt: bool) -> Result<PacketResponse> {
+pub fn bytes_to_packet_response(bytes: Bytes, is_bt: bool) -> Result<PacketResponse> {
     let (&type_byte, packet) = bytes
         .split_first()
         .ok_or_else(|| PacketStreamError::InvalidConfig("Empty bytes".to_string()))?;
@@ -108,7 +108,7 @@ pub(crate) fn bytes_to_packet_response(bytes: Bytes, is_bt: bool) -> Result<Pack
 }
 
 // Convert PacketRequest to Bytes
-pub(crate) fn packet_request_to_bytes(value: PacketRequest) -> Result<Bytes> {
+pub fn packet_request_to_bytes(value: PacketRequest) -> Result<Bytes> {
     match value.request_type {
         Some(packet_streamer::packet_request::Request_type::HciPacket(hci)) => {
             let mut h4_packet = BytesMut::new();

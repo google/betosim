@@ -203,14 +203,14 @@ pub fn when_modem_created(world: &mut World, name: &str) {
 }
 
 /// Runs the Goldfish RIL cold-boot AT initialization sequence on `name`.
-pub(crate) fn when_cold_boot_init_sequence_runs(world: &mut World, name: &str) {
+pub fn when_cold_boot_init_sequence_runs(world: &mut World, name: &str) {
     for cmd in COLD_BOOT_INIT_COMMANDS {
         world.send_and_expect_ok(name, cmd);
     }
 }
 
 /// Sets the shared simulator clock from an RFC 9557 zoned timestamp.
-pub(crate) fn when_zoned_clock_set(world: &mut World, zoned_timestamp: &str) {
+pub fn when_zoned_clock_set(world: &mut World, zoned_timestamp: &str) {
     let zoned: jiff::Zoned =
         zoned_timestamp.parse().expect("Invalid zoned timestamp for MockClock");
     world.clock.set_zoned(zoned);

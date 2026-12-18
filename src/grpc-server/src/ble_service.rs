@@ -105,12 +105,12 @@ fn add_chip_error_status(
 }
 
 #[derive(Clone)]
-pub(crate) struct BleServiceImpl {
+pub struct BleServiceImpl {
     device_client: DeviceClient,
 }
 
 impl BleServiceImpl {
-    pub(crate) fn new(device_client: DeviceClient) -> Self {
+    pub fn new(device_client: DeviceClient) -> Self {
         Self { device_client }
     }
 }

@@ -45,7 +45,7 @@ static UDS_COUNTER: AtomicU64 = AtomicU64::new(0);
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 const SHORT_TIMEOUT: Duration = Duration::from_millis(500);
 
-pub(crate) fn create_chip_info(name: &str) -> ChipInfo {
+pub fn create_chip_info(name: &str) -> ChipInfo {
     ChipInfo::new(name, ChipKind::WIFI)
 }
 
@@ -105,7 +105,7 @@ impl TransportListener for MockTransportListener {
     }
 }
 
-pub(crate) struct World {
+pub struct World {
     streams: Streams,
     listener_targets: HashMap<String, TransportType>,
     #[cfg(unix)]
@@ -120,7 +120,7 @@ pub(crate) struct World {
 }
 
 impl World {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             streams: Streams::new(),
             listener_targets: HashMap::new(),
@@ -160,7 +160,7 @@ impl World {
             .insert(name.to_string(), TransportType::tcp("localhost", addr.port()));
     }
 
-    pub(crate) async fn given_tcp_listener(&mut self, name: &str) {
+    pub async fn given_tcp_listener(&mut self, name: &str) {
         self.streams
             .start_listener(name, TransportType::tcp("localhost", 0))
             .await
@@ -168,7 +168,7 @@ impl World {
         self.record_tcp_target(name);
     }
 
-    pub(crate) fn given_custom_listener(&mut self, name: &str) {
+    pub fn given_custom_listener(&mut self, name: &str) {
         let shutdown_called = Arc::new(AtomicBool::new(false));
         let listener = MockTransportListener {
             addr: StreamAddress::Tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
@@ -178,7 +178,7 @@ impl World {
         self.custom_listener_shutdowns.insert(name.to_string(), shutdown_called);
     }
 
-    pub(crate) async fn given_listeners_from_tcp_config(&mut self, name: &str) {
+    pub async fn given_listeners_from_tcp_config(&mut self, name: &str) {
         let mut config = ListenerConfig::new();
         config.add_listener(name, TransportType::tcp("localhost", 0));
         self.streams.start_from_config(&config).await.expect("start listeners from config");
@@ -186,7 +186,7 @@ impl World {
     }
 
     #[cfg(unix)]
-    pub(crate) async fn given_uds_listener(&mut self, name: &str) {
+    pub async fn given_uds_listener(&mut self, name: &str) {
         let count = UDS_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
             "netsim_test_{}_{}_{}.sock",
@@ -200,14 +200,14 @@ impl World {
         self.listener_targets.insert(name.to_string(), transport);
     }
 
-    pub(crate) fn given_unreachable_tcp_transport(&mut self) -> TransportType {
+    pub fn given_unreachable_tcp_transport(&mut self) -> TransportType {
         let reserved = ReservedClosedPort::try_new().expect("reserve closed TCP port");
         let port = reserved.port();
         self.reserved_ports.push(reserved);
         TransportType::tcp("127.0.0.1", port)
     }
 
-    pub(crate) async fn when_connect_client(
+    pub async fn when_connect_client(
         &mut self,
         client_name: &str,
         listener_name: &str,
@@ -230,7 +230,7 @@ impl World {
         );
     }
 
-    pub(crate) async fn when_accept_connection(&mut self) {
+    pub async fn when_accept_connection(&mut self) {
         let (_listener_name, (stream, sink, chip_info, _guid)) =
             timeout(TEST_TIMEOUT, self.streams.accept_any())
                 .await
@@ -248,7 +248,7 @@ impl World {
         );
     }
 
-    pub(crate) async fn when_connect_raw_tcp(&mut self, stream_name: &str, listener_name: &str) {
+    pub async fn when_connect_raw_tcp(&mut self, stream_name: &str, listener_name: &str) {
         let transport = self.listener_target(listener_name);
         let TransportType::Tcp { port, .. } = transport else {
             panic!("Expected TCP transport for {listener_name}");
@@ -260,14 +260,14 @@ impl World {
         self.raw_tcp_streams.insert(stream_name.to_string(), stream);
     }
 
-    pub(crate) fn when_drop_raw_tcp(&mut self, stream_name: &str) {
+    pub fn when_drop_raw_tcp(&mut self, stream_name: &str) {
         assert!(
             self.raw_tcp_streams.remove(stream_name).is_some(),
             "raw tcp stream not found: {stream_name}"
         );
     }
 
-    pub(crate) async fn when_send_raw_tcp_bytes(&mut self, stream_name: &str, bytes: &[u8]) {
+    pub async fn when_send_raw_tcp_bytes(&mut self, stream_name: &str, bytes: &[u8]) {
         let stream = self
             .raw_tcp_streams
             .get_mut(stream_name)
@@ -275,45 +275,41 @@ impl World {
         stream.write_all(bytes).await.expect("write raw tcp bytes");
     }
 
-    pub(crate) async fn when_send_packet_from_client(&mut self, client_name: &str, packet: Bytes) {
+    pub async fn when_send_packet_from_client(&mut self, client_name: &str, packet: Bytes) {
         self.client_mut(client_name).send_packet(packet).await;
     }
 
-    pub(crate) async fn when_send_packet_from_server(&mut self, server_name: &str, packet: Bytes) {
+    pub async fn when_send_packet_from_server(&mut self, server_name: &str, packet: Bytes) {
         self.server_mut(server_name).send_packet(packet).await;
     }
 
-    pub(crate) async fn when_close_client_sink(&mut self, client_name: &str) {
+    pub async fn when_close_client_sink(&mut self, client_name: &str) {
         self.client_mut(client_name).close_sink().await;
     }
 
-    pub(crate) fn when_drop_client(&mut self, client_name: &str) {
+    pub fn when_drop_client(&mut self, client_name: &str) {
         assert!(
             self.clients.remove(client_name).is_some(),
             "client endpoint not found: {client_name}"
         );
     }
 
-    pub(crate) fn when_drop_server(&mut self, server_name: &str) {
+    pub fn when_drop_server(&mut self, server_name: &str) {
         assert!(
             self.servers.remove(server_name).is_some(),
             "server endpoint not found: {server_name}"
         );
     }
 
-    pub(crate) async fn when_shutdown_all(&mut self) {
+    pub async fn when_shutdown_all(&mut self) {
         self.streams.shutdown_all().await.expect("shutdown all listeners");
     }
 
-    pub(crate) async fn when_try_connect_client(
-        &mut self,
-        listener_name: &str,
-        chip_info: ChipInfo,
-    ) {
+    pub async fn when_try_connect_client(&mut self, listener_name: &str, chip_info: ChipInfo) {
         self.when_try_connect_to_transport(self.listener_target(listener_name), chip_info).await;
     }
 
-    pub(crate) async fn when_try_connect_to_transport(
+    pub async fn when_try_connect_to_transport(
         &mut self,
         transport: TransportType,
         chip_info: ChipInfo,
@@ -327,7 +323,7 @@ impl World {
         };
     }
 
-    pub(crate) async fn when_try_start_fd_listener(
+    pub async fn when_try_start_fd_listener(
         &mut self,
         name: &str,
         in_fd: i32,
@@ -337,23 +333,23 @@ impl World {
         self.last_error = res.err();
     }
 
-    pub(crate) fn when_stop_listener(&mut self, name: &str) {
+    pub fn when_stop_listener(&mut self, name: &str) {
         self.streams.stop_listener(name).expect("stop listener");
     }
 
-    pub(crate) async fn then_client_receives_packet(&mut self, client_name: &str, expected: &[u8]) {
+    pub async fn then_client_receives_packet(&mut self, client_name: &str, expected: &[u8]) {
         self.client_mut(client_name).recv_packet(expected).await;
     }
 
-    pub(crate) async fn then_server_receives_packet(&mut self, server_name: &str, expected: &[u8]) {
+    pub async fn then_server_receives_packet(&mut self, server_name: &str, expected: &[u8]) {
         self.server_mut(server_name).recv_packet(expected).await;
     }
 
-    pub(crate) async fn then_server_stream_closes(&mut self, server_name: &str) {
+    pub async fn then_server_stream_closes(&mut self, server_name: &str) {
         self.server_mut(server_name).assert_closed().await;
     }
 
-    pub(crate) fn then_connection_accepted(&self, server_name: &str) {
+    pub fn then_connection_accepted(&self, server_name: &str) {
         let server = self
             .servers
             .get(server_name)
@@ -361,20 +357,20 @@ impl World {
         assert_eq!(server.chip_info.as_ref().map(|c| c.name.as_str()), Some(server_name));
     }
 
-    pub(crate) async fn then_no_connection_accepted(&mut self) {
+    pub async fn then_no_connection_accepted(&mut self) {
         let res = timeout(SHORT_TIMEOUT, self.streams.accept_any()).await;
         assert!(matches!(res, Err(_) | Ok(Err(_))), "expected no connection accepted");
     }
 
-    pub(crate) fn then_connect_succeeded(&self) {
+    pub fn then_connect_succeeded(&self) {
         assert_eq!(self.last_connect_succeeded, Some(true), "expected connect to succeed");
     }
 
-    pub(crate) fn then_connect_failed(&self) {
+    pub fn then_connect_failed(&self) {
         assert_eq!(self.last_connect_succeeded, Some(false), "expected connect to fail");
     }
 
-    pub(crate) fn then_init_info_matches(
+    pub fn then_init_info_matches(
         &self,
         server_name: &str,
         expected_device_name: &str,
@@ -392,11 +388,11 @@ impl World {
         assert_eq!(chip_info.chip.as_ref().map(|c| c.manufacturer.as_str()), Some(expected_mfr));
     }
 
-    pub(crate) fn then_listener_is_running(&self, name: &str, expected: bool) {
+    pub fn then_listener_is_running(&self, name: &str, expected: bool) {
         assert_eq!(self.streams.is_listener_running(name), expected);
     }
 
-    pub(crate) fn then_listener_names_are(&self, expected_names: &[&str]) {
+    pub fn then_listener_names_are(&self, expected_names: &[&str]) {
         let mut actual = self.streams.listener_names();
         actual.sort_unstable();
         let mut expected = expected_names.to_vec();
@@ -404,7 +400,7 @@ impl World {
         assert_eq!(actual, expected);
     }
 
-    pub(crate) fn then_last_error_is_invalid_config(&self, expected_msg: &str) {
+    pub fn then_last_error_is_invalid_config(&self, expected_msg: &str) {
         assert!(
             matches!(
                 &self.last_error,
@@ -415,7 +411,7 @@ impl World {
         );
     }
 
-    pub(crate) fn then_custom_listener_shutdown(&self, name: &str, expected: bool) {
+    pub fn then_custom_listener_shutdown(&self, name: &str, expected: bool) {
         let shutdown_called = self
             .custom_listener_shutdowns
             .get(name)

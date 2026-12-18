@@ -44,9 +44,9 @@ use zerocopy::{Immutable, IntoBytes, KnownLayout};
 
 /// Records stream removals and task aborts requested by lifecycle hooks.
 #[derive(Default)]
-pub(crate) struct RecordingContext {
-    pub(crate) removed_streams: Vec<ChipId>,
-    pub(crate) aborted_tasks: Vec<ChipId>,
+pub struct RecordingContext {
+    pub removed_streams: Vec<ChipId>,
+    pub aborted_tasks: Vec<ChipId>,
 }
 
 impl Context<BluetoothActor> for RecordingContext {
@@ -100,7 +100,7 @@ impl Context<BluetoothActor> for RecordingContext {
 }
 
 /// Creates a standalone `BluetoothActor` with no registered chips.
-pub(crate) fn given_actor_without_chips() -> BluetoothActor {
+pub fn given_actor_without_chips() -> BluetoothActor {
     let (device_tx, _device_rx) = mpsc::channel(10);
     let device_client = DeviceClient::new(Box::new(ResourceClient::new(device_tx)));
     BluetoothActor::new(device_client, false)
@@ -710,7 +710,7 @@ impl World {
 
     /// Drives the actor loop with `yield_now()` plus actor round trips so any
     /// queued stream-close or task-close events finish running.
-    pub(crate) async fn when_stream_drop_settles(&self) {
+    pub async fn when_stream_drop_settles(&self) {
         for _ in 0..4 {
             tokio::task::yield_now().await;
             self.client.read_count_for_testing().await.expect("actor round trip");
@@ -836,13 +836,13 @@ impl World {
 
     /// Asserts that `table` recorded `expected` error-code counts.
     #[track_caller]
-    pub(crate) fn then_error_stats_are(table: &ErrorStatsTable, expected: &[(u32, u32)]) {
+    pub fn then_error_stats_are(table: &ErrorStatsTable, expected: &[(u32, u32)]) {
         assert_eq!(table.snapshot().as_slice(), expected, "unexpected error stats");
     }
 
     /// Asserts that the packet stream sender for `name` observes a closed receiver.
     #[track_caller]
-    pub(crate) fn then_stream_is_closed(&self, name: &str) {
+    pub fn then_stream_is_closed(&self, name: &str) {
         assert!(
             self.streams.get(name).expect("Stream not found for chip").is_closed(),
             "packet stream for chip {name} should be closed"
@@ -852,7 +852,7 @@ impl World {
     /// Asserts that the packet sink for `name` was never closed, i.e. its sink
     /// task was aborted rather than reaching the clean-EOF `close()` path.
     #[track_caller]
-    pub(crate) fn then_sink_is_not_closed(&self, name: &str) {
+    pub fn then_sink_is_not_closed(&self, name: &str) {
         let closed = self.sink_closed.get(name).expect("Close flag not found for chip");
         assert!(!closed.load(Ordering::SeqCst), "packet sink for chip {name} should not be closed");
     }

@@ -33,7 +33,7 @@ fn setup_closed_client_mock(
     });
 }
 
-pub(crate) fn closed_client_mock(
+pub fn closed_client_mock(
     notify: Option<std::sync::Arc<tokio::sync::Notify>>,
 ) -> crate::DeviceClient {
     let mut mock = actor_framework::MockActorClient::<crate::DeviceActor>::new();
@@ -41,7 +41,7 @@ pub(crate) fn closed_client_mock(
     crate::DeviceClient::new(Box::new(mock))
 }
 
-pub(crate) async fn wait_for_error_stats(
+pub async fn wait_for_error_stats(
     table: &common::util::netsim_logger::ErrorStatsTable,
     cond: impl Fn(&[(u32, u32)]) -> bool,
 ) -> Vec<(u32, u32)> {

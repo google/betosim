@@ -26,10 +26,10 @@ mod service;
 mod stats;
 mod uwb_actor;
 
-pub(crate) use actions::{UwbAction, UwbActionResult};
+use actions::{UwbAction, UwbActionResult};
 use actor_framework::ResourceActor;
 pub use client::UwbClient;
-pub(crate) use error::UwbError;
+use error::UwbError;
 pub use uwb_actor::UwbActor;
 
 /// Creates a new UWB actor runner and its client.

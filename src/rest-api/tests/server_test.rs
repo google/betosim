@@ -29,7 +29,7 @@ use netsim_rest_api::{
 };
 
 #[derive(Debug)]
-pub(crate) struct MockLinkClient;
+pub struct MockLinkClient;
 
 #[async_trait::async_trait]
 impl link_api::LinkClient for MockLinkClient {

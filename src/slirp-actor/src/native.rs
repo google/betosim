@@ -17,7 +17,7 @@ use slirp_host::TokioHost;
 use tokio::sync::mpsc;
 use tracing::{error, info};
 
-pub(crate) async fn run_native_slirp_loop(
+pub async fn run_native_slirp_loop(
     config: slirp::Config,
     downlink_tx: mpsc::UnboundedSender<Bytes>,
     mut uplink_rx: mpsc::UnboundedReceiver<Bytes>,

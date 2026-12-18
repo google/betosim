@@ -87,7 +87,7 @@ impl TryFrom<u8> for NfcMode {
 /// NCI Message Types (MT) encoded in bits 7-5 of Octet 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub(crate) enum NciMessageType {
+pub enum NciMessageType {
     Data = 0,
     Command = 1,
     Response = 2,
@@ -95,7 +95,7 @@ pub(crate) enum NciMessageType {
 }
 
 impl NciMessageType {
-    pub(crate) const fn from_header_byte(b0: u8) -> Option<Self> {
+    pub const fn from_header_byte(b0: u8) -> Option<Self> {
         match b0 >> 5 {
             0 => Some(Self::Data),
             1 => Some(Self::Command),
@@ -136,7 +136,7 @@ impl ChipState {
 
 #[cfg(test)]
 impl ChipState {
-    pub(crate) fn for_test(id: ChipId, nfc_writer: WriteHalf<DuplexStream>) -> Self {
+    pub fn for_test(id: ChipId, nfc_writer: WriteHalf<DuplexStream>) -> Self {
         Self {
             id,
             device_id: device_api::DeviceId(1),

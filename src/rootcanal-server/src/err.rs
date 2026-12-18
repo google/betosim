@@ -23,7 +23,7 @@
 /// Numeric telemetry codes attached to `tracing` error and warning events.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
-pub(crate) enum Code {
+pub enum Code {
     // +0001..+1999: Config & Input (`+800..=+999`)
     CommandParseFailed = 50800,
     UnknownCommand = 50801,

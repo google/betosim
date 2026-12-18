@@ -14,7 +14,7 @@
 
 //! ISO 7816-4 Command-APDU framing parser.
 
-pub(crate) const SW_WRONG_LENGTH: [u8; 2] = [0x67, 0x00];
+pub const SW_WRONG_LENGTH: [u8; 2] = [0x67, 0x00];
 
 const APDU_HEADER_LEN: usize = 4;
 const APDU_EXTENDED_LENGTH_MARKER: u8 = 0x00;
@@ -23,16 +23,16 @@ const APDU_SHORT_LE_WILDCARD: usize = 256;
 const APDU_EXTENDED_LE_WILDCARD: usize = 65536;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ParsedApdu<'a> {
-    pub(crate) cla: u8,
-    pub(crate) ins: u8,
-    pub(crate) p1: u8,
-    pub(crate) p2: u8,
-    pub(crate) data: &'a [u8],
-    pub(crate) le: Option<usize>,
+pub struct ParsedApdu<'a> {
+    pub cla: u8,
+    pub ins: u8,
+    pub p1: u8,
+    pub p2: u8,
+    pub data: &'a [u8],
+    pub le: Option<usize>,
 }
 
-pub(crate) fn parse_apdu(apdu: &[u8]) -> Result<ParsedApdu<'_>, [u8; 2]> {
+pub fn parse_apdu(apdu: &[u8]) -> Result<ParsedApdu<'_>, [u8; 2]> {
     let Some((header, rest)) = apdu.split_first_chunk::<APDU_HEADER_LEN>() else {
         return Err(SW_WRONG_LENGTH);
     };

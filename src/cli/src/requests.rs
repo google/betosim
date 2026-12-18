@@ -42,7 +42,7 @@ fn chip_kind_to_proto(chip_kind: ArgsChipKind) -> ChipKind {
     }
 }
 
-pub(crate) fn radio_to_device_update(cmd: &crate::args::Radio) -> netsim_model::DeviceUpdate {
+pub fn radio_to_device_update(cmd: &crate::args::Radio) -> netsim_model::DeviceUpdate {
     let chip_state = match cmd.status {
         UpDownStatus::Up => true,
         UpDownStatus::Down => false,
@@ -96,7 +96,7 @@ pub(crate) fn radio_to_device_update(cmd: &crate::args::Radio) -> netsim_model::
     }
 }
 
-pub(crate) fn move_to_device_update(cmd: &crate::args::Move) -> netsim_model::DeviceUpdate {
+pub fn move_to_device_update(cmd: &crate::args::Move) -> netsim_model::DeviceUpdate {
     netsim_model::DeviceUpdate {
         pose: netsim_model::PoseUpdate {
             position: Some(netsim_model::Position {
@@ -135,7 +135,7 @@ impl From<&crate::args::BeaconCreateBle> for netsim_model::DeviceCreate {
 }
 
 impl crate::args::BeaconPatchBle {
-    pub(crate) fn to_device_update(
+    pub fn to_device_update(
         &self,
         device_id: u32,
         chip_id: u32,
@@ -169,7 +169,7 @@ impl crate::args::BeaconPatchBle {
     }
 }
 
-pub(crate) fn capture_filename(capture: &netsim_rest_api::CaptureInfo) -> String {
+pub fn capture_filename(capture: &netsim_rest_api::CaptureInfo) -> String {
     let time_display = TimeDisplay::new(capture.seconds, capture.nanos as u32);
     format!(
         "netsim-{}-{}-{}-{}.pcap",
@@ -182,7 +182,7 @@ pub(crate) fn capture_filename(capture: &netsim_rest_api::CaptureInfo) -> String
 
 impl Command {
     /// Return the generated request protobuf message
-    pub(crate) fn get_request(&self) -> Result<GrpcRequest> {
+    pub fn get_request(&self) -> Result<GrpcRequest> {
         Ok(match self {
             Command::Beacon(Beacon::Create(BeaconCreate::Uwb(args))) => {
                 let position = Position {
@@ -221,10 +221,7 @@ impl Command {
     }
 
     /// Create and return the request protobuf(s) for the command.
-    pub(crate) fn get_requests<T: GrpcMethodExecutor>(
-        &self,
-        client: &T,
-    ) -> Result<Vec<GrpcRequest>> {
+    pub fn get_requests<T: GrpcMethodExecutor>(&self, client: &T) -> Result<Vec<GrpcRequest>> {
         match self {
             Command::Link(link_cmd) => Self::handle_link_command(client, link_cmd),
             _ => {

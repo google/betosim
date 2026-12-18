@@ -320,19 +320,16 @@ impl SupService {
         }
     }
 
-    pub(crate) fn active_forward_number(
-        &self,
-        condition: CallForwardCondition,
-    ) -> Option<PhoneNumber> {
+    pub fn active_forward_number(&self, condition: CallForwardCondition) -> Option<PhoneNumber> {
         self.active_forward_rule(condition).map(|(number, _)| number)
     }
 
-    pub(crate) fn no_reply_timeout(&self) -> Option<Duration> {
+    pub fn no_reply_timeout(&self) -> Option<Duration> {
         self.active_forward_rule(CallForwardCondition::NoReply)
             .map(|(_, rule)| Duration::from_secs(u64::from(rule.time.0)))
     }
 
-    pub(crate) fn is_voice_call_waiting_enabled(&self) -> bool {
+    pub fn is_voice_call_waiting_enabled(&self) -> bool {
         self.ccwa_status.get(&ServiceClass::VOICE).copied() == Some(CallWaitingStatus::Active)
     }
 
@@ -549,7 +546,7 @@ impl SupService {
         Ok(resp)
     }
 
-    pub(crate) fn execute(&mut self, command: &SupCommand<'_>) -> ExecutionResult {
+    pub fn execute(&mut self, command: &SupCommand<'_>) -> ExecutionResult {
         self.handle_command(command).into()
     }
 }

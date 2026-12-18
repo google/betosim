@@ -28,13 +28,13 @@ enum EapState {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct EapAuthenticator {
+pub struct EapAuthenticator {
     state: EapState,
     identifier: u8,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum EapOutput {
+pub enum EapOutput {
     Frame(Vec<u8>),
     Success,
     #[allow(dead_code)]
@@ -42,11 +42,11 @@ pub(crate) enum EapOutput {
 }
 
 impl EapAuthenticator {
-    pub(crate) fn new(_bssid: MacAddr, _sta_addr: MacAddr) -> Self {
+    pub fn new(_bssid: MacAddr, _sta_addr: MacAddr) -> Self {
         Self { state: EapState::Idle, identifier: 0 }
     }
 
-    pub(crate) fn start(&mut self) -> Result<Vec<EapOutput>, ApError> {
+    pub fn start(&mut self) -> Result<Vec<EapOutput>, ApError> {
         self.state = EapState::IdentityReqSent;
         self.identifier = self.identifier.wrapping_add(1);
 
@@ -59,7 +59,7 @@ impl EapAuthenticator {
         Ok(vec![EapOutput::Frame(self.wrap_eap(body))])
     }
 
-    pub(crate) fn handle_eap(&mut self, packet: &[u8]) -> Result<Vec<EapOutput>, ApError> {
+    pub fn handle_eap(&mut self, packet: &[u8]) -> Result<Vec<EapOutput>, ApError> {
         // Packet contains EAPOL Header + EAP Header + Data
         if packet.len() < 4 {
             return Ok(vec![]);
