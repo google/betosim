@@ -158,6 +158,7 @@ mod tests {
                         device_name: "test-dev".to_string(),
                         adb_serial: String::new(),
                         enabled: true,
+                        valid: true,
                         records_written: 0,
                         bytes_written: 0,
                         seconds: 0,

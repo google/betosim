@@ -80,6 +80,7 @@ impl InternalCaptureInfo {
                 device_name: params.device_name,
                 adb_serial: params.adb_serial,
                 enabled,
+                valid: true,
                 records_written: 0,
                 bytes_written: 0,
                 seconds,
@@ -173,12 +174,38 @@ impl CaptureActor {
         result
     }
 
-    async fn delete_entity(&mut self, entity: &InternalCaptureInfo) -> Result<(), CaptureError> {
+    async fn close_writers_and_stream(
+        &mut self,
+        entity: &mut InternalCaptureInfo,
+        ctx: &mut DynContext<Self>,
+    ) {
         // Removing stream writers closes every subscriber's channel; flushing
         // and dropping the file writer closes the capture file cleanly.
+        entity.enabled_flag.store(false, Ordering::SeqCst);
+        entity.sender = None;
+        ctx.remove_typed_stream(entity.info.chip_id.0 as usize);
         self.stream_writers.remove(&entity.info.chip_id);
         capture_actor::close_file_writer(self, entity.info.chip_id).await;
-        entity.enabled_flag.store(false, Ordering::SeqCst);
+    }
+
+    async fn detach_entity(
+        &mut self,
+        id: ChipId,
+        ctx: &mut DynContext<Self>,
+    ) -> Result<(), CaptureError> {
+        if !self.entities.get(&id).ok_or(ChipError::ChipNotFound(id))?.info.valid {
+            return Ok(());
+        }
+        let stats = self.file_writers.get(&id).map(|writer| writer.get_stats());
+        let mut entity = self.entities.remove(&id).ok_or(ChipError::ChipNotFound(id))?;
+        if let Some((records_written, bytes_written)) = stats {
+            entity.info.records_written = records_written;
+            entity.info.bytes_written = bytes_written;
+        }
+        self.close_writers_and_stream(&mut entity, ctx).await;
+        entity.info.enabled = false;
+        entity.info.valid = false;
+        self.entities.insert(id, entity);
         Ok(())
     }
 
@@ -243,7 +270,7 @@ impl CaptureActor {
         self.entities.values().map(|e| self.entity_snapshot(e)).collect()
     }
 
-    fn handle_api_action(
+    async fn handle_api_action(
         &mut self,
         id: Option<ChipId>,
         action: CaptureAction,
@@ -258,7 +285,7 @@ impl CaptureActor {
                 let Some(id) = id else {
                     return Ok(CaptureActionResult::Success);
                 };
-                let Some(entity) = self.entities.get_mut(&id) else {
+                let Some(entity) = self.entities.get_mut(&id).filter(|e| e.info.valid) else {
                     return Ok(CaptureActionResult::Success);
                 };
                 let sender = entity
@@ -280,12 +307,25 @@ impl CaptureActor {
                 let Some(id) = id else {
                     return Ok(CaptureActionResult::Success);
                 };
+                if !self.entities.get(&id).is_some_and(|e| e.info.valid) {
+                    return Err(ChipError::ChipNotFound(id).into());
+                }
                 let Some(entity) = self.entities.remove(&id) else {
                     return Err(ChipError::ChipNotFound(id).into());
                 };
                 let stream = self.subscribe(&entity);
                 self.entities.insert(id, entity);
                 Ok(CaptureActionResult::Stream(stream))
+            }
+            CaptureAction::Detach => {
+                let id =
+                    id.ok_or_else(|| ChipError::InvalidArguments(Box::from("chip id required")))?;
+                self.detach_entity(id, ctx).await?;
+                Ok(CaptureActionResult::Success)
+            }
+            CaptureAction::PruneDetached => {
+                self.entities.retain(|_, entity| entity.info.valid);
+                Ok(CaptureActionResult::Success)
             }
         }
     }
@@ -329,7 +369,17 @@ impl ActorService for CaptureActor {
         update: Self::Update,
         _ctx: &mut DynContext<Self>,
     ) -> Result<Self::Entity, Self::Error> {
-        let mut entity = self.entities.remove(&id).ok_or_else(|| ChipError::ChipNotFound(id))?;
+        let existing = self.entities.get(&id).ok_or(ChipError::ChipNotFound(id))?;
+        if !existing.info.valid {
+            if update {
+                return Err(ChipError::InvalidArguments(Box::from(format!(
+                    "cannot enable detached capture for chip {id}"
+                )))
+                .into());
+            }
+            return Ok(self.entity_snapshot(existing));
+        }
+        let mut entity = self.entities.remove(&id).ok_or(ChipError::ChipNotFound(id))?;
         let result = self.update_entity(&mut entity, update).await;
         let info = self.entity_snapshot(&entity);
         self.entities.insert(id, entity);
@@ -340,10 +390,11 @@ impl ActorService for CaptureActor {
     async fn handle_delete(
         &mut self,
         id: Self::Id,
-        _ctx: &mut DynContext<Self>,
+        ctx: &mut DynContext<Self>,
     ) -> Result<(), Self::Error> {
-        let entity = self.entities.remove(&id).ok_or_else(|| ChipError::ChipNotFound(id))?;
-        self.delete_entity(&entity).await
+        let mut entity = self.entities.remove(&id).ok_or(ChipError::ChipNotFound(id))?;
+        self.close_writers_and_stream(&mut entity, ctx).await;
+        Ok(())
     }
 
     async fn handle_action(
@@ -352,7 +403,7 @@ impl ActorService for CaptureActor {
         action: Self::Action,
         ctx: &mut DynContext<Self>,
     ) -> Result<Self::ActionResult, Self::Error> {
-        self.handle_api_action(id, action, ctx)
+        self.handle_api_action(id, action, ctx).await
     }
 
     async fn handle_list(

@@ -153,12 +153,14 @@ async fn test_stream_ends_on_delete() {
     let world = World::new().await;
     let chip_id = 12;
     create_capture_with_flag(&world, chip_id).await;
+    let tx = world.client.packet_sender(ChipId(chip_id)).await.unwrap();
     let mut rx = world.client.stream_capture(ChipId(chip_id)).await.unwrap();
     let _header = timeout(RECV_TIMEOUT, rx.recv()).await.unwrap().unwrap();
 
     world.when_delete_capture(chip_id).await.unwrap();
 
     assert!(timeout(RECV_TIMEOUT, rx.recv()).await.unwrap().is_none());
+    assert!(tx.is_closed());
 }
 
 // Scenario: Subscribing to an unknown chip fails

@@ -173,6 +173,18 @@ impl args::Command {
     }
 }
 
+const CAPTURE_STATE_WIDTH: usize = 8; // State width 8 for 'detached'
+
+fn format_capture_state(capture: &CaptureInfo) -> &'static str {
+    if !capture.valid {
+        "detached"
+    } else if capture.enabled {
+        "on"
+    } else {
+        "off"
+    }
+}
+
 pub(crate) fn print_capture_list(captures: &[CaptureInfo], patterns: &[String], verbose: bool) {
     if captures.is_empty() {
         if verbose {
@@ -194,7 +206,7 @@ pub(crate) fn print_capture_list(captures: &[CaptureInfo], patterns: &[String], 
     let records_hdr = "Records";
     let size_hdr = "Size (bytes)";
     let id_width = 4; // ID width of 4 since capture id (=chip_id) starts at 1000
-    let state_width = state_hdr.len();
+    let state_width = CAPTURE_STATE_WIDTH;
     let chipkind_width = 11; // ChipKind width 11 for 'UNSPECIFIED'
     let time_width = 9; // Timestamp width 9 for header (value format set to HH:MM:SS)
     let column_width = |hdr: &str, len: fn(&CaptureInfo) -> usize| {
@@ -221,7 +233,7 @@ pub(crate) fn print_capture_list(captures: &[CaptureInfo], patterns: &[String], 
     for capture in captures {
         let device_label = format_device_label(&capture.device_name, &capture.adb_serial);
         let chip_kind_str = capture.chip_kind.as_str();
-        let state_str = if capture.enabled { "on" } else { "off" };
+        let state_str = format_capture_state(capture);
         println!(
             "{}",
             if verbose {
@@ -298,6 +310,7 @@ mod tests {
             device_name: device_name.to_string(),
             adb_serial: adb_serial.to_string(),
             enabled: false,
+            valid: true,
             records_written: 0,
             bytes_written: 0,
             seconds: 0,
@@ -436,5 +449,19 @@ mod tests {
 
         assert_eq!(sender, Some(FALLBACK_SENDER_ID));
         assert_eq!(receiver, None);
+    }
+
+    #[test]
+    fn test_format_capture_state_and_column_width() {
+        let mut capture = make_capture(1001, ChipKind::BLUETOOTH, "dev-a");
+        assert_eq!(format_capture_state(&capture), "off");
+        capture.enabled = true;
+        assert_eq!(format_capture_state(&capture), "on");
+        capture.valid = false;
+        assert_eq!(format_capture_state(&capture), "detached");
+        capture.enabled = false;
+        assert_eq!(format_capture_state(&capture), "detached");
+        assert_eq!(format!("{:CAPTURE_STATE_WIDTH$}", "State").len(), CAPTURE_STATE_WIDTH);
+        assert_eq!(format!("{:CAPTURE_STATE_WIDTH$}", "detached").len(), CAPTURE_STATE_WIDTH);
     }
 }

@@ -927,6 +927,7 @@ mod tests {
             device_name: "Pixel 8".to_string(),
             adb_serial: String::new(),
             enabled: true,
+            valid: true,
             records_written: 2,
             bytes_written: 64,
             seconds: 0,

@@ -62,6 +62,26 @@ impl CaptureSender for CaptureClient {
             _ => Err(ClientError::Recv("Unexpected result from GetPacketSender".into())),
         }
     }
+
+    async fn delete_capture(&self, chip_id: ChipId) -> Result<(), ClientError> {
+        Self::delete_capture(self, chip_id).await
+    }
+
+    async fn detach_capture(&self, chip_id: ChipId) -> Result<(), ClientError> {
+        self.inner
+            .perform_action(Some(chip_id), CaptureAction::Detach)
+            .err_into::<ClientError>()
+            .await
+            .map(|_| ())
+    }
+
+    async fn prune_detached_captures(&self) -> Result<(), ClientError> {
+        self.inner
+            .perform_action(None, CaptureAction::PruneDetached)
+            .err_into::<ClientError>()
+            .await
+            .map(|_| ())
+    }
 }
 
 impl CaptureClient {
@@ -106,7 +126,7 @@ impl CaptureClient {
     ///
     /// The first message is the PCAP global header, then one message per
     /// record. Works whether or not file capture is enabled. The stream ends
-    /// when the capture is deleted; drop the receiver to unsubscribe.
+    /// when the capture is detached or deleted; drop the receiver to unsubscribe.
     pub async fn stream_capture(
         &self,
         chip_id: ChipId,

@@ -425,6 +425,7 @@ fn test_captures_wire_format_and_streaming_bytes() {
     assert_eq!(list_resp.captures.len(), 1);
     assert_eq!(list_resp.captures[0].chip_id, netsim_model::ChipId(1000));
     assert!(!list_resp.captures[0].enabled);
+    assert!(list_resp.captures[0].valid);
     assert!(server.join().expect("server").starts_with("GET /v1/captures HTTP/1.1\r\n"));
 
     let canned_patch = "HTTP/1.1 200 OK\r\n\r\n{\"chip_id\":1000,\"chip_kind\":\"WIFI\",\"device_name\":\"pixel-wifi\",\"enabled\":true,\"records_written\":0,\"bytes_written\":0,\"seconds\":1700000000,\"nanos\":0}";
@@ -434,6 +435,7 @@ fn test_captures_wire_format_and_streaming_bytes() {
         .send_blocking()
         .expect("patch_capture");
     assert!(patched.enabled);
+    assert!(patched.valid);
     let req = server.join().expect("server");
     assert!(req.starts_with("PATCH /v1/captures/1000 HTTP/1.1\r\n"), "{req}");
     assert!(req.ends_with("\r\n\r\n{\"state\":true}"), "{req}");

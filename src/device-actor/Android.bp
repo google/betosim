@@ -118,6 +118,7 @@ rust_test_host {
     srcs: [
         "tests/actor_shutdown_test.rs",
         "tests/add_chip_test.rs",
+        "tests/capture_cleanup_test.rs",
         "tests/create_device_test.rs",
         "tests/delete_device_test.rs",
         "tests/device_client_test.rs",

@@ -199,6 +199,55 @@ impl World {
         .await;
     }
 
+    pub async fn when_detach_capture(&self, chip_id: ChipId) -> Result<(), ClientError> {
+        self.client.detach_capture(chip_id).await
+    }
+
+    pub async fn when_prune_detached_captures(&self) -> Result<(), ClientError> {
+        self.client.prune_detached_captures().await
+    }
+
+    pub async fn when_create_capture_with_flag(
+        &self,
+        chip_id: ChipId,
+        chip_kind: ChipKind,
+        device_name: &str,
+        enabled: bool,
+    ) -> Arc<AtomicBool> {
+        let params = Self::build_capture_create(chip_kind, device_name, "", enabled);
+        let flag = params.enabled_flag.clone();
+        CaptureSender::create_capture(&self.client, chip_id, params).await.unwrap();
+        flag
+    }
+
+    pub async fn then_capture_is(
+        &self,
+        chip_id: ChipId,
+        expected_valid: bool,
+        expected_enabled: bool,
+    ) -> CaptureInfo {
+        let info = self.client.get_capture(chip_id).await.unwrap().unwrap();
+        assert_eq!(info.valid, expected_valid);
+        assert_eq!(info.enabled, expected_enabled);
+        info
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn then_capture_fd_is_open(&self, path: &Path, expected_open: bool) {
+        let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let is_open = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| std::fs::read_link(entry.path()).is_ok_and(|link| link == target));
+        assert_eq!(
+            is_open,
+            expected_open,
+            "expected {} to be {}",
+            target.display(),
+            if expected_open { "open" } else { "closed" }
+        );
+    }
+
     pub async fn when_set_capture_directory(&self, path: std::path::PathBuf) {
         self.client.set_capture_directory(path).await.expect("Failed to set capture directory");
     }

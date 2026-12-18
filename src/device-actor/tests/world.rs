@@ -45,6 +45,7 @@ use tracing::instrument::WithSubscriber;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum FailingChipMode {
+    Create,
     Delete,
     DeleteNotFound,
     Reset,
@@ -228,6 +229,7 @@ impl MockClientState {
 #[must_use]
 pub(crate) struct WorldBuilder {
     failing_chip: Option<(ChipKind, FailingChipMode)>,
+    missing_chip: Option<ChipKind>,
     startup_timeout: Option<time::Duration>,
     set_self_client: bool,
     stats_path: Option<std::path::PathBuf>,
@@ -246,6 +248,16 @@ impl WorldBuilder {
         self
     }
 
+    pub fn capture_sender(mut self, sender: Arc<dyn capture_api::CaptureSender>) -> Self {
+        self.capture_sender = Some(sender);
+        self
+    }
+
+    pub fn without_chip_client(mut self, kind: ChipKind) -> Self {
+        self.missing_chip = Some(kind);
+        self
+    }
+
     pub(crate) async fn spawn(self) -> World {
         let (link_client, link_state) = World::create_default_link_client_and_state();
         let state = MockClientState::new(link_state);
@@ -257,6 +269,9 @@ impl WorldBuilder {
         );
         if let Some((kind, mode)) = self.failing_chip {
             chip_clients.insert(kind, Box::new(World::build_failing_mock_chip(mode)));
+        }
+        if let Some(kind) = self.missing_chip {
+            chip_clients.remove(&kind);
         }
         let (stats_path, cleanup_path) = if let Some(path) = self.stats_path {
             (path, None)
@@ -496,6 +511,7 @@ impl World {
     pub(crate) fn builder() -> WorldBuilder {
         WorldBuilder {
             failing_chip: None,
+            missing_chip: None,
             startup_timeout: None,
             set_self_client: true,
             stats_path: None,
@@ -528,7 +544,10 @@ impl World {
         };
         let mut m = MockChipClient::new();
         m.expect_clone_box().returning(move || Box::new(Self::build_failing_mock_chip(mode)));
-        m.expect_create().returning(|_, _| Ok(()));
+        m.expect_create().returning(move |_, _| match mode {
+            Create => Err(chip_internal_err()),
+            _ => Ok(()),
+        });
         m.expect_read().returning(|_| Ok(Default::default()));
         m.expect_update().returning(|_, _| Ok(Default::default()));
         m.expect_delete().returning(move |id| match mode {

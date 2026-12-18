@@ -617,6 +617,23 @@ impl DeviceActor {
         }
     }
 
+    async fn detach_capture(&self, chip_id: ChipId) {
+        let Some(capture_client) = &self.capture_client else {
+            return;
+        };
+        if let Err(error) = capture_client.detach_capture(chip_id).await {
+            if is_chip_not_found(&error) {
+                debug!(%error, "Capture for chip {chip_id} already removed; continuing");
+            } else {
+                warn!(
+                    code = err::Code::CaptureDetachFailed as u32,
+                    %error,
+                    "Failed to detach capture for chip {chip_id}; continuing"
+                );
+            }
+        }
+    }
+
     async fn perform_device_deletion(
         &mut self,
         id: DeviceId,
@@ -664,6 +681,7 @@ impl DeviceActor {
                     "Failed to notify link actor about chip {chip_id} removal; continuing"
                 );
             }
+            self.detach_capture(chip_id).await;
         }
 
         if let Some(internal_device) = self.devices.remove(&id)
@@ -707,6 +725,7 @@ impl DeviceActor {
                 "DeviceActor: Failed to notify LinkActor of chip remove"
             );
         }
+        self.detach_capture(chip_id).await;
         true
     }
 
@@ -940,6 +959,10 @@ impl DeviceActor {
             );
         }
 
+        let chip_client = chip_clients.get(&chip_kind).ok_or_else(|| {
+            DeviceError::ChipKindNotSupported(format!("No chip client for {chip_kind}"))
+        })?;
+
         let has_packet_stream = packet_stream.is_some();
         let (packet_stream, packet_sink, stream_stats) = create_capture_and_wrap_streams(
             capture_client.cloned(),
@@ -951,10 +974,6 @@ impl DeviceActor {
             packet_sink,
         )
         .await;
-
-        let chip_client = chip_clients.get(&chip_kind).ok_or_else(|| {
-            DeviceError::ChipKindNotSupported(format!("No chip client for {chip_kind}"))
-        })?;
 
         chip.id = chip_id.0;
         chip.name = chip_name;
@@ -971,7 +990,19 @@ impl DeviceActor {
             avd_mac,
         };
 
-        chip_client.create(chip_id, chip_create_params).await?;
+        if let Err(create_error) = chip_client.create(chip_id, chip_create_params).await {
+            if let Some(client) = capture_client
+                && let Err(error) = client.delete_capture(chip_id).await
+                && !is_chip_not_found(&error)
+            {
+                warn!(
+                    code = err::Code::CaptureDeleteFailed as u32,
+                    %error,
+                    "Failed to delete capture for chip {chip_id} after failed chip create"
+                );
+            }
+            return Err(create_error.into());
+        }
         if let Some(stats) = stream_stats {
             entity.chip_stats.insert(chip_id, stats);
         }
@@ -1328,6 +1359,16 @@ impl DeviceActor {
         } else {
             None
         };
+        if target_id.is_none()
+            && let Some(capture_client) = &self.capture_client
+            && let Err(error) = capture_client.prune_detached_captures().await
+        {
+            warn!(
+                code = err::Code::CapturePruneFailed as u32,
+                %error,
+                "DeviceActor: Failed to prune detached captures"
+            );
+        }
 
         self.schedule_stats_save();
         self.last_modified = SystemTime::now();

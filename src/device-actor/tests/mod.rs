@@ -14,6 +14,7 @@
 
 mod actor_shutdown_test;
 mod add_chip_test;
+mod capture_cleanup_test;
 mod create_device_test;
 mod delete_device_test;
 mod device_client_test;

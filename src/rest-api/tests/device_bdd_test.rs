@@ -211,7 +211,7 @@ async fn test_bdd_captures_list_patch_and_get_pcap_and_errors() {
     world.given_wifi_device(DeviceId(1), "pixel-wifi", Position::default()).await;
 
     world.when_http_request("GET", "/v1/captures", None, &[]).await;
-    world.then_response_is_capture_list_single(1000, "pixel-wifi", false);
+    world.then_response_is_capture_list_single(1000, "pixel-wifi", false, true);
 
     world.when_http_request("GET", "/v1/captures/1000", None, &[]).await;
     world.then_response_is_error(404, RpcStatus::NotFound, "Capture 1000 has no PCAP yet");
@@ -264,4 +264,49 @@ async fn test_bdd_captures_list_patch_and_get_pcap_and_errors() {
 
     world.when_http_request("GET", "/v1/captures/9999", None, &[]).await;
     world.then_response_is_error(404, RpcStatus::NotFound, "");
+}
+
+// Scenario: Deleting a device detaches its active capture, and global reset prunes it
+#[tokio::test]
+async fn test_bdd_capture_detached_on_device_delete_and_pruned_on_reset() {
+    let mut world = World::new().await;
+
+    // Given a Wi-Fi device (chip_id = 1000) with packet capture enabled
+    world.given_wifi_device(DeviceId(1), "pixel-wifi", Position::default()).await;
+    world
+        .when_http_request(
+            "PATCH",
+            "/v1/captures/1000",
+            Some("application/json"),
+            br#"{"state":true}"#,
+        )
+        .await;
+    world.then_response_is_patched_capture(1000, true);
+
+    // When the device is deleted
+    world.when_http_request("DELETE", "/v1/devices/1", None, &[]).await;
+    world.then_response_is_empty_json_200();
+
+    // Then the capture is listed detached, re-enabling fails, and download still works
+    world.when_http_request("GET", "/v1/captures", None, &[]).await;
+    world.then_response_is_capture_list_single(1000, "pixel-wifi", false, false);
+    world
+        .when_http_request(
+            "PATCH",
+            "/v1/captures/1000",
+            Some("application/json"),
+            br#"{"state":true}"#,
+        )
+        .await;
+    world.then_response_is_error(400, RpcStatus::InvalidArgument, "");
+    world.when_http_request("GET", "/v1/captures/1000", None, &[]).await;
+    world.then_response_is_valid_pcap_and_matches_client(1000).await;
+
+    // When global reset is called
+    world.when_http_request("POST", "/v1/devices:reset", None, &[]).await;
+    world.then_response_is_empty_json_200();
+
+    // Then GET /v1/captures is empty
+    world.when_http_request("GET", "/v1/captures", None, &[]).await;
+    world.then_response_is_capture_list_empty();
 }

@@ -171,6 +171,8 @@ class NetsimClient(object):
       state: Set capture state UP if True, Down if False.
     """
     for capture in self.get_captures():
+      if not capture.valid:
+        continue
       if capture.chip_kind == radio and capture.device_name == device_name:
         request = frontend.PatchCaptureRequest()
         request.id = capture.id
@@ -186,6 +188,8 @@ class NetsimClient(object):
   def set_capture_all(self, state: bool) -> None:
     logging.info('Setting capture state for all devices: %s', state)
     for capture in self.get_captures():
+      if not capture.valid:
+        continue
       request = frontend.PatchCaptureRequest()
       request.id = capture.id
       request.patch.state = state

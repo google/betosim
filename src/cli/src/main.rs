@@ -307,6 +307,9 @@ fn run_rest(
 fn patch_captures(rest: &NetsimRestClient, cmd: &args::PatchCapture, verbose: bool) -> Result<()> {
     let patch = CaptureUpdate { state: matches!(cmd.state, args::OnOffState::On) };
     for_each_capture(rest, &cmd.patterns, |capture| {
+        if !capture.valid {
+            return Ok(());
+        }
         rest.patch_capture(capture.chip_id.0, &patch).send_blocking()?;
         if verbose {
             println!(
@@ -459,13 +462,21 @@ pub(crate) fn repeat(continuous: bool, mut f: impl FnMut() -> Result<()>) -> Res
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpStream,
+        thread,
+    };
+
     use clap::Parser;
-    use netsim_model::{Chip, Device, DeviceInfo};
-    use netsim_rest_api::ListDeviceResponse;
+    use netsim_model::{Chip, ChipId, Device, DeviceInfo};
+    use netsim_rest_api::{ListDeviceResponse, NetsimRestClient};
 
     use crate::{
-        args::NetsimArgs, find_device, find_device_and_chip_id, find_device_id, run,
-        validate_beacon_rest_args,
+        args::{NetsimArgs, OnOffState, PatchCapture},
+        capture_stream::tests::listen,
+        filtered_captures, find_device, find_device_and_chip_id, find_device_id, patch_captures,
+        run, validate_beacon_rest_args,
     };
 
     #[test]
@@ -724,5 +735,76 @@ mod tests {
 
         let ble_args = NetsimArgs::parse_from(["netsim-cli", "beacon", "create", "ble"]);
         assert!(validate_beacon_rest_args(&ble_args).is_ok());
+    }
+
+    fn spawn_capture_server() -> (String, thread::JoinHandle<Vec<(String, String)>>) {
+        const DETACHED: &str = r#"{"chip_id":1000,"chip_kind":"WIFI","device_name":"pixel-old","enabled":false,"valid":false,"records_written":2,"bytes_written":64,"seconds":1,"nanos":0}"#;
+        const LIVE: &str = r#"{"chip_id":1001,"chip_kind":"WIFI","device_name":"pixel-live","enabled":false,"valid":true,"records_written":0,"bytes_written":0,"seconds":2,"nanos":0}"#;
+        let (listener, addr) = listen();
+        let handle = thread::spawn(move || {
+            let mut requests = Vec::new();
+            let list_body = format!(r#"{{"captures":[{DETACHED},{LIVE}]}}"#);
+            while let Ok((stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream);
+                let (mut req_line, mut content_len) = (String::new(), 0usize);
+                if reader.read_line(&mut req_line).unwrap() == 0 {
+                    return requests;
+                }
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0, "unexpected EOF in headers");
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                reader.read_exact(&mut body).unwrap();
+                let req_line = req_line.trim_end().to_owned();
+                let (status, resp_body) = match req_line.as_str() {
+                    "GET /v1/captures HTTP/1.1" => ("200 OK", list_body.as_str()),
+                    "PATCH /v1/captures/1001 HTTP/1.1" => ("200 OK", LIVE),
+                    _ => ("400 Bad Request", "cannot enable detached capture"),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                reader.get_mut().write_all(resp.as_bytes()).unwrap();
+                requests.push((req_line, String::from_utf8(body).unwrap()));
+            }
+            requests
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn test_patch_and_filter_captures_handle_detached() {
+        for (state, expected_body) in
+            [(OnOffState::On, r#"{"state":true}"#), (OnOffState::Off, r#"{"state":false}"#)]
+        {
+            let (addr, server) = spawn_capture_server();
+            let rest = NetsimRestClient::from_addr(addr.clone());
+            let captures = filtered_captures(&rest, &[]).unwrap();
+            assert_eq!(
+                captures.iter().map(|c| c.chip_id).collect::<Vec<_>>(),
+                [ChipId(1000), ChipId(1001)]
+            );
+            patch_captures(&rest, &PatchCapture { state, patterns: Vec::new() }, false).unwrap();
+            drop(TcpStream::connect(&addr).unwrap());
+            let requests = server.join().unwrap();
+            assert_eq!(
+                requests,
+                vec![
+                    ("GET /v1/captures HTTP/1.1".to_owned(), String::new()),
+                    ("GET /v1/captures HTTP/1.1".to_owned(), String::new()),
+                    ("PATCH /v1/captures/1001 HTTP/1.1".to_owned(), expected_body.to_owned()),
+                ]
+            );
+        }
     }
 }

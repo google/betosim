@@ -119,6 +119,15 @@ pub trait CaptureSender: Send + Sync {
         tokio::sync::mpsc::UnboundedSender<(std::time::SystemTime, Direction, Bytes)>,
         ClientError,
     >;
+
+    /// Deletes a capture session and closes its active writers and streams.
+    async fn delete_capture(&self, chip_id: ChipId) -> Result<(), ClientError>;
+
+    /// Detaches a capture after chip removal, keeping metadata with `valid = false`.
+    async fn detach_capture(&self, chip_id: ChipId) -> Result<(), ClientError>;
+
+    /// Removes all detached capture entries.
+    async fn prune_detached_captures(&self) -> Result<(), ClientError>;
 }
 
 /// Direction of the packet.
@@ -155,6 +164,11 @@ pub enum CaptureAction {
     /// Subscribe to a live PCAP stream of the chip's packets. Independent of
     /// whether file capture is enabled.
     Subscribe,
+    /// Detaches a capture after chip removal, closing writers and streams while
+    /// keeping final metadata for post-disconnect reads.
+    Detach,
+    /// Removes all detached (`valid == false`) capture entries.
+    PruneDetached,
 }
 
 /// Result of an action performed on a capture.
@@ -169,9 +183,13 @@ pub enum CaptureActionResult {
     PacketSender(tokio::sync::mpsc::UnboundedSender<(std::time::SystemTime, Direction, Bytes)>),
     /// Live PCAP stream: the first message is the PCAP global header, then one
     /// message per record (record header and payload). The stream ends when
-    /// the capture is deleted.
+    /// the capture is detached or deleted.
     #[serde(skip)]
     Stream(tokio::sync::mpsc::Receiver<Bytes>),
+}
+
+const fn default_valid() -> bool {
+    true
 }
 
 /// Information about a capture.
@@ -188,6 +206,9 @@ pub struct CaptureInfo {
     pub adb_serial: String,
     /// Whether capture is enabled.
     pub enabled: bool,
+    /// Whether the chip is still attached to the simulator.
+    #[serde(default = "default_valid")]
+    pub valid: bool,
     /// Number of records written.
     pub records_written: u64,
     /// Number of bytes written.
@@ -201,11 +222,21 @@ pub struct CaptureInfo {
     pub filepath: Option<std::path::PathBuf>,
 }
 
-/// Test double that records [`CaptureSender::create_capture`] calls.
+/// Cleanup call recorded in order by [`RecordingCaptureSender`].
+#[cfg(feature = "testing")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureCleanupCall {
+    Delete(ChipId),
+    Detach(ChipId),
+    PruneDetached,
+}
+
+/// Test double that records [`CaptureSender`] lifecycle calls.
 #[cfg(feature = "testing")]
 #[derive(Debug, Default)]
 pub struct RecordingCaptureSender {
     created: std::sync::Mutex<Vec<(ChipId, CaptureCreate)>>,
+    cleanup_calls: std::sync::Mutex<Vec<CaptureCleanupCall>>,
 }
 
 #[cfg(feature = "testing")]
@@ -218,6 +249,15 @@ impl RecordingCaptureSender {
     /// Returns a snapshot of all `(ChipId, CaptureCreate)` pairs recorded so far.
     pub fn created_captures(&self) -> Vec<(ChipId, CaptureCreate)> {
         self.created.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Returns all cleanup calls recorded so far, in invocation order.
+    pub fn cleanup_calls(&self) -> Vec<CaptureCleanupCall> {
+        self.cleanup_calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    fn record_cleanup(&self, call: CaptureCleanupCall) {
+        self.cleanup_calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(call);
     }
 }
 
@@ -245,5 +285,20 @@ impl CaptureSender for RecordingCaptureSender {
     > {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         Ok(tx)
+    }
+
+    async fn delete_capture(&self, chip_id: ChipId) -> Result<(), ClientError> {
+        self.record_cleanup(CaptureCleanupCall::Delete(chip_id));
+        Ok(())
+    }
+
+    async fn detach_capture(&self, chip_id: ChipId) -> Result<(), ClientError> {
+        self.record_cleanup(CaptureCleanupCall::Detach(chip_id));
+        Ok(())
+    }
+
+    async fn prune_detached_captures(&self) -> Result<(), ClientError> {
+        self.record_cleanup(CaptureCleanupCall::PruneDetached);
+        Ok(())
     }
 }

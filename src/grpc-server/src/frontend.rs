@@ -406,7 +406,7 @@ impl FrontendClient {
             timestamp.seconds = info.seconds;
             timestamp.nanos = info.nanos;
             capture.timestamp = protobuf::MessageField::some(timestamp);
-            capture.valid = true;
+            capture.valid = info.valid;
             response.captures.push(capture);
         }
         Ok(response)
@@ -521,17 +521,12 @@ impl FrontendClient {
 }
 
 fn to_rpc_status(e: ClientError) -> RpcStatus {
-    match e {
-        ClientError::Chip(netsim_model::ChipError::ChipNotFound(id)) => {
+    match e.as_chip_error() {
+        Some(netsim_model::ChipError::ChipNotFound(id)) => {
             RpcStatus::with_message(RpcStatusCode::NOT_FOUND, format!("Chip not found: {}", id.0))
         }
-        ClientError::Framework(ref framework)
-            if matches!(
-                framework.downcast_ref::<netsim_model::ChipError>(),
-                Some(netsim_model::ChipError::ChipNotFound(_))
-            ) =>
-        {
-            RpcStatus::with_message(RpcStatusCode::NOT_FOUND, format!("Chip not found: {e}"))
+        Some(netsim_model::ChipError::InvalidArguments(msg)) => {
+            RpcStatus::with_message(RpcStatusCode::INVALID_ARGUMENT, msg.to_string())
         }
         _ => RpcStatus::with_message(RpcStatusCode::INTERNAL, format!("{e}")),
     }
@@ -1150,6 +1145,56 @@ mod tests {
 
         let info = capture_client.get_capture(chip_id).await.unwrap().unwrap();
         assert!(!info.enabled);
+    }
+
+    #[tokio::test]
+    async fn test_detached_capture_reports_invalid_and_rejects_enable() {
+        let (capture_runner, capture_client) = capture_actor::new();
+        let capture_actor_state = capture_actor::CaptureActor::new(false, None);
+        tokio::spawn(capture_runner.run(capture_actor_state));
+
+        let chip_id = ChipId(21);
+        let create = capture_actor::CaptureCreate {
+            chip_kind: ChipKind::BLUETOOTH,
+            device_name: "detached-bt".to_string(),
+            adb_serial: String::new(),
+            enabled_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        capture_client.create_capture(chip_id, create).await.unwrap();
+        capture_client.detach_capture(chip_id).await.unwrap();
+
+        let listed = FrontendClient::handle_list_capture(capture_client.clone()).await.unwrap();
+        assert_eq!(listed.captures.len(), 1);
+        assert!(!listed.captures[0].valid);
+        assert_eq!(listed.captures[0].state, Some(false));
+
+        let make_patch = |state| {
+            let mut req = netsim_proto::frontend::PatchCaptureRequest::new();
+            req.id = chip_id.0;
+            let mut patch = netsim_proto::frontend::patch_capture_request::PatchCapture::new();
+            patch.state = Some(state);
+            req.patch = protobuf::MessageField::some(patch);
+            req
+        };
+        let err = FrontendClient::handle_patch_capture(capture_client.clone(), make_patch(true))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), RpcStatusCode::INVALID_ARGUMENT);
+        FrontendClient::handle_patch_capture(capture_client, make_patch(false)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_patch_capture_unknown_chip_returns_not_found() {
+        let (capture_runner, capture_client) = capture_actor::new();
+        tokio::spawn(capture_runner.run(capture_actor::CaptureActor::new(false, None)));
+
+        let mut req = netsim_proto::frontend::PatchCaptureRequest::new();
+        req.id = 999;
+        let mut patch = netsim_proto::frontend::patch_capture_request::PatchCapture::new();
+        patch.state = Some(true);
+        req.patch = protobuf::MessageField::some(patch);
+        let res = FrontendClient::handle_patch_capture(capture_client, req).await;
+        assert_eq!(res.unwrap_err().code(), RpcStatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

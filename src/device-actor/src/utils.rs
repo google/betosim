@@ -457,6 +457,27 @@ mod tests {
             {
                 Box::pin(async { Err(ClientError::Send("capture closed".into())) })
             }
+            fn delete_capture<'a, 'b>(&'a self, _: ChipId) -> Fut<'b, ()>
+            where
+                'a: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn detach_capture<'a, 'b>(&'a self, _: ChipId) -> Fut<'b, ()>
+            where
+                'a: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn prune_detached_captures<'a, 'b>(&'a self) -> Fut<'b, ()>
+            where
+                'a: 'b,
+                Self: 'b,
+            {
+                Box::pin(async { Ok(()) })
+            }
         }
 
         let (table, _guard) = common::util::netsim_logger::isolated_error_stats();

@@ -262,6 +262,7 @@ components:
         device_name: *str
         adb_serial: *str
         enabled: *bool
+        valid: *bool
         records_written: *int
         bytes_written: *int
         seconds: *int

@@ -12,7 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use netsim_model::ChipKind;
+use std::{sync::atomic::Ordering, time::Duration};
+
+use capture_api::{CaptureAction, CaptureSender};
+use netsim_model::{ChipId, ChipKind};
+use netsim_packets::{PcapHeader, PcapRecordHeader};
 
 use crate::world::World;
 
@@ -269,4 +273,111 @@ async fn test_update_capture_open_failure_preserves_entity_state() {
     assert!(!info.enabled);
     assert_eq!(info.seconds, 0);
     assert_eq!(info.nanos, 0);
+}
+
+// Scenario: Detaching an enabled capture closes writers and streams while keeping final metadata
+#[tokio::test]
+async fn test_detach_capture_closes_resources_and_preserves_metadata() {
+    const BT_H4_HEADER_BYTES: u64 = 4;
+    const SAMPLE_PACKET: &[u8] = &[0x01, 0x02, 0x03, 0x04];
+    let expected_bytes = BT_H4_HEADER_BYTES + u64::try_from(SAMPLE_PACKET.len()).unwrap();
+    let world = World::new().await;
+    let chip_id = ChipId(50);
+
+    // Given: an enabled capture with a recorded packet, a packet sender, and a live subscriber
+    let enabled_flag =
+        world.when_create_capture_with_flag(chip_id, ChipKind::BLUETOOTH, "bt-dev", true).await;
+    let tx = world.client.packet_sender(chip_id).await.unwrap();
+    let mut rx = world.when_stream_capture_started(chip_id.0).await;
+    world.when_packet_is_sent(chip_id.0, SAMPLE_PACKET).await;
+    world.then_next_stream_bt_payload_is(&mut rx, SAMPLE_PACKET).await;
+    world.then_capture_stats_are(chip_id.0, 1, expected_bytes).await;
+    let filepath = world.then_capture_is(chip_id, true, true).await.filepath.unwrap();
+    #[cfg(target_os = "linux")]
+    world.then_capture_fd_is_open(&filepath, true);
+
+    // When: the capture is detached twice (second call verifies idempotency)
+    world.when_detach_capture(chip_id).await.unwrap();
+    world.when_detach_capture(chip_id).await.unwrap();
+
+    // Then: writers, streams, and packet sender are closed while final flushed stats stay readable
+    let after = world.then_capture_is(chip_id, false, false).await;
+    assert_eq!(after.records_written, 1);
+    assert_eq!(after.bytes_written, expected_bytes);
+    assert_eq!(after.filepath.as_deref(), Some(filepath.as_path()));
+    let headers = u64::try_from(size_of::<PcapHeader>() + size_of::<PcapRecordHeader>()).unwrap();
+    assert_eq!(std::fs::metadata(&filepath).unwrap().len(), headers + expected_bytes);
+    assert!(!enabled_flag.load(Ordering::SeqCst));
+    #[cfg(target_os = "linux")]
+    world.then_capture_fd_is_open(&filepath, false);
+    assert!(tx.is_closed());
+    assert!(tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().is_none());
+}
+
+// Scenario: Detached captures reject re-enable, streaming, and packet senders while allowing disable
+#[tokio::test]
+async fn test_detached_capture_rejects_enable_and_new_streams() {
+    let world = World::new().await;
+    let chip_id = ChipId(51);
+
+    // Given: a capture that was enabled and then detached
+    world.when_create_capture(chip_id.0, ChipKind::BLUETOOTH, "bt-old", true).await.unwrap();
+    let info = world.then_capture_is(chip_id, true, true).await;
+    assert!(info.filepath.is_some());
+    world.when_detach_capture(chip_id).await.unwrap();
+
+    // When: disabling (no-op), then attempting re-enable, subscribe, and packet_sender
+    let disable_info = world.when_update_capture(chip_id.0, false).await.unwrap();
+    let enable_res = world.when_update_capture(chip_id.0, true).await;
+    let stream_res = world.client.stream_capture(chip_id).await;
+    let sender_res = world.client.packet_sender(chip_id).await;
+
+    // Then: disable is a no-op and mutating/streaming calls are rejected without reopening the entry
+    assert!(!disable_info.valid);
+    assert!(!disable_info.enabled);
+    world.then_error_is_invalid_arguments(enable_res);
+    world.then_capture_is(chip_id, false, false).await;
+    #[cfg(target_os = "linux")]
+    world.then_capture_fd_is_open(info.filepath.as_deref().unwrap(), false);
+    world.then_capture_error_is_chip_not_found(stream_res, chip_id.0).await;
+    assert!(sender_res.is_err());
+}
+
+// Scenario: Detaching an unknown or omitted chip ID returns ChipNotFound or InvalidArguments
+#[tokio::test]
+async fn test_detach_capture_rejects_missing_or_unknown_chip() {
+    // Given: a capture actor with no registered captures
+    let world = World::new().await;
+
+    // When: detaching an unregistered chip ID and detaching with no chip ID
+    let missing_res = world.when_detach_capture(ChipId(999)).await;
+    let no_id_res = world
+        .client
+        .perform_action(None, CaptureAction::Detach)
+        .await
+        .map_err(netsim_model::ClientError::from);
+
+    // Then: ChipNotFound and InvalidArguments are returned respectively
+    world.then_capture_error_is_chip_not_found(missing_res, 999).await;
+    world.then_error_is_invalid_arguments(no_id_res);
+}
+
+// Scenario: Pruning detached captures removes only detached entries and preserves attached ones
+#[tokio::test]
+async fn test_prune_detached_captures_keeps_attached() {
+    let world = World::new().await;
+    let detached_id = ChipId(52);
+    let attached_id = ChipId(53);
+
+    // Given: one detached capture and one attached capture
+    world.when_create_capture(detached_id.0, ChipKind::BLUETOOTH, "bt-old", false).await.unwrap();
+    world.when_detach_capture(detached_id).await.unwrap();
+    world.when_create_capture(attached_id.0, ChipKind::WIFI, "wifi-live", false).await.unwrap();
+
+    // When: detached captures are pruned
+    world.when_prune_detached_captures().await.unwrap();
+
+    // Then: only the detached entry is removed
+    world.then_capture_is_none(detached_id.0).await;
+    world.then_capture_is(attached_id, true, false).await;
 }

@@ -577,12 +577,13 @@ impl World {
     }
 
     /// BDD Step: Then the response is `200 OK` with a single [`CaptureInfo`]
-    /// matching `chip_id`, `device_name`, and `enabled`.
+    /// matching `chip_id`, `device_name`, `enabled`, and `valid`.
     pub fn then_response_is_capture_list_single(
         &self,
         chip_id: u32,
         device_name: &str,
         enabled: bool,
+        valid: bool,
     ) {
         let resp = self.last_response();
         assert_eq!(resp.status_code, 200);
@@ -592,6 +593,7 @@ impl World {
         assert_eq!(parsed.captures[0].chip_id.0, chip_id);
         assert_eq!(parsed.captures[0].device_name, device_name);
         assert_eq!(parsed.captures[0].enabled, enabled);
+        assert_eq!(parsed.captures[0].valid, valid);
     }
 
     /// BDD Step: Then the response is `200 OK` with a [`CaptureInfo`] matching
@@ -606,6 +608,15 @@ impl World {
         if enabled {
             assert!(info.seconds > 0);
         }
+    }
+
+    /// BDD Step: Then the response is `200 OK` with an empty capture list.
+    pub fn then_response_is_capture_list_empty(&self) {
+        let resp = self.last_response();
+        assert_eq!(resp.status_code, 200);
+        resp.assert_json_headers();
+        let parsed: ListCaptureResponse = resp.parse_json();
+        assert!(parsed.captures.is_empty(), "expected no captures, got {:?}", parsed.captures);
     }
 
     /// BDD Step: Then the response is `200 OK` with `application/vnd.tcpdump.pcap`

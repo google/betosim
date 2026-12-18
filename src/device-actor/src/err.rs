@@ -43,6 +43,9 @@ pub enum Code {
     LinkNotifyOnChipRemoveFailed = 24_006,
     LinkNotifyOnChipAddFailed = 24_007,
     NfcServiceStatsQueryFailed = 24_008,
+    CaptureDetachFailed = 24_009,
+    CaptureDeleteFailed = 24_010,
+    CapturePruneFailed = 24_011,
 
     // +6000..+7999: Internal & State
     StartedWithoutSelfClient = 26_000,
@@ -88,6 +91,9 @@ mod tests {
         Code::LinkNotifyOnChipRemoveFailed,
         Code::LinkNotifyOnChipAddFailed,
         Code::NfcServiceStatsQueryFailed,
+        Code::CaptureDetachFailed,
+        Code::CaptureDeleteFailed,
+        Code::CapturePruneFailed,
         Code::StartedWithoutSelfClient,
         Code::ShutdownWithoutSelfClient,
         Code::TaskPanicked,
@@ -111,7 +117,7 @@ mod tests {
         }
         let actual: Vec<u32> = ALL_CODES.iter().map(|&code| code as u32).collect();
         let expected: Vec<u32> =
-            (22_000..=22_001).chain(24_000..=24_008).chain(26_000..=26_009).collect();
+            (22_000..=22_001).chain(24_000..=24_011).chain(26_000..=26_009).collect();
         assert_eq!(actual, expected);
     }
 }
