@@ -1798,6 +1798,37 @@ fn test_response_buffer_cleared_on_channel_close() {
 }
 
 #[test]
+fn test_response_buffer_cleared_on_cchc_close() {
+    let mut world = World::new();
+    given_modem_with_sim_type(&mut world, "A", 1);
+
+    // 1. Open channel 1 via AT+CCHO
+    when_at_command_sent(&mut world, "A", &format!("AT+CCHO=\"{TEST_AID}\""));
+    then_response_is(&mut world, "A", "1");
+    then_response_is(&mut world, "A", "OK");
+
+    // 2. Select MF on channel 1 (buffers FCP)
+    when_at_command_sent(&mut world, "A", "AT+CGLA=1,14,\"01A40000023F00\"");
+    then_response_is(&mut world, "A", "+CGLA: 4,6135");
+    then_response_is(&mut world, "A", "OK");
+
+    // 3. Close channel 1 via AT+CCHC
+    when_at_command_sent(&mut world, "A", "AT+CCHC=1");
+    then_response_is(&mut world, "A", "+CCHC");
+    then_response_is(&mut world, "A", "OK");
+
+    // 4. Reopen channel 1 via AT+CCHO
+    when_at_command_sent(&mut world, "A", &format!("AT+CCHO=\"{TEST_AID}\""));
+    then_response_is(&mut world, "A", "1");
+    then_response_is(&mut world, "A", "OK");
+
+    // 5. GET_RESPONSE on channel 1 returns 6A88 because buffer was dropped on close
+    when_at_command_sent(&mut world, "A", "AT+CGLA=1,10,\"01C0000035\"");
+    then_response_is(&mut world, "A", "+CGLA: 4,6A88");
+    then_response_is(&mut world, "A", "OK");
+}
+
+#[test]
 fn test_crsm_get_response_ef_msisdn() {
     let mut world = World::new();
     world.given_modem_with_msisdn_in_fs("A");

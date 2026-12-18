@@ -567,30 +567,57 @@ impl PinEntry {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct LogicalChannel {
-    open: bool,
+struct OpenLogicalChannel {
     selected_aid: Option<String>,
     selected_file: Option<u16>,
     response_buffer: Vec<u8>,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+enum LogicalChannel {
+    #[default]
+    Closed,
+    Open(OpenLogicalChannel),
+}
+
 impl LogicalChannel {
-    fn reset(&mut self, clear_buffer: bool) {
-        self.open = false;
-        self.selected_aid = None;
-        self.selected_file = None;
-        if clear_buffer {
-            self.response_buffer.clear();
+    fn open_default() -> Self {
+        Self::Open(OpenLogicalChannel::default())
+    }
+
+    fn is_open(&self) -> bool {
+        matches!(self, Self::Open(_))
+    }
+
+    fn as_open(&self) -> Option<&OpenLogicalChannel> {
+        match self {
+            Self::Open(ch) => Some(ch),
+            Self::Closed => None,
         }
+    }
+
+    fn as_open_mut(&mut self) -> Option<&mut OpenLogicalChannel> {
+        match self {
+            Self::Open(ch) => Some(ch),
+            Self::Closed => None,
+        }
+    }
+
+    fn open_with(&mut self, state: OpenLogicalChannel) {
+        *self = Self::Open(state);
+    }
+
+    fn close(&mut self) {
+        *self = Self::Closed;
     }
 }
 
 fn default_channels() -> [LogicalChannel; 4] {
     [
-        LogicalChannel { open: true, ..Default::default() },
-        LogicalChannel::default(),
-        LogicalChannel::default(),
-        LogicalChannel::default(),
+        LogicalChannel::open_default(),
+        LogicalChannel::Closed,
+        LogicalChannel::Closed,
+        LogicalChannel::Closed,
     ]
 }
 
@@ -914,7 +941,11 @@ impl SimService {
         let Ok(p1) = apdu::SelectP1::try_from(apdu.p1) else {
             return Err(SW_INCORRECT_PARAMS);
         };
-        let channel = self.channels.get_mut(idx).ok_or(SW_INCORRECT_PARAMS)?;
+        let channel = self
+            .channels
+            .get_mut(idx)
+            .and_then(LogicalChannel::as_open_mut)
+            .ok_or(SW_INCORRECT_PARAMS)?;
         match p1 {
             apdu::SelectP1::ByDfName => {
                 if apdu.data().is_empty() {
@@ -1298,19 +1329,21 @@ impl SimService {
         }
 
         if let Some((channel_idx, channel)) =
-            self.channels.iter_mut().enumerate().skip(1).find(|(_, ch)| !ch.open)
+            self.channels.iter_mut().enumerate().skip(1).find(|(_, ch)| !ch.is_open())
         {
-            channel.open = true;
-            channel.selected_aid = Some(aid_clean);
+            channel.open_with(OpenLogicalChannel {
+                selected_aid: Some(aid_clean),
+                ..Default::default()
+            });
             Ok(Some(SimResponse::OpenLogicalChannel(channel_idx as u8)))
         } else {
             Err(ExecutionResult::cme_error(CmeError::NoResources))
         }
     }
 
-    fn reset_channel(&mut self, idx: usize, clear_buffer: bool) {
+    fn close_channel(&mut self, idx: usize) {
         if let Some(channel) = self.channels.get_mut(idx) {
-            channel.reset(clear_buffer);
+            channel.close();
         }
     }
 
@@ -1323,10 +1356,10 @@ impl SimService {
             .channels
             .get_mut(idx)
             .ok_or_else(|| ExecutionResult::cme_error(CmeError::InvalidIndex))?;
-        if !channel.open {
+        if !channel.is_open() {
             return Err(ExecutionResult::cme_error(CmeError::NotFound));
         }
-        channel.reset(false);
+        channel.close();
 
         // Non-standard: AOSP Goldfish RIL requires "+CCHC" response on channel
         // close to prevent serialization locks.
@@ -1345,15 +1378,16 @@ impl SimService {
         }
 
         if apdu.ins != apdu::Instruction::GetResponse
-            && let Some(channel) = self.channels.get_mut(idx)
+            && let Some(channel) = self.channels.get_mut(idx).and_then(LogicalChannel::as_open_mut)
         {
             channel.response_buffer.clear();
         }
 
-        let (active_aid, selected_fid) = match self.channels.get(idx) {
-            Some(ch) => (ch.selected_aid.as_deref().unwrap_or(""), ch.selected_file),
-            None => ("", None),
-        };
+        let (active_aid, selected_fid) =
+            match self.channels.get(idx).and_then(LogicalChannel::as_open) {
+                Some(ch) => (ch.selected_aid.as_deref().unwrap_or(""), ch.selected_file),
+                None => ("", None),
+            };
 
         // 2. Immediate validation check for invalid SELECT P2 parameter
         if apdu.ins == apdu::Instruction::Select && apdu.p2 == P2_INVALID_SELECT {
@@ -1383,11 +1417,16 @@ impl SimService {
                     apdu::ManageChannelAction::Open => {
                         if let Some(channel_idx) = get_channel_idx_from_open_response(&resp) {
                             if let Some(channel) = self.channels.get_mut(channel_idx) {
-                                channel.open = true;
-                                channel.selected_file = Some(UiccFileId::MasterFile.as_u16());
-                                if access_type == SimAccessType::Csim {
-                                    channel.selected_aid = Some("CSIM".to_string());
-                                }
+                                let selected_aid = if access_type == SimAccessType::Csim {
+                                    Some("CSIM".to_string())
+                                } else {
+                                    channel.as_open_mut().and_then(|ch| ch.selected_aid.take())
+                                };
+                                channel.open_with(OpenLogicalChannel {
+                                    selected_aid,
+                                    selected_file: Some(UiccFileId::MasterFile.as_u16()),
+                                    response_buffer: Vec::new(),
+                                });
                             } else {
                                 return format_sim_payload_status(SW_INCORRECT_PARAMS);
                             }
@@ -1396,7 +1435,7 @@ impl SimService {
                     apdu::ManageChannelAction::Close => {
                         let target_idx = if apdu.p2 == 0 { idx } else { apdu.p2 as usize };
                         if target_idx != 0 {
-                            self.reset_channel(target_idx, true);
+                            self.close_channel(target_idx);
                         }
                     }
                 }
@@ -1499,7 +1538,11 @@ impl SimService {
                         match self.select_sim_file(idx, apdu) {
                             Ok(()) => {
                                 if p2 == apdu::SelectP2::ReturnFcp {
-                                    let (fid, aid) = match self.channels.get(idx) {
+                                    let (fid, aid) = match self
+                                        .channels
+                                        .get(idx)
+                                        .and_then(LogicalChannel::as_open)
+                                    {
                                         Some(ch) => (
                                             ch.selected_file
                                                 .unwrap_or(UiccFileId::AdfDefault.as_u16()),
@@ -1510,7 +1553,11 @@ impl SimService {
                                     let fcp_hex = generate_df_fcp(fid, aid);
                                     if let Ok(fcp_bytes) = hex::decode(&fcp_hex) {
                                         let len = fcp_bytes.len();
-                                        if let Some(channel) = self.channels.get_mut(idx) {
+                                        if let Some(channel) = self
+                                            .channels
+                                            .get_mut(idx)
+                                            .and_then(LogicalChannel::as_open_mut)
+                                        {
                                             channel.response_buffer = fcp_bytes;
                                         }
                                         let sw_low = if len >= 256 { 0 } else { len as u8 };
@@ -1539,9 +1586,9 @@ impl SimService {
                                 .iter_mut()
                                 .enumerate()
                                 .skip(1)
-                                .find(|(_, ch)| !ch.open)
+                                .find(|(_, ch)| !ch.is_open())
                             {
-                                channel.open = true;
+                                channel.open_with(OpenLogicalChannel::default());
                                 let channel_hex = format!("{channel_idx:02X}");
                                 format_sim_payload_data(&channel_hex, SW_SUCCESS)
                             } else {
@@ -1554,8 +1601,8 @@ impl SimService {
                                 format_sim_payload_status(SW_INCORRECT_PARAMS) // 6A86
                             } else {
                                 match self.channels.get_mut(target_idx) {
-                                    Some(ch) if ch.open => {
-                                        ch.reset(true);
+                                    Some(ch) if ch.is_open() => {
+                                        ch.close();
                                         format_sim_payload_status(SW_SUCCESS)
                                     }
                                     _ => format_sim_payload_status(SW_REFERENCED_DATA_NOT_FOUND), // 6A88
@@ -1579,7 +1626,7 @@ impl SimService {
     fn handle_transmit_logical_channel(&mut self, channel_id: u8, data: ApduData) -> SimResult {
         let idx = channel_id as usize;
         match self.channels.get(idx) {
-            Some(ch) if ch.open => {}
+            Some(ch) if ch.is_open() => {}
             Some(_) => return Err(ExecutionResult::cme_error(CmeError::NotFound)),
             None => return Err(ExecutionResult::cme_error(CmeError::InvalidIndex)),
         }
@@ -1620,10 +1667,12 @@ impl SimService {
         match action {
             apdu::ManageChannelAction::Open => {
                 if let Some((channel_idx, channel)) =
-                    self.channels.iter_mut().enumerate().skip(1).find(|(_, ch)| !ch.open)
+                    self.channels.iter_mut().enumerate().skip(1).find(|(_, ch)| !ch.is_open())
                 {
-                    channel.open = true;
-                    channel.selected_aid = Some("CSIM".to_string()); // CSIM channel
+                    channel.open_with(OpenLogicalChannel {
+                        selected_aid: Some("CSIM".to_string()),
+                        ..Default::default()
+                    });
                     let resp_hex = format!("{channel_idx:02X}{SW_SUCCESS:04X}");
                     Ok(Some(SimResponse::GenericSimAccess(format!(
                         "{},{resp_hex}",
@@ -1643,8 +1692,8 @@ impl SimService {
                     Ok(Some(SimResponse::GenericSimAccess(format!("4,{status:04X}"))))
                 } else {
                     match self.channels.get_mut(target_idx) {
-                        Some(ch) if ch.open => {
-                            ch.reset(false);
+                        Some(ch) if ch.is_open() => {
+                            ch.close();
                             Ok(Some(SimResponse::GenericSimAccess(format!("4,{SW_SUCCESS:04X}"))))
                         }
                         _ => {
@@ -1671,7 +1720,7 @@ impl SimService {
         };
 
         let channel_idx = parsed.class.channel();
-        let channel_open = self.channels.get(channel_idx).is_some_and(|ch| ch.open);
+        let channel_open = self.channels.get(channel_idx).is_some_and(LogicalChannel::is_open);
         if !parsed.class.is_supported() || !channel_open {
             return Ok(Some(SimResponse::GenericSimAccess(format_sim_payload_status(
                 SW_CLASS_NOT_SUPPORTED,
@@ -1957,7 +2006,7 @@ impl SimService {
         if apdu.p1 != 0x00 || apdu.p2 != 0x00 {
             return format_sim_payload_status(SW_INCORRECT_PARAMS);
         }
-        let Some(channel) = self.channels.get_mut(idx) else {
+        let Some(channel) = self.channels.get_mut(idx).and_then(LogicalChannel::as_open_mut) else {
             return format_sim_payload_status(SW_REFERENCED_DATA_NOT_FOUND);
         };
         let buf = &mut channel.response_buffer;
@@ -2551,17 +2600,15 @@ mod tests {
         // Open logical channel 1
         let res = service.handle_open_logical_channel(ApplicationId("")).unwrap();
         assert_eq!(res, Some(SimResponse::OpenLogicalChannel(1)));
-        assert!(service.channels[1].open);
+        assert!(service.channels[1].is_open());
 
         // Load new profile
         let cts_prof = crate::profiles::get_builtin_profile(crate::profiles::SIM_TYPE_CTS).unwrap();
         service.load_profile(&cts_prof);
 
         // Logical channel 1 should be closed, channel 0 open
-        assert!(service.channels[0].open);
-        assert!(!service.channels[1].open);
-        assert_eq!(service.channels[1].selected_aid, None);
-        assert_eq!(service.channels[1].selected_file, None);
+        assert!(service.channels[0].is_open());
+        assert_eq!(service.channels[1], LogicalChannel::Closed);
     }
 
     #[test]
@@ -2623,15 +2670,51 @@ mod tests {
         // Open logical channel 1 and buffer response data
         let res = service.handle_open_logical_channel(ApplicationId("")).unwrap();
         assert_eq!(res, Some(SimResponse::OpenLogicalChannel(1)));
-        assert!(service.channels[1].open);
-        service.channels[1].response_buffer = vec![0x12, 0x34];
+        assert!(service.channels[1].is_open());
+        if let Some(open) = service.channels[1].as_open_mut() {
+            open.response_buffer = vec![0x12, 0x34];
+        }
 
         // Toggling SIM presence to false must tear down logical channels, reset
         // selected files, and clear buffers
         assert!(service.set_present(false));
         assert!(!service.is_present());
         assert_eq!(service.channels, default_channels());
-        assert!(service.channels[1].response_buffer.is_empty());
+        assert_eq!(service.channels[1], LogicalChannel::Closed);
+    }
+
+    #[test]
+    fn test_close_logical_channel_cchc_drops_response_buffer() {
+        let Some(default_prof) =
+            crate::profiles::get_builtin_profile(crate::profiles::SIM_TYPE_DEFAULT)
+        else {
+            unreachable!("default SIM profile must exist");
+        };
+        let mut service = SimService::new();
+        service.load_profile(&default_prof);
+
+        assert_eq!(
+            service.handle_open_logical_channel(ApplicationId("")),
+            Ok(Some(SimResponse::OpenLogicalChannel(1)))
+        );
+        if let Some(open) = service.channels[1].as_open_mut() {
+            open.response_buffer = vec![0x62, 0x04, 0x82, 0x02];
+        }
+
+        assert_eq!(
+            service.handle_close_logical_channel(1),
+            Ok(Some(SimResponse::CloseLogicalChannel))
+        );
+        assert_eq!(service.channels[1], LogicalChannel::Closed);
+
+        assert_eq!(
+            service.handle_open_logical_channel(ApplicationId("")),
+            Ok(Some(SimResponse::OpenLogicalChannel(1)))
+        );
+        assert_eq!(
+            service.channels[1].as_open().map(|ch| ch.response_buffer.as_slice()),
+            Some(&[][..])
+        );
     }
 
     #[test]
