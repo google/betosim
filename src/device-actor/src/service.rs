@@ -2368,4 +2368,240 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(table.snapshot().is_empty());
     }
+
+    fn ethernet_chip(id: u32, name: &str, enabled: bool) -> Chip {
+        Chip {
+            id,
+            kind: ChipKind::ETHERNET,
+            name: name.to_string(),
+            enabled,
+            variant: netsim_model::ChipVariant::try_from(ChipKind::ETHERNET).ok(),
+            ..Default::default()
+        }
+    }
+
+    fn soak_test_actor(stats_path: std::path::PathBuf) -> DeviceActor {
+        let mut chip_client = netsim_model::MockChipClient::new();
+        chip_client.expect_create().returning(|_, _| Ok(()));
+        chip_client.expect_update().returning(|id, _| Ok(ethernet_chip(id.0, "", false)));
+        chip_client.expect_reset().returning(|id| Ok(ethernet_chip(id.0, "", true)));
+        chip_client.expect_delete().returning(|_| Ok(()));
+        chip_client.expect_read_statistics().returning(|| Ok(Box::from([])));
+
+        let mut link_client = link_api::MockLinkClient::new();
+        link_client.expect_notify_chip_added().returning(|_, _| Ok(()));
+        link_client.expect_notify_chip_removed().returning(|_| Ok(()));
+        link_client.expect_reset().returning(|| Ok(()));
+
+        let mut actor = test_actor();
+        actor.chip_clients = Arc::new(HashMap::from([(
+            ChipKind::ETHERNET,
+            Box::new(chip_client) as Box<dyn ChipClient>,
+        )]));
+        actor.link_client = Box::new(link_client);
+        actor.stats.stats_path = stats_path;
+        actor
+    }
+
+    async fn add_stream_chip_by_guid(
+        actor: &mut DeviceActor,
+        ctx: &mut DummyContext,
+        guid: &str,
+        device_name: &str,
+        chip_name: &str,
+    ) -> (DeviceId, ChipId) {
+        let (stream, _stream_tx) = netsim_testing::mock_stream();
+        let (sink, _sink_rx) = netsim_testing::mock_sink();
+        let params = DeviceAddChip {
+            device_guid: guid.to_string(),
+            packet_stream: Some(stream),
+            packet_sink: Some(sink),
+            device_config: device_api::DeviceConfig {
+                name: device_name.to_string(),
+                ..Default::default()
+            },
+            chip: ethernet_chip(0, chip_name, true),
+            avd_mac: None,
+        };
+        let DeviceActionResult::AddChipByGuidSuccess { device_id, chip_id } = actor
+            .handle_action(None, DeviceAction::AddChipByGuid { params: Box::new(params) }, ctx)
+            .await
+            .unwrap()
+        else {
+            panic!("expected AddChipByGuidSuccess for {chip_name}");
+        };
+        (device_id, chip_id)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_crud_and_global_reset_cycles_clear_maps_and_tasks() {
+        const SOAK_CYCLES: u32 = 5;
+        // Reuse constant GUID and names so later cycles exercise re-creation after teardown.
+        const EXTERNAL_GUID: &str = "soak-device-guid";
+        const EXTERNAL_NAME: &str = "soak-external";
+        const INTERNAL_NAME: &str = "soak-internal";
+        const PRIMARY_CHIP_NAME: &str = "eth-primary";
+        const SECONDARY_CHIP_NAME: &str = "eth-secondary";
+        const STATS_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        const MAX_DRAIN_YIELDS: usize = 16;
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let mut actor = soak_test_actor(dir.path().join("stats.json"));
+        let mut ctx = DummyContext;
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let baseline_tasks = metrics.num_alive_tasks();
+
+        for cycle in 1..=SOAK_CYCLES {
+            let DeviceActionResult::KeepaliveId(keepalive_id) =
+                actor.handle_action(None, DeviceAction::AcquireKeepalive, &mut ctx).await.unwrap()
+            else {
+                panic!("cycle {cycle}: expected KeepaliveId");
+            };
+            assert!(actor.keepalives.contains(&keepalive_id), "cycle {cycle}: missing keepalive");
+
+            let internal_id = actor
+                .handle_create(
+                    None,
+                    DeviceCreate {
+                        device_config: device_api::DeviceConfig {
+                            name: INTERNAL_NAME.to_string(),
+                            ..Default::default()
+                        },
+                        chip: DeviceChipCreate::try_from(ethernet_chip(0, "eth-internal", true))
+                            .unwrap(),
+                    },
+                    &mut ctx,
+                )
+                .await
+                .unwrap();
+
+            // Attach two stream-backed chips so removing the second keeps the device alive and
+            // exposes any leftover entry in InternalDevice's per-chip collections.
+            let (external_id, primary_chip_id) = add_stream_chip_by_guid(
+                &mut actor,
+                &mut ctx,
+                EXTERNAL_GUID,
+                EXTERNAL_NAME,
+                PRIMARY_CHIP_NAME,
+            )
+            .await;
+            let (second_device_id, secondary_chip_id) = add_stream_chip_by_guid(
+                &mut actor,
+                &mut ctx,
+                EXTERNAL_GUID,
+                EXTERNAL_NAME,
+                SECONDARY_CHIP_NAME,
+            )
+            .await;
+            assert_eq!(second_device_id, external_id, "cycle {cycle}: GUID should reuse device");
+
+            let external = &actor.devices[&external_id];
+            assert_eq!(external.stream_backed_chips.len(), 2, "cycle {cycle}: stream_backed_chips");
+            assert_eq!(external.chip_stats.len(), 2, "cycle {cycle}: chip_stats");
+            assert_eq!(external.last_known_stats.len(), 2, "cycle {cycle}: last_known_stats");
+            assert_eq!(external.initial_chips.len(), 2, "cycle {cycle}: initial_chips");
+
+            actor
+                .handle_update(
+                    external_id,
+                    DeviceUpdate {
+                        id: external_id.0,
+                        visible: Some(false),
+                        chips: Some(vec![ChipUpdate {
+                            id: Some(primary_chip_id),
+                            enabled: Some(false),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    },
+                    &mut ctx,
+                )
+                .await
+                .unwrap();
+
+            actor.handle_action(None, DeviceAction::Reset, &mut ctx).await.unwrap();
+            assert!(
+                !actor.devices.contains_key(&internal_id),
+                "cycle {cycle}: global reset should delete internal device"
+            );
+            assert_eq!(
+                actor.guid_to_id.get(EXTERNAL_GUID),
+                Some(&external_id),
+                "cycle {cycle}: global reset should keep external GUID mapping"
+            );
+            assert!(
+                actor.devices[&external_id].device.visible,
+                "cycle {cycle}: global reset should restore visibility"
+            );
+
+            actor
+                .handle_action(
+                    None,
+                    DeviceAction::NotifyChipRemoved(external_id, secondary_chip_id),
+                    &mut ctx,
+                )
+                .await
+                .unwrap();
+            let surviving = &actor.devices[&external_id];
+            assert_eq!(
+                surviving.device.chips.len(),
+                1,
+                "cycle {cycle}: chips after partial remove"
+            );
+            assert!(
+                !surviving.stream_backed_chips.contains(&secondary_chip_id),
+                "cycle {cycle}: stream_backed_chips retained removed chip"
+            );
+            assert!(
+                !surviving.chip_stats.contains_key(&secondary_chip_id),
+                "cycle {cycle}: chip_stats retained removed chip"
+            );
+            assert!(
+                !surviving.last_known_stats.contains_key(&secondary_chip_id),
+                "cycle {cycle}: last_known_stats retained removed chip"
+            );
+            assert!(
+                !surviving.initial_chips.contains_key(&secondary_chip_id),
+                "cycle {cycle}: initial_chips retained removed chip"
+            );
+
+            actor
+                .handle_action(
+                    None,
+                    DeviceAction::NotifyChipRemoved(external_id, primary_chip_id),
+                    &mut ctx,
+                )
+                .await
+                .unwrap();
+            actor
+                .handle_action(None, DeviceAction::ReleaseKeepalive(keepalive_id), &mut ctx)
+                .await
+                .unwrap();
+
+            assert!(actor.devices.is_empty(), "cycle {cycle}: devices not empty");
+            assert!(actor.guid_to_id.is_empty(), "cycle {cycle}: guid_to_id not empty");
+            assert!(actor.keepalives.is_empty(), "cycle {cycle}: keepalives not empty");
+
+            // Take and await the tail handle to drain the chained stats-write tasks and their
+            // blocking disk writes without polling a JoinHandle twice on the next cycle.
+            let stats_task =
+                actor.stats_write_task.take().expect("expected scheduled stats write task");
+            tokio::time::timeout(STATS_DRAIN_TIMEOUT, stats_task)
+                .await
+                .expect("stats write task timed out")
+                .expect("stats write task panicked");
+
+            for _ in 0..MAX_DRAIN_YIELDS {
+                if metrics.num_alive_tasks() == baseline_tasks {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                metrics.num_alive_tasks(),
+                baseline_tasks,
+                "cycle {cycle}: alive task count did not return to baseline"
+            );
+        }
+    }
 }
