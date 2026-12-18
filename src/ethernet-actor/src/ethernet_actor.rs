@@ -317,4 +317,132 @@ mod tests {
         );
         handle.abort();
     }
+
+    struct NoopContext;
+
+    impl actor_framework::Context<EthernetActor> for NoopContext {
+        fn set_interval(&mut self, _: std::time::Duration) {}
+        fn add_stream(&mut self, _: ChipId, _: actor_framework::BoxStream) {}
+        fn remove_stream(&mut self, _: ChipId) {}
+        fn add_typed_stream(&mut self, _: usize, _: actor_framework::BoxTypedStream<ChipId>) {}
+        fn remove_typed_stream(&mut self, _: usize) {}
+        fn spawn(&mut self, _: ChipId, _: futures::future::BoxFuture<'static, ChipId>) {}
+        fn abort(&mut self, _: ChipId) {}
+        fn shutdown(&mut self) {}
+        fn run_later(
+            &mut self,
+            _: std::time::Duration,
+            _: actor_framework::TimerCallback<EthernetActor>,
+        ) -> actor_framework::TimerKey {
+            unreachable!("run_later is unused in ethernet-actor unit tests")
+        }
+        fn cancel_timer(&mut self, _: actor_framework::TimerKey) {}
+    }
+
+    #[derive(Clone, Copy)]
+    enum Teardown {
+        Delete,
+        Disconnect,
+    }
+
+    async fn assert_cycles_clear_maps_and_tasks(teardown: Teardown) {
+        use actor_framework::ActorLifecycle;
+        use netsim_model::{ChipUpdate, ChipVariantUpdate, DeviceId, EthernetUpdate, RadioUpdate};
+
+        const SOAK_CYCLES: u32 = 5;
+        // Reuse one ID so later cycles exercise same-ID re-creation after teardown.
+        const CHIP_ID: ChipId = ChipId(11);
+        const DEVICE_ID: DeviceId = DeviceId(7);
+        const MAX_DRAIN_YIELDS: usize = 16;
+
+        // Drop runners immediately so unregister and notify_chip_removed resolve without hanging.
+        let (_, slirp_client) = slirp_actor::new();
+        let (_, device_client) = device_actor::new();
+        let mut actor = EthernetActor::new(slirp_client, device_client);
+        let mut ctx = NoopContext;
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let baseline_tasks = metrics.num_alive_tasks();
+
+        for cycle in 1..=SOAK_CYCLES {
+            let params = ChipCreate {
+                packet_stream: None,
+                packet_sink: None,
+                chip: Chip {
+                    kind: ChipKind::ETHERNET,
+                    name: "eth-soak".to_string(),
+                    device_id: DEVICE_ID,
+                    enabled: true,
+                    variant: ethernet_variant(Some(true)),
+                    ..Default::default()
+                },
+                device_name: None,
+                avd_mac: None,
+            };
+            actor.handle_create(Some(CHIP_ID), params, &mut ctx).await.unwrap();
+            assert!(actor.active_chips.contains_key(&CHIP_ID), "cycle {cycle}: missing chip");
+            assert!(
+                actor.chip_enabled[&CHIP_ID].load(Ordering::Relaxed),
+                "cycle {cycle}: expected enabled flag to start true"
+            );
+
+            let update = ChipUpdate {
+                enabled: Some(false),
+                variant: Some(ChipVariantUpdate::Ethernet(EthernetUpdate {
+                    radio: RadioUpdate { state: Some(false) },
+                })),
+                ..Default::default()
+            };
+            actor.handle_update(CHIP_ID, update, &mut ctx).await.unwrap();
+            assert!(
+                !actor.chip_enabled[&CHIP_ID].load(Ordering::Relaxed),
+                "cycle {cycle}: update should clear enabled flag"
+            );
+
+            let EthernetResponse::Chip(reset_chip) = actor
+                .handle_action(None, EthernetReq::Reset { id: CHIP_ID }, &mut ctx)
+                .await
+                .unwrap()
+            else {
+                panic!("cycle {cycle}: expected Chip response from reset");
+            };
+            assert!(reset_chip.enabled, "cycle {cycle}: reset should re-enable chip");
+            assert!(
+                actor.chip_enabled[&CHIP_ID].load(Ordering::Relaxed),
+                "cycle {cycle}: reset should restore enabled flag"
+            );
+
+            match teardown {
+                Teardown::Delete => actor.handle_delete(CHIP_ID, &mut ctx).await.unwrap(),
+                Teardown::Disconnect => {
+                    actor.on_typed_stream(CHIP_ID.0 as usize, CHIP_ID, &mut ctx).await;
+                }
+            }
+
+            assert!(actor.active_chips.is_empty(), "cycle {cycle}: active_chips not empty");
+            assert!(actor.chip_enabled.is_empty(), "cycle {cycle}: chip_enabled not empty");
+
+            // Yield on the current-thread runtime so spawned notify_chip_removed tasks finish.
+            for _ in 0..MAX_DRAIN_YIELDS {
+                if metrics.num_alive_tasks() == baseline_tasks {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                metrics.num_alive_tasks(),
+                baseline_tasks,
+                "cycle {cycle}: alive task count did not return to baseline"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_crud_and_reset_cycles_clear_maps_and_tasks() {
+        assert_cycles_clear_maps_and_tasks(Teardown::Delete).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_disconnect_cycles_clear_maps_and_tasks() {
+        assert_cycles_clear_maps_and_tasks(Teardown::Disconnect).await;
+    }
 }
