@@ -27,7 +27,7 @@ use tracing::{info, warn};
 
 use crate::{
     bt_pcap::BluetoothH4Writer,
-    capture_actor::CaptureActor,
+    capture_actor::{self, CaptureActor},
     error::CaptureError,
     ethernet_pcap::EthernetPcapWriter,
     modem_pcap::ModemPcapWriter,
@@ -44,17 +44,17 @@ use crate::{
 /// It does not hold the actual writer, which is stored in the context
 /// to allow shared access.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct InternalCaptureInfo {
-    pub(crate) info: CaptureInfo,
+pub struct InternalCaptureInfo {
+    pub info: CaptureInfo,
     /// Flag to be updated when capture status changes.
     /// This is used by the stream wrappers to check if capture is enabled
     /// without locking the actor.
     #[serde(skip)]
-    pub(crate) enabled_flag: Arc<AtomicBool>,
+    pub enabled_flag: Arc<AtomicBool>,
     /// Used to determine whether further error logs while writing captures
     /// should be suppressed.
     #[serde(skip)]
-    pub(crate) has_warned_on_write: bool,
+    pub has_warned_on_write: bool,
     #[serde(skip)]
     sender: Option<
         mpsc::UnboundedSender<(std::time::SystemTime, capture_api::Direction, bytes::Bytes)>,
@@ -117,7 +117,6 @@ impl CaptureActor {
     async fn create_entity(
         &mut self,
         entity: &mut InternalCaptureInfo,
-        ctx: &mut DynContext<Self>,
     ) -> Result<(), CaptureError> {
         entity.info.filepath = Some(self.get_filepath(
             entity.info.chip_id,
@@ -126,71 +125,59 @@ impl CaptureActor {
         ));
         // If enabled by default (either via params or context), set up the writer
         if entity.info.enabled || self.default_capture_enabled {
-            self.update_entity(entity, true, ctx).await?;
+            self.update_entity(entity, true).await?;
         }
         Ok(())
     }
 
-    fn file_stats(&self, id: ChipId) -> (u64, u64) {
-        self.writers
-            .get(&id)
-            .and_then(|ws| ws.iter().find(|w| w.is_file()))
-            .map(|w| w.get_stats())
-            .unwrap_or_default()
+    fn entity_snapshot(&self, entity: &InternalCaptureInfo) -> CaptureInfo {
+        let mut info = entity.info.clone();
+        if let Some(writer) = self.file_writers.get(&entity.info.chip_id) {
+            (info.records_written, info.bytes_written) = writer.get_stats();
+        }
+        info
     }
 
     async fn update_entity(
         &mut self,
         entity: &mut InternalCaptureInfo,
         enabled: bool,
-        _ctx: &mut DynContext<Self>,
     ) -> Result<(), CaptureError> {
         let state_changed = entity.info.enabled != enabled;
-        if state_changed {
-            entity.info.enabled = enabled;
-        }
+        let mut result = Ok(());
 
-        if entity.info.enabled {
-            if state_changed || (entity.info.seconds == 0 && entity.info.nanos == 0) {
-                (entity.info.seconds, entity.info.nanos) = current_epoch_timestamp();
-            }
-            if !self
-                .writers
-                .get(&entity.info.chip_id)
-                .is_some_and(|ws| ws.iter().any(|w| w.is_file()))
-            {
-                let writer = self.create_writer(entity).await?;
-                self.writers.entry(entity.info.chip_id).or_default().push(writer);
-            }
-        } else if let Some(writers) = self.writers.get_mut(&entity.info.chip_id) {
-            if let Some(i) = writers.iter().position(|w| w.is_file())
-                && let Err(error) = writers.swap_remove(i).flush().await
-            {
-                warn!(%error, "Failed to flush writer for chip {}", entity.info.chip_id);
-            }
-            if writers.is_empty() {
-                self.writers.remove(&entity.info.chip_id);
-            }
-        }
-        let active = self.writers.get(&entity.info.chip_id).is_some_and(|ws| !ws.is_empty());
-        entity.enabled_flag.store(active, Ordering::SeqCst);
-        Ok(())
-    }
-
-    async fn delete_entity(
-        &mut self,
-        entity: &InternalCaptureInfo,
-        _ctx: &mut DynContext<Self>,
-    ) -> Result<(), CaptureError> {
-        // Removing and dropping all writers flushes the file and closes every
-        // subscriber's channel.
-        if let Some(writers) = self.writers.remove(&entity.info.chip_id) {
-            for mut writer in writers {
-                if let Err(error) = writer.flush().await {
-                    warn!(%error, "Failed to flush writer for chip {}", entity.info.chip_id);
+        if enabled {
+            if !self.file_writers.contains_key(&entity.info.chip_id) {
+                match self.create_writer(entity).await {
+                    Ok(writer) => {
+                        self.file_writers.insert(entity.info.chip_id, writer);
+                    }
+                    Err(error) => {
+                        entity.info.enabled = false;
+                        result = Err(error);
+                    }
                 }
             }
+            if result.is_ok() {
+                entity.info.enabled = true;
+                if state_changed || (entity.info.seconds == 0 && entity.info.nanos == 0) {
+                    (entity.info.seconds, entity.info.nanos) = current_epoch_timestamp();
+                }
+            }
+        } else {
+            entity.info.enabled = false;
+            capture_actor::close_file_writer(self, entity.info.chip_id).await;
         }
+        let active = capture_actor::has_active_writers(self, entity.info.chip_id);
+        entity.enabled_flag.store(active, Ordering::SeqCst);
+        result
+    }
+
+    async fn delete_entity(&mut self, entity: &InternalCaptureInfo) -> Result<(), CaptureError> {
+        // Removing stream writers closes every subscriber's channel; flushing
+        // and dropping the file writer closes the capture file cleanly.
+        self.stream_writers.remove(&entity.info.chip_id);
+        capture_actor::close_file_writer(self, entity.info.chip_id).await;
         entity.enabled_flag.store(false, Ordering::SeqCst);
         Ok(())
     }
@@ -202,13 +189,21 @@ impl CaptureActor {
         let filepath = entity.info.filepath.clone().unwrap_or_else(|| {
             self.get_filepath(entity.info.chip_id, &entity.info.device_name, entity.info.chip_kind)
         });
+        Ok(Self::open_file_writer(entity.info.chip_kind, filepath).await?)
+    }
+
+    async fn open_file_writer(
+        chip_kind: ChipKind,
+        filepath: std::path::PathBuf,
+    ) -> std::io::Result<Box<dyn CaptureWriter>> {
         if let Some(pcap_dir) = filepath.parent()
-            && let Err(error) = std::fs::create_dir_all(pcap_dir)
+            && !pcap_dir.as_os_str().is_empty()
+            && let Err(error) = tokio::fs::create_dir_all(pcap_dir).await
         {
             warn!(%error, "Failed to create pcap directory {}", pcap_dir.display());
         }
         info!("Creating capture file: {}", filepath.display());
-        let writer: Box<dyn CaptureWriter> = match entity.info.chip_kind {
+        let writer: Box<dyn CaptureWriter> = match chip_kind {
             ChipKind::BLUETOOTH => BluetoothH4Writer::new(&filepath).await?,
             ChipKind::UWB => UwbPcapWriter::new(&filepath).await?,
             ChipKind::WIFI => WifiPcapWriter::new(&filepath).await?,
@@ -239,95 +234,21 @@ impl CaptureActor {
                 (Box::new(pcap), rx)
             }
         };
-        self.writers.entry(entity.info.chip_id).or_default().push(writer);
+        self.stream_writers.entry(entity.info.chip_id).or_default().push(writer);
         entity.enabled_flag.store(true, Ordering::SeqCst);
         receiver
     }
 
     fn list_entities(&self) -> Vec<CaptureInfo> {
-        let mut infos = Vec::new();
-        for e in self.entities.values() {
-            let (records_written, bytes_written) = self.file_stats(e.info.chip_id);
-            let mut info = e.info.clone();
-            info.records_written = records_written;
-            info.bytes_written = bytes_written;
-            infos.push(info);
-        }
-        infos
+        self.entities.values().map(|e| self.entity_snapshot(e)).collect()
     }
-}
 
-impl ActorService for CaptureActor {
-    type Id = ChipId;
-    type Create = CaptureCreate;
-    type Update = bool; // Enabled status
-    type Action = CaptureAction;
-    type ActionResult = CaptureActionResult;
-    type Error = CaptureError;
-    type Entity = CaptureInfo;
-    type TypedStream = (std::time::SystemTime, capture_api::Direction, bytes::Bytes);
-
-    async fn handle_create(
+    fn handle_api_action(
         &mut self,
-        id: Option<Self::Id>,
-        params: Self::Create,
+        id: Option<ChipId>,
+        action: CaptureAction,
         ctx: &mut DynContext<Self>,
-    ) -> Result<Self::Id, Self::Error> {
-        let id = id.ok_or_else(|| ChipError::InvalidArguments(Box::from("chip id required")))?;
-        let mut entity = InternalCaptureInfo::from_create_params(id, params)?;
-        self.create_entity(&mut entity, ctx).await?;
-
-        self.entities.insert(id, entity);
-        Ok(id)
-    }
-
-    async fn handle_get(
-        &self,
-        id: Self::Id,
-        _ctx: &mut DynContext<Self>,
-    ) -> Result<Option<Self::Entity>, Self::Error> {
-        if let Some(entity) = self.entities.get(&id) {
-            let (records_written, bytes_written) = self.file_stats(id);
-            let mut info = entity.info.clone();
-            info.records_written = records_written;
-            info.bytes_written = bytes_written;
-            Ok(Some(info))
-        } else {
-            Ok(None)
-        }
-    }
-
-    async fn handle_update(
-        &mut self,
-        id: Self::Id,
-        update: Self::Update,
-        ctx: &mut DynContext<Self>,
-    ) -> Result<Self::Entity, Self::Error> {
-        let mut entity = self.entities.remove(&id).ok_or_else(|| ChipError::ChipNotFound(id))?;
-        self.update_entity(&mut entity, update, ctx).await?;
-        let (records_written, bytes_written) = self.file_stats(id);
-        let mut info = entity.info.clone();
-        info.records_written = records_written;
-        info.bytes_written = bytes_written;
-        self.entities.insert(id, entity);
-        Ok(info)
-    }
-
-    async fn handle_delete(
-        &mut self,
-        id: Self::Id,
-        ctx: &mut DynContext<Self>,
-    ) -> Result<(), Self::Error> {
-        let entity = self.entities.remove(&id).ok_or_else(|| ChipError::ChipNotFound(id))?;
-        self.delete_entity(&entity, ctx).await
-    }
-
-    async fn handle_action(
-        &mut self,
-        id: Option<Self::Id>,
-        action: Self::Action,
-        ctx: &mut DynContext<Self>,
-    ) -> Result<Self::ActionResult, Self::Error> {
+    ) -> Result<CaptureActionResult, CaptureError> {
         match action {
             CaptureAction::SetCaptureDirectory { path } => {
                 self.capture_dir = Some(path);
@@ -367,6 +288,71 @@ impl ActorService for CaptureActor {
                 Ok(CaptureActionResult::Stream(stream))
             }
         }
+    }
+}
+
+impl ActorService for CaptureActor {
+    type Id = ChipId;
+    type Create = CaptureCreate;
+    type Update = bool; // Enabled status
+    type Action = CaptureAction;
+    type ActionResult = CaptureActionResult;
+    type Error = CaptureError;
+    type Entity = CaptureInfo;
+    type TypedStream = (std::time::SystemTime, capture_api::Direction, bytes::Bytes);
+
+    async fn handle_create(
+        &mut self,
+        id: Option<Self::Id>,
+        params: Self::Create,
+        _ctx: &mut DynContext<Self>,
+    ) -> Result<Self::Id, Self::Error> {
+        let id = id.ok_or_else(|| ChipError::InvalidArguments(Box::from("chip id required")))?;
+        let mut entity = InternalCaptureInfo::from_create_params(id, params)?;
+        self.create_entity(&mut entity).await?;
+
+        self.entities.insert(id, entity);
+        Ok(id)
+    }
+
+    async fn handle_get(
+        &self,
+        id: Self::Id,
+        _ctx: &mut DynContext<Self>,
+    ) -> Result<Option<Self::Entity>, Self::Error> {
+        Ok(self.entities.get(&id).map(|entity| self.entity_snapshot(entity)))
+    }
+
+    async fn handle_update(
+        &mut self,
+        id: Self::Id,
+        update: Self::Update,
+        _ctx: &mut DynContext<Self>,
+    ) -> Result<Self::Entity, Self::Error> {
+        let mut entity = self.entities.remove(&id).ok_or_else(|| ChipError::ChipNotFound(id))?;
+        let result = self.update_entity(&mut entity, update).await;
+        let info = self.entity_snapshot(&entity);
+        self.entities.insert(id, entity);
+        result?;
+        Ok(info)
+    }
+
+    async fn handle_delete(
+        &mut self,
+        id: Self::Id,
+        _ctx: &mut DynContext<Self>,
+    ) -> Result<(), Self::Error> {
+        let entity = self.entities.remove(&id).ok_or_else(|| ChipError::ChipNotFound(id))?;
+        self.delete_entity(&entity).await
+    }
+
+    async fn handle_action(
+        &mut self,
+        id: Option<Self::Id>,
+        action: Self::Action,
+        ctx: &mut DynContext<Self>,
+    ) -> Result<Self::ActionResult, Self::Error> {
+        self.handle_api_action(id, action, ctx)
     }
 
     async fn handle_list(

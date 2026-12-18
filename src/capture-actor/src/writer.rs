@@ -58,11 +58,6 @@ pub(crate) trait CaptureWriter: Send + Sync {
     /// Returns a tuple of (number of records, total bytes written).
     fn get_stats(&self) -> (u64, u64); // (records, bytes)
 
-    /// Returns whether this writer persists to the capture file on disk.
-    fn is_file(&self) -> bool {
-        true
-    }
-
     /// Returns whether the underlying destination has closed (e.g. a
     /// disconnected WebSocket stream subscriber).
     fn is_closed(&self) -> bool {
@@ -218,10 +213,6 @@ impl CaptureWriter for PcapWriter {
         (self.records_written, self.bytes_written)
     }
 
-    fn is_file(&self) -> bool {
-        matches!(self.sink, PcapSink::File(_))
-    }
-
     fn is_closed(&self) -> bool {
         matches!(&self.sink, PcapSink::Stream(tx) if tx.is_closed())
     }
@@ -306,7 +297,6 @@ mod tests {
     #[tokio::test]
     async fn stream_writer_sends_header_then_records_and_detects_close() {
         let (mut writer, mut rx) = PcapWriter::new_stream(DataLinkType::Ethernet);
-        assert!(!writer.is_file());
         assert!(!writer.is_closed());
 
         let header = rx.recv().await.unwrap();

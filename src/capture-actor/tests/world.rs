@@ -21,9 +21,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use actor_framework::FrameworkError;
 use bytes::Bytes;
-use capture_actor::{CaptureActor, CaptureClient, CaptureError, DataLinkType};
+use capture_actor::{CaptureActor, CaptureClient, DataLinkType};
 use capture_api::{CaptureCreate, CaptureInfo, CaptureSender, Direction};
 use netsim_model::{ChipError, ChipId, ChipKind, ClientError};
 use netsim_packets::{PcapHeader, PcapRecordHeader};
@@ -31,18 +30,22 @@ use tokio::sync::mpsc;
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 const STREAM_RECV_TIMEOUT: Duration = Duration::from_secs(2);
+const H4_SENT_DIRECTION_HEADER: [u8; 4] = [0, 0, 0, 1];
+const PCAP_MAGIC_NUMBER: u32 = 0xa1b2c3d4;
 
 /// The BDD World for Capture Actor tests.
 pub struct World {
     pub client: CaptureClient,
     pub temp_dir: PathBuf,
     pub keep_temp_dir: bool,
-    actor_task: tokio::task::JoinHandle<()>,
+    actor_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for World {
     fn drop(&mut self) {
-        self.actor_task.abort();
+        if let Some(task) = self.actor_task.take() {
+            task.abort();
+        }
         if !self.keep_temp_dir && self.temp_dir.exists() {
             let _ = std::fs::remove_dir_all(&self.temp_dir);
         }
@@ -62,7 +65,7 @@ impl World {
 
         let (runner, client) = capture_actor::new();
         let actor = CaptureActor::new(default_capture_enabled, Some(temp_dir.clone()));
-        let actor_task = tokio::spawn(runner.run(actor));
+        let actor_task = Some(tokio::spawn(runner.run(actor)));
 
         World { client, temp_dir, keep_temp_dir: false, actor_task }
     }
@@ -108,15 +111,96 @@ impl World {
         self.client.delete_capture(ChipId(chip_id)).await
     }
 
-    pub async fn when_shutdown(&self) -> Result<(), FrameworkError<CaptureError>> {
-        self.client.shutdown().await
+    /// Enables a Bluetooth capture and uses live stream delivery to confirm
+    /// `on_typed_stream` has processed each packet into the file writer.
+    pub async fn when_bt_capture_with_enqueued_packets(
+        &self,
+        chip_id: u32,
+        name: &str,
+        packets: &[&[u8]],
+    ) -> PathBuf {
+        self.when_create_capture(chip_id, ChipKind::BLUETOOTH, name, true).await.unwrap();
+        let filepath =
+            self.client.get_capture(ChipId(chip_id)).await.unwrap().unwrap().filepath.unwrap();
+        let mut stream_rx = self.when_stream_capture_started(chip_id).await;
+        for pkt in packets {
+            self.when_packet_is_sent(chip_id, pkt).await;
+            let _ =
+                tokio::time::timeout(STREAM_RECV_TIMEOUT, stream_rx.recv()).await.unwrap().unwrap();
+        }
+        filepath
+    }
+
+    /// Shuts down the actor and waits for its run loop (including `on_shutdown`) to exit.
+    pub async fn when_shutdown_and_join(&mut self) {
+        self.client.shutdown().await.unwrap();
+        if let Some(task) = self.actor_task.take() {
+            task.await.unwrap();
+        }
+    }
+
+    fn parse_bt_h4_pcap_payloads(bytes: &[u8]) -> Result<Vec<&[u8]>, String> {
+        use zerocopy::FromBytes;
+
+        let (global_header, mut rest) = PcapHeader::read_from_prefix(bytes)
+            .map_err(|err| format!("invalid 24-byte PCAP global header: {err:?}"))?;
+        if global_header.magic_number.get() != PCAP_MAGIC_NUMBER {
+            return Err(format!("unexpected PCAP magic: {:#x}", global_header.magic_number.get()));
+        }
+        if global_header.network.get() != DataLinkType::BluetoothH4.as_u32() {
+            return Err(format!("unexpected PCAP network: {}", global_header.network.get()));
+        }
+
+        let mut payloads = Vec::new();
+        while !rest.is_empty() {
+            let (record_header, after_header) = PcapRecordHeader::read_from_prefix(rest)
+                .map_err(|err| format!("invalid PCAP record header: {err:?}"))?;
+            let incl_len = record_header.incl_len.get() as usize;
+            if after_header.len() < incl_len {
+                return Err(format!(
+                    "truncated PCAP record: expected {incl_len} bytes, found {}",
+                    after_header.len()
+                ));
+            }
+            let (body, tail) = after_header.split_at(incl_len);
+            let payload = body
+                .strip_prefix(&H4_SENT_DIRECTION_HEADER)
+                .ok_or_else(|| "Bluetooth H4 record missing sent direction header".to_string())?;
+            payloads.push(payload);
+            rest = tail;
+        }
+        Ok(payloads)
+    }
+
+    /// Immediately reads `path` without polling and verifies the Bluetooth H4
+    /// PCAP global header and every sent record payload in order.
+    pub fn then_pcap_file_immediately_contains_bt_payloads(
+        &self,
+        path: &Path,
+        expected_payloads: &[&[u8]],
+    ) {
+        let bytes = std::fs::read(path).expect("capture file should be readable immediately");
+        let actual_payloads = Self::parse_bt_h4_pcap_payloads(&bytes).unwrap();
+        assert_eq!(actual_payloads, expected_payloads);
+    }
+
+    /// Polls `path` until the Bluetooth H4 PCAP file contains all expected
+    /// sent payloads in order (used for asynchronous periodic tick flushes).
+    pub async fn then_pcap_file_eventually_contains_bt_payloads(
+        &self,
+        path: &Path,
+        expected_payloads: &[&[u8]],
+    ) {
+        self.poll_until(|| async {
+            let bytes = std::fs::read(path).ok()?;
+            let actual = Self::parse_bt_h4_pcap_payloads(&bytes).ok()?;
+            (actual == expected_payloads).then_some(())
+        })
+        .await;
     }
 
     pub async fn when_set_capture_directory(&self, path: std::path::PathBuf) {
-        self.client
-            .perform_action(None, capture_api::CaptureAction::SetCaptureDirectory { path })
-            .await
-            .expect("Failed to set capture directory");
+        self.client.set_capture_directory(path).await.expect("Failed to set capture directory");
     }
 
     pub async fn then_capture_is_none(&self, chip_id: u32) {
@@ -176,21 +260,6 @@ impl World {
         .await;
     }
 
-    pub async fn then_capture_file_is_not_empty(&self) {
-        self.poll_until(|| async {
-            let entries: Vec<_> =
-                std::fs::read_dir(&self.temp_dir).unwrap().map(|r| r.unwrap().path()).collect();
-            if entries.len() == 1 {
-                let metadata = std::fs::metadata(&entries[0]).unwrap();
-                if metadata.len() > 0 {
-                    return Some(());
-                }
-            }
-            None
-        })
-        .await;
-    }
-
     pub async fn then_capture_file_has_dlt(&self, expected_dlt: DataLinkType) {
         self.poll_until(|| async {
             // Safely open directory, retry if not created yet
@@ -216,7 +285,7 @@ impl World {
             use zerocopy::FromBytes;
             let (header, _) = PcapHeader::read_from_prefix(&bytes).ok()?;
 
-            if header.magic_number.get() == 0xa1b2c3d4
+            if header.magic_number.get() == PCAP_MAGIC_NUMBER
                 && header.network.get() == expected_dlt.as_u32()
             {
                 Some(())
@@ -264,7 +333,7 @@ impl World {
         Fut: std::future::Future<Output = Option<T>>,
     {
         let start = std::time::Instant::now();
-        let timeout = std::time::Duration::from_secs(1);
+        let timeout = std::time::Duration::from_secs(2);
         while start.elapsed() < timeout {
             if let Some(res) = f().await {
                 return res;
@@ -357,11 +426,10 @@ impl World {
     ) {
         use zerocopy::FromBytes;
 
-        const H4_SENT_DIRECTION_HEADER: &[u8] = &[0, 0, 0, 1];
         let record = tokio::time::timeout(STREAM_RECV_TIMEOUT, rx.recv()).await.unwrap().unwrap();
         let (_record_header, body) = PcapRecordHeader::read_from_prefix(&record).unwrap();
         let payload = body
-            .strip_prefix(H4_SENT_DIRECTION_HEADER)
+            .strip_prefix(&H4_SENT_DIRECTION_HEADER)
             .expect("Bluetooth H4 stream record missing sent direction header");
         assert_eq!(payload, expected_payload);
     }

@@ -14,7 +14,7 @@
 
 //! Capture Client
 
-use std::ops::Deref;
+use std::{ops::Deref, path::PathBuf};
 
 use actor_framework::ResourceClient;
 use bytes::Bytes;
@@ -67,6 +67,15 @@ impl CaptureSender for CaptureClient {
 impl CaptureClient {
     pub fn new(inner: ResourceClient<CaptureActor>) -> Self {
         Self { inner }
+    }
+
+    /// Sets the default capture output directory.
+    pub async fn set_capture_directory(&self, path: PathBuf) -> Result<(), ClientError> {
+        self.inner
+            .perform_action(None, CaptureAction::SetCaptureDirectory { path })
+            .err_into::<ClientError>()
+            .await
+            .map(|_| ())
     }
 
     /// Updates the capture state (enable/disable) for a chip.

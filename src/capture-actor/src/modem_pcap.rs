@@ -211,7 +211,6 @@ mod tests {
     #[tokio::test]
     async fn test_modem_pcap_writer_stream_and_write_packet() {
         let (mut writer, mut rx) = ModemPcapWriter::new_stream();
-        assert!(!writer.is_file());
         assert!(!writer.is_closed());
         assert_eq!(writer.get_stats(), (0, 0));
 

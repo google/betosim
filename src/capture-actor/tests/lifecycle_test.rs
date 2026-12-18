@@ -247,3 +247,26 @@ async fn test_get_capture_preserves_adb_serial() {
     assert_eq!(info.device_name, "Pixel_6");
     assert_eq!(info.adb_serial, "emulator-5556");
 }
+
+// Scenario: Enabling capture when writer creation fails preserves disabled entity state
+#[tokio::test]
+async fn test_update_capture_open_failure_preserves_entity_state() {
+    let world = World::new().await;
+    let chip_id = 102;
+
+    // Given: capture directory points to a regular file so opening a capture file fails
+    let blocked_dir = world.temp_dir.join("not-a-directory");
+    std::fs::write(&blocked_dir, b"occupied").unwrap();
+    world.when_set_capture_directory(blocked_dir).await;
+    world.when_create_capture(chip_id, ChipKind::BLUETOOTH, "bt-dev", false).await.unwrap();
+
+    // When: enabling capture fails to create the writer
+    let err = world.when_update_capture(chip_id, true).await;
+
+    // Then: the error surfaces while the entity stays registered, disabled, and un-timestamped
+    assert!(err.is_err());
+    let info = world.client.get_capture(netsim_model::ChipId(chip_id)).await.unwrap().unwrap();
+    assert!(!info.enabled);
+    assert_eq!(info.seconds, 0);
+    assert_eq!(info.nanos, 0);
+}

@@ -18,7 +18,7 @@ use actor_framework::{ActorLifecycle, DynContext};
 use netsim_model::ChipId;
 use tracing::{debug, error};
 
-use crate::capture_actor::CaptureActor;
+use crate::capture_actor::{self, CaptureActor};
 
 /// Periodically flush writers, ensuring packet captures are _roughly live_
 /// and any truncation from a crash is minimal.
@@ -30,7 +30,7 @@ impl ActorLifecycle for CaptureActor {
     }
 
     async fn on_tick(&mut self, _ctx: &mut DynContext<Self>) {
-        self.flush_writers().await;
+        capture_actor::flush_writers(self).await;
     }
 
     async fn on_typed_stream(
@@ -45,9 +45,11 @@ impl ActorLifecycle for CaptureActor {
             return;
         };
 
-        let Some(writers) = self.writers.get_mut(&chip_id) else {
-            return;
-        };
+        let writers = self
+            .file_writers
+            .get_mut(&chip_id)
+            .into_iter()
+            .chain(self.stream_writers.get_mut(&chip_id).into_iter().flatten());
 
         for writer in writers {
             if let Err(error) = writer.write_packet(timestamp, direction, &bytes).await
@@ -67,7 +69,6 @@ impl ActorLifecycle for CaptureActor {
     }
 
     async fn on_shutdown(&mut self) {
-        self.flush_writers().await;
-        self.writers.clear();
+        capture_actor::shutdown_writers(self).await;
     }
 }

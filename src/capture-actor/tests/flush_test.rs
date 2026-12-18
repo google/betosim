@@ -12,11 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::time::Duration;
-
-use netsim_model::ChipKind;
-
 use crate::world::World;
+
+const ORDERED_BT_PACKETS: &[&[u8]] =
+    &[&[0x01, 0x10], &[0x02, 0x20, 0x21], &[0x03, 0x30, 0x31, 0x32]];
 
 // Feature: Capture Flushes
 //
@@ -25,78 +24,71 @@ use crate::world::World;
 //   So that PCAP files contain recent packets even if the system crashes or
 // stops
 
-// Scenario: Capture flushes on periodic tick
+// Scenario: Capture flushes packet records on periodic tick
 #[tokio::test]
 async fn test_capture_flushes_on_tick() {
     let world = World::new().await;
     let chip_id = 6;
 
-    // Given: an enabled capture with a packet sent
-    world
-        .when_create_capture(chip_id, ChipKind::BLUETOOTH, "test_device_tick", true)
-        .await
-        .unwrap();
-    world.when_dummy_packet_is_sent(chip_id).await;
+    // Given: an enabled Bluetooth capture with a packet enqueued
+    let filepath = world
+        .when_bt_capture_with_enqueued_packets(chip_id, "test_device_tick", &[&[0x01, 0x10]])
+        .await;
 
-    // File might be 0 bytes or have global header, but before flush,
-    // the newly written bytes are buffered.
-    // However, PcapWriter writes the global header immediately and might buffer the
-    // rest. Wait for the tick interval (FLUSH_INTERVAL is 500ms)
-    tokio::time::sleep(Duration::from_millis(600)).await;
-
-    world.then_capture_file_is_not_empty().await;
+    // When / Then: the 500ms periodic tick flushes the enqueued packet record to disk
+    world.then_pcap_file_eventually_contains_bt_payloads(&filepath, &[&[0x01, 0x10]]).await;
 }
 
-// Scenario: Capture flushes on disable
+// Scenario: Capture drains and flushes all records in order on disable
 #[tokio::test]
 async fn test_capture_flushes_on_disable() {
     let world = World::new().await;
     let chip_id = 8;
 
-    world
-        .when_create_capture(chip_id, ChipKind::BLUETOOTH, "test_device_disable", true)
-        .await
-        .unwrap();
-    world.when_dummy_packet_is_sent(chip_id).await;
+    // Given: an enabled Bluetooth capture with three ordered packets enqueued
+    let filepath = world
+        .when_bt_capture_with_enqueued_packets(chip_id, "test_device_disable", ORDERED_BT_PACKETS)
+        .await;
 
-    // Disable capture, which should flush and close writer
+    // When: disabling capture
     world.when_update_capture(chip_id, false).await.unwrap();
 
-    world.then_capture_file_is_not_empty().await;
+    // Then: reading the PCAP file immediately returns all records in exact order without truncation
+    world.then_pcap_file_immediately_contains_bt_payloads(&filepath, ORDERED_BT_PACKETS);
 }
 
-// Scenario: Capture flushes on delete
+// Scenario: Capture drains and flushes all records in order on delete
 #[tokio::test]
 async fn test_capture_flushes_on_delete() {
     let world = World::new().await;
     let chip_id = 9;
 
-    world
-        .when_create_capture(chip_id, ChipKind::BLUETOOTH, "test_device_delete", true)
-        .await
-        .unwrap();
-    world.when_dummy_packet_is_sent(chip_id).await;
+    // Given: an enabled Bluetooth capture with three ordered packets enqueued
+    let filepath = world
+        .when_bt_capture_with_enqueued_packets(chip_id, "test_device_delete", ORDERED_BT_PACKETS)
+        .await;
 
-    // Delete capture, which should flush and close writer
+    // When: deleting capture
     world.when_delete_capture(chip_id).await.unwrap();
 
-    world.then_capture_file_is_not_empty().await;
+    // Then: reading the PCAP file immediately returns all records in exact order without truncation
+    world.then_pcap_file_immediately_contains_bt_payloads(&filepath, ORDERED_BT_PACKETS);
 }
 
-// Scenario: Capture flushes on shutdown
+// Scenario: Capture drains and flushes all records in order on shutdown
 #[tokio::test]
 async fn test_capture_flushes_on_shutdown() {
-    let world = World::new().await;
+    let mut world = World::new().await;
     let chip_id = 10;
 
-    world
-        .when_create_capture(chip_id, ChipKind::BLUETOOTH, "test_device_shutdown", true)
-        .await
-        .unwrap();
-    world.when_dummy_packet_is_sent(chip_id).await;
+    // Given: an enabled Bluetooth capture with three ordered packets enqueued
+    let filepath = world
+        .when_bt_capture_with_enqueued_packets(chip_id, "test_device_shutdown", ORDERED_BT_PACKETS)
+        .await;
 
-    // Shutdown actor, which should flush and close all writers
-    world.when_shutdown().await.unwrap();
+    // When: shutting down the capture actor and waiting for on_shutdown to complete
+    world.when_shutdown_and_join().await;
 
-    world.then_capture_file_is_not_empty().await;
+    // Then: reading the PCAP file immediately returns all records in exact order without truncation
+    world.then_pcap_file_immediately_contains_bt_payloads(&filepath, ORDERED_BT_PACKETS);
 }
