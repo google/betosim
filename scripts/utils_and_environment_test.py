@@ -14,6 +14,7 @@
 
 """Unit tests for standalone and in-tree paths in utils.py and environment.py."""
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -76,21 +77,18 @@ class UtilsStandaloneTest(unittest.TestCase):
     ):
       return utils.get_bazel_path()
 
-  def _get_configs(
+  @contextlib.contextmanager
+  def _patched_config_env(
       self,
       *,
       system: str,
       machine: str = "x86_64",
       in_tree: bool = False,
-      args: Optional[types.SimpleNamespace] = None,
-      env: Optional[Dict[str, str]] = None,
-  ) -> Tuple[List[str], mock.MagicMock]:
+  ):
     aosp_root = self.tmp_root / ("in_tree" if in_tree else "standalone")
     aosp_root.mkdir(exist_ok=True)
     if in_tree:
       _create_in_tree_marker(aosp_root)
-    call_env = {} if env is None else env
-    call_args = _make_args() if args is None else args
     with (
         mock.patch.object(utils, "AOSP_ROOT", aosp_root),
         mock.patch.object(
@@ -107,6 +105,22 @@ class UtilsStandaloneTest(unittest.TestCase):
             side_effect=Exception("no sdk"),
         ),
     ):
+      yield mock_auth
+
+  def _get_configs(
+      self,
+      *,
+      system: str,
+      machine: str = "x86_64",
+      in_tree: bool = False,
+      args: Optional[types.SimpleNamespace] = None,
+      env: Optional[Dict[str, str]] = None,
+  ) -> Tuple[List[str], mock.MagicMock]:
+    call_env = {} if env is None else env
+    call_args = _make_args() if args is None else args
+    with self._patched_config_env(
+        system=system, machine=machine, in_tree=in_tree
+    ) as mock_auth:
       return utils.get_bazel_build_configs(call_args, call_env), mock_auth
 
   def test_is_in_tree_false_when_registry_is_not_a_directory(self):
@@ -297,6 +311,7 @@ class UtilsStandaloneTest(unittest.TestCase):
         ("Windows", "ARM64", "", "--config=standalone_windows_arm64"),
         ("Windows", "ARM64", None, "--config=standalone_windows_arm64"),
         ("Linux", "aarch64", "linux-aarch64", "--config=standalone"),
+        ("Linux", "aarch64", "linux-arm64", "--config=standalone"),
         ("Linux", "aarch64", "", "--config=standalone"),
         ("Linux", "aarch64", None, "--config=standalone"),
         ("Darwin", "arm64", "darwin-aarch64", "--config=standalone"),
@@ -313,6 +328,7 @@ class UtilsStandaloneTest(unittest.TestCase):
             configs.index(expected_cfg), configs.index("--config=release")
         )
         self.assertNotIn("--config=win_arm64", configs)
+        self.assertNotIn("--config=linux_arm64", configs)
         self.assertNotIn("--features=static_link_msvcrt", configs)
 
   def test_get_bazel_build_configs_standalone_rejects_cross_or_unknown_targets(
@@ -321,12 +337,14 @@ class UtilsStandaloneTest(unittest.TestCase):
     cases = [
         ("Linux", "x86_64", "windows_arm64"),
         ("Linux", "x86_64", "linux_aarch64"),
+        ("Linux", "x86_64", "linux_arm64"),
         ("Linux", "x86_64", "unknown_target"),
         ("Windows", "AMD64", "windows_arm64"),
         ("Windows", "AMD64", "linux"),
         ("Windows", "ARM64", "windows_x64"),
         ("Windows", "ARM64", "Windows"),
         ("Windows", "ARM64", "linux_aarch64"),
+        ("Windows", "ARM64", "linux_arm64"),
         ("Linux", "aarch64", "linux_x64"),
         ("Linux", "aarch64", "Linux"),
         ("Linux", "aarch64", "windows_arm64"),
@@ -399,6 +417,106 @@ class UtilsStandaloneTest(unittest.TestCase):
     self.assertIn("--config=win_arm64", configs)
     self.assertIn("--features=static_link_msvcrt", configs)
     self.assertNotIn("--config=standalone_windows_arm64", configs)
+
+  def test_platform_to_target_name_linux_arm64_aliases(self):
+    for raw in ("linux-aarch64", "linux_aarch64", "linux-arm64", "linux_arm64"):
+      with self.subTest(raw=raw):
+        self.assertEqual(utils.platform_to_target_name(raw), "linux-aarch64")
+
+  def test_is_cross_compiling_linux_arm64(self):
+    cases = [
+        ("Linux", "x86_64", "linux-aarch64", True),
+        ("Linux", "x86_64", "linux_arm64", True),
+        ("Darwin", "arm64", "linux-aarch64", True),
+        ("Linux", "aarch64", "linux-aarch64", False),
+        ("Linux", "arm64", "linux-arm64", False),
+        ("Linux", "x86_64", "Linux", False),
+    ]
+    for system, machine, target, expected in cases:
+      with self.subTest(system=system, machine=machine, target=target):
+        with (
+            mock.patch.object(
+                utils.platform, "system", autospec=True, return_value=system
+            ),
+            mock.patch.object(
+                utils.platform, "machine", autospec=True, return_value=machine
+            ),
+        ):
+          self.assertEqual(
+              utils.is_cross_compiling(_make_args(target=target)), expected
+          )
+
+  def test_get_bazel_build_configs_in_tree_linux_arm64_adds_config(self):
+    for target in ("linux-aarch64", "linux_arm64"):
+      with self.subTest(target=target):
+        configs, _ = self._get_configs(
+            system="Linux",
+            machine="x86_64",
+            in_tree=True,
+            args=_make_args(target=target),
+        )
+        self.assertIn("--config=linux_arm64", configs)
+        self.assertNotIn("--config=win_arm64", configs)
+        self.assertNotIn("--config=standalone", configs)
+
+  def test_get_bazel_build_configs_in_tree_linux_arm64_host_linux_target_omits_config(
+      self,
+  ):
+    configs, _ = self._get_configs(
+        system="Linux",
+        machine="aarch64",
+        in_tree=True,
+        args=_make_args(target="Linux"),
+    )
+    self.assertNotIn("--config=linux_arm64", configs)
+
+  def test_get_bazel_build_configs_buildbot_linux_arm64(self):
+    configs, mock_auth = self._get_configs(
+        system="Linux",
+        machine="x86_64",
+        in_tree=True,
+        args=_make_args(buildbot=True, hermetic=True, target="linux-aarch64"),
+    )
+    mock_auth.assert_not_called()
+    self.assertIn("--config=ci", configs)
+    self.assertIn("--config=linux_arm64", configs)
+    self.assertNotIn("--config=hermetic", configs)
+    self.assertNotIn("--config=standalone", configs)
+
+  def test_get_bazel_build_configs_in_tree_linux_arm64_rejects_unsupported_hosts(
+      self,
+  ):
+    cases = [
+        ("Darwin", "arm64", "linux-aarch64", True),
+        ("Windows", "AMD64", "linux-arm64", True),
+        ("Linux", "aarch64", "linux-aarch64", True),
+        ("Darwin", "arm64", "linux-aarch64", False),
+    ]
+    for system, machine, target, hermetic in cases:
+      with self.subTest(
+          system=system, machine=machine, target=target, hermetic=hermetic
+      ):
+        with self._patched_config_env(
+            system=system, machine=machine, in_tree=True
+        ) as mock_auth:
+          with self.assertRaisesRegex(ValueError, "Linux x86_64 host"):
+            utils.get_bazel_build_configs(
+                _make_args(hermetic=hermetic, target=target), {}
+            )
+        mock_auth.assert_not_called()
+
+  def test_get_bazel_build_configs_linux_arm64_hermetic_invokes_auth(self):
+    env: Dict[str, str] = {"EXISTING": "1"}
+    configs, mock_auth = self._get_configs(
+        system="Linux",
+        machine="x86_64",
+        in_tree=True,
+        args=_make_args(hermetic=True, target="linux-aarch64"),
+        env=env,
+    )
+    mock_auth.assert_called_once_with(env)
+    self.assertIn("--config=hermetic", configs)
+    self.assertIn("--config=linux_arm64", configs)
 
   def test_get_bazel_build_configs_in_tree_hermetic_invokes_gcloud_auth(self):
     env: Dict[str, str] = {}

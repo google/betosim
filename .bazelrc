@@ -153,6 +153,14 @@ build:windows --enable_runfiles
 # Windows ARM64 (cross-compile)
 build:win_arm64 --platforms=@goldfish_build//platforms:windows_aarch64
 
+# Linux ARM64 cross-compile. Uses the *.googleapis.com credential helper above;
+# locally, build_tools.py --hermetic sets up gcloud ADC (and --config=hermetic)
+# for that helper if needed. studio-main drops the test-toolchain flag from
+# @goldfish_build//platforms:linux_aarch64, so set it explicitly for Bazel 9.1.
+common:linux_arm64 --downloader_config=scripts/downloader.cfg
+build:linux_arm64 --platforms=@goldfish_build//platforms:linux_aarch64
+build:linux_arm64 --@bazel_tools//tools/test:incompatible_use_default_test_toolchain=false
+
 build:linux --workspace_status_command="../../prebuilts/python/linux-x86/bin/python3 scripts/version_stamp.py"
 build:macos --workspace_status_command="../../prebuilts/python/darwin-x86/bin/python3 scripts/version_stamp.py"
 build:windows --workspace_status_command="../../prebuilts/python/windows-x86/python scripts/version_stamp.py"

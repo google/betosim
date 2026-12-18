@@ -44,6 +44,10 @@ _WIN_ARM64_TARGETS = (
     "win_arm64",
     "win_aarch64",
 )
+_LINUX_ARM64_TARGETS = (
+    "linux_arm64",
+    "linux_aarch64",
+)
 TARGET_MAP = {
     "windows": "windows_msvc-x86_64",
     "windows_x64": "windows_msvc-x86_64",
@@ -55,6 +59,7 @@ TARGET_MAP = {
     "linux": "linux-x86_64",
     "linux_x64": "linux-x86_64",
     "linux_x86_64": "linux-x86_64",
+    "linux_arm64": "linux-aarch64",
     "linux_aarch64": "linux-aarch64",
     "darwin": "darwin-x86_64",
     "darwin_x64": "darwin-x86_64",
@@ -153,6 +158,8 @@ def is_cross_compiling(args) -> bool:
   target = raw_target.lower().replace("-", "_") if raw_target else ""
   if target in _WIN_ARM64_TARGETS:
     return platform.system() != "Windows" or not _is_arm64_host()
+  if target in _LINUX_ARM64_TARGETS:
+    return platform.system() != "Linux" or not _is_arm64_host()
   return False
 
 
@@ -461,6 +468,7 @@ def get_bazel_build_configs(args, env):
   target = raw_target.lower().replace("-", "_") if raw_target else ""
   is_windows_host = platform.system().lower() == "windows"
   is_win_arm64 = target in _WIN_ARM64_TARGETS
+  is_linux_arm64 = target in _LINUX_ARM64_TARGETS
 
   configs = ["release"]
   standalone = False
@@ -495,12 +503,23 @@ def get_bazel_build_configs(args, env):
       logging.warning(
           "--hermetic is not supported in standalone checkouts; ignoring."
       )
-  elif args.hermetic:
-    run_gcloud_auth(env)
-    configs.append("hermetic")
-
-  if is_win_arm64 and not standalone:
-    configs.append("win_arm64")
+  if not standalone:
+    if is_linux_arm64 and (
+        platform.system() != "Linux"
+        or platform.machine().lower() not in ("x86_64", "amd64")
+    ):
+      raise ValueError(
+          f"Unsupported in-tree target {raw_target!r} on host "
+          f"{platform.system()} {platform.machine()}; in-tree Linux ARM64 "
+          "cross-compilation requires a Linux x86_64 host."
+      )
+    if not args.buildbot and args.hermetic:
+      run_gcloud_auth(env)
+      configs.append("hermetic")
+    if is_win_arm64:
+      configs.append("win_arm64")
+    if is_linux_arm64:
+      configs.append("linux_arm64")
 
   build_configs = [f"--config={c}" for c in configs]
   if is_windows_host and not standalone:
