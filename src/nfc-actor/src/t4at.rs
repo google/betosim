@@ -236,6 +236,7 @@ impl T4atTag {
                 power_level: RF_POWER_LEVEL_NOMINAL,
                 nfcid1: self.uid.clone(),
                 int_protocol: INT_PROTOCOL_ISO_DEP,
+                platform_config: 0,
                 bit_frame_sdd,
             },
             "poll response",

@@ -22,12 +22,12 @@ use netsim_proto::{
     },
     casimir_control_grpc::CasimirControlService,
 };
-use nfc_actor::{
-    NfcClient,
-    casimir::{self, RfReader, RfWriter, packets::rf},
-};
+use nfc_actor::{NfcClient, RfReader, RfWriter, casimir::packets::rf};
 use pdl_runtime::Packet;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::{Mutex, mpsc, oneshot},
+};
 use tracing::{error, info, warn};
 
 use crate::err::Code;
@@ -87,8 +87,8 @@ fn with_crc16b(mut data: Vec<u8>) -> Vec<u8> {
 }
 
 // Central reader task to dispatch incoming RF packets.
-async fn run_reader(
-    mut reader: RfReader,
+async fn run_reader<R: AsyncRead + Unpin>(
+    mut reader: RfReader<R>,
     state: Arc<Mutex<ServiceState>>,
     pending: PendingResponders,
 ) {
@@ -147,17 +147,16 @@ async fn run_reader(
     pending.clear();
 }
 
-fn is_expected_rf_write_close(error: &casimir::Error) -> bool {
+fn is_expected_rf_write_close(error: &std::io::Error) -> bool {
     use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected};
-    matches!(
-        error,
-        casimir::Error::Io(e)
-            if matches!(e.kind(), BrokenPipe | ConnectionReset | ConnectionAborted | NotConnected)
-    )
+    matches!(error.kind(), BrokenPipe | ConnectionReset | ConnectionAborted | NotConnected)
 }
 
 // Central writer task to send RF packets.
-async fn run_writer(mut writer: RfWriter, mut rx: mpsc::UnboundedReceiver<rf::RfPacket>) {
+async fn run_writer<W: AsyncWrite + Unpin>(
+    mut writer: RfWriter<W>,
+    mut rx: mpsc::UnboundedReceiver<rf::RfPacket>,
+) {
     while let Some(packet) = rx.recv().await {
         if let Ok(bytes) = packet.encode_to_vec().inspect_err(|e| {
             error!(code = Code::CasimirRfEncode as u32, %e, "Failed to encode RF packet");

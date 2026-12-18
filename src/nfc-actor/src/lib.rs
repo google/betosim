@@ -37,7 +37,7 @@ pub use client::NfcClient;
 pub use error::NfcError;
 pub use netsim_model::NfcTagError;
 pub use nfc_actor::{NfcAction, NfcActionResult, NfcActor, NfcMode};
-pub use scene::SceneClient;
+pub use scene::{RfReader, RfWriter, SceneClient};
 pub use service::NciCodec;
 pub use stats::{NfcApi, NfcServiceStats, NfcStats};
 pub use t4at::T4atTag;

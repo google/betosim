@@ -212,8 +212,8 @@ async fn test_nfc_spatial_proximity_gating() {
     world.given_a_chip(chip2).await;
 
     // Set initial device positions: 10cm apart (> 4cm threshold)
-    world.set_device_position(DeviceId(chip1), 0.0, 0.0, 0.0);
-    world.set_device_position(DeviceId(chip2), 0.10, 0.0, 0.0);
+    world.set_chip_position(ChipId(chip1), 0.0, 0.0, 0.0).await;
+    world.set_chip_position(ChipId(chip2), 0.10, 0.0, 0.0).await;
 
     async fn send_nci<P: Packet>(
         actor: &mut NfcActor,
@@ -277,7 +277,7 @@ async fn test_nfc_spatial_proximity_gating() {
     );
 
     // Move Device 2 within 4cm (0.02m apart)
-    world.set_device_position(DeviceId(chip2), 0.02, 0.0, 0.0);
+    world.set_chip_position(ChipId(chip2), 0.02, 0.0, 0.0).await;
 
     // Restart discovery on chip1 so it emits a new RF poll command
     send_nci(
@@ -311,6 +311,46 @@ async fn test_nfc_spatial_proximity_gating() {
         second_poll.is_ok(),
         "Chip 2 must receive RF packets when within 4cm threshold (0.02m <= 0.04m)"
     );
+}
+
+#[tokio::test]
+async fn test_nfc_reset_restores_attach_position_for_proximity_gating() {
+    use casimir::packets::nci::*;
+    use nfc_actor::NfcAction;
+    use pdl_runtime::Packet;
+
+    let mut world = NfcWorld::new().await;
+    world.given_a_chip(1).await;
+    world.given_a_chip(2).await;
+    world.set_chip_position(ChipId(2), 0.10, 0.0, 0.0).await;
+    world
+        .actor
+        .handle_action(None, NfcAction::Reset { id: ChipId(2) }, &mut world.ctx)
+        .await
+        .expect("reset chip 2");
+
+    let cfg = DiscoverConfiguration {
+        technology_and_mode: RfTechnologyAndMode::NfcAPassivePollMode,
+        discovery_frequency: 1,
+    };
+    for mut frame in [
+        CoreResetCommand { reset_type: ResetType::KeepConfig }.encode_to_vec().unwrap(),
+        CoreInitCommand { feature_enable: FeatureEnable {} }.encode_to_vec().unwrap(),
+        RfDiscoverCommand { configurations: vec![cfg] }.encode_to_vec().unwrap(),
+    ] {
+        if frame.len() > 3 {
+            frame[2] = (frame.len() - 3) as u8;
+        }
+        world.actor.on_stream(ChipId(1), Bytes::from(frame), &mut world.ctx).await;
+    }
+
+    let rx_seen = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while world.actor.nfc_stats.to_proto().rf_taps_rx() < 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(rx_seen.is_ok(), "Chip 2 must receive RF packets after Reset restores attach pose");
 }
 
 #[tokio::test]
@@ -392,8 +432,8 @@ async fn test_nfc_stats_counters() {
     let (rf_io, rf_device_id) = rx.await.unwrap().unwrap();
 
     let (rf_rx, rf_tx) = tokio::io::split(rf_io);
-    let mut rf_reader = ::casimir::RfReader::new(rf_rx);
-    let mut rf_writer = ::casimir::RfWriter::new(rf_tx);
+    let mut rf_reader = nfc_actor::RfReader::new(rf_rx);
+    let mut rf_writer = nfc_actor::RfWriter::new(rf_tx);
 
     let casimir_device_id = world.actor.active_chips.get(&chip_id).unwrap().casimir_device_id;
     let (mock_peer_cmd_tx, mut mock_peer_cmd_rx) = mpsc::channel::<Vec<u8>>(10);
@@ -436,6 +476,7 @@ async fn test_nfc_stats_counters() {
                             power_level: 10,
                             nfcid1: vec![1, 2, 3, 4],
                             int_protocol: 0b01, // Type 4A Tag
+                            platform_config: 0,
                             bit_frame_sdd: 0,
                         };
                         let _ = rf_writer.write(&resp.encode_to_vec().unwrap()).await;

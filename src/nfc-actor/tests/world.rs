@@ -14,11 +14,7 @@
 
 //! BDD World test harness for `nfc-actor` integration tests.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use actor_framework::{ActorClient, ActorLifecycle, ActorService, Context};
 use bytes::Bytes;
@@ -36,7 +32,7 @@ use device_actor::DeviceActor;
 use futures::{StreamExt, future::BoxFuture};
 use netsim_model::{
     Chip, ChipClient, ChipCreate, ChipId, ChipUpdate, ChipVariantUpdate, DeviceId,
-    NetsimRadioStats, NfcUpdate, Position, RadioUpdate,
+    NetsimRadioStats, NfcUpdate, Pose, PoseUpdate, Position, RadioUpdate,
 };
 use nfc_actor::{NfcActor, NfcApi, NfcClient};
 use pdl_runtime::Packet;
@@ -48,15 +44,7 @@ use tracing_subscriber::layer::SubscriberExt;
 // --- Mock Helpers ---
 
 #[derive(Clone, Default)]
-struct MockDeviceActorClient {
-    positions: Arc<Mutex<HashMap<DeviceId, Position>>>,
-}
-
-impl MockDeviceActorClient {
-    fn set_position(&self, id: DeviceId, pos: Position) {
-        self.positions.lock().unwrap().insert(id, pos);
-    }
-}
+struct MockDeviceActorClient;
 
 #[async_trait::async_trait]
 impl ActorClient<DeviceActor> for MockDeviceActorClient {
@@ -81,18 +69,12 @@ impl ActorClient<DeviceActor> for MockDeviceActorClient {
     }
     async fn get(
         &self,
-        id: <DeviceActor as ActorService>::Id,
+        _id: <DeviceActor as ActorService>::Id,
     ) -> Result<
         Option<<DeviceActor as ActorService>::Entity>,
         actor_framework::FrameworkError<<DeviceActor as ActorService>::Error>,
     > {
-        let pos = self.positions.lock().unwrap().get(&id).copied().unwrap_or_default();
-        Ok(Some(netsim_model::Device {
-            id: id.0,
-            name: format!("device-{}", id.0),
-            pose: netsim_model::Pose { position: pos, ..Default::default() },
-            ..Default::default()
-        }))
+        panic!("not implemented");
     }
     async fn update(
         &self,
@@ -260,7 +242,6 @@ pub(crate) struct NfcWorld {
     pub(crate) ctx: TestContext,
     pub(crate) packet_receivers: HashMap<ChipId, mpsc::Receiver<Bytes>>,
     pub(crate) packet_senders: HashMap<ChipId, mpsc::Sender<Bytes>>,
-    mock_device_client: MockDeviceActorClient,
 }
 
 impl Drop for NfcWorld {
@@ -281,8 +262,7 @@ impl NfcWorld {
     pub(crate) async fn new() -> Self {
         let _ = tracing_subscriber::fmt().with_test_writer().try_init();
 
-        let mock_device_client = MockDeviceActorClient::default();
-        let device_client = device_actor::DeviceClient::new(Box::new(mock_device_client.clone()));
+        let device_client = device_actor::DeviceClient::new(Box::new(MockDeviceActorClient));
         let mut actor = NfcActor::new(device_client, Arc::new(nfc_actor::NfcStats::new()));
         actor.start_casimir();
 
@@ -291,12 +271,13 @@ impl NfcWorld {
             ctx: TestContext::default(),
             packet_receivers: HashMap::new(),
             packet_senders: HashMap::new(),
-            mock_device_client,
         }
     }
 
-    pub(crate) fn set_device_position(&self, id: DeviceId, x: f32, y: f32, z: f32) {
-        self.mock_device_client.set_position(id, Position { x, y, z });
+    pub(crate) async fn set_chip_position(&mut self, chip_id: ChipId, x: f32, y: f32, z: f32) {
+        let pose = PoseUpdate { position: Some(Position { x, y, z }), ..Default::default() };
+        let update = ChipUpdate { pose, ..Default::default() };
+        self.actor.handle_update(chip_id, update, &mut self.ctx).await.expect("update chip pose");
     }
 
     pub(crate) async fn given_a_chip(&mut self, id_val: u32) {
@@ -356,10 +337,6 @@ impl NfcWorld {
         assert!(!self.actor.active_chips.contains_key(&chip_id), "Chip still active in NfcActor");
         assert!(self.ctx.aborted_tasks.contains(&chip_id), "Task was not aborted");
         assert!(self.ctx.removed_streams.contains(&chip_id), "Stream was not removed");
-        assert!(
-            !self.actor.casimir_to_device.lock().values().any(|&dev_id| dev_id.0 == id_val),
-            "Casimir mapping was not cleaned up!"
-        );
     }
 }
 
@@ -385,7 +362,6 @@ pub(crate) struct NfcClientWorld {
     client: NfcClient,
     packet_receivers: HashMap<ChipId, mpsc::Receiver<Bytes>>,
     packet_senders: HashMap<ChipId, mpsc::Sender<Bytes>>,
-    mock_device_client: MockDeviceActorClient,
     last_reset_chip: Option<Chip>,
     last_control_channel_error: Option<netsim_model::ClientError>,
     error_stats: Arc<ErrorStatsTable>,
@@ -415,8 +391,7 @@ impl NfcClientWorld {
     async fn build(record_error_stats: bool) -> Self {
         let _ = tracing_subscriber::fmt().with_test_writer().try_init();
 
-        let mock_device_client = MockDeviceActorClient::default();
-        let device_client = device_actor::DeviceClient::new(Box::new(mock_device_client.clone()));
+        let device_client = device_actor::DeviceClient::new(Box::new(MockDeviceActorClient));
         let (runner, client) = nfc_actor::new();
         let actor = NfcActor::new(device_client, client.stats());
         let error_stats = Arc::new(ErrorStatsTable::new());
@@ -433,7 +408,6 @@ impl NfcClientWorld {
             client,
             packet_receivers: HashMap::new(),
             packet_senders: HashMap::new(),
-            mock_device_client,
             last_reset_chip: None,
             last_control_channel_error: None,
             error_stats,
@@ -516,8 +490,8 @@ impl NfcClientWorld {
         y: f32,
         z: f32,
     ) {
-        self.mock_device_client.set_position(device_id, Position { x, y, z });
-        self.create_chip(chip_id, Chip { device_id, ..Default::default() }).await;
+        let pose = Pose { position: Position { x, y, z }, ..Default::default() };
+        self.create_chip(chip_id, Chip { device_id, pose, ..Default::default() }).await;
     }
 
     pub(crate) async fn given_named_chip_at(
@@ -529,9 +503,9 @@ impl NfcClientWorld {
         y: f32,
         z: f32,
     ) {
-        self.mock_device_client.set_position(device_id, Position { x, y, z });
-        self.create_chip(chip_id, Chip { name: name.to_string(), device_id, ..Default::default() })
-            .await;
+        let pose = Pose { position: Position { x, y, z }, ..Default::default() };
+        let chip = Chip { name: name.to_string(), device_id, pose, ..Default::default() };
+        self.create_chip(chip_id, chip).await;
     }
 
     pub(crate) async fn given_chip_with_metadata(
@@ -1066,10 +1040,6 @@ impl NfcClientWorld {
         chip_id: ChipId,
         device_id: DeviceId,
     ) {
-        self.mock_device_client.set_position(
-            device_id,
-            Position { x: ORIGIN_METERS, y: ORIGIN_METERS, z: ORIGIN_METERS },
-        );
         self.create_chip_with_sink(
             chip_id,
             Chip { device_id, ..Default::default() },

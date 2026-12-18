@@ -12,12 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 
 use actor_framework::{ActorService, DynContext};
@@ -25,12 +22,9 @@ use bytes::{Bytes, BytesMut};
 use casimir::packets::nci::{
     ControlPacket, ControlPacketChild, DeactivationReason, DeactivationType, RfPacketChild,
 };
-use device_actor::DeviceClient;
 use futures::{SinkExt, StreamExt};
-use netsim_model::{ChipCreate, ChipError, ChipId, ChipUpdate, DeviceId};
-use parking_lot::Mutex;
+use netsim_model::{ChipCreate, ChipError, ChipId, ChipUpdate};
 use pdl_runtime::Packet;
-use tokio::sync::mpsc::unbounded_channel;
 use tokio_util::codec::{Decoder, FramedRead};
 use tracing::{error, info, instrument::WithSubscriber};
 
@@ -38,6 +32,7 @@ use crate::{
     err::Code,
     error::NfcError,
     nfc_actor::{ChipState, NciMessageType, NfcAction, NfcActor, NfcMode},
+    scene::ControllerRfPolicy,
     stats::NfcApi,
 };
 
@@ -59,34 +54,6 @@ impl Decoder for NciCodec {
             return Ok(None);
         }
         Ok(Some(src.split_to(total_len).freeze()))
-    }
-}
-
-/// Maximum physical proximity threshold (in meters) for peer-to-peer NFC interactions.
-const PROXIMITY_THRESHOLD_METERS: f32 = 0.04;
-
-/// Helper to check if two Casimir NFC devices are within physical NFC proximity
-/// (<= 0.04m). Returns true if within threshold or if either device is
-/// unmapped/missing (fallback for non-spatial tests).
-async fn is_within_nfc_proximity(
-    sender_casimir_id: u16,
-    receiver_device_id: DeviceId,
-    casimir_to_device: &Arc<Mutex<HashMap<u16, DeviceId>>>,
-    device_client: &DeviceClient,
-) -> bool {
-    let sender_dev_id = casimir_to_device.lock().get(&sender_casimir_id).copied();
-    let Some(src_dev) = sender_dev_id else {
-        return true; // Fallback: intentionally allow unmapped control/external test devices
-    };
-
-    let (src_res, dst_res) =
-        tokio::join!(device_client.get(src_dev), device_client.get(receiver_device_id));
-
-    match (src_res, dst_res) {
-        (Ok(Some(src_ent)), Ok(Some(dst_ent))) => {
-            src_ent.pose.position.distance(&dst_ent.pose.position) <= PROXIMITY_THRESHOLD_METERS
-        }
-        _ => true, // Fallback: allow missing positions to bypass spatial filtering
     }
 }
 
@@ -219,71 +186,17 @@ impl ActorService for NfcActor {
         // Create duplex stream for Casimir bridge
         let (nfc_io, casimir_io) = tokio::io::duplex(1024);
 
-        let (casimir_rx, casimir_tx) = tokio::io::split(casimir_io);
-        let casimir_to_device = self.casimir_to_device.clone();
-        let device_client = self.device_client.clone();
-        let nfc_stats_rf = self.nfc_stats.clone();
         let enabled = Arc::new(AtomicBool::new(true));
-        let enabled_rf = enabled.clone();
         let p2p_tx_count = Arc::new(AtomicU64::new(0));
         let p2p_rx_count = Arc::new(AtomicU64::new(0));
-        let p2p_tx_count_rf = p2p_tx_count.clone();
-        let p2p_rx_count_rf = p2p_rx_count.clone();
-        let casimir_device_id = scene_client
-            .add_device(move |id, scene_rf_tx| {
-                casimir_to_device.lock().insert(id, device_id);
-                let (egress_rf_tx, mut egress_rf_rx) = unbounded_channel();
-                let mut device = casimir::Device::nci(id, casimir_rx, casimir_tx, egress_rf_tx);
-                let nfc_stats_rf_tx = nfc_stats_rf.clone();
-                let enabled_rf_tx = enabled_rf.clone();
-                let p2p_tx_count_egress = p2p_tx_count_rf.clone();
-                tokio::spawn(async move {
-                    while let Some(packet) = egress_rf_rx.recv().await {
-                        if !enabled_rf_tx.load(Ordering::Acquire) {
-                            continue;
-                        }
-                        nfc_stats_rf_tx.incr_rf_taps_tx();
-                        p2p_tx_count_egress.fetch_add(1, Ordering::Relaxed);
-                        if scene_rf_tx.send(packet).is_err() {
-                            nfc_stats_rf_tx.incr_rf_error();
-                            break;
-                        }
-                    }
-                });
-                let (ingress_rf_tx, mut ingress_rf_rx) = unbounded_channel();
-                let controller_ingress_rf_tx = std::mem::replace(&mut device.rf_tx, ingress_rf_tx);
-                let map_clone = casimir_to_device.clone();
-                let enabled_rf_rx = enabled_rf.clone();
-                let p2p_rx_count_ingress = p2p_rx_count_rf.clone();
-                tokio::spawn(async move {
-                    while let Some(packet) = ingress_rf_rx.recv().await {
-                        if !enabled_rf_rx.load(Ordering::Acquire) {
-                            continue;
-                        }
-                        if packet.sender() == id
-                            || is_within_nfc_proximity(
-                                packet.sender(),
-                                device_id,
-                                &map_clone,
-                                &device_client,
-                            )
-                            .await
-                        {
-                            if packet.sender() != id {
-                                nfc_stats_rf.incr_rf_taps_rx();
-                                p2p_rx_count_ingress.fetch_add(1, Ordering::Relaxed);
-                            }
-                            if controller_ingress_rf_tx.send(packet).is_err() {
-                                nfc_stats_rf.incr_rf_error();
-                                break;
-                            }
-                        }
-                    }
-                });
-                device
-            })
-            .await
-            .map_err(|e| {
+        let policy = ControllerRfPolicy {
+            enabled: enabled.clone(),
+            position: params.chip.pose.position,
+            p2p_tx_count: p2p_tx_count.clone(),
+            p2p_rx_count: p2p_rx_count.clone(),
+        };
+        let casimir_device_id =
+            scene_client.add_controller(casimir_io, policy).await.map_err(|e| {
                 self.nfc_stats.incr_casimir_error();
                 NfcError::IoError(std::io::Error::other(e))
             })?;
@@ -393,8 +306,7 @@ impl ActorService for NfcActor {
             // Remove the guest stream
             ctx.remove_stream(id);
 
-            // Remove device mapping and Casimir scene device
-            self.casimir_to_device.lock().remove(&state.casimir_device_id);
+            // Remove Casimir scene device
             if let Some(ref scene_client) = self.scene_client
                 && let Err(error) = scene_client.remove_device(state.casimir_device_id).await
             {
@@ -423,7 +335,7 @@ impl ActorService for NfcActor {
         update: Self::Update,
         _ctx: &mut DynContext<Self>,
     ) -> Result<Self::Entity, Self::Error> {
-        let (should_disable_adapter, updated_chip) = {
+        let (casimir_device_id, should_disable_adapter, updated_chip) = {
             let state = self
                 .get_chip_mut(&id)
                 .ok_or_else(|| NfcError::Chip(ChipError::ChipNotFound(id)))?;
@@ -446,8 +358,14 @@ impl ActorService for NfcActor {
             }
             state.chip.enabled = is_enabled;
 
-            (should_disable, state.chip.clone())
+            (state.casimir_device_id, should_disable, state.chip.clone())
         };
+
+        if let Some(position) = update.pose.position
+            && let Some(ref scene_client) = self.scene_client
+        {
+            scene_client.set_position(casimir_device_id, position);
+        }
 
         if should_disable_adapter {
             self.nfc_stats.incr(NfcApi::AdapterDisable);
@@ -493,20 +411,19 @@ impl ActorService for NfcActor {
                 state.p2p_tx_count.store(0, Ordering::Relaxed);
                 state.p2p_rx_count.store(0, Ordering::Relaxed);
                 state.set_mode(NfcMode::Idle);
-                Ok(crate::nfc_actor::NfcActionResult::Chip(Box::new(state.chip.clone())))
+                let (casimir_device_id, reset_chip) = (state.casimir_device_id, state.chip.clone());
+                if let Some(ref scene_client) = self.scene_client {
+                    scene_client.set_position(casimir_device_id, reset_chip.pose.position);
+                }
+                Ok(crate::nfc_actor::NfcActionResult::Chip(Box::new(reset_chip)))
             }
             NfcAction::CreateControlChannel { respond_to } => {
                 info!("NfcActor: Received CreateControlChannel action");
                 let (grpc_io, casimir_io) = tokio::io::duplex(1024);
                 if let Some(ref scene_client) = self.scene_client {
-                    info!("NfcActor: Calling scene_client.add_device...");
-                    let add_result = scene_client
-                        .add_device(move |id, rf_tx| {
-                            let (rx, tx) = tokio::io::split(casimir_io);
-                            casimir::Device::rf(id, rx, tx, rf_tx)
-                        })
-                        .await;
-                    info!("NfcActor: scene_client.add_device returned: {:?}", add_result);
+                    info!("NfcActor: Calling scene_client.add_rf_stream...");
+                    let add_result = scene_client.add_rf_stream(casimir_io).await;
+                    info!("NfcActor: scene_client.add_rf_stream returned: {:?}", add_result);
                     match add_result {
                         Ok(id) => {
                             info!(
@@ -836,9 +753,9 @@ mod tests {
         let (nfc_io, _peer) = tokio::io::duplex(1024);
         let (_rx, nfc_writer) = tokio::io::split(nfc_io);
         actor.active_chips.insert(chip_id, ChipState::for_test(chip_id, nfc_writer));
-        let (cmd_tx, cmd_rx) = unbounded_channel();
-        drop(cmd_rx);
-        actor.scene_client = Some(crate::scene::SceneClient::new(cmd_tx));
+        let (scene, scene_client) = crate::scene::NetsimScene::new(actor.nfc_stats.clone());
+        drop(scene);
+        actor.scene_client = Some(scene_client);
 
         let (table, subscriber, _multi_dispatch_guard) =
             crate::test_utils::setup_error_stats_test();

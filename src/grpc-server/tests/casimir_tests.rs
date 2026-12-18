@@ -27,9 +27,8 @@ mod tests {
     use pdl_runtime::Packet;
     use tracing::info;
 
-    // Helper to start the actor framework and return the nfc_client and
-    // scene_client
-    async fn setup_actors() -> (nfc_actor::NfcClient, Option<nfc_actor::SceneClient>) {
+    // Helper to start the actor framework and return the nfc_client
+    async fn setup_actors() -> nfc_actor::NfcClient {
         // 1. Device Actor (mock/dummy client only, we do NOT run the actor runner)
         let (_device_actor_runner, device_client) = device_actor::new();
 
@@ -37,91 +36,88 @@ mod tests {
         let (nfc_actor, nfc_client) = nfc_actor::new();
         let mut nfc_actor_impl = nfc_actor::NfcActor::new(device_client, nfc_client.stats.clone());
         nfc_actor_impl.start_casimir();
-        let scene_client = nfc_actor_impl.scene_client.clone();
 
         tokio::spawn(async move {
             // Spawn NFC actor runner
             nfc_actor.run(nfc_actor_impl).await;
         });
 
-        (nfc_client, scene_client)
+        nfc_client
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_casimir_control_service_lifecycle() {
         // 1. Start backend actors
-        let (nfc_client, scene_client) = setup_actors().await;
-        let scene_client = scene_client.expect("Casimir Scene client not initialized");
+        let nfc_client = setup_actors().await;
 
         // 2. Add a virtual RF-level mock tag to the Casimir scene
         // This tag will automatically respond to WUPA (PollCommand) and ISO-DEP Select
         // commands, allowing PollA to succeed instantly without requiring NCI guest
         // initialization.
-        let (rf_tx, mut rf_rx) = tokio::sync::mpsc::unbounded_channel();
-        let add_result = scene_client
-            .add_device(move |id, scene_rf_tx| {
-                nfc_actor::casimir::Device {
-                    id,
-                    rf_tx,
-                    task: Box::pin(async move {
-                        use nfc_actor::casimir::packets::rf;
+        let (mock_io, mock_device_id) =
+            nfc_client.create_control_channel().await.expect("create mock RF channel");
+        let (mock_rx, mock_tx) = tokio::io::split(mock_io);
+        let mut rf_reader = nfc_actor::RfReader::new(mock_rx);
+        let mut rf_writer = nfc_actor::RfWriter::new(mock_tx);
+        let mock_task = tokio::spawn(async move {
+            use nfc_actor::casimir::packets::rf;
 
-                        while let Some(packet) = rf_rx.recv().await {
-                            let bytes = packet.encode_to_vec().unwrap();
-                            info!("MockTag: Received packet bytes (len={}): {:02x?}", bytes.len(), bytes);
+            while let Ok(bytes) = rf_reader.read().await {
+                let Ok(packet) = rf::RfPacket::decode_full(&bytes) else {
+                    continue;
+                };
+                info!("MockTag: Received packet bytes (len={}): {:02x?}", bytes.len(), bytes);
 
-                            // Manual routing for ISO-DEP Select Command to bypass PDL specialize() TrailingBytes bug
-                            if packet.packet_type() == rf::RfPacketType::SelectCommand
-                                && packet.technology() == rf::Technology::NfcA
-                                && packet.protocol() == rf::Protocol::IsoDep
-                            {
-                                match rf::IsoDepT4ATSelectCommand::decode_full(&bytes) {
-                                    Ok(select_cmd) => {
-                                        info!("MockTag: Received IsoDepT4ATSelectCommand (decoded directly) from {}", select_cmd.sender());
-                                        let resp = rf::IsoDepT4ATSelectResponse {
-                                            sender: id,
-                                            receiver: select_cmd.sender(),
-                                            bitrate: rf::BitRate::BitRate106KbitS,
-                                            power_level: 10,
-                                            rats_response: vec![0x06, 0x70, 0x80, 0x10, 0x20, 0x30],
-                                        };
-                                        let rf_packet = resp.try_into().unwrap();
-                                        let _ = scene_rf_tx.send(rf_packet);
-                                        continue;
-                                    }
-                                    Err(error) => {
-                                        tracing::error!(?error, "MockTag: Failed to decode IsoDepT4ATSelectCommand");
-                                    }
-                                }
-                            }
-
-                            // Fallback to specialize for other packets (like PollCommand)
-                            let specialized = packet.specialize();
-                            info!("MockTag: Specialized packet: {:?}", specialized);
-                            if let Ok(rf::RfPacketChild::PollCommand(poll_cmd)) = specialized {
-                                info!("MockTag: Received PollCommand from {}", poll_cmd.sender());
-                                let resp = rf::NfcAPollResponse {
-                                    sender: id,
-                                    receiver: poll_cmd.sender(),
-                                    protocol: rf::Protocol::IsoDep,
-                                    bitrate: rf::BitRate::BitRate106KbitS,
-                                    power_level: 10,
-                                    nfcid1: vec![0x01, 0x02, 0x03, 0x04],
-                                    int_protocol: 1, // Type 4A Tag Platform (ISO-DEP)
-                                    bit_frame_sdd: 0x04,
-                                };
-                                let rf_packet = resp.try_into().unwrap();
-                                let _ = scene_rf_tx.send(rf_packet);
-                            }
+                // Manual routing for ISO-DEP Select Command to bypass PDL specialize() TrailingBytes bug
+                if packet.packet_type() == rf::RfPacketType::SelectCommand
+                    && packet.technology() == rf::Technology::NfcA
+                    && packet.protocol() == rf::Protocol::IsoDep
+                {
+                    match rf::IsoDepT4ATSelectCommand::decode_full(&bytes) {
+                        Ok(select_cmd) => {
+                            info!(
+                                "MockTag: Received IsoDepT4ATSelectCommand (decoded directly) from {}",
+                                select_cmd.sender()
+                            );
+                            let resp = rf::IsoDepT4ATSelectResponse {
+                                sender: mock_device_id,
+                                receiver: select_cmd.sender(),
+                                bitrate: rf::BitRate::BitRate106KbitS,
+                                power_level: 10,
+                                rats_response: vec![0x06, 0x70, 0x80, 0x10, 0x20, 0x30],
+                            };
+                            let _ = rf_writer.write(&resp.encode_to_vec().unwrap()).await;
+                            continue;
                         }
-                        Ok(())
-                    }),
+                        Err(error) => {
+                            tracing::error!(
+                                ?error,
+                                "MockTag: Failed to decode IsoDepT4ATSelectCommand"
+                            );
+                        }
+                    }
                 }
-            })
-            .await;
 
-        assert!(add_result.is_ok());
-        let mock_device_id = add_result.unwrap();
+                // Fallback to specialize for other packets (like PollCommand)
+                let specialized = packet.specialize();
+                info!("MockTag: Specialized packet: {:?}", specialized);
+                if let Ok(rf::RfPacketChild::PollCommand(poll_cmd)) = specialized {
+                    info!("MockTag: Received PollCommand from {}", poll_cmd.sender());
+                    let resp = rf::NfcAPollResponse {
+                        sender: mock_device_id,
+                        receiver: poll_cmd.sender(),
+                        protocol: rf::Protocol::IsoDep,
+                        bitrate: rf::BitRate::BitRate106KbitS,
+                        power_level: 10,
+                        nfcid1: vec![0x01, 0x02, 0x03, 0x04],
+                        int_protocol: 1, // Type 4A Tag Platform (ISO-DEP)
+                        platform_config: 0,
+                        bit_frame_sdd: 0x04,
+                    };
+                    let _ = rf_writer.write(&resp.encode_to_vec().unwrap()).await;
+                }
+            }
+        });
         assert_eq!(mock_device_id, 0); // First device in scene gets ID 0 (0-based)
 
         // 3. Start local gRPC Server on a free port
@@ -194,6 +190,7 @@ mod tests {
         );
 
         // 6. Cleanup
+        mock_task.abort();
         let _ = server.shutdown().await;
     }
 }

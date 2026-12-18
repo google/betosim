@@ -22,7 +22,6 @@ use std::{
 
 use device_actor::DeviceClient;
 use netsim_model::ChipId;
-use parking_lot::Mutex;
 use tokio::io::{DuplexStream, WriteHalf};
 use tracing::info;
 
@@ -160,7 +159,6 @@ use crate::stats::NfcStats;
 pub struct NfcActor {
     pub device_client: DeviceClient,
     pub active_chips: HashMap<ChipId, ChipState>,
-    pub casimir_to_device: Arc<Mutex<HashMap<u16, device_api::DeviceId>>>,
     pub scene_client: Option<crate::scene::SceneClient>,
     pub scene_task: Option<tokio::task::JoinHandle<()>>,
     pub nfc_stats: Arc<NfcStats>,
@@ -171,7 +169,6 @@ impl NfcActor {
         Self {
             device_client,
             active_chips: HashMap::new(),
-            casimir_to_device: Arc::new(Mutex::new(HashMap::new())),
             scene_client: None,
             scene_task: None,
             nfc_stats,
@@ -182,13 +179,8 @@ impl NfcActor {
         if self.scene_task.is_some() {
             return;
         }
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let scene = crate::scene::NetsimScene::new(cmd_rx);
-        let scene_client = crate::scene::SceneClient::new(cmd_tx);
-
-        let scene_task = tokio::spawn(async move {
-            scene.await;
-        });
+        let (scene, scene_client) = crate::scene::NetsimScene::new(self.nfc_stats.clone());
+        let scene_task = tokio::spawn(scene.run());
 
         self.scene_task = Some(scene_task);
         self.scene_client = Some(scene_client);
@@ -257,12 +249,13 @@ mod tests {
         let (_nfc_io, casimir_io) = tokio::io::duplex(1024);
 
         // Add device to scene
-        let add_result = scene_client
-            .add_device(move |id, rf_tx| {
-                let (rx, tx) = tokio::io::split(casimir_io);
-                casimir::Device::nci(id, rx, tx, rf_tx)
-            })
-            .await;
+        let policy = crate::scene::ControllerRfPolicy {
+            enabled: Arc::new(AtomicBool::new(true)),
+            position: netsim_model::Position::default(),
+            p2p_tx_count: Arc::new(AtomicU64::new(0)),
+            p2p_rx_count: Arc::new(AtomicU64::new(0)),
+        };
+        let add_result = scene_client.add_controller(casimir_io, policy).await;
 
         assert!(add_result.is_ok());
         let device_id = add_result.unwrap();
