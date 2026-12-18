@@ -43,6 +43,12 @@ pub struct MacAddr {
 }
 
 impl MacAddr {
+    /// Wire length of a MAC address in bytes.
+    pub const LEN: usize = {
+        assert!(size_of::<Self>() == 6);
+        6
+    };
+
     /// Broadcast MAC address (FF:FF:FF:FF:FF:FF).
     pub const BROADCAST: Self = Self { bytes: [0xFF; 6] };
 
@@ -59,9 +65,14 @@ impl MacAddr {
         &self.bytes
     }
 
-    pub fn is_multicast(&self) -> bool {
+    pub const fn is_multicast(&self) -> bool {
         let [b0, ..] = self.bytes;
         (b0 & 1) != 0
+    }
+
+    /// Returns true if the address is neither multicast nor all-zeros.
+    pub const fn is_unicast(&self) -> bool {
+        !self.is_multicast() && !matches!(self.bytes, [0, 0, 0, 0, 0, 0])
     }
 
     pub fn is_mdns(&self) -> bool {
@@ -211,7 +222,18 @@ pub struct EthernetFrame {
     pub ethertype: U16<NetworkEndian>,
 }
 
+/// Standard Ethernet II IP payload MTU in bytes (RFC 894).
+pub const MAX_ETHERNET_IP_MTU: usize = 1500;
+/// Maximum untagged Ethernet II frame length excluding FCS.
+pub const MAX_ETHERNET_FRAME_LEN: usize = EthernetFrame::LEN + MAX_ETHERNET_IP_MTU;
+
 impl EthernetFrame {
+    /// Wire length of an Ethernet II header in bytes.
+    pub const LEN: usize = {
+        assert!(size_of::<Self>() == 14);
+        14
+    };
+
     pub fn parse(bytes: &[u8]) -> Option<ParseResult<'_, EthernetFrame>> {
         Ref::from_prefix(bytes).ok()
     }
@@ -508,6 +530,14 @@ mod tests {
         } else {
             panic!("Parsed packet is not a VLAN packet");
         }
+    }
+
+    #[test]
+    fn test_mac_addr_is_unicast() {
+        assert!(MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]).is_unicast());
+        assert!(!MacAddr::new([0; 6]).is_unicast());
+        assert!(!MacAddr::BROADCAST.is_unicast());
+        assert!(!MacAddr::new([0x01, 0x00, 0x5e, 0x00, 0x00, 0x01]).is_unicast());
     }
 
     #[test]

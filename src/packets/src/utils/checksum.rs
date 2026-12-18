@@ -117,6 +117,20 @@ pub fn icmpv6_checksum(icmpv6_packet: &[u8], src_addr: Ipv6Addr, dst_addr: Ipv6A
     pseudo_header_checksum(icmpv6_packet, &src_addr.octets(), &dst_addr.octets(), IP_P_ICMPV6)
 }
 
+/// Returns true when the one's-complement checksum over `icmp_packet` is valid.
+pub fn verify_icmp_checksum(icmp_packet: &[u8]) -> bool {
+    ipv4_checksum(icmp_packet) == 0
+}
+
+/// Returns true when the IPv6 pseudo-header checksum over `icmpv6_packet` is valid.
+pub fn verify_icmpv6_checksum(
+    icmpv6_packet: &[u8],
+    src_addr: Ipv6Addr,
+    dst_addr: Ipv6Addr,
+) -> bool {
+    icmpv6_checksum(icmpv6_packet, src_addr, dst_addr) == 0
+}
+
 fn sum_slice(data: &[u8]) -> u64 {
     let mut sum = 0u64;
     let (chunks, remainder) = data.as_chunks::<2>();

@@ -39,11 +39,22 @@ pub struct IcmpHeader {
 }
 
 impl IcmpHeader {
+    /// Fixed wire length of an ICMPv4 header in bytes (RFC 792).
+    pub const LEN: usize = {
+        assert!(size_of::<Self>() == 8);
+        8
+    };
+
     /// Parses an `IcmpHeader` from the beginning of the given byte slice.
     ///
     /// Returns a reference to the header and a slice for the remaining bytes.
     pub fn parse(bytes: &[u8]) -> Option<ParseResult<'_, IcmpHeader>> {
         Ref::from_prefix(bytes).ok()
+    }
+
+    /// Returns the recognized [`IcmpType`] for `self.icmp_type`, if known.
+    pub const fn msg_type(&self) -> Option<IcmpType> {
+        IcmpType::from_u8(self.icmp_type)
     }
 }
 
@@ -64,14 +75,55 @@ pub struct IcmpEcho {
 pub enum IcmpType {
     EchoReply = 0,
     DestUnreachable = 3,
+    SourceQuench = 4,
+    Redirect = 5,
     EchoRequest = 8,
     TimeExceeded = 11,
+    ParamProblem = 12,
+}
+
+impl IcmpType {
+    /// Converts a raw ICMPv4 wire type byte into a recognized [`IcmpType`].
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::EchoReply),
+            3 => Some(Self::DestUnreachable),
+            4 => Some(Self::SourceQuench),
+            5 => Some(Self::Redirect),
+            8 => Some(Self::EchoRequest),
+            11 => Some(Self::TimeExceeded),
+            12 => Some(Self::ParamProblem),
+            _ => None,
+        }
+    }
+
+    /// Returns true for ICMPv4 error and redirect types that must not trigger
+    /// further ICMPv4 error replies (RFC 1812 section 4.3.2.7).
+    pub const fn is_error_or_redirect(self) -> bool {
+        matches!(
+            self,
+            Self::DestUnreachable
+                | Self::SourceQuench
+                | Self::Redirect
+                | Self::TimeExceeded
+                | Self::ParamProblem
+        )
+    }
+}
+
+impl TryFrom<u8> for IcmpType {
+    type Error = u8;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::from_u8(value).ok_or(value)
+    }
 }
 
 /// Represents the code of the ICMP Destination Unreachable message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Icmpv4UnreachableCode {
+    NetUnreachable = 0,
     HostUnreachable = 1,
     PortUnreachable = 3,
 }
@@ -115,5 +167,29 @@ mod tests {
     fn test_icmp_header_parsing_too_short() {
         let bytes: [u8; 7] = [0x08, 0x00, 0x12, 0x34, 0x56, 0x78, 0x9A];
         assert!(IcmpHeader::parse(&bytes).is_none());
+    }
+
+    #[test]
+    fn test_icmp_type_try_from_and_classification() {
+        for (raw, expected, suppressed) in [
+            (0, IcmpType::EchoReply, false),
+            (3, IcmpType::DestUnreachable, true),
+            (4, IcmpType::SourceQuench, true),
+            (5, IcmpType::Redirect, true),
+            (8, IcmpType::EchoRequest, false),
+            (11, IcmpType::TimeExceeded, true),
+            (12, IcmpType::ParamProblem, true),
+        ] {
+            assert_eq!(IcmpType::try_from(raw), Ok(expected));
+            assert_eq!(expected.is_error_or_redirect(), suppressed);
+        }
+        assert_eq!(IcmpType::try_from(99), Err(99));
+    }
+
+    #[test]
+    fn test_icmp_header_msg_type() {
+        let bytes = [IcmpType::TimeExceeded as u8, 0, 0, 0, 0, 0, 0, 0];
+        let (header, _) = IcmpHeader::parse(&bytes).expect("valid icmp header");
+        assert_eq!(header.msg_type(), Some(IcmpType::TimeExceeded));
     }
 }

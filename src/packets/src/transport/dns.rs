@@ -32,6 +32,14 @@ pub struct DnsHeader {
     pub num_additional: U16<NetworkEndian>,
 }
 
+impl DnsHeader {
+    /// Fixed wire length of a DNS header in bytes (RFC 1035 section 4.1.1).
+    pub const LEN: usize = {
+        assert!(size_of::<Self>() == 12);
+        12
+    };
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 #[repr(u16)]
 pub enum Opcode {

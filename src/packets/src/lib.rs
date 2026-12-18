@@ -191,7 +191,8 @@ mod utils;
 
 // Facade
 pub use ethernet::{
-    ArpPacket, ArpPacketBuilder, EthernetFrame, EthernetPacket, MacAddr,
+    ArpPacket, ArpPacketBuilder, EthernetFrame, EthernetPacket, MAX_ETHERNET_FRAME_LEN,
+    MAX_ETHERNET_IP_MTU, MacAddr,
     frame::{arp_hardware, arp_op, ether_type},
 };
 // hci commands and types
@@ -213,13 +214,13 @@ pub use hci::{
 };
 // ICMP and NDP headers/builders
 pub use icmp::{
-    IcmpEcho, IcmpHeader, IcmpType, Icmpv4UnreachableCode as UnreachableCode,
-    Icmpv4UnreachableCode, Icmpv6Echo, Icmpv6Header, Icmpv6ParameterProblemCode,
-    Icmpv6TimeExceededCode, Icmpv6Type, Icmpv6UnreachableCode, NDP_HOP_LIMIT,
-    NeighborAdvertisement, NeighborAdvertisementBuilder, NeighborSolicitation,
-    NeighborSolicitationBuilder, PrefixInformationOption, RdnssOption, RouterAdvertisement,
-    RouterAdvertisementBuilder, SourceLinkLayerAddressOption, TargetLinkLayerAddressOption,
-    na_flags, ndp_option, pio_flags,
+    ALL_NODES_MAC, ALL_NODES_MULTICAST_V6, ICMPV6_INFO_TYPE_MIN, IcmpEcho, IcmpHeader, IcmpType,
+    Icmpv4UnreachableCode as UnreachableCode, Icmpv4UnreachableCode, Icmpv6Echo, Icmpv6Header,
+    Icmpv6ParameterProblemCode, Icmpv6TimeExceededCode, Icmpv6Type, Icmpv6UnreachableCode,
+    NDP_HOP_LIMIT, NDP_OPTION_UNIT_LEN, NeighborAdvertisement, NeighborAdvertisementBuilder,
+    NeighborSolicitation, NeighborSolicitationBuilder, PrefixInformationOption, RdnssOption,
+    RouterAdvertisement, RouterAdvertisementBuilder, SOLICITED_NODE_PREFIX,
+    SourceLinkLayerAddressOption, TargetLinkLayerAddressOption, na_flags, ndp_option, pio_flags,
 };
 // ieee80211 constants
 pub use ieee80211::{
@@ -255,8 +256,10 @@ pub use ieee80211::{
 };
 // IP headers and builders
 pub use ip::{
-    IP_P_HOPOPTS, IP_P_ICMP, IP_P_ICMPV6, IP_P_TCP, IP_P_UDP, Ipv4Builder, Ipv4Header, Ipv6Builder,
-    Ipv6Header, Ipv6HopByHopHeader,
+    DEFAULT_IP_HOP_LIMIT, IP_FRAG_OFFSET_UNIT, IP_P_HOPOPTS, IP_P_ICMP, IP_P_ICMPV6,
+    IP_P_IPV6_FRAG, IP_P_TCP, IP_P_UDP, IPV4_ADDR_LEN, IPV4_FLAG_MORE_FRAGS, IPV6_ADDR_LEN,
+    IPV6_MIN_MTU, IpHeaderRef, Ipv4Builder, Ipv4Header, Ipv4Packet, Ipv6Builder,
+    Ipv6FragmentHeader, Ipv6Header, Ipv6HopByHopHeader, Ipv6Packet,
 };
 pub use llc::frame::{LlcSnapHeader, control_field, sap};
 pub use netlink::{
@@ -273,12 +276,20 @@ pub use transport::tcp::flags::{
     ACK as TCP_FLAG_ACK, FIN as TCP_FLAG_FIN, PSH as TCP_FLAG_PSH, RST as TCP_FLAG_RST,
     SYN as TCP_FLAG_SYN, URG as TCP_FLAG_URG,
 };
-// DHCPv6 and DNS headers/builders
+// DHCPv4, DHCPv6, and DNS headers/builders
+pub mod dhcp {
+    pub use crate::transport::{
+        BOOTP_CHADDR_LEN, BootpHeader, BootpOp, DHCP_CLIENT_PORT, DHCP_FLAG_BROADCAST,
+        DHCP_MAGIC_COOKIE, DHCP_SERVER_PORT, DhcpMessageType, DhcpOption, DhcpOptionIter,
+        DhcpOptions, RawDhcpOption,
+    };
+}
 pub mod dhcpv6 {
     pub use crate::transport::{
-        DHCPV6_CLIENT_PORT, DHCPV6_SERVER_PORT, Dhcpv6Header, Dhcpv6OptionHeader,
-        Dhcpv6OptionIterator, MSG_INFORMATION_REQUEST, MSG_REPLY, OPTION_CLIENTID,
-        OPTION_DNS_SERVERS, OPTION_DOMAIN_LIST, OPTION_SERVERID,
+        ALL_DHCP_RELAY_AGENTS_AND_SERVERS, DHCPV6_CLIENT_PORT, DHCPV6_SERVER_PORT, DUID_TYPE_LL,
+        Dhcpv6Header, Dhcpv6OptionHeader, Dhcpv6OptionIterator, MSG_INFORMATION_REQUEST, MSG_REPLY,
+        OPTION_CLIENTID, OPTION_DNS_SERVERS, OPTION_DOMAIN_LIST, OPTION_IA_NA, OPTION_IA_PD,
+        OPTION_IA_TA, OPTION_SERVERID,
     };
 }
 pub mod dns {
@@ -288,15 +299,19 @@ pub mod dns {
     };
 }
 pub use transport::{
-    DHCP_SERVER_PORT, DHCPV6_CLIENT_PORT, DHCPV6_SERVER_PORT, DNS_PORT, Dhcpv6Header,
-    Dhcpv6OptionHeader, Dhcpv6OptionIterator, DnsFlags, DnsHeader, DnsPacketBuilder,
-    MSG_INFORMATION_REQUEST, MSG_REPLY, OPTION_CLIENTID, OPTION_DNS_SERVERS, OPTION_DOMAIN_LIST,
-    OPTION_SERVERID, Opcode, Question, ResourceClass, ResourceType, ResponseCode, TFTP_PORT,
-    TcpBuilder, UdpBuilder, UdpPacketBuilder,
+    ALL_DHCP_RELAY_AGENTS_AND_SERVERS, BOOTP_CHADDR_LEN, BootpHeader, BootpOp, DHCP_CLIENT_PORT,
+    DHCP_FLAG_BROADCAST, DHCP_MAGIC_COOKIE, DHCP_SERVER_PORT, DHCPV6_CLIENT_PORT,
+    DHCPV6_SERVER_PORT, DNS_PORT, DUID_TYPE_LL, DhcpMessageType, DhcpOption, DhcpOptionIter,
+    DhcpOptions, Dhcpv6Header, Dhcpv6OptionHeader, Dhcpv6OptionIterator, DnsFlags, DnsHeader,
+    DnsPacketBuilder, MSG_INFORMATION_REQUEST, MSG_REPLY, OPTION_CLIENTID, OPTION_DNS_SERVERS,
+    OPTION_DOMAIN_LIST, OPTION_IA_NA, OPTION_IA_PD, OPTION_IA_TA, OPTION_SERVERID, Opcode,
+    Question, RawDhcpOption, ResourceClass, ResourceType, ResponseCode, TFTP_PORT, TcpBuilder,
+    UdpBuilder, UdpPacketBuilder,
 };
 // Checksum helpers
 pub use utils::checksum::{
     icmpv6_checksum, ipv4_checksum, tcp_checksum, tcp_checksum_v6, udp_checksum, udp_checksum_v6,
+    verify_icmp_checksum, verify_icmpv6_checksum,
 };
 
 pub mod link_layer {
@@ -541,10 +556,11 @@ pub use pcap::{
 };
 // Additional types needed by tests or external consumers
 pub use transport::tcp::{
-    TcpHeader, TcpOptionMss, TcpOptionSackPermitted, TcpOptionWindowScale, option_kind,
+    TCP_DATA_OFFSET_WORD_LEN, TCP_MAX_WINDOW_SCALE, TcpHeader, TcpOptionMss,
+    TcpOptionSackPermitted, TcpOptionWindowScale, TcpSegment, option_kind,
 };
 pub use transport::{
-    udp::UdpHeader,
+    udp::{UdpDatagram, UdpHeader},
     udp_json::{JsonUdpHeader, to_json},
 };
 pub use utils::{

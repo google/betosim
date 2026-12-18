@@ -14,13 +14,19 @@
 
 //! Defines the UDP (User Datagram Protocol) header using `zerocopy`.
 
+use std::net::{Ipv4Addr, Ipv6Addr};
+
 use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, Ref, U16, Unaligned, byteorder::NetworkEndian,
 };
 
-use crate::utils::general::ParseResult;
+use crate::utils::{
+    checksum::{udp_checksum, udp_checksum_v6},
+    general::ParseResult,
+};
 
 pub const DHCP_SERVER_PORT: u16 = 67;
+pub const DHCP_CLIENT_PORT: u16 = 68;
 pub const TFTP_PORT: u16 = 69;
 
 /// Represents the UDP header.
@@ -38,6 +44,12 @@ pub struct UdpHeader {
 }
 
 impl UdpHeader {
+    /// Fixed wire length of a UDP header in bytes (RFC 768).
+    pub const LEN: usize = {
+        assert!(size_of::<Self>() == 8);
+        8
+    };
+
     /// Parses a `UdpHeader` from the beginning of the given byte slice.
     ///
     /// Returns a reference to the header and a slice for the UDP payload,
@@ -53,6 +65,45 @@ impl UdpHeader {
         let end = rest.len().min(payload_len);
         let payload = rest.get(..end)?;
         Some((header, payload))
+    }
+}
+
+/// Strictly validated UDP datagram view backed by the original slice.
+#[derive(Debug, Clone, Copy)]
+pub struct UdpDatagram<'a> {
+    pub header: &'a UdpHeader,
+    /// Full UDP datagram slice covering both header and payload (for checksum verification).
+    pub raw: &'a [u8],
+    pub payload: &'a [u8],
+}
+
+impl<'a> UdpDatagram<'a> {
+    /// Parses a complete UDP datagram, rejecting lengths below `UdpHeader::LEN`
+    /// and slices shorter than the declared `length`.
+    pub fn parse(bytes: &'a [u8]) -> Option<Self> {
+        let (header, _) = UdpHeader::ref_from_prefix(bytes).ok()?;
+        let len = usize::from(header.length.get());
+        if len < UdpHeader::LEN {
+            return None;
+        }
+        let raw = bytes.get(..len)?;
+        let payload = raw.get(UdpHeader::LEN..)?;
+        Some(Self { header, raw, payload })
+    }
+
+    /// Returns true when the IPv4 pseudo-header UDP checksum is valid or
+    /// omitted (`0`, which is optional per RFC 768).
+    pub fn verify_checksum_v4(&self, src_addr: Ipv4Addr, dst_addr: Ipv4Addr) -> bool {
+        // `udp_checksum` normalizes a valid 0 sum to `u16::MAX` per RFC 768.
+        self.header.checksum.get() == 0 || udp_checksum(self.raw, src_addr, dst_addr) == u16::MAX
+    }
+
+    /// Returns true when the IPv6 pseudo-header UDP checksum is present
+    /// (non-zero, mandatory per RFC 8200 section 8.1) and valid.
+    pub fn verify_checksum_v6(&self, src_addr: Ipv6Addr, dst_addr: Ipv6Addr) -> bool {
+        // Check non-zero before calling `udp_checksum_v6`, which normalizes a
+        // folded `0xFFFF` sum (0) to `u16::MAX` even when the wire checksum is 0.
+        self.header.checksum.get() != 0 && udp_checksum_v6(self.raw, src_addr, dst_addr) == u16::MAX
     }
 }
 

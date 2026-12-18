@@ -15,10 +15,14 @@
 //! Defines structures for NDP (Neighbor Discovery Protocol) packets using
 //! `zerocopy`.
 
+use std::net::Ipv6Addr;
+
 use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, Ref, U16, U32, Unaligned,
     byteorder::NetworkEndian,
 };
+
+use crate::ethernet::MacAddr;
 
 /// NDP option type codes (RFC 4861 section 4.6).
 pub mod ndp_option {
@@ -58,6 +62,14 @@ pub mod pio_flags {
 /// A receiver checks for 255 to prove the message was not forwarded by a
 /// router, so anything less is discarded.
 pub const NDP_HOP_LIMIT: u8 = 255;
+/// Link-local all-nodes IPv6 multicast address (RFC 4291 section 2.7.1).
+pub const ALL_NODES_MULTICAST_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
+/// Ethernet multicast MAC mapped from `ff02::1` (RFC 2464 section 7).
+pub const ALL_NODES_MAC: MacAddr = MacAddr::new([0x33, 0x33, 0x00, 0x00, 0x00, 0x01]);
+/// 104-bit solicited-node multicast prefix `ff02::1:ff00:0/104` (RFC 4291 section 2.7.1).
+pub const SOLICITED_NODE_PREFIX: [u8; 13] = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0xff];
+/// NDP option length unit in bytes (RFC 4861 section 4.6).
+pub const NDP_OPTION_UNIT_LEN: usize = 8;
 
 /// Represents a Neighbor Solicitation packet body following `Icmpv6Header`.
 #[repr(C)]
@@ -225,6 +237,12 @@ impl RdnssOption {
 }
 
 impl TargetLinkLayerAddressOption {
+    /// Wire length of a Target Link-Layer Address option in bytes.
+    pub const LEN: usize = {
+        assert!(size_of::<Self>() == 8);
+        8
+    };
+
     /// Option length in units of 8 octets (RFC 4861 section 4.6.1).
     pub const LENGTH_UNITS: u8 = 1;
 

@@ -15,12 +15,18 @@
 //! Defines structures for DHCPv6 (Dynamic Host Configuration Protocol for IPv6)
 //! packets using `zerocopy`.
 
+use std::net::Ipv6Addr;
+
 use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, Ref, U16, Unaligned, byteorder::NetworkEndian,
 };
 
 pub const DHCPV6_CLIENT_PORT: u16 = 546;
 pub const DHCPV6_SERVER_PORT: u16 = 547;
+/// Link-scoped multicast address for all DHCPv6 relay agents and servers (RFC 8415 section 7.1).
+pub const ALL_DHCP_RELAY_AGENTS_AND_SERVERS: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 1, 2);
+/// DUID Based on Link-Layer Address (DUID-LL) type code (RFC 8415 section 11.4).
+pub const DUID_TYPE_LL: u16 = 3;
 
 // DHCPv6 Message Types
 pub const MSG_REPLY: u8 = 7;
@@ -29,8 +35,11 @@ pub const MSG_INFORMATION_REQUEST: u8 = 11;
 // DHCPv6 Option Codes
 pub const OPTION_CLIENTID: u16 = 1;
 pub const OPTION_SERVERID: u16 = 2;
+pub const OPTION_IA_NA: u16 = 3;
+pub const OPTION_IA_TA: u16 = 4;
 pub const OPTION_DNS_SERVERS: u16 = 23;
 pub const OPTION_DOMAIN_LIST: u16 = 24;
+pub const OPTION_IA_PD: u16 = 25;
 
 /// Represents the DHCPv6 Header (4 bytes).
 #[repr(C)]
@@ -45,6 +54,12 @@ pub struct Dhcpv6Header {
 pub type Dhcpv6HeaderRef<'a> = Ref<&'a [u8], Dhcpv6Header>;
 
 impl Dhcpv6Header {
+    /// Fixed wire length of a DHCPv6 client/server header in bytes (RFC 8415).
+    pub const LEN: usize = {
+        assert!(size_of::<Self>() == 4);
+        4
+    };
+
     /// Parses a `Dhcpv6Header` from the beginning of the given byte slice.
     pub fn parse(bytes: &[u8]) -> Option<(Dhcpv6HeaderRef<'_>, &[u8])> {
         Ref::from_prefix(bytes).ok()
@@ -64,6 +79,12 @@ pub struct Dhcpv6OptionHeader {
 pub type Dhcpv6OptionHeaderRef<'a> = Ref<&'a [u8], Dhcpv6OptionHeader>;
 
 impl Dhcpv6OptionHeader {
+    /// Fixed wire length of a DHCPv6 option header in bytes (RFC 8415).
+    pub const LEN: usize = {
+        assert!(size_of::<Self>() == 4);
+        4
+    };
+
     /// Parses a `Dhcpv6OptionHeader` from the beginning of the given byte
     /// slice.
     pub fn parse(bytes: &[u8]) -> Option<(Dhcpv6OptionHeaderRef<'_>, &[u8])> {

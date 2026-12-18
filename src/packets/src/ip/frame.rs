@@ -26,7 +26,22 @@ pub const IP_P_HOPOPTS: u8 = 0;
 pub const IP_P_ICMP: u8 = 1;
 pub const IP_P_TCP: u8 = 6;
 pub const IP_P_UDP: u8 = 17;
+pub const IP_P_IPV6_FRAG: u8 = 44;
 pub const IP_P_ICMPV6: u8 = 58;
+
+/// Wire length of an IPv4 address in bytes.
+pub const IPV4_ADDR_LEN: usize = 4;
+/// Wire length of an IPv6 address in bytes.
+pub const IPV6_ADDR_LEN: usize = 16;
+/// IPv4 and IPv6 fragment offset granularity in bytes (RFC 791, RFC 8200).
+pub const IP_FRAG_OFFSET_UNIT: usize = 8;
+/// Default unicast IPv4 TTL and IPv6 hop limit (IANA / RFC 1700).
+pub const DEFAULT_IP_HOP_LIMIT: u8 = 64;
+/// IPv4 "More Fragments" flag bit in `flags_fragment_offset` (RFC 791).
+pub const IPV4_FLAG_MORE_FRAGS: u16 = 0x2000;
+const IP_FRAG_OFFSET_MASK: u16 = 0x1fff;
+/// Minimum IPv6 link MTU in bytes (RFC 8200 section 5).
+pub const IPV6_MIN_MTU: usize = 1280;
 
 /// Represents the IPv4 header.
 #[derive(FromBytes, IntoBytes, Unaligned, KnownLayout, Immutable, Debug)]
@@ -45,6 +60,12 @@ pub struct Ipv4Header {
 }
 
 impl Ipv4Header {
+    /// Minimum wire length of an IPv4 header without options (RFC 791).
+    pub const LEN: usize = {
+        assert!(size_of::<Self>() == 20);
+        20
+    };
+
     /// Parses an `Ipv4Header` from the beginning of the given byte slice.
     ///
     /// Advances past any IPv4 header options (`header_length() > 20`) and clips
@@ -77,6 +98,16 @@ impl Ipv4Header {
         (self.ihl() * 4) as usize
     }
 
+    /// Returns true if the IPv4 More Fragments (MF) flag is set.
+    pub const fn more_frags(&self) -> bool {
+        (self.flags_fragment_offset.get() & IPV4_FLAG_MORE_FRAGS) != 0
+    }
+
+    /// Returns the IPv4 fragment offset in bytes.
+    pub const fn frag_offset_bytes(&self) -> u16 {
+        (self.flags_fragment_offset.get() & IP_FRAG_OFFSET_MASK) * IP_FRAG_OFFSET_UNIT as u16
+    }
+
     /// Calculates and updates the header checksum.
     pub fn update_checksum(&mut self) {
         self.header_checksum = U16::new(0);
@@ -94,6 +125,78 @@ impl Ipv4Header {
         }
         self.header_checksum = U16::new(!sum as u16);
     }
+
+    /// Applies `update` to the IPv4 header at the start of `header_bytes` and
+    /// recomputes its checksum over all `header_length()` bytes (including IPv4
+    /// options).
+    ///
+    /// Unlike [`Self::update_checksum`], which hashes only the fixed 20-byte
+    /// header, this covers any trailing IPv4 options declared by IHL. Returns
+    /// `false` without invoking `update` if `header_bytes` is shorter than its
+    /// declared header length, version is not 4, or IHL is smaller than 5; also
+    /// returns `false` without modifying `header_bytes` if `update` sets a non-4
+    /// version or out-of-range IHL.
+    #[must_use]
+    pub fn update_with_checksum(header_bytes: &mut [u8], update: impl FnOnce(&mut Self)) -> bool {
+        let total_len = header_bytes.len();
+        let Ok((mut hdr, _)) = Self::read_from_prefix(header_bytes) else {
+            return false;
+        };
+        let initial_len = hdr.header_length();
+        if hdr.version() != 4 || initial_len < Self::LEN || total_len < initial_len {
+            return false;
+        }
+        update(&mut hdr);
+        let hdr_len = hdr.header_length();
+        if hdr.version() != 4 || hdr_len < Self::LEN || total_len < hdr_len {
+            return false;
+        }
+        hdr.header_checksum.set(0);
+        let Ok((dst, _)) = Self::mut_from_prefix(header_bytes) else {
+            return false;
+        };
+        *dst = hdr;
+        let Some(full_header) = header_bytes.get(..hdr_len) else {
+            return false;
+        };
+        let csum = crate::utils::checksum::ipv4_checksum(full_header);
+        let Ok((dst, _)) = Self::mut_from_prefix(header_bytes) else {
+            return false;
+        };
+        dst.header_checksum.set(csum);
+        true
+    }
+}
+
+/// Strictly validated IPv4 packet view backed by the original slice.
+#[derive(Debug, Clone, Copy)]
+pub struct Ipv4Packet<'a> {
+    pub header: &'a Ipv4Header,
+    /// Full IPv4 header slice including any options (length `header.header_length()`).
+    pub header_bytes: &'a [u8],
+    pub payload: &'a [u8],
+}
+
+impl<'a> Ipv4Packet<'a> {
+    /// Parses a complete IPv4 packet, rejecting wrong versions, short headers,
+    /// and slices shorter than `total_length` (while trimming trailing link
+    /// padding).
+    pub fn parse(bytes: &'a [u8]) -> Option<Self> {
+        let (header, _) = Ipv4Header::ref_from_prefix(bytes).ok()?;
+        let header_len = header.header_length();
+        let total_len = usize::from(header.total_length.get());
+        if header.version() != 4 || header_len < Ipv4Header::LEN || total_len < header_len {
+            return None;
+        }
+        let header_bytes = bytes.get(..header_len)?;
+        let payload = bytes.get(header_len..total_len)?;
+        Some(Self { header, header_bytes, payload })
+    }
+
+    /// Returns true when the IPv4 header checksum (including any options) is valid.
+    pub fn verify_checksum(&self) -> bool {
+        crate::utils::checksum::ipv4_checksum(self.header_bytes) == 0
+    }
 }
 
 /// Represents the IPv6 header.
@@ -109,6 +212,12 @@ pub struct Ipv6Header {
 }
 
 impl Ipv6Header {
+    /// Fixed wire length of an IPv6 header in bytes (RFC 8200).
+    pub const LEN: usize = {
+        assert!(size_of::<Self>() == 40);
+        40
+    };
+
     /// Parses an `Ipv6Header` from the beginning of the given byte slice.
     ///
     /// Clips the returned payload slice to `payload_length` so trailing
@@ -137,10 +246,100 @@ impl Ipv6Header {
             version_tc_fl: U32::new(0x6000_0000), // Version 6
             payload_length: U16::new(0),
             next_header,
-            hop_limit: 64,
+            hop_limit: DEFAULT_IP_HOP_LIMIT,
             source_addr,
             dest_addr,
         }
+    }
+}
+
+/// Strictly validated IPv6 packet view backed by the original slice.
+#[derive(Debug, Clone, Copy)]
+pub struct Ipv6Packet<'a> {
+    pub header: &'a Ipv6Header,
+    pub payload: &'a [u8],
+}
+
+impl<'a> Ipv6Packet<'a> {
+    /// Parses a complete IPv6 packet, rejecting wrong versions and slices
+    /// shorter than `Ipv6Header::LEN + payload_length` (while trimming
+    /// trailing link padding).
+    pub fn parse(bytes: &'a [u8]) -> Option<Self> {
+        let (header, rest) = Ipv6Header::ref_from_prefix(bytes).ok()?;
+        if header.version() != 6 {
+            return None;
+        }
+        let payload = rest.get(..usize::from(header.payload_length.get()))?;
+        Some(Self { header, payload })
+    }
+}
+
+/// Leading IPv4 or IPv6 header decoded from a raw network-layer prefix.
+#[derive(Debug, Clone, Copy)]
+pub enum IpHeaderRef<'a> {
+    V4(&'a Ipv4Header),
+    V6(&'a Ipv6Header),
+}
+
+impl<'a> IpHeaderRef<'a> {
+    /// Parses a leading IPv4 or IPv6 header with a matching IP version nibble,
+    /// without requiring the full declared payload to be present. For IPv4,
+    /// rejects `ihl < 5`, slices shorter than `header_length()`, and
+    /// `total_length < header_length()`.
+    pub fn parse_prefix(bytes: &'a [u8]) -> Option<Self> {
+        if let Ok((hdr, _)) = Ipv4Header::ref_from_prefix(bytes)
+            && hdr.version() == 4
+        {
+            let header_len = hdr.header_length();
+            let total_len = usize::from(hdr.total_length.get());
+            return (header_len >= Ipv4Header::LEN
+                && bytes.len() >= header_len
+                && total_len >= header_len)
+                .then_some(Self::V4(hdr));
+        }
+        if let Ok((hdr, _)) = Ipv6Header::ref_from_prefix(bytes)
+            && hdr.version() == 6
+        {
+            return Some(Self::V6(hdr));
+        }
+        None
+    }
+}
+
+/// Represents the IPv6 Fragment extension header (RFC 8200 section 4.5).
+#[derive(FromBytes, IntoBytes, Unaligned, KnownLayout, Immutable, Debug, Clone, Copy)]
+#[repr(C)]
+pub struct Ipv6FragmentHeader {
+    pub next_header: u8,
+    pub reserved: u8,
+    pub offset_and_flags: U16<NetworkEndian>,
+    pub identification: U32<NetworkEndian>,
+}
+
+impl Ipv6FragmentHeader {
+    /// Fixed wire length of an IPv6 Fragment extension header in bytes.
+    pub const LEN: usize = {
+        assert!(size_of::<Self>() == 8);
+        8
+    };
+
+    /// Encodes a fragment header from an offset in 8-octet units, returning
+    /// `None` if `offset_units` exceeds the 13-bit wire field (`0x1fff`).
+    pub const fn try_new(
+        next_header: u8,
+        offset_units: u16,
+        more_frags: bool,
+        identification: u32,
+    ) -> Option<Self> {
+        if offset_units > IP_FRAG_OFFSET_MASK {
+            return None;
+        }
+        Some(Self {
+            next_header,
+            reserved: 0,
+            offset_and_flags: U16::new((offset_units << 3) | more_frags as u16),
+            identification: U32::new(identification),
+        })
     }
 }
 
@@ -293,5 +492,121 @@ mod tests {
 
         assert_eq!(header.payload_length.get(), 4);
         assert_eq!(payload, &[0x01, 0x02, 0x03, 0x04]);
+    }
+
+    fn sample_ipv4_packet() -> [u8; 26] {
+        [
+            0x45, 0x00, 0x00, 0x18, 0x12, 0x34, 0x20, 0x03, 0x40, 0x11, 0x00, 0x00, 10, 0, 2, 16,
+            198, 51, 100, 1, 0xde, 0xad, 0xbe, 0xef, 0x99, 0x99,
+        ]
+    }
+
+    fn sample_ipv6_packet() -> [u8; 46] {
+        let mut v6 = [0u8; 46];
+        v6[0] = 0x60;
+        v6[5] = 4;
+        v6[6] = IP_P_UDP;
+        v6[40..44].copy_from_slice(&[1, 2, 3, 4]);
+        v6
+    }
+
+    #[test]
+    fn test_ipv4_packet_parse_trims_padding_and_reads_fragments() {
+        let v4 = sample_ipv4_packet();
+        let pkt = Ipv4Packet::parse(&v4).expect("valid v4");
+        assert_eq!(pkt.payload, &[0xde, 0xad, 0xbe, 0xef]);
+        assert!(pkt.header.more_frags());
+        assert_eq!(pkt.header.frag_offset_bytes(), 24);
+    }
+
+    #[test]
+    fn test_ipv4_packet_parse_rejects_truncated_and_wrong_version() {
+        let v4 = sample_ipv4_packet();
+        let mut wrong_ver = v4;
+        wrong_ver[0] = 0x65;
+        let mut short_ihl = v4;
+        short_ihl[0] = 0x44;
+        let mut total_below_ihl = v4;
+        total_below_ihl[2..4].copy_from_slice(&19u16.to_be_bytes());
+        let mut truncated_opts = v4;
+        truncated_opts[0] = 0x47; // IHL=7 (28-byte header) in a 26-byte buffer
+        truncated_opts[2..4].copy_from_slice(&28u16.to_be_bytes());
+        for (label, raw) in [
+            ("truncated", &v4[..23]),
+            ("wrong_version", wrong_ver.as_slice()),
+            ("short_ihl", short_ihl.as_slice()),
+            ("total_below_ihl", total_below_ihl.as_slice()),
+            ("truncated_opts", truncated_opts.as_slice()),
+        ] {
+            assert!(Ipv4Packet::parse(raw).is_none(), "{label}");
+        }
+    }
+
+    #[test]
+    fn test_ipv6_packet_parse_trims_padding() {
+        let v6 = sample_ipv6_packet();
+        let pkt = Ipv6Packet::parse(&v6).expect("valid v6");
+        assert_eq!(pkt.payload, &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn test_ipv6_packet_parse_rejects_truncated_and_wrong_version() {
+        let v6 = sample_ipv6_packet();
+        let mut wrong_ver = v6;
+        wrong_ver[0] = 0x40;
+        for (label, raw) in [("truncated", &v6[..43]), ("wrong_version", wrong_ver.as_slice())] {
+            assert!(Ipv6Packet::parse(raw).is_none(), "{label}");
+        }
+    }
+
+    #[test]
+    fn test_ip_header_ref_parse_prefix_accepts_valid_headers() {
+        let v4 = sample_ipv4_packet();
+        let v6 = sample_ipv6_packet();
+        assert!(matches!(IpHeaderRef::parse_prefix(&v4[..20]), Some(IpHeaderRef::V4(_))));
+        assert!(matches!(IpHeaderRef::parse_prefix(&v6[..40]), Some(IpHeaderRef::V6(_))));
+    }
+
+    #[test]
+    fn test_ip_header_ref_parse_prefix_rejects_invalid_headers() {
+        let mut short_v6 = sample_ipv4_packet();
+        short_v6[0] = 0x65;
+        let mut short_ihl = sample_ipv4_packet();
+        short_ihl[0] = 0x44;
+        let mut truncated_opts = [0u8; 22];
+        truncated_opts[..20].copy_from_slice(&sample_ipv4_packet()[..20]);
+        truncated_opts[0] = 0x46;
+        truncated_opts[3] = 28;
+        let mut short_total = sample_ipv4_packet();
+        short_total[3] = 16;
+        for (label, raw) in [
+            ("short_v6", &short_v6[..20]),
+            ("short_ihl", &short_ihl[..20]),
+            ("truncated_opts", truncated_opts.as_slice()),
+            ("short_total", &short_total[..20]),
+        ] {
+            assert!(IpHeaderRef::parse_prefix(raw).is_none(), "{label}");
+        }
+    }
+
+    #[test]
+    fn test_ipv4_packet_verify_checksum_includes_options() {
+        let mut raw = [0u8; 28];
+        raw[..20].copy_from_slice(&sample_ipv4_packet()[..20]);
+        raw[0] = 0x46;
+        raw[3] = 28;
+        raw[20..24].copy_from_slice(&[0x01, 0x01, 0x01, 0x00]);
+        let csum = crate::utils::checksum::ipv4_checksum(&raw[..24]);
+        raw[10..12].copy_from_slice(&csum.to_be_bytes());
+        assert!(Ipv4Packet::parse(&raw).expect("valid v4").verify_checksum());
+        raw[21] ^= 0xff;
+        assert!(!Ipv4Packet::parse(&raw).expect("valid v4").verify_checksum());
+    }
+
+    #[test]
+    fn test_ipv6_fragment_header_try_new_encodes_and_checks_bounds() {
+        let frag = Ipv6FragmentHeader::try_new(IP_P_UDP, 5, true, 0x0102_0304).expect("valid frag");
+        assert_eq!(frag.as_bytes(), &[IP_P_UDP, 0, 0x00, 0x29, 0x01, 0x02, 0x03, 0x04]);
+        assert!(Ipv6FragmentHeader::try_new(IP_P_UDP, 8192, false, 1).is_none());
     }
 }

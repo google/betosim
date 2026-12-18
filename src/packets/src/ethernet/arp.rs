@@ -37,6 +37,12 @@ pub struct ArpPacket {
 }
 
 impl ArpPacket {
+    /// Wire length of an Ethernet/IPv4 ARP packet in bytes (RFC 826).
+    pub const LEN: usize = {
+        assert!(size_of::<Self>() == 28);
+        28
+    };
+
     /// Parses an `ArpPacket` from the beginning of the given byte slice.
     pub fn parse(bytes: &[u8]) -> Option<Ref<&[u8], ArpPacket>> {
         Ref::from_prefix(bytes).ok().map(|(r, _)| r)

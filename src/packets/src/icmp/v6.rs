@@ -21,6 +21,9 @@ use zerocopy::{
 
 use crate::utils::general::ParseResult;
 
+/// Lowest informational ICMPv6 message type; types below 128 are errors (RFC 4443 section 2.1).
+pub const ICMPV6_INFO_TYPE_MIN: u8 = 128;
+
 /// Represents the ICMPv6 header.
 #[derive(FromBytes, IntoBytes, Unaligned, KnownLayout, Immutable, Debug)]
 #[repr(C)]
@@ -37,11 +40,25 @@ pub struct Icmpv6Header {
 }
 
 impl Icmpv6Header {
+    /// Fixed wire length of an ICMPv6 header in bytes (RFC 4443).
+    pub const LEN: usize = {
+        assert!(size_of::<Self>() == 8);
+        8
+    };
+
     /// Parses an `Icmpv6Header` from the beginning of the given byte slice.
     ///
     /// Returns a reference to the header and a slice for the remaining bytes.
     pub fn parse(bytes: &[u8]) -> Option<ParseResult<'_, Icmpv6Header>> {
         Ref::from_prefix(bytes).ok()
+    }
+
+    /// Returns the recognized [`Icmpv6Type`] for `self.icmpv6_type`, if known.
+    ///
+    /// Note that RFC 4443 classifies *all* types below [`ICMPV6_INFO_TYPE_MIN`]
+    /// as errors, including unassigned values for which this returns `None`.
+    pub const fn msg_type(&self) -> Option<Icmpv6Type> {
+        Icmpv6Type::from_u8(self.icmpv6_type)
     }
 
     /// Returns the echo fields (identifier, sequence number) if this is an Echo
@@ -141,6 +158,35 @@ pub enum Icmpv6Type {
     RouterAdvertisement = 134,
     NeighborSolicitation = 135,
     NeighborAdvertisement = 136,
+    Redirect = 137,
+}
+
+impl Icmpv6Type {
+    /// Converts a raw ICMPv6 wire type byte into a recognized [`Icmpv6Type`].
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::DestinationUnreachable),
+            2 => Some(Self::PacketTooBig),
+            3 => Some(Self::TimeExceeded),
+            4 => Some(Self::ParameterProblem),
+            128 => Some(Self::EchoRequest),
+            129 => Some(Self::EchoReply),
+            133 => Some(Self::RouterSolicitation),
+            134 => Some(Self::RouterAdvertisement),
+            135 => Some(Self::NeighborSolicitation),
+            136 => Some(Self::NeighborAdvertisement),
+            137 => Some(Self::Redirect),
+            _ => None,
+        }
+    }
+}
+
+impl TryFrom<u8> for Icmpv6Type {
+    type Error = u8;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::from_u8(value).ok_or(value)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,5 +277,32 @@ mod tests {
         header.set_ra_fields(64, 0x80, 1800);
         assert_eq!(header.ra_fields(), (64, 0x80, 1800));
         assert_eq!(header.rest, [64, 0x80, 0x07, 0x08]);
+    }
+
+    #[test]
+    fn test_icmpv6_type_try_from() {
+        for (raw, expected) in [
+            (1, Icmpv6Type::DestinationUnreachable),
+            (2, Icmpv6Type::PacketTooBig),
+            (3, Icmpv6Type::TimeExceeded),
+            (4, Icmpv6Type::ParameterProblem),
+            (128, Icmpv6Type::EchoRequest),
+            (129, Icmpv6Type::EchoReply),
+            (133, Icmpv6Type::RouterSolicitation),
+            (134, Icmpv6Type::RouterAdvertisement),
+            (135, Icmpv6Type::NeighborSolicitation),
+            (136, Icmpv6Type::NeighborAdvertisement),
+            (137, Icmpv6Type::Redirect),
+        ] {
+            assert_eq!(Icmpv6Type::try_from(raw), Ok(expected));
+        }
+        assert_eq!(Icmpv6Type::try_from(100), Err(100));
+    }
+
+    #[test]
+    fn test_icmpv6_header_msg_type() {
+        let bytes = [Icmpv6Type::NeighborSolicitation as u8, 0, 0, 0, 0, 0, 0, 0];
+        let (header, _) = Icmpv6Header::parse(&bytes).expect("valid icmpv6 header");
+        assert_eq!(header.msg_type(), Some(Icmpv6Type::NeighborSolicitation));
     }
 }

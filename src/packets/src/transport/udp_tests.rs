@@ -78,3 +78,69 @@ fn test_udp_header_zero_length_pass_through() {
     assert_eq!(header.length.get(), 0);
     assert_eq!(payload, &[0xDE, 0xAD, 0xBE, 0xEF]);
 }
+
+#[test]
+fn test_udp_datagram_parse_valid() {
+    let bytes = [0x30, 0x39, 0x00, 0x50, 0x00, 0x0C, 0x11, 0x22, 0xDE, 0xAD, 0xBE, 0xEF, 0x00];
+    let dgram = UdpDatagram::parse(&bytes).expect("valid udp");
+    assert_eq!(dgram.header.dest_port.get(), 80);
+    assert_eq!(dgram.raw, &bytes[..12]);
+    assert_eq!(dgram.payload, &[0xDE, 0xAD, 0xBE, 0xEF]);
+}
+
+#[test]
+fn test_udp_datagram_parse_rejects_short_and_zero_len() {
+    let truncated = [0x30, 0x39, 0x00, 0x50, 0x00, 0x0C, 0x11, 0x22, 0xDE, 0xAD, 0xBE];
+    let zero_len = [0x30, 0x39, 0x00, 0x50, 0x00, 0x00, 0x00, 0x00];
+    let below_hdr = [0x30, 0x39, 0x00, 0x50, 0x00, 0x06, 0x00, 0x00];
+    for (label, raw) in [
+        ("truncated", truncated.as_slice()),
+        ("zero_len", zero_len.as_slice()),
+        ("below_hdr", below_hdr.as_slice()),
+    ] {
+        assert!(UdpDatagram::parse(raw).is_none(), "{label}");
+    }
+}
+
+#[test]
+fn test_udp_datagram_verify_checksum_v4() {
+    let src = Ipv4Addr::new(10, 0, 2, 16);
+    let dst = Ipv4Addr::new(198, 51, 100, 1);
+    let mut raw = [0x30, 0x39, 0x00, 0x50, 0x00, 0x0C, 0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF];
+    let csum = udp_checksum(&raw, src, dst);
+    raw[6..8].copy_from_slice(&csum.to_be_bytes());
+    assert!(UdpDatagram::parse(&raw).expect("valid").verify_checksum_v4(src, dst));
+    raw[11] ^= 0x01;
+    assert!(!UdpDatagram::parse(&raw).expect("valid").verify_checksum_v4(src, dst));
+}
+
+#[test]
+fn test_udp_datagram_verify_checksum_v6() {
+    let src = Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0x16);
+    let dst = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+    let mut raw = [0x30, 0x39, 0x00, 0x50, 0x00, 0x0C, 0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF];
+    let csum = udp_checksum_v6(&raw, src, dst);
+    raw[6..8].copy_from_slice(&csum.to_be_bytes());
+    assert!(UdpDatagram::parse(&raw).expect("valid").verify_checksum_v6(src, dst));
+    raw[11] ^= 0x01;
+    assert!(!UdpDatagram::parse(&raw).expect("valid").verify_checksum_v6(src, dst));
+}
+
+#[test]
+fn test_udp_datagram_verify_checksum_v4_accepts_zero() {
+    let src = Ipv4Addr::new(10, 0, 2, 16);
+    let dst = Ipv4Addr::new(198, 51, 100, 1);
+    let raw = [0x30, 0x39, 0x00, 0x50, 0x00, 0x0C, 0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF];
+    assert!(UdpDatagram::parse(&raw).expect("valid").verify_checksum_v4(src, dst));
+}
+
+#[test]
+fn test_udp_datagram_verify_checksum_v6_rejects_zero() {
+    // 0xFFFF-sum witness where `udp_checksum_v6` normalizes 0 to `u16::MAX`.
+    let witness = [0xff, 0xde, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00];
+    assert!(
+        !UdpDatagram::parse(&witness)
+            .expect("valid")
+            .verify_checksum_v6(Ipv6Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED)
+    );
+}

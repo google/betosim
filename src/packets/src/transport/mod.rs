@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod dhcp;
 pub mod dhcpv6;
 pub mod dns;
 pub mod dns_builder;
@@ -22,6 +23,7 @@ pub mod udp;
 pub mod udp_builder;
 pub mod udp_json;
 
+pub use dhcp::*;
 pub use dhcpv6::*;
 pub use dns::*;
 pub use dns_builder::*;

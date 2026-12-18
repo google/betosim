@@ -77,3 +77,53 @@ fn test_tcp_header_too_short() {
     ];
     assert!(TcpHeader::parse(&bytes_long_header).is_none());
 }
+
+const SAMPLE_TCP_SEGMENT: [u8; 28] = [
+    0x00, 0x50, 0xC0, 0x14, 0x12, 0x34, 0x56, 0x79, 0x9A, 0xBC, 0xDE, 0xF0, 0x60, 0x10, 0x72, 0x10,
+    0xAB, 0xCD, 0x00, 0x00, 0x02, 0x04, 0x05, 0xB4, 0xDE, 0xAD, 0xBE, 0xEF,
+];
+
+#[test]
+fn test_tcp_segment_parse_valid() {
+    let seg = TcpSegment::parse(&SAMPLE_TCP_SEGMENT).expect("valid tcp");
+    assert_eq!(seg.header.source_port.get(), 80);
+    assert_eq!(seg.options, &[0x02, 0x04, 0x05, 0xB4]);
+    assert_eq!(seg.payload, &[0xDE, 0xAD, 0xBE, 0xEF]);
+}
+
+#[test]
+fn test_tcp_segment_parse_rejects_short_header() {
+    let mut short_offset = SAMPLE_TCP_SEGMENT;
+    short_offset[12] = 0x40;
+    for (label, raw) in
+        [("short_offset", short_offset.as_slice()), ("truncated_opts", &SAMPLE_TCP_SEGMENT[..23])]
+    {
+        assert!(TcpSegment::parse(raw).is_none(), "{label}");
+    }
+}
+
+#[test]
+fn test_tcp_segment_verify_checksum_v4() {
+    let src = Ipv4Addr::new(10, 0, 2, 16);
+    let dst = Ipv4Addr::new(198, 51, 100, 1);
+    let mut raw = SAMPLE_TCP_SEGMENT;
+    raw[16..18].fill(0);
+    let csum = tcp_checksum(&raw, src, dst);
+    raw[16..18].copy_from_slice(&csum.to_be_bytes());
+    assert!(TcpSegment::parse(&raw).expect("valid").verify_checksum_v4(src, dst));
+    raw[27] ^= 0x01;
+    assert!(!TcpSegment::parse(&raw).expect("valid").verify_checksum_v4(src, dst));
+}
+
+#[test]
+fn test_tcp_segment_verify_checksum_v6() {
+    let src = Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0x16);
+    let dst = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+    let mut raw = SAMPLE_TCP_SEGMENT;
+    raw[16..18].fill(0);
+    let csum = tcp_checksum_v6(&raw, src, dst);
+    raw[16..18].copy_from_slice(&csum.to_be_bytes());
+    assert!(TcpSegment::parse(&raw).expect("valid").verify_checksum_v6(src, dst));
+    raw[27] ^= 0x01;
+    assert!(!TcpSegment::parse(&raw).expect("valid").verify_checksum_v6(src, dst));
+}
