@@ -88,13 +88,33 @@ class RunLsanTestsTest(unittest.TestCase):
           lsan.DEFAULT_LSAN_OPTIONS,
       )
 
+  def test_main_uses_default_crates_when_omitted(self):
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        mock.patch.dict(lsan.os.environ, {}, clear=True),
+    ):
+      fake_lsan = Path(tmp) / "liblsan.so.0"
+      fake_lsan.write_text("", encoding="utf-8")
+      proc = subprocess.CompletedProcess(args=[], returncode=0)
+      with mock.patch.object(
+          lsan.subprocess, "run", autospec=True, return_value=proc
+      ) as mock_run:
+        rc = lsan.main(["--lsan-lib", str(fake_lsan)])
+      self.assertEqual(rc, 0)
+      cmd = mock_run.call_args.args[0]
+      self.assertEqual(
+          cmd[-7:],
+          ["--offline", "-p", "rootcanal", "-p", "ap-actor", "-p", "daemon"],
+      )
+
   def test_runner_command_propagates_env_to_subprocess(self):
     with tempfile.TemporaryDirectory() as tmp:
       out_file = Path(tmp) / "env.txt"
       stub = Path(tmp) / "stub.sh"
       stub.write_text(
           "#!/bin/sh\n"
-          f"printf '%s\\n%s\\n' \"$LD_PRELOAD\" \"$LSAN_OPTIONS\" > {str(out_file)!r}\n",
+          'printf \'%s\\n%s\\n\' "$LD_PRELOAD" "$LSAN_OPTIONS" >'
+          f" {str(out_file)!r}\n",
           encoding="utf-8",
       )
       stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
