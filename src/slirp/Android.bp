@@ -76,7 +76,6 @@ rust_test_host {
         "librand",
         "libserde",
         "libserde_json",
-        "libtempfile",
         "libtokio",
         "libzerocopy",
     ],

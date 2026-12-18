@@ -29,16 +29,6 @@ use super::{
     test_driver::SlirpTestDriver,
 };
 
-static TFTP_DIR_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-struct TempDirGuard(std::path::PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 const NON_DEFAULT_MAC: [u8; 6] = [0x02, 0x99, 0x88, 0x77, 0x66, 0x55];
 
 /// Helper to await the next IPv4 UDP downlink frame within 2 seconds.
@@ -168,69 +158,5 @@ async fn run_dns_non_default_mac_reply_test(backend: SlirpBackend) {
 async fn test_dns_non_default_mac_reply() {
     for backend in [SlirpBackend::CFfi, SlirpBackend::Native] {
         run_dns_non_default_mac_reply_test(backend).await;
-    }
-}
-
-// -----------------------------------------------------------------------------
-// 3. TFTP RRQ Non-Default MAC Reply Test
-// -----------------------------------------------------------------------------
-
-async fn run_tftp_non_default_mac_reply_test(backend: SlirpBackend) {
-    // Given a Slirp test driver running with a local TFTP root directory
-    let count = TFTP_DIR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temp_dir_path = std::env::temp_dir().join(format!(
-        "netsim_tftp_{}_{:?}_{}",
-        std::process::id(),
-        backend,
-        count
-    ));
-    std::fs::create_dir_all(&temp_dir_path).expect("Failed to create temp dir");
-    let temp_dir = TempDirGuard(temp_dir_path);
-    std::fs::write(temp_dir.0.join("pxelinux.0"), b"fake_pxelinux")
-        .expect("Failed to write TFTP payload");
-
-    let mut driver = SlirpTestDriver::new_with_tftp_dir(backend, temp_dir.0.clone()).await;
-    // And the guest has resolved the gateway MAC via ARP
-    let gw_mac = driver.resolve_gateway_mac(NON_DEFAULT_MAC, Ipv4Addr::new(10, 0, 2, 15)).await;
-
-    // When the guest sends a TFTP RRQ packet from a non-default MAC
-    let mut tftp_rrq = vec![0u8, 1];
-    tftp_rrq.extend_from_slice(b"pxelinux.0\0octet\0");
-
-    let rrq_packet = build_udp_packet_with_dst_mac(
-        &NON_DEFAULT_MAC,
-        &gw_mac,
-        &[10, 0, 2, 15],
-        &[10, 0, 2, 2],
-        55555,
-        69,
-        &tftp_rrq,
-    );
-    driver.send_packet(bytes::Bytes::from(rrq_packet)).await.expect("Failed to send TFTP RRQ");
-
-    // Then Slirp delivers TFTP DATA block 1 with destination MAC matching the non-default guest MAC
-    let reply_bytes = await_udp_reply(&mut driver).await;
-    let (eth_frame, eth_payload) =
-        EthernetFrame::parse(&reply_bytes).expect("Failed to parse Ethernet frame");
-    assert_eq!(eth_frame.dst_addr.bytes, NON_DEFAULT_MAC);
-    assert_eq!(eth_frame.src_addr.bytes, gw_mac);
-
-    let (_, ipv4_payload) = Ipv4Header::parse(eth_payload).expect("Failed to parse IPv4 header");
-    let (_, udp_payload) =
-        netsim_packets::UdpHeader::parse(ipv4_payload).expect("Failed to parse UDP header");
-
-    assert_eq!(
-        &udp_payload[..4],
-        &[0x00, 0x03, 0x00, 0x01],
-        "Expected TFTP DATA (opcode=3) block 1"
-    );
-    assert_eq!(&udp_payload[4..], b"fake_pxelinux", "Expected TFTP payload to match");
-}
-
-// Scenario: Route TFTP DATA reply to non-default guest MAC address
-#[tokio::test]
-async fn test_tftp_non_default_mac_reply() {
-    for backend in [SlirpBackend::CFfi, SlirpBackend::Native] {
-        run_tftp_non_default_mac_reply_test(backend).await;
     }
 }

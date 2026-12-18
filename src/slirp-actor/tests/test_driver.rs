@@ -109,20 +109,6 @@ impl SlirpTestDriver {
         Self::new_with_config(backend, slirp_actor::SlirpConfig::default(), host_dns).await
     }
 
-    /// Creates a new SlirpTestDriver with a TFTP root directory.
-    pub async fn new_with_tftp_dir(backend: SlirpBackend, tftp_dir: std::path::PathBuf) -> Self {
-        let mut config = slirp_actor::SlirpConfig::default();
-        #[cfg(not(feature = "cuttlefish"))]
-        {
-            config.tftp_path = Some(tftp_dir);
-        }
-        #[cfg(feature = "cuttlefish")]
-        {
-            config.tftp_root = Some(tftp_dir);
-        }
-        Self::new_with_config(backend, config, None).await
-    }
-
     /// Resolves the active backend's gateway MAC via ARP and populates C `libslirp`'s
     /// ARP cache for `guest_mac`.
     pub async fn resolve_gateway_mac(

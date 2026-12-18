@@ -43,13 +43,10 @@ fn to_native_config(config: &libslirp_rs::SlirpConfig) -> slirp::Config {
         guest_ipv4: config.vdhcp_start,
         host_ipv6: config.vhost6,
         guest_ipv6,
-        boot_file: config.bootfile.clone(),
-        tftp_server_name: config.tftp_server_name.clone(),
         domain_name: config.vdomainname.clone(),
         dns_search,
         client_hostname: config.vhostname.clone(),
         dns_servers,
-        tftp_root: config.tftp_path.clone(),
         ..Default::default()
     }
 }

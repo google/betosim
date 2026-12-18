@@ -24,7 +24,6 @@ pub enum Topic {
     Icmp = 1 << 2,
     Dhcp = 1 << 3,
     Dns = 1 << 4,
-    Tftp = 1 << 5,
     Arp = 1 << 6,
 }
 
@@ -40,7 +39,6 @@ impl Topic {
             "icmp" => Some(Self::Icmp),
             "dhcp" => Some(Self::Dhcp),
             "dns" => Some(Self::Dns),
-            "tftp" => Some(Self::Tftp),
             "arp" => Some(Self::Arp),
             _ => None,
         }

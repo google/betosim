@@ -26,12 +26,8 @@ mod packet;
 mod tcp;
 
 mod logging;
-mod tftp;
 mod udp;
 mod utils;
-
-#[cfg(test)]
-mod tests;
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -44,7 +40,7 @@ use logging::slirp_debug;
 use netsim_packets::{
     DHCP_SERVER_PORT, DHCPV6_SERVER_PORT, DNS_PORT, EthernetFrame, EthernetPacket, IP_P_ICMP,
     IP_P_ICMPV6, IP_P_TCP, IP_P_UDP, Icmpv6Header, Ipv4Builder, Ipv4Header, Ipv6Builder,
-    Ipv6Header, MacAddr, TFTP_PORT, UdpBuilder, ether_type,
+    Ipv6Header, MacAddr, UdpBuilder, ether_type,
 };
 use serde::{Deserialize, Serialize};
 use utils::{clock, timers};
@@ -61,7 +57,6 @@ use crate::{
     ndp::NdpTable,
     packet::{IpPacket, NetworkPacket, ParsedPacket, TransportPacket},
     tcp::{State, TcpManager},
-    tftp::TftpManager,
     timers::{TimerEvent, TimerManager},
     udp::UdpManager,
 };
@@ -89,7 +84,6 @@ pub struct Slirp {
     dhcpv6_manager: Dhcpv6Manager,
     timer_manager: TimerManager,
     reassembler: Reassembler,
-    tftp_manager: TftpManager,
     dns_proxy: DnsProxy,
 }
 
@@ -119,7 +113,6 @@ impl Slirp {
             icmp_manager: IcmpManager::new(),
             icmpv6_manager: Icmpv6Manager::new(),
             dhcpv6_manager: Dhcpv6Manager::new(),
-            tftp_manager: TftpManager::new(),
             dns_proxy: DnsProxy::new(),
             timer_manager,
             reassembler: Reassembler::new(),
@@ -573,24 +566,6 @@ impl Slirp {
         let src_addr = SocketAddr::new(src_ip, src_port);
         let dst_addr = SocketAddr::new(dest_ip, dest_port);
 
-        // 1a. Handle TFTP
-        if dest_port == TFTP_PORT || self.tftp_manager.has_session_with_tid(dest_port) {
-            let guest_mac = match packet.ethernet {
-                EthernetPacket::Untagged { frame, .. } | EthernetPacket::Vlan { frame, .. } => {
-                    frame.src_addr
-                }
-            };
-            self.tftp_manager.handle_packet(
-                responses,
-                &self.config,
-                udp_payload,
-                src_addr,
-                dest_port,
-                guest_mac,
-            );
-            return;
-        }
-
         // 2. Handle DNS Redirection
         if is_to_gateway && dest_port == DNS_PORT {
             use crate::dns::DnsQueryResult;
@@ -782,7 +757,6 @@ impl Slirp {
         self.tcp_manager.set_gateway_ipv6(self.config.host_ipv6);
         self.tcp_manager.guestfwd = Self::get_effective_guestfwd(&self.config);
         self.udp_manager = state.udp_manager;
-        self.tftp_manager = tftp::TftpManager::new();
         self.dns_proxy = dns::DnsProxy::new();
 
         // Reconstruct timers!

@@ -142,12 +142,7 @@ fn test_dhcp_discover_offer() {
 #[test]
 fn test_dhcp_offer_includes_config_options() {
     let mut dhcp_manager = DhcpManager::new();
-    let config = Config {
-        boot_file: Some("my_boot_file".to_string()),
-        domain_name: Some("example.com".to_string()),
-        tftp_server_name: Some("tftp.example.com".to_string()),
-        ..Default::default()
-    };
+    let config = Config { domain_name: Some("example.com".to_string()), ..Default::default() };
 
     let clock = MockClock::new();
     let discover_packet = create_discover_packet();
@@ -164,14 +159,8 @@ fn test_dhcp_offer_includes_config_options() {
 
     let options = parse_dhcp_options(&offer_dhcp.options);
 
-    // Assert Boot File (Option 67)
-    assert_eq!(options.get(&67).unwrap(), &config.boot_file.unwrap().into_bytes());
-
     // Assert Domain Name (Option 15)
     assert_eq!(options.get(&15).unwrap(), &config.domain_name.unwrap().into_bytes());
-
-    // Assert TFTP Server Name (Option 66)
-    assert_eq!(options.get(&66).unwrap(), &config.tftp_server_name.unwrap().into_bytes());
 }
 
 #[test]
@@ -393,11 +382,7 @@ fn test_dhcp_release() {
 #[test]
 fn test_bootp_legacy_request() {
     let mut dhcp_manager = DhcpManager::new();
-    let config = Config {
-        boot_file: Some("bootx64.efi".to_string()),
-        tftp_server_name: Some("tftp.server.local".to_string()),
-        ..Config::default()
-    };
+    let config = Config::default();
     let clock = MockClock::new();
     let mut responses = Vec::new();
 
@@ -415,18 +400,9 @@ fn test_bootp_legacy_request() {
     assert_eq!(reply_dhcp.op, 2); // BOOTREPLY
     assert_eq!(reply_dhcp.yiaddr, config.guest_ipv4.octets()); // assigned IP
 
-    // Verify legacy header fields are populated!
-    let file_str = std::str::from_utf8(&reply_dhcp.file).unwrap().trim_matches('\0');
-    assert_eq!(file_str, "bootx64.efi");
-
-    let sname_str = std::str::from_utf8(&reply_dhcp.sname).unwrap().trim_matches('\0');
-    assert_eq!(sname_str, "tftp.server.local");
-
-    // Verify options are also populated but do NOT contain Option 53!
+    // Verify options do NOT contain Option 53!
     let options = parse_dhcp_options(&reply_dhcp.options);
     assert!(!options.contains_key(&53)); // No DHCP Message Type!
-    assert_eq!(options.get(&67).unwrap(), b"bootx64.efi"); // Boot File option
-    assert_eq!(options.get(&66).unwrap(), b"tftp.server.local"); // TFTP Server option
 }
 
 #[test]
@@ -649,7 +625,7 @@ fn test_dhcp_release_non_existent_lease() {
 #[test]
 fn test_dhcp_bootp_existing_lease() {
     let mut dhcp_manager = DhcpManager::new();
-    let config = Config { boot_file: Some("boot.efi".to_string()), ..Config::default() };
+    let config = Config::default();
     let clock = MockClock::new();
     let mut responses = Vec::new();
 
@@ -832,30 +808,11 @@ fn test_dhcp_packet_set_options_payload_ends_in_255() {
 #[test]
 fn test_dhcp_option_builder_long_strings() {
     let mut packet = DhcpPacket::new_reply([1, 2, 3, 4], [0; 2], [0; 4], [0; 4], [0; 16], [0; 4]);
-    let mut config = Config {
-        domain_name: Some("a".repeat(300)),
-        boot_file: Some("b".repeat(300)),
-        tftp_server_name: Some("c".repeat(300)),
-        ..Config::default()
-    };
+    let config = Config { domain_name: Some("a".repeat(300)), ..Config::default() };
 
     packet.set_options(DhcpOptionBuilder::new().domain_options(&config));
     // Domain option code 15, length bounded to 255, End option 255 at index 257
     assert_eq!(packet.options[0], 15);
-    assert_eq!(packet.options[1], 255);
-    assert_eq!(packet.options[257], 255);
-
-    packet.set_options(DhcpOptionBuilder::new().boot_options(&config));
-    // TFTP server name code 66, length bounded to 255 (257 bytes); boot file exceeds remaining
-    // 307-byte capacity and is skipped, placing End option 255 at index 257.
-    assert_eq!(packet.options[0], 66);
-    assert_eq!(packet.options[1], 255);
-    assert_eq!(packet.options[257], 255);
-
-    config.tftp_server_name = None;
-    packet.set_options(DhcpOptionBuilder::new().boot_options(&config));
-    // Boot file code 67, length bounded to 255, End option 255 at index 257
-    assert_eq!(packet.options[0], 67);
     assert_eq!(packet.options[1], 255);
     assert_eq!(packet.options[257], 255);
 }

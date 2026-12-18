@@ -56,8 +56,6 @@ mod snapshot_test;
 mod tcp_options_test;
 #[cfg(test)]
 mod tcp_state_test;
-#[cfg(test)]
-mod tftp_test;
 
 use actor_framework::{ActorLifecycle, ActorService, BoxStream, Context};
 use futures::future::BoxFuture;

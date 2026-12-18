@@ -182,15 +182,12 @@ pub struct Config {
     pub host_ipv4: Ipv4Addr,
     pub guest_ipv6: Ipv6Addr,
     pub host_ipv6: Ipv6Addr,
-    pub boot_file: Option<String>,
-    pub tftp_server_name: Option<String>,
     pub domain_name: Option<String>,
     pub dns_search: Option<Vec<String>>,
     pub client_hostname: Option<String>,
     pub dns_servers: Vec<IpAddr>,
     pub guestfwd: Vec<GuestFwdRule>,
     pub hostfwd: Vec<HostFwdRule>,
-    pub tftp_root: Option<std::path::PathBuf>,
     pub socks5_proxy: Option<SocketAddr>,
     pub http_proxy: Option<String>,
     pub proxy_manager: Option<Arc<dyn ProxyManager>>,
@@ -208,15 +205,12 @@ impl std::fmt::Debug for Config {
             .field("host_ipv4", &self.host_ipv4)
             .field("guest_ipv6", &self.guest_ipv6)
             .field("host_ipv6", &self.host_ipv6)
-            .field("boot_file", &self.boot_file)
-            .field("tftp_server_name", &self.tftp_server_name)
             .field("domain_name", &self.domain_name)
             .field("dns_search", &self.dns_search)
             .field("client_hostname", &self.client_hostname)
             .field("dns_servers", &self.dns_servers)
             .field("guestfwd", &self.guestfwd)
             .field("hostfwd", &self.hostfwd)
-            .field("tftp_root", &self.tftp_root)
             .field("socks5_proxy", &self.socks5_proxy)
             .field("http_proxy", &self.http_proxy)
             .field("proxy_manager", &self.proxy_manager.is_some())
@@ -236,15 +230,12 @@ impl Default for Config {
             host_ipv4: Ipv4Addr::new(10, 0, 2, 2),
             guest_ipv6: "fec0::1".parse().unwrap(),
             host_ipv6: "fec0::2".parse().unwrap(),
-            boot_file: None,
-            tftp_server_name: None,
             domain_name: None,
             dns_search: None,
             client_hostname: None,
             dns_servers: vec![DEFAULT_DNS_SERVER],
             guestfwd: Vec::new(),
             hostfwd: Vec::new(),
-            tftp_root: None,
             socks5_proxy: None,
             http_proxy: None,
             proxy_manager: None,

@@ -166,16 +166,6 @@ impl DhcpOptionBuilder {
         }
         self
     }
-
-    pub fn boot_options(mut self, config: &Config) -> Self {
-        if let Some(tftp_server_name) = &config.tftp_server_name {
-            self = self.add_option(66, tftp_server_name.as_bytes());
-        }
-        if let Some(boot_file) = &config.boot_file {
-            self = self.add_option(67, boot_file.as_bytes());
-        }
-        self
-    }
 }
 
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
@@ -428,24 +418,7 @@ impl DhcpManager {
             config.host_ipv4.octets(),
         );
 
-        reply_packet.set_options(
-            DhcpOptionBuilder::new().network_config(config.host_ipv4).boot_options(config),
-        );
-
-        // Copy boot file and tftp server name to legacy header fields
-        if let Some(boot_file) = &config.boot_file {
-            let max_len = reply_packet.file.len().saturating_sub(1);
-            for (dst, &src) in reply_packet.file.iter_mut().take(max_len).zip(boot_file.as_bytes())
-            {
-                *dst = src;
-            }
-        }
-        if let Some(sname) = &config.tftp_server_name {
-            let max_len = reply_packet.sname.len().saturating_sub(1);
-            for (dst, &src) in reply_packet.sname.iter_mut().take(max_len).zip(sname.as_bytes()) {
-                *dst = src;
-            }
-        }
+        reply_packet.set_options(DhcpOptionBuilder::new().network_config(config.host_ipv4));
 
         self.send_packet(responses, config, &reply_packet);
     }
@@ -515,8 +488,7 @@ impl DhcpManager {
                 .message_type(msg_type)
                 .network_config(config.host_ipv4)
                 .domain_options(config)
-                .hostname(config)
-                .boot_options(config),
+                .hostname(config),
         );
         self.send_packet(responses, config, &reply_packet);
     }

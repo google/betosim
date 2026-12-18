@@ -27,9 +27,6 @@ netsim_rust_library(
         ],
         "//conditions:default": [],
     }),
-    test_deps = [
-        "@tempfile",
-    ],
     deps = [
         "//src/packets",
         "@bytes",

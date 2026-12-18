@@ -251,7 +251,7 @@ A related challenge is when a guest tries to connect to `127.0.0.1`. This addres
 - [x] **DHCP Server**
   - [x] Handle DHCP Discover/Request and send Offer/Ack.
   - [x] Manage a pool of IP address leases.
-  - [x] Support common DHCP options (`boot_file`, `domain_name`, etc.).
+  - [x] Support common DHCP options (`domain_name`, etc.).
   - [x] Send `DHCPNAK` for invalid requests.
   - [x] Support legacy BOOTP, `DHCPINFORM`, and `DHCPRELEASE` messages.
 - [x] **DNS Proxy**
@@ -267,9 +267,6 @@ A related challenge is when a guest tries to connect to `127.0.0.1`. This addres
   - [x] Implement configuration for guest forwarding rules.
   - [x] Intercept guest-initiated connections to a specific address.
   - [x] Forward the connection to a specified service on the host (e.g., `127.0.0.1`).
-- [x] **TFTP Server**
-  - [x] Implement a TFTP server to handle Read Requests (RRQ).
-  - [x] Include security checks to restrict file access to a TFTP root directory.
 
 ### Phase 6: Comprehensive IPv6 Support
 
@@ -391,4 +388,3 @@ Services built on top of the core networking stack to provide extra functionalit
 | **DHCPv4** | Fully featured DHCP server (`bootp.c`). | Stateful DHCPv4 server with MAC lease binding and domain options. | ✅ Complete |
 | **DNS Forwarding** | Intercepts UDP port 53 and forwards to host. | Intercepts UDP/TCP port 53 and proxies them to host DNS servers. | ✅ Complete |
 | **Port Forwarding** | Forwards host ports to the guest. | Implemented via `AcceptIncoming` API for host-initiated TCP. | 🟡 Partial |
-| **TFTP Server** | Built-in TFTP server for network booting. | Fully featured async TFTP server with block-by-block retransmission. | ✅ Complete |

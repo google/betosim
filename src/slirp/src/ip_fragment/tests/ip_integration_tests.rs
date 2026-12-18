@@ -3094,6 +3094,49 @@ fn test_udp_non_gateway_destination_not_rewritten_integration() {
 }
 
 #[test]
+fn test_udp_port_69_gateway_forwards_to_loopback_integration() {
+    // Scenario: UDP port 69 targeting the gateway is forwarded instead of
+    // intercepted as TFTP
+    // Given a running Slirp stack with default configuration
+    let mut world = World::new();
+
+    // When the guest sends a TFTP RRQ datagram to UDP port 69 on the gateway
+    let src_port = 54321;
+    let dst_port = netsim_packets::TFTP_PORT;
+    let rrq = b"\x00\x01pxelinux.0\x00octet\x00";
+    world.when_guest_sends_ipv4_udp(src_port, dst_port, rrq);
+
+    // Then the datagram forwards to host loopback port 69 without a TFTP error
+    world.then_udp_connection_established_and_written(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), dst_port),
+        src_port,
+        rrq,
+    );
+}
+
+#[test]
+fn test_udp_port_69_external_forwards_directly_integration() {
+    // Scenario: UDP port 69 targeting an external IP is forwarded directly
+    // instead of intercepted as TFTP
+    // Given a running Slirp stack with default configuration
+    let mut world = World::new();
+
+    // When the guest sends a TFTP RRQ datagram to UDP port 69 externally
+    let src_port = 54322;
+    let dst_port = netsim_packets::TFTP_PORT;
+    let dst_ip = Ipv4Addr::new(198, 51, 100, 1);
+    let rrq = b"\x00\x01pxelinux.0\x00octet\x00";
+    world.when_guest_sends_ipv4_udp_to(dst_ip, src_port, dst_port, rrq);
+
+    // Then the datagram forwards directly to the external destination
+    world.then_udp_connection_established_and_written(
+        SocketAddr::new(IpAddr::V4(dst_ip), dst_port),
+        src_port,
+        rrq,
+    );
+}
+
+#[test]
 fn test_udp_gateway_loopback_port_unreachable_ipv4_integration() {
     // Scenario: Guest sends IPv4 UDP packet to closed gateway port and receives
     // ICMP Port Unreachable

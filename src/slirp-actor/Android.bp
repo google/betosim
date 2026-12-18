@@ -127,7 +127,6 @@ rust_test_host {
         "tests/tcp_options_test.rs",
         "tests/tcp_state_test.rs",
         "tests/test_driver.rs",
-        "tests/tftp_test.rs",
         "tests/world.rs",
     ],
     features: [

@@ -34,8 +34,10 @@ message SlirpOptions {
   uint32 vprefixLen = 9;
   string vhost6 = 10;
   string vhostname = 11;
-  string tftpath = 12;
-  string bootfile = 13;
+  // Deprecated and unused; TFTP support has been removed from netsim.
+  string tftpath = 12 [deprecated = true];
+  // Deprecated and unused; TFTP support has been removed from netsim.
+  string bootfile = 13 [deprecated = true];
   string dhcpstart = 14;
   string dns = 15;
   string dns6 = 16;
