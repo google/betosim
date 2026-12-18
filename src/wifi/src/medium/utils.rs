@@ -26,6 +26,10 @@ const NL_MSG_HDR_LEN: usize = 16;
 const NLMSG_MIN_TYPE: u16 = 0x10;
 const NL_AUTO_SEQ: u16 = 0;
 const NL_AUTO_PORT: u32 = 0;
+const HWSIM_TX_STAT_ACK: u32 = 1 << 2;
+// Linux `struct hwsim_tx_rate` uses `s8` `idx = -1` (0xff) for unused slots,
+// and `mac80211` clears `count` to 0 (`struct ieee80211_tx_rate`).
+const UNUSED_TX_RATE: TxRate = TxRate { idx: (-1i8).cast_unsigned(), count: 0 };
 
 pub(super) fn create_hwsim_msg_with_attrs(
     frame: &HwsimFrame,
@@ -187,12 +191,19 @@ pub(super) fn build_tx_info(hwsim_msg: &HwsimMsg, acked: bool) -> WifiResult<Hws
     let hwsim_hdr = &hwsim_msg.hwsim_hdr;
     let nl_hdr = &hwsim_msg.nl_hdr;
     let mut new_attr_builder = HwsimAttrSet::builder();
-    const HWSIM_TX_STAT_ACK: u32 = 1 << 2;
 
     let raw_flags =
         attrs.flags.ok_or(WifiError::Internal(Box::from("Missing flags in HwsimAttrSet")))?;
     let tx_flags =
         if acked { raw_flags | HWSIM_TX_STAT_ACK } else { raw_flags & !HWSIM_TX_STAT_ACK };
+
+    let mut tx_info = attrs
+        .tx_info
+        .ok_or_else(|| WifiError::Internal(Box::from("Missing tx_info in HwsimAttrSet")))?;
+    if acked && let Some((first, rest)) = tx_info.split_first_mut() {
+        first.count = 1;
+        rest.fill(UNUSED_TX_RATE);
+    }
 
     new_attr_builder
         .transmitter(
@@ -206,12 +217,7 @@ pub(super) fn build_tx_info(hwsim_msg: &HwsimMsg, acked: bool) -> WifiResult<Hws
             attrs.cookie.ok_or(WifiError::Internal(Box::from("Missing cookie in HwsimAttrSet")))?,
         )
         .signal(attrs.signal.unwrap_or(SIGNAL))
-        .tx_info(
-            attrs
-                .tx_info
-                .ok_or(WifiError::Internal(Box::from("Missing tx_info in HwsimAttrSet")))?
-                .as_slice(),
-        );
+        .tx_info(tx_info.as_slice());
 
     let new_attr =
         new_attr_builder.build().map_err(|e| WifiError::Internal(Box::from(e.to_string())))?;
@@ -284,6 +290,35 @@ mod tests {
     const STA_MAC: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x01, 0x01]);
     const DST_MAC: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x01, 0x02]);
     const BSSID: MacAddress = MacAddress::new([0x00, 0x13, 0x10, 0x85, 0xfe, 0x01]);
+    const HWSIM_TX_CTL_REQ_TX_STATUS: u32 = 1 << 0;
+    const TEST_TX_MAC: [u8; 6] = [0x02, 0x15, 0xb2, 0x00, 0x01, 0x00];
+    const TEST_COOKIE: u64 = 42;
+    const MULTI_RATE_INPUT: [TxRate; 4] = [
+        TxRate { idx: 7, count: 4 },
+        TxRate { idx: 5, count: 3 },
+        TxRate { idx: 2, count: 2 },
+        TxRate { idx: 0xff, count: 0 },
+    ];
+
+    fn build_and_expect_tx_info(rates: &[TxRate], flags: u32, acked: bool) -> HwsimAttrSet {
+        let msg = construct_hwsim_msg(
+            &TEST_TX_MAC,
+            &[],
+            Some(&TEST_TX_MAC),
+            None,
+            None,
+            None,
+            Some(flags),
+            Some(TEST_COOKIE),
+            Some(rates),
+            None,
+            0,
+        )
+        .unwrap();
+        let tx_info_msg = build_tx_info(&msg, acked).unwrap();
+        assert_eq!(tx_info_msg.hwsim_hdr.hwsim_cmd, HwsimCmd::TxInfoFrame);
+        HwsimAttrSet::parse(&tx_info_msg.attributes).unwrap()
+    }
 
     #[test]
     fn test_ieee80211_to_ethernet_data_frame_returns_ethernet() {
@@ -325,5 +360,41 @@ mod tests {
         mgmt_raw[0] = 0x80;
         let mgmt = Ieee80211::decode(&mgmt_raw).unwrap();
         assert!(matches!(ieee80211_to_ethernet(&mgmt), Err(WifiError::Frame(_))));
+    }
+
+    #[test]
+    fn test_build_tx_info_acked_sets_first_count_and_marks_trailing_unused() {
+        let attrs = build_and_expect_tx_info(&MULTI_RATE_INPUT, HWSIM_TX_CTL_REQ_TX_STATUS, true);
+        assert_eq!(attrs.flags, Some(HWSIM_TX_CTL_REQ_TX_STATUS | HWSIM_TX_STAT_ACK));
+        assert_eq!(
+            attrs.tx_info.as_deref(),
+            Some(
+                [
+                    TxRate { idx: 7, count: 1 },
+                    TxRate { idx: 0xff, count: 0 },
+                    TxRate { idx: 0xff, count: 0 },
+                    TxRate { idx: 0xff, count: 0 },
+                ]
+                .as_slice()
+            )
+        );
+    }
+
+    #[test]
+    fn test_build_tx_info_nacked_preserves_rate_list() {
+        let attrs = build_and_expect_tx_info(
+            &MULTI_RATE_INPUT,
+            HWSIM_TX_CTL_REQ_TX_STATUS | HWSIM_TX_STAT_ACK,
+            false,
+        );
+        assert_eq!(attrs.flags, Some(HWSIM_TX_CTL_REQ_TX_STATUS));
+        assert_eq!(attrs.tx_info.as_deref(), Some(MULTI_RATE_INPUT.as_slice()));
+    }
+
+    #[test]
+    fn test_build_tx_info_acked_handles_empty_rate_list() {
+        let attrs = build_and_expect_tx_info(&[], HWSIM_TX_CTL_REQ_TX_STATUS, true);
+        assert_eq!(attrs.flags, Some(HWSIM_TX_CTL_REQ_TX_STATUS | HWSIM_TX_STAT_ACK));
+        assert_eq!(attrs.tx_info.as_deref(), Some([].as_slice()));
     }
 }

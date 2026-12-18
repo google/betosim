@@ -13,11 +13,13 @@
 // limitations under the License.
 
 use netsim_model::{ChipClient, ChipId, ChipUpdate, PoseUpdate, Position};
-use netsim_packets::MacAddress;
+use netsim_packets::{MacAddress, TxRate};
 
 use crate::world::{TEST_AP_PERM_MAC, World};
 
 const TEST_AP_ALIASED_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x03, 0xe9, 0x00];
+const DEFAULT_ORIGIN_TX_COOKIE: u64 = 42;
+const UNUSED_TX_RATE: TxRate = TxRate { idx: 0xff, count: 0 };
 
 async fn two_chip_world() -> (World, u32, u32, MacAddress, MacAddress) {
     let mut world = World::new().await;
@@ -97,4 +99,29 @@ async fn test_hosted_ap_aliased_set_tx_power_updates_downlink_rssi() {
     world.when_infra_transmits_unicast(0, "ch1-20dbm").await;
     // Then the guest chip hears the AP at the new downlink level
     assert_eq!(world.then_chip_receives_signal_dbm(0, b"ch1-20dbm").await, -20);
+}
+
+#[tokio::test]
+async fn test_default_origin_unicast_reports_single_attempt_and_minus_30_dbm() {
+    // Scenario: Default origin 2.4 GHz RX is -30 dBm and ACK uses one attempt
+    // Given two chips at the default origin with no signal overrides
+    let (mut world, _, _, _, _) = two_chip_world().await;
+    let rates =
+        [TxRate { idx: 7, count: 4 }, TxRate { idx: 5, count: 3 }, UNUSED_TX_RATE, UNUSED_TX_RATE];
+    // When chip 1 transmits unicast on 2412 MHz with multi-entry retry counts
+    world
+        .when_chip_transmits_unicast_with_tx_info(
+            0,
+            1,
+            "default-origin",
+            DEFAULT_ORIGIN_TX_COOKIE,
+            &rates,
+        )
+        .await;
+    // Then chip 2 hears -30 dBm and the ACK marks only the first rate used
+    assert_eq!(world.then_chip_receives_signal_dbm(1, b"default-origin").await, -30);
+    assert_eq!(
+        world.then_chip_receives_acked_tx_rates(0, DEFAULT_ORIGIN_TX_COOKIE).await,
+        [TxRate { idx: 7, count: 1 }, UNUSED_TX_RATE, UNUSED_TX_RATE, UNUSED_TX_RATE]
+    );
 }

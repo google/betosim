@@ -34,11 +34,11 @@ use netsim_packets::{
     EAP_CODE_REQUEST, EAP_TYPE_IDENTITY, EAPOL_KEY_DESC_TYPE_RSN, EAPOL_TYPE_KEY,
     EAPOL_TYPE_PACKET, EAPOL_TYPE_START, EAPOL_VERSION, EapHeader, EapolHeader, EapolKeyFrame,
     EthernetFrame, FineTimingMeasurement, FrameControl, FrameDirection, FrameType, HwsimAttrSet,
-    HwsimCmd, HwsimFrame, HwsimMsg, IP_P_ICMPV6, IP_P_UDP, Icmpv6Header, Icmpv6Type, IeIterator,
-    Ieee80211, Ieee80211ToAp, Ipv4Header, Ipv6Header, LlcSnapHeader, MacAddr, MacAddress,
-    MacHeader3Addr, NDP_HOP_LIMIT, NlMsgHdr, PacketBuilder, RouterAdvertisement,
-    SIFS_DURATION_PICOSECONDS, SequenceControl, UdpHeader, category, decode_timestamp_48bit,
-    ether_type, management_subtype, p2p, public_action, tags, write_ie,
+    HwsimCmd, HwsimFrame, HwsimMsg, HwsimMsgHdr, IP_P_ICMPV6, IP_P_UDP, Icmpv6Header, Icmpv6Type,
+    IeIterator, Ieee80211, Ieee80211ToAp, Ipv4Header, Ipv6Header, LlcSnapHeader, MacAddr,
+    MacAddress, MacHeader3Addr, NDP_HOP_LIMIT, NlMsgHdr, PacketBuilder, RouterAdvertisement,
+    SIFS_DURATION_PICOSECONDS, SequenceControl, TxRate, UdpHeader, category,
+    decode_timestamp_48bit, ether_type, management_subtype, p2p, public_action, tags, write_ie,
 };
 use slirp_actor::SlirpActor;
 use tokio::{sync::mpsc, time::Instant};
@@ -924,14 +924,39 @@ impl World {
         receiver_idx: usize,
         payload: &str,
     ) {
+        self.when_chip_transmits_unicast_with_tx_info(sender_idx, receiver_idx, payload, 0, &[])
+            .await;
+    }
+
+    pub async fn when_chip_transmits_unicast_with_tx_info(
+        &mut self,
+        sender_idx: usize,
+        receiver_idx: usize,
+        payload: &str,
+        cookie: u64,
+        tx_info: &[TxRate],
+    ) {
         let src_mac = self.chips[sender_idx].mac;
         let dst_mac = self.chips[receiver_idx].mac;
-
-        // Helper to construct and transmit a unicast Ethernet frame via Hwsim.
         let eth = Self::create_ethernet_frame(&src_mac, &dst_mac, payload.as_bytes());
-        let msg = wrap_ethernet_in_hwsim(&eth, &AP_BSSID, &dst_mac, &src_mac, 2412)
-            .expect("Sender failed to wrap");
-
+        let ieee80211 = Ieee80211::from_ieee8023(
+            &Bytes::from(eth),
+            MacAddress::new(AP_BSSID),
+            FrameDirection::ToAp,
+            100,
+        )
+        .expect("Failed to convert Ethernet to 802.11");
+        let mut builder = HwsimAttrSet::builder();
+        builder
+            .receiver(&dst_mac)
+            .frame(ieee80211.as_bytes())
+            .transmitter(&src_mac)
+            .freq(2412)
+            .flags(0)
+            .cookie(cookie)
+            .tx_info(tx_info);
+        let attributes = builder.build().unwrap().attributes;
+        let msg = encode_hwsim_msg(HwsimCmd::Frame, 0, attributes);
         self.chips[sender_idx].sink_tx.send(Bytes::from(msg)).await.expect("Sender failed to send");
     }
 
@@ -3752,6 +3777,34 @@ impl World {
         .await
         .expect("Timeout waiting for Frame with HWSIM_ATTR_SIGNAL")
     }
+
+    pub async fn then_chip_receives_acked_tx_rates(
+        &mut self,
+        chip_idx: usize,
+        cookie: u64,
+    ) -> Vec<TxRate> {
+        let chip = &mut self.chips[chip_idx];
+        let chip_id = chip.id;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let pkt =
+                    chip.stream_rx.recv().await.expect("Stream closed waiting for TxInfoFrame");
+                let msg = HwsimMsg::decode_full(&pkt).expect("Failed to decode HwsimMsg");
+                if msg.hwsim_hdr.hwsim_cmd == HwsimCmd::TxInfoFrame
+                    && let Ok(attrs) = HwsimAttrSet::parse(&msg.attributes)
+                    && attrs.cookie == Some(cookie)
+                {
+                    let flags = attrs.flags.expect("Expected HWSIM_ATTR_FLAGS");
+                    assert_ne!(flags & HWSIM_TX_STAT_ACK, 0, "Expected HWSIM_TX_STAT_ACK");
+                    return attrs.tx_info.expect("Expected HWSIM_ATTR_TX_INFO");
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("Timeout waiting for TxInfoFrame cookie {cookie} on chip {chip_id}")
+        })
+    }
 }
 
 fn decrypt_ccmp_frame(ieee: &Ieee80211, tk: &[u8; 16]) -> Option<Vec<u8>> {
@@ -3899,21 +3952,7 @@ fn get_dhcp_msg_type(dhcp: &[u8]) -> Option<u8> {
 
 const NLMSG_MIN_TYPE: u16 = 0x10;
 
-fn build_hwsim_mac_addr_cmd(
-    hwsim_cmd: HwsimCmd,
-    transmitter: Option<[u8; 6]>,
-    receiver: Option<[u8; 6]>,
-) -> Vec<u8> {
-    use netsim_packets::HwsimMsgHdr;
-
-    let mut builder = HwsimAttrSet::builder();
-    if let Some(tx) = &transmitter {
-        builder.transmitter(tx);
-    }
-    if let Some(rx) = &receiver {
-        builder.receiver(rx);
-    }
-    let attributes = builder.build().unwrap().attributes;
+fn encode_hwsim_msg(hwsim_cmd: HwsimCmd, hwsim_version: u8, attributes: Vec<u8>) -> Vec<u8> {
     let nlmsg_len = u32::try_from(NlMsgHdr::SIZE + HwsimMsgHdr::SIZE + attributes.len()).unwrap();
     let msg = HwsimMsg {
         nl_hdr: NlMsgHdr {
@@ -3923,10 +3962,26 @@ fn build_hwsim_mac_addr_cmd(
             nlmsg_seq: 0,
             nlmsg_pid: 0,
         },
-        hwsim_hdr: HwsimMsgHdr { hwsim_cmd, hwsim_version: 1, reserved: 0 },
+        hwsim_hdr: HwsimMsgHdr { hwsim_cmd, hwsim_version, reserved: 0 },
         attributes,
     };
     msg.encode_to_vec().unwrap()
+}
+
+fn build_hwsim_mac_addr_cmd(
+    hwsim_cmd: HwsimCmd,
+    transmitter: Option<[u8; 6]>,
+    receiver: Option<[u8; 6]>,
+) -> Vec<u8> {
+    let mut builder = HwsimAttrSet::builder();
+    if let Some(tx) = &transmitter {
+        builder.transmitter(tx);
+    }
+    if let Some(rx) = &receiver {
+        builder.receiver(rx);
+    }
+    let attributes = builder.build().unwrap().attributes;
+    encode_hwsim_msg(hwsim_cmd, 1, attributes)
 }
 
 const MOCK_GATEWAY_STREAM_ID: ChipId = ChipId(u32::MAX - 1);
