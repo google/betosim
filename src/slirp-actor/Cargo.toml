@@ -35,6 +35,7 @@ http-proxy = { path = "../http-proxy", optional = true }
 libslirp-rs = { path = "../libslirp-rs", optional = true }
 netsim-model = { path = "../model" }
 netsim-packets = { path = "../packets" }
+netsim-secret = { path = "../secret" }
 slirp = { path = "../slirp" }
 slirp-host = { path = "../slirp/host" }
 thiserror = "2"

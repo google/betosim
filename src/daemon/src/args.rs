@@ -16,17 +16,9 @@ use std::env;
 
 use ap_actor::WifiMode as ApWifiMode;
 use clap::Parser;
+use netsim_secret::Secret;
 use serde::Serialize;
 use serde_json::Value;
-
-const REDACTED_VALUE: &str = "<redacted>";
-
-fn serialize_redacted<T: ?Sized, S: serde::Serializer>(
-    _value: &T,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(REDACTED_VALUE)
-}
 
 #[derive(Debug, Parser, Default, Serialize)]
 pub struct Args {
@@ -67,8 +59,9 @@ pub struct Args {
     /// Specify an empty string (`--http-proxy ""`) or `--no-http-proxy` to
     /// disable an ambient `http_proxy` environment variable.
     #[arg(long, verbatim_doc_comment, overrides_with("no_http_proxy"))]
-    #[cfg_attr(not(feature = "cuttlefish"), arg(env = "http_proxy"))]
-    pub http_proxy: Option<String>,
+    #[cfg_attr(not(feature = "cuttlefish"), arg(env = "http_proxy", hide_env_values = true))]
+    #[serde(serialize_with = "Secret::serialize_option_redacted")]
+    pub http_proxy: Option<Secret<String>>,
 
     /// Disable HTTP/HTTPS proxy, ignoring any ambient `http_proxy`
     /// environment variable.
@@ -188,8 +181,8 @@ pub struct WifiConfig {
 
     /// Set the WPA passphrase for the default Access Point (optional)
     #[arg(long, alias = "wifi-password", help_heading = "WiFi Settings")]
-    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "serialize_redacted")]
-    pub wifi_password: Option<String>,
+    #[serde(serialize_with = "Secret::serialize_option_redacted")]
+    pub wifi_password: Option<Secret<String>>,
 
     /// Set the initial radio channel for the default Access Point (defaults to
     /// 11)
@@ -320,9 +313,9 @@ impl Args {
             return;
         }
         if let Some(proxy) = self.http_proxy.take() {
-            let trimmed = proxy.trim();
+            let trimmed = proxy.expose_secret().trim();
             if !trimmed.is_empty() {
-                self.http_proxy = Some(trimmed.to_string());
+                self.http_proxy = Some(Secret::new(trimmed.to_string()));
             }
         }
     }
@@ -335,7 +328,7 @@ impl Args {
     }
 
     /// Formats only non-default CLI arguments as a single-line summary for
-    /// startup logging, redacting `wifi_password`.
+    /// startup logging. `Secret` fields print as `<redacted>`.
     #[must_use]
     pub(crate) fn format_for_log(&self) -> String {
         let (Ok(Value::Object(map)), Ok(Value::Object(default_map))) =
@@ -359,43 +352,50 @@ impl Args {
 mod tests {
     use super::*;
 
+    impl Args {
+        fn exposed_proxy(&self) -> Option<&str> {
+            self.http_proxy.as_ref().map(|proxy| proxy.expose_secret().as_str())
+        }
+    }
+
     #[test]
     fn test_empty_http_proxy_cleared() {
-        let mut args = Args { http_proxy: Some("   ".to_string()), ..Default::default() };
+        let mut args =
+            Args { http_proxy: Some(Secret::new("   ".to_string())), ..Default::default() };
         args.sanitize();
-        assert_eq!(args.http_proxy, None);
+        assert!(args.http_proxy.is_none());
     }
 
     #[test]
     fn test_whitespace_http_proxy_trimmed() {
         let mut args = Args {
-            http_proxy: Some("  http://proxy.example.com:8080  ".to_string()),
+            http_proxy: Some(Secret::new("  http://proxy.example.com:8080  ".to_string())),
             ..Default::default()
         };
         args.sanitize();
-        assert_eq!(args.http_proxy, Some("http://proxy.example.com:8080".to_string()));
+        assert_eq!(args.exposed_proxy(), Some("http://proxy.example.com:8080"));
     }
 
     #[test]
     fn test_http_proxy_empty_cli_flag_clears_proxy() {
         let mut args = Args::parse_from(["netsimd", "--http-proxy", ""]);
         args.sanitize();
-        assert_eq!(args.http_proxy, None);
+        assert!(args.http_proxy.is_none());
     }
 
     #[test]
     fn test_no_http_proxy_flag_clears_proxy() {
         let mut args = Args {
-            http_proxy: Some("http://127.0.0.1:8080".to_string()),
+            http_proxy: Some(Secret::new("http://127.0.0.1:8080".to_string())),
             no_http_proxy: true,
             ..Default::default()
         };
         args.sanitize();
-        assert_eq!(args.http_proxy, None);
+        assert!(args.http_proxy.is_none());
 
         let parsed = Args::parse_from_with_ambient_proxy(["netsimd", "--no-http-proxy"]);
         assert!(parsed.no_http_proxy);
-        assert_eq!(parsed.http_proxy, None);
+        assert!(parsed.http_proxy.is_none());
     }
 
     #[test]
@@ -404,13 +404,13 @@ mod tests {
         let closed_port = reserved.port();
 
         let mut args = Args {
-            http_proxy: Some(format!("http://127.0.0.1:{closed_port}")),
+            http_proxy: Some(Secret::new(format!("http://127.0.0.1:{closed_port}"))),
             ..Default::default()
         };
         args.sanitize();
         args.validate_ambient_http_proxy();
         drop(reserved);
-        assert_eq!(args.http_proxy, None);
+        assert!(args.http_proxy.is_none());
     }
 
     #[test]
@@ -419,10 +419,10 @@ mod tests {
         let open_port = listener.local_addr().unwrap().port();
         let proxy = format!("http://127.0.0.1:{open_port}");
 
-        let mut args = Args { http_proxy: Some(proxy.clone()), ..Default::default() };
+        let mut args = Args { http_proxy: Some(Secret::new(proxy.clone())), ..Default::default() };
         args.sanitize();
         args.validate_ambient_http_proxy();
-        assert_eq!(args.http_proxy, Some(proxy));
+        assert_eq!(args.exposed_proxy(), Some(proxy.as_str()));
     }
 
     #[test]
@@ -433,14 +433,14 @@ mod tests {
         let proxy = format!("http://127.0.0.1:{closed_port}");
         let parsed = Args::parse_from_with_ambient_proxy(["netsimd", "--http-proxy", &proxy]);
         drop(reserved);
-        assert_eq!(parsed.http_proxy, Some(proxy));
+        assert_eq!(parsed.exposed_proxy(), Some(proxy.as_str()));
     }
 
     #[test]
     fn test_none_http_proxy_stays_none() {
         let mut args = Args { http_proxy: None, ..Default::default() };
         args.sanitize();
-        assert_eq!(args.http_proxy, None);
+        assert!(args.http_proxy.is_none());
     }
 
     #[test]
@@ -448,7 +448,7 @@ mod tests {
         let mut args =
             Args::parse_from(["netsimd", "--http-proxy", "  http://proxy.example.com:8080  "]);
         args.sanitize();
-        assert_eq!(args.http_proxy, Some("http://proxy.example.com:8080".to_string()));
+        assert_eq!(args.exposed_proxy(), Some("http://proxy.example.com:8080"));
     }
 
     #[test]
@@ -515,6 +515,27 @@ mod tests {
     }
 
     #[test]
+    fn test_format_for_log_redacts_http_proxy() {
+        let args = Args::parse_from([
+            "netsimd",
+            "--http-proxy",
+            "http://user:password@proxy.example.com:8080",
+        ]);
+
+        assert_eq!(args.format_for_log(), r#"Args { http_proxy: "<redacted>" }"#);
+    }
+
+    #[test]
+    #[cfg(not(feature = "cuttlefish"))]
+    fn test_help_hides_http_proxy_env_value() {
+        use clap::CommandFactory;
+
+        let command = Args::command();
+        let http_proxy = command.get_arguments().find(|arg| arg.get_id() == "http_proxy").unwrap();
+        assert!(http_proxy.is_hide_env_values_set());
+    }
+
+    #[test]
     fn test_format_for_log_escapes_multiline_strings_to_single_line() {
         let args = Args {
             fd_startup_str: Some("{\n  \"devices\": []\n}".to_string()),
@@ -556,7 +577,7 @@ mod tests {
             Some("--no-http-proxy"),
         );
         assert!(sanitized.no_http_proxy);
-        assert_eq!(sanitized.http_proxy, None);
+        assert!(sanitized.http_proxy.is_none());
     }
 
     #[test]
@@ -566,7 +587,10 @@ mod tests {
             Some("--wifi-ssid OfficeAp --wifi-password s3cr3tPass"),
         );
         assert_eq!(parsed.wifi.wifi_ssid.as_deref(), Some("OfficeAp"));
-        assert_eq!(parsed.wifi.wifi_password.as_deref(), Some("s3cr3tPass"));
+        assert_eq!(
+            parsed.wifi.wifi_password.as_ref().map(Secret::expose_secret).map(String::as_str),
+            Some("s3cr3tPass")
+        );
 
         let formatted = parsed.format_for_log();
         assert!(formatted.contains(r#"wifi_password: "<redacted>""#));

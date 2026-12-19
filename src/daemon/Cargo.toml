@@ -60,6 +60,7 @@ link-actor = { path = "../link-actor" }
 link-api = { path = "../link-api" }
 netsim-model = { path = "../model" }
 netsim-rest-api = { path = "../rest-api" }
+netsim-secret = { path = "../secret" }
 nfc-actor = { path = "../nfc-actor" }
 packet-stream = { path = "../packet-stream" }
 rootcanal-server = { path = "../rootcanal-server", optional = true }

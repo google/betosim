@@ -93,8 +93,8 @@ impl SlirpActor {
         if let Some(ref proxy) = self.http_proxy {
             let (tx, rx) = std::sync::mpsc::channel();
             config.http_proxy_on = true;
-            let manager = http_proxy::Manager::new(proxy, rx).map_err(|error| {
-                tracing::error!(%error, "Failed to initialize HTTP proxy '{proxy}'");
+            let manager = http_proxy::Manager::new(proxy.expose_secret(), rx).map_err(|error| {
+                tracing::error!(%error, "Failed to initialize HTTP proxy");
                 crate::error::SlirpError::Internal(error.to_string())
             })?;
             proxy_manager = Some(Box::new(manager) as Box<dyn ProxyManager>);
@@ -132,7 +132,7 @@ impl SlirpActor {
             #[cfg(feature = "http-proxy")]
             {
                 let (tx, rx) = std::sync::mpsc::channel();
-                match http_proxy::Manager::new(proxy, rx) {
+                match http_proxy::Manager::new(proxy.expose_secret(), rx) {
                     Ok(manager) => {
                         native_config.proxy_manager = Some(std::sync::Arc::new(manager));
                         native_config.proxy_tx =
@@ -398,7 +398,7 @@ mod tests {
     async fn test_invalid_http_proxy_returns_error() {
         let mut actor = SlirpActor::new(
             Default::default(),
-            Some("http://invalid-unresolvable-proxy.invalid:8080".to_string()),
+            Some("http://invalid-unresolvable-proxy.invalid:8080".to_string().into()),
             None,
         )
         .await;
@@ -442,9 +442,12 @@ mod tests {
     #[tokio::test]
     #[cfg(not(feature = "cuttlefish"))]
     async fn test_valid_http_proxy_registers_successfully() {
-        let mut actor =
-            SlirpActor::new(Default::default(), Some("http://127.0.0.1:8080".to_string()), None)
-                .await;
+        let mut actor = SlirpActor::new(
+            Default::default(),
+            Some("http://127.0.0.1:8080".to_string().into()),
+            None,
+        )
+        .await;
         let mut ctx = ServiceTestContext::default();
 
         let (tx_out, _rx_out) = mpsc::unbounded_channel::<bytes::Bytes>();

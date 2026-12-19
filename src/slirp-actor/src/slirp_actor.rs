@@ -20,6 +20,7 @@ use std::{
 
 use netsim_model::{ChipId, PacketSink, PacketStream};
 use netsim_packets::MacAddress;
+use netsim_secret::Secret;
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 use tracing::info;
 
@@ -237,7 +238,7 @@ pub struct SlirpActor {
     pub(crate) backend_type: SlirpBackend,
     pub(crate) backend_instance: Option<SlirpBackendInstance>,
     pub(crate) config: SlirpConfig,
-    pub(crate) http_proxy: Option<String>,
+    pub(crate) http_proxy: Option<Secret<String>>,
     pub(crate) clients: HashMap<ClientId, ClientInfo>,
     pub(crate) static_ips: HashMap<ChipId, Ipv4Addr>,
     pub(crate) mac_table: HashMap<MacAddress, ClientId>,
@@ -288,7 +289,7 @@ pub struct SlirpStatus {
 impl SlirpActor {
     pub async fn new(
         config: SlirpConfig,
-        http_proxy: Option<String>,
+        http_proxy: Option<Secret<String>>,
         host_dns: Option<String>,
     ) -> Self {
         Self::new_with_backend(config, http_proxy, host_dns, SlirpBackend::default()).await
@@ -296,7 +297,7 @@ impl SlirpActor {
 
     pub async fn new_with_backend(
         mut config: SlirpConfig,
-        http_proxy: Option<String>,
+        http_proxy: Option<Secret<String>>,
         host_dns: Option<String>,
         backend_type: SlirpBackend,
     ) -> Self {
@@ -337,8 +338,8 @@ impl SlirpActor {
         self.backend_type
     }
 
-    pub fn http_proxy(&self) -> Option<&str> {
-        self.http_proxy.as_deref()
+    pub fn http_proxy(&self) -> Option<&Secret<String>> {
+        self.http_proxy.as_ref()
     }
 
     pub(crate) fn configured_dns_servers(&self) -> Vec<IpAddr> {
@@ -525,9 +526,9 @@ fn extract_loopback_proxy_addrs(proxy: &str) -> Option<Vec<SocketAddr>> {
 /// loopback address accepts a TCP connection within
 /// [`AMBIENT_PROXY_PROBE_TIMEOUT`], logs a warning and returns `None` so SLIRP
 /// falls back to direct egress instead of blackholing guest TCP traffic.
-pub fn validate_ambient_http_proxy(proxy: Option<String>) -> Option<String> {
+pub fn validate_ambient_http_proxy(proxy: Option<Secret<String>>) -> Option<Secret<String>> {
     let proxy = proxy?;
-    let trimmed = proxy.trim();
+    let trimmed = proxy.expose_secret().trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -537,11 +538,12 @@ pub fn validate_ambient_http_proxy(proxy: Option<String>) -> Option<String> {
         })
     {
         tracing::warn!(
-            "Ambient http_proxy '{trimmed}' is unreachable on loopback in current network namespace; falling back to direct SLIRP egress"
+            ?addrs,
+            "Ambient http_proxy is unreachable on loopback in current network namespace; falling back to direct SLIRP egress"
         );
         return None;
     }
-    Some(trimmed.to_string())
+    Some(Secret::new(trimmed.to_string()))
 }
 
 #[cfg(test)]
@@ -552,19 +554,27 @@ mod tests {
 
     const DEFAULT_SLIRP_DNS_V4: IpAddr = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
 
+    fn validated_ambient_http_proxy(proxy: &str) -> Option<String> {
+        validate_ambient_http_proxy(Some(proxy.to_string().into())).map(Secret::into_exposed)
+    }
+
     #[test]
     fn test_validate_ambient_http_proxy_unreachable_loopback_cleared() {
         let reserved = netsim_testing::ReservedClosedPort::try_new_dual_stack().unwrap();
         let closed_port = reserved.port();
 
-        assert_eq!(
-            validate_ambient_http_proxy(Some(format!("http://127.0.0.1:{closed_port}"))),
-            None
+        assert!(
+            validate_ambient_http_proxy(Some(format!("http://127.0.0.1:{closed_port}").into()))
+                .is_none()
         );
-        assert_eq!(validate_ambient_http_proxy(Some(format!("localhost:{closed_port}"))), None);
-        assert_eq!(
-            validate_ambient_http_proxy(Some(format!("http://user:pass@[::1]:{closed_port}"))),
-            None
+        assert!(
+            validate_ambient_http_proxy(Some(format!("localhost:{closed_port}").into())).is_none()
+        );
+        assert!(
+            validate_ambient_http_proxy(Some(
+                format!("http://user:pass@[::1]:{closed_port}").into()
+            ))
+            .is_none()
         );
         drop(reserved);
     }
@@ -575,16 +585,26 @@ mod tests {
         let open_port = listener.local_addr().unwrap().port();
         let proxy = format!("http://127.0.0.1:{open_port}");
 
-        assert_eq!(validate_ambient_http_proxy(Some(proxy.clone())), Some(proxy));
+        assert_eq!(validated_ambient_http_proxy(&proxy), Some(proxy));
     }
 
     #[test]
     fn test_validate_ambient_http_proxy_non_loopback_preserved() {
         let proxy = "http://proxy.example.com:8080".to_string();
-        assert_eq!(validate_ambient_http_proxy(Some(proxy.clone())), Some(proxy));
+        assert_eq!(validated_ambient_http_proxy(&proxy), Some(proxy));
 
         let ip_proxy = "http://192.168.1.10:3128".to_string();
-        assert_eq!(validate_ambient_http_proxy(Some(ip_proxy.clone())), Some(ip_proxy));
+        assert_eq!(validated_ambient_http_proxy(&ip_proxy), Some(ip_proxy));
+    }
+
+    #[test]
+    fn test_validate_ambient_http_proxy_trims_whitespace() {
+        let validated = validate_ambient_http_proxy(Some(
+            "  http://user:password@proxy.example.com:8080  ".to_string().into(),
+        ))
+        .unwrap();
+
+        assert_eq!(validated.expose_secret(), "http://user:password@proxy.example.com:8080");
     }
 
     #[tokio::test]

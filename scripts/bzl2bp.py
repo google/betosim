@@ -280,6 +280,7 @@ ALLOWED_TESTING_TARGETS = {
     "packets",
     "rootcanal",
     "rootcanal-server",
+    "secret",
     "hayes",
     "websocket-server",
     "bluetooth-actor",

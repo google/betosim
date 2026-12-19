@@ -371,7 +371,7 @@ async fn test_static_ip_allocation_and_reclamation() {
     use netsim_model::ChipId;
     use tokio::sync::oneshot;
 
-    let mut actor = SlirpActor::new(Default::default(), None::<String>, None::<String>).await;
+    let mut actor = SlirpActor::new(Default::default(), None, None).await;
     let mut ctx = MockContext;
 
     async fn allocate_lease(
@@ -443,7 +443,7 @@ async fn test_downlink_arp_and_broadcast_scoping() {
     use netsim_model::{ChipId, PacketSink};
     use tokio::sync::oneshot;
 
-    let mut actor = SlirpActor::new(Default::default(), None::<String>, None::<String>).await;
+    let mut actor = SlirpActor::new(Default::default(), None, None).await;
     let mut ctx = MockContext;
 
     let (tx1, mut rx1) = mpsc::unbounded_channel();
@@ -682,7 +682,7 @@ async fn test_isolated_client_receives_offlink_ra_while_lan_keeps_onlink() {
     };
     use zerocopy::IntoBytes;
 
-    let mut actor = SlirpActor::new(Default::default(), None::<String>, None::<String>).await;
+    let mut actor = SlirpActor::new(Default::default(), None, None).await;
     let mut ctx = MockContext;
     let mut rx_isolated = register_test_client(&mut actor, &mut ctx, 1, true).await;
     let mut rx_lan = register_test_client(&mut actor, &mut ctx, 2, false).await;
@@ -711,7 +711,7 @@ async fn test_isolated_client_receives_offlink_ra_while_lan_keeps_onlink() {
 
 #[tokio::test]
 async fn test_malformed_ra_drops_for_isolated_client_while_lan_receives_it() {
-    let mut actor = SlirpActor::new(Default::default(), None::<String>, None::<String>).await;
+    let mut actor = SlirpActor::new(Default::default(), None, None).await;
     let mut ctx = MockContext;
     let mut rx_isolated = register_test_client(&mut actor, &mut ctx, 1, true).await;
     let mut rx_lan = register_test_client(&mut actor, &mut ctx, 2, false).await;
@@ -728,7 +728,7 @@ async fn test_malformed_ra_drops_for_isolated_client_while_lan_receives_it() {
 async fn test_isolated_client_ns_routing_enforces_exclusive_slaac_ownership() {
     use std::net::Ipv6Addr;
 
-    let mut actor = SlirpActor::new(Default::default(), None::<String>, None::<String>).await;
+    let mut actor = SlirpActor::new(Default::default(), None, None).await;
     let mut ctx = MockContext;
     let mut rx_iso_1 = register_test_client(&mut actor, &mut ctx, 1, true).await;
     let mut rx_lan = register_test_client(&mut actor, &mut ctx, 2, false).await;
@@ -770,7 +770,7 @@ async fn test_isolated_client_ns_routing_enforces_exclusive_slaac_ownership() {
 async fn test_isolated_ipv6_learning_ignores_special_source_addrs() {
     use std::net::Ipv6Addr;
 
-    let mut actor = SlirpActor::new(Default::default(), None::<String>, None::<String>).await;
+    let mut actor = SlirpActor::new(Default::default(), None, None).await;
     let mut ctx = MockContext;
     let mut rx_iso = register_test_client(&mut actor, &mut ctx, 1, true).await;
     let mut rx_lan = register_test_client(&mut actor, &mut ctx, 2, false).await;
@@ -791,7 +791,7 @@ async fn test_isolated_ipv6_learning_ignores_special_source_addrs() {
 async fn test_isolated_ipv6_learning_clears_on_disconnect() {
     use std::net::Ipv6Addr;
 
-    let mut actor = SlirpActor::new(Default::default(), None::<String>, None::<String>).await;
+    let mut actor = SlirpActor::new(Default::default(), None, None).await;
     let mut ctx = MockContext;
     let _rx_iso_old = register_test_client(&mut actor, &mut ctx, 1, true).await;
     let mut rx_lan = register_test_client(&mut actor, &mut ctx, 2, false).await;
@@ -822,7 +822,7 @@ async fn test_isolated_client_receives_offlink_unicast_ra_while_lan_keeps_onlink
     };
     use zerocopy::IntoBytes;
 
-    let mut actor = SlirpActor::new(Default::default(), None::<String>, None::<String>).await;
+    let mut actor = SlirpActor::new(Default::default(), None, None).await;
     let mut ctx = MockContext;
     let mut rx_iso = register_test_client(&mut actor, &mut ctx, 1, true).await;
     let mut rx_lan = register_test_client(&mut actor, &mut ctx, 2, false).await;
@@ -867,7 +867,7 @@ async fn test_malformed_unicast_ra_drops_for_isolated_client() {
     use netsim_packets::{PrefixInformationOption, ndp_option, pio_flags};
     use zerocopy::IntoBytes;
 
-    let mut actor = SlirpActor::new(Default::default(), None::<String>, None::<String>).await;
+    let mut actor = SlirpActor::new(Default::default(), None, None).await;
     let mut ctx = MockContext;
     let mut rx_iso = register_test_client(&mut actor, &mut ctx, 1, true).await;
 
@@ -903,7 +903,7 @@ async fn test_isolated_client_cannot_hijack_static_ipv6_lease_ns() {
     use netsim_model::ChipId;
     use tokio::sync::oneshot;
 
-    let mut actor = SlirpActor::new(Default::default(), None::<String>, None::<String>).await;
+    let mut actor = SlirpActor::new(Default::default(), None, None).await;
     let mut ctx = MockContext;
     let mut rx_iso_1 = register_test_client(&mut actor, &mut ctx, 1, true).await;
     let mut rx_lan = register_test_client(&mut actor, &mut ctx, 2, false).await;
@@ -938,7 +938,7 @@ async fn test_isolated_client_cannot_hijack_static_ipv6_lease_ns() {
 async fn test_isolated_client_cannot_hijack_lan_ipv6_ns() {
     use std::net::Ipv6Addr;
 
-    let mut actor = SlirpActor::new(Default::default(), None::<String>, None::<String>).await;
+    let mut actor = SlirpActor::new(Default::default(), None, None).await;
     let mut ctx = MockContext;
     let mut rx_iso_1 = register_test_client(&mut actor, &mut ctx, 1, true).await;
     let mut rx_lan = register_test_client(&mut actor, &mut ctx, 2, false).await;

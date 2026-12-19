@@ -24,7 +24,7 @@ async fn run_http_proxy_wiring_test(backend: SlirpBackend) {
     // Given a SlirpActor with HTTP proxy configured and specified backend
     let proxy_url = "http://127.0.0.1:8080".to_string();
     let config = slirp_actor::SlirpConfig::default();
-    let actor = SlirpActor::new_with_backend(config, Some(proxy_url), None, backend).await;
+    let actor = SlirpActor::new_with_backend(config, Some(proxy_url.into()), None, backend).await;
     let mut ctx = MockContext::default();
 
     // When the actor initializes its backend
@@ -56,10 +56,11 @@ async fn test_unreachable_ambient_loopback_http_proxy_falls_back_to_direct_egres
     let reserved = netsim_testing::ReservedClosedPort::try_new().unwrap();
     let closed_port = reserved.port();
 
-    let validated =
-        slirp_actor::validate_ambient_http_proxy(Some(format!("http://127.0.0.1:{closed_port}")));
+    let validated = slirp_actor::validate_ambient_http_proxy(Some(
+        format!("http://127.0.0.1:{closed_port}").into(),
+    ));
     drop(reserved);
-    assert_eq!(validated, None);
+    assert!(validated.is_none());
 
     let actor = SlirpActor::new_with_backend(
         slirp_actor::SlirpConfig::default(),
@@ -68,5 +69,5 @@ async fn test_unreachable_ambient_loopback_http_proxy_falls_back_to_direct_egres
         SlirpBackend::Native,
     )
     .await;
-    assert_eq!(actor.http_proxy(), None);
+    assert!(actor.http_proxy().is_none());
 }

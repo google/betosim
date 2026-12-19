@@ -20,6 +20,7 @@ use std::{
 
 use bytes::Bytes;
 use netsim_packets::MacAddr;
+use netsim_secret::Secret;
 
 pub use crate::proxy::{ProxyConnect, ProxyManager};
 #[cfg(test)]
@@ -189,7 +190,7 @@ pub struct Config {
     pub guestfwd: Vec<GuestFwdRule>,
     pub hostfwd: Vec<HostFwdRule>,
     pub socks5_proxy: Option<SocketAddr>,
-    pub http_proxy: Option<String>,
+    pub http_proxy: Option<Secret<String>>,
     pub proxy_manager: Option<Arc<dyn ProxyManager>>,
     /// Opaque handle to the proxy manager's TX channel to avoid circular crate
     /// dependencies.

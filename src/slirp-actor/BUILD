@@ -47,6 +47,7 @@ netsim_rust_library(
         "//src/actor-framework",
         "//src/model",
         "//src/packets",
+        "//src/secret",
         "//src/slirp",
         "//src/slirp/host:slirp-host",
         "@bytes",

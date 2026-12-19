@@ -384,7 +384,7 @@ mod tests {
     #[tokio::test]
     async fn test_mac_address_conflict_disconnection() {
         // Create actor
-        let mut actor = SlirpActor::new(Default::default(), None::<String>, None::<String>).await;
+        let mut actor = SlirpActor::new(Default::default(), None, None).await;
         let mut ctx = TestContext { streams: std::collections::HashSet::new() };
 
         // Setup client 1

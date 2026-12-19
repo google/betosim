@@ -29,6 +29,7 @@ netsim_rust_library(
     }),
     deps = [
         "//src/packets",
+        "//src/secret",
         "@bytes",
         "@log",
         "@rand",

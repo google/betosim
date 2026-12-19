@@ -114,6 +114,7 @@ netsim_rust_library(
         "//src/nfc-actor",
         "//src/packet-stream",
         "//src/rest-api",
+        "//src/secret",
         "//src/slirp-actor",
         "//src/uwb-actor",
         "//src/websocket-server",

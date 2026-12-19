@@ -974,7 +974,11 @@ impl NetsimDaemon {
             if let Some(ssid) = &args.wifi.wifi_ssid {
                 ap_config.ssid = ssid.clone();
             }
-            set_if_some!(ap_config.wpa_passphrase, args.wifi.wifi_password.clone(), Some);
+            set_if_some!(
+                ap_config.wpa_passphrase,
+                args.wifi.wifi_password.clone().map(netsim_secret::Secret::into_exposed),
+                Some
+            );
             set_if_some!(ap_config.channel, args.wifi.wifi_channel);
             set_if_some!(ap_config.beacon_interval, args.wifi.wifi_beacon_interval);
             set_if_some!(ap_config.hw_mode, args.wifi.wifi_mode, Into::into);

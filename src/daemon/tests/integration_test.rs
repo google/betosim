@@ -98,7 +98,7 @@ async fn test_ap_config_args() {
     let mut args = daemon::Args::default();
     args.logtostderr = true;
     args.wifi.wifi_ssid = Some("CustomAP".to_string());
-    args.wifi.wifi_password = Some("Secret123".to_string());
+    args.wifi.wifi_password = Some("Secret123".to_string().into());
     args.wifi.wifi_channel = Some(6);
     args.wifi.wifi_beacon_interval = Some(200);
     args.wifi.wifi_mode = Some(daemon::ClapWifiMode::N);
@@ -476,7 +476,7 @@ async fn test_daemon_startup_with_invalid_proxy() {
     let mut args = daemon::Args::default();
     args.logtostderr = true;
     args.no_shutdown = true;
-    args.http_proxy = Some("http://invalid-unresolvable-proxy.invalid:8080".to_string());
+    args.http_proxy = Some("http://invalid-unresolvable-proxy.invalid:8080".to_string().into());
 
     // Daemon should start up successfully without crashing or exiting
     let mut world = World::new_with_args(args).await;
@@ -495,7 +495,7 @@ async fn test_daemon_startup_with_empty_http_proxy() {
     let mut args = daemon::Args::default();
     args.logtostderr = true;
     args.no_shutdown = true;
-    args.http_proxy = Some("   ".to_string());
+    args.http_proxy = Some("   ".to_string().into());
 
     let mut world = World::new_with_args(args).await;
     world.when_spawn_daemon().await;
@@ -512,7 +512,7 @@ async fn test_daemon_startup_with_valid_proxy() {
     let mut args = daemon::Args::default();
     args.logtostderr = true;
     args.no_shutdown = true;
-    args.http_proxy = Some("http://127.0.0.1:8080".to_string());
+    args.http_proxy = Some("http://127.0.0.1:8080".to_string().into());
 
     let mut world = World::new_with_args(args).await;
     world.when_spawn_daemon().await;
