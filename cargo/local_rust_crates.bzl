@@ -268,7 +268,7 @@ def _lrc_impl(module_ctx):
             )
         git_repository(
             name = "casimir",
-            commit = "02ee05e68c45d6c19f6805c3eb0f6b700494eb5d",
+            commit = "742d8da7a88065e9d39cd7b750996bcf2dbb2467",
             remote = "https://github.com/google/casimir",
         )
         git_repository(
