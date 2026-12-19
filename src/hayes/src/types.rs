@@ -606,46 +606,66 @@ impl AdnRecord {
             return out;
         };
 
-        // 1. Encode Alpha Identifier
-        if let Some(ref tag) = self.alpha_tag {
-            for (dst, &src) in alpha_part.iter_mut().zip(tag.as_bytes()) {
-                *dst = src;
-            }
-        }
+        Self::encode_alpha_identifier(self.alpha_tag.as_deref(), alpha_part);
+        Self::encode_dialing_number(self.number.as_ref(), footer_part);
 
-        // 2. Encode Dialing Number
-        if let Some(ref phone) = self.number {
-            let clean_digits: String = phone
-                .as_str()
-                .chars()
-                .filter(|c| c.is_ascii_digit() || *c == '*' || *c == '#')
-                .collect();
-            if !clean_digits.is_empty() {
-                let ton_npi = if clean_digits.len() == 11 && clean_digits.starts_with('1') {
-                    TypeOfAddress::International
-                } else {
-                    phone.toa()
-                };
-
-                let bcd = crate::pdu::bcd::string_to_bcd(&clean_digits);
-                let dialing_copy = bcd.len().min(ADN_DIALING_NUMBER_LEN);
-                if let [len_slot, ton_slot, digits @ .., _, _] = footer_part {
-                    *len_slot = (1 + dialing_copy) as u8;
-                    *ton_slot = ton_npi.as_u8();
-                    for (dst, &src) in digits.iter_mut().zip(&bcd) {
-                        *dst = src;
-                    }
-                }
-            }
-        }
-
-        // 3. Capability Configuration & Extension Record IDs (bytes 13 and 14 of
-        //    footer)
+        // Capability Configuration & Extension Record IDs (bytes 13 and 14 of
+        // footer).
         if let Some(ext) = footer_part.get_mut(ADN_FOOTER_LEN - 2..) {
             ext.copy_from_slice(&ADN_CAPABILITY_EXT_BYTES);
         }
 
         out
+    }
+
+    /// Copies the alpha identifier bytes into `alpha_part`, truncating to fit.
+    fn encode_alpha_identifier(alpha_tag: Option<&str>, alpha_part: &mut [u8]) {
+        if let Some(tag) = alpha_tag {
+            Self::copy_prefix(alpha_part, tag.as_bytes());
+        }
+    }
+
+    /// Encodes the BCD dialing number, length, and TON/NPI into `footer_part`.
+    fn encode_dialing_number(phone: Option<&PhoneNumber>, footer_part: &mut [u8]) {
+        let Some(phone) = phone else {
+            return;
+        };
+        let clean_digits: String = phone
+            .as_str()
+            .chars()
+            .filter(|c| c.is_ascii_digit() || *c == '*' || *c == '#')
+            .collect();
+        if clean_digits.is_empty() {
+            return;
+        }
+
+        let ton_npi = Self::dialing_ton_npi(phone, &clean_digits);
+        let bcd = crate::pdu::bcd::string_to_bcd(&clean_digits);
+        let dialing_copy = bcd.len().min(ADN_DIALING_NUMBER_LEN);
+        let [len_slot, ton_slot, digits @ .., _, _] = footer_part else {
+            return;
+        };
+        *len_slot = (1 + dialing_copy) as u8;
+        *ton_slot = ton_npi.as_u8();
+        Self::copy_prefix(digits, &bcd);
+    }
+
+    /// Copies up to `dst.len().min(src.len())` bytes from `src` into `dst`.
+    fn copy_prefix(dst: &mut [u8], src: &[u8]) {
+        let copy_len = dst.len().min(src.len());
+        if let (Some(dst_slice), Some(src_slice)) = (dst.get_mut(..copy_len), src.get(..copy_len)) {
+            dst_slice.copy_from_slice(src_slice);
+        }
+    }
+
+    /// Resolves the TON/NPI byte, promoting 11-digit NANP numbers starting with
+    /// `'1'` to `International`.
+    fn dialing_ton_npi(phone: &PhoneNumber, clean_digits: &str) -> TypeOfAddress {
+        if clean_digits.len() == 11 && clean_digits.starts_with('1') {
+            TypeOfAddress::International
+        } else {
+            phone.toa()
+        }
     }
 }
 
@@ -3305,6 +3325,28 @@ mod tests {
         let dec = AdnRecord::decode(&enc).unwrap();
         assert_eq!(dec.alpha_tag.as_deref(), Some("Alpha tag in 50-byte record"));
         assert_eq!(dec.number.as_ref().map(PhoneNumber::as_str), Some("+15550001111"));
+    }
+
+    #[test]
+    fn test_adn_record_encode_alpha_only() {
+        let alpha_only = AdnRecord::new(Some("OnlyAlpha"), None);
+        let enc_alpha = alpha_only.encode(28);
+        assert_eq!(&enc_alpha[..9], b"OnlyAlpha");
+        assert_eq!(&enc_alpha[9..26], &[0xFF; 17]);
+        assert_eq!(&enc_alpha[26..28], &[0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn test_adn_record_encode_11_digit_ton_npi() {
+        // 11-digit number starting with '1' (without '+') promotes TON/NPI to International (0x91).
+        let nanp_11 = AdnRecord::new(None::<&str>, Some(PhoneNumber::new_for_test("15551234567")));
+        let enc_nanp = nanp_11.encode(28);
+        assert_eq!(enc_nanp[15], 0x91);
+
+        // 11-digit number not starting with '1' keeps phone.toa() (Unknown = 0x81).
+        let other_11 = AdnRecord::new(None::<&str>, Some(PhoneNumber::new_for_test("25551234567")));
+        let enc_other = other_11.encode(28);
+        assert_eq!(enc_other[15], 0x81);
     }
 
     #[test]
