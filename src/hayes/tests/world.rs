@@ -62,7 +62,7 @@ pub struct World {
     /// Counter for generating unique ModemIds.
     pub modem_id_counter: usize,
     /// Keep the host event receiver alive to prevent channel closure.
-    pub _host_event_rx: tokio::sync::mpsc::UnboundedReceiver<hayes::HostEvent>,
+    _host_event_rx: tokio::sync::mpsc::UnboundedReceiver<hayes::HostEvent>,
 }
 
 impl World {
