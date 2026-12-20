@@ -1,0 +1,23 @@
+name: tcp_host_half_close
+bug: b/560172253
+backends: tap-tun, c-slirp, slirp
+xfail: slirp
+xfail_reason: timeout waiting for TCP flags 0x10
+
+# Host closes its write side (FIN_WAIT_2); guest continues sending 512 B before closing
+< S  0:0(0) win 65535 <mss 1460>
+> S. 0:0(0) ack 1
+host accept
+< .  1:1(0) ack 1 win 65535
+host send 4
+> P. 1:5(4) ack 1
+< .  1:1(0) ack 5 win 65535
+host shutdown
+> F. 5:5(0) ack 1
+< .  1:1(0) ack 6 win 65535
+< P. 1:513(512) ack 6
+> .  6:6(0) ack 513
+host expect 512
+< F. 513:513(0) ack 6
+> .  6:6(0) ack 514
+host expect_eof

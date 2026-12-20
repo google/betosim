@@ -1,0 +1,20 @@
+name: tcp_rst_seq_validation
+bug: b/592762482
+backends: tap-tun, c-slirp, slirp
+xfail: slirp
+xfail_reason: timeout waiting for TCP data
+
+# Out-of-window RST must be ignored; in-window RST aborts the connection
+< S  0:0(0) win 65535 <mss 1460>
+> S. 0:0(0) ack 1
+host accept
+< .  1:1(0) ack 1 win 65535
+host send 4
+> P. 1:5(4) ack 1
+< .  1:1(0) ack 5 win 65535
+< R  1000000:1000000(0)
+host send 64
+> P. 5:69(64) ack 1
+< .  1:1(0) ack 69 win 65535
+< R  1:1(0)
+host expect_close

@@ -170,19 +170,26 @@ impl SlirpTestDriver {
     ///
     /// Loops until a frame arrives; callers bound it with `tokio::time::timeout`.
     pub async fn recv_packet(&mut self) -> Option<bytes::Bytes> {
+        struct Restore<'a, T>(&'a mut T, Option<T>);
+        impl<T> Drop for Restore<'_, T> {
+            fn drop(&mut self) {
+                if let Some(val) = self.1.take() {
+                    *self.0 = val;
+                }
+            }
+        }
         loop {
-            // `on_typed_stream` needs `&mut self.ctx`, so the map cannot stay
-            // borrowed across the dispatch; move it out and put it back.
-            let mut streams = std::mem::take(&mut self.ctx.typed_streams);
+            // `on_typed_stream` needs `&mut self.ctx`, so move `typed_streams` out
+            // under a Drop guard to restore it even if `recv_packet` is cancelled.
+            let mut guard = Restore(&mut self.ctx.typed_streams, None);
+            guard.1 = Some(std::mem::take(guard.0));
+            let streams = guard.1.as_mut().unwrap();
             let (id, msg) = tokio::select! {
                 biased;
-                packet = self.rx_out.recv() => {
-                    self.ctx.typed_streams = streams;
-                    return packet;
-                }
+                packet = self.rx_out.recv() => return packet,
                 Some(event) = streams.next(), if !streams.is_empty() => event,
             };
-            self.ctx.typed_streams = streams;
+            drop(guard);
             self.actor.on_typed_stream(id, msg, &mut self.ctx).await;
         }
     }

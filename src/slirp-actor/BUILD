@@ -19,6 +19,7 @@ package(default_visibility = ["//visibility:public"])
 netsim_rust_library(
     name = "slirp-actor",
     srcs = glob(["src/**/*.rs"]),
+    compile_data = glob(["tests/pkt/*.pkt"]),
     crate_features = select({
         "//:no_libslirp": ["cuttlefish"],
         "//conditions:default": [],

@@ -1,0 +1,10 @@
+name: tcp_connect_refused_rst
+bug: b/597772092
+backends: tap-tun, c-slirp, slirp
+xfail: slirp
+xfail_reason: expected flags 0x14
+
+# Guest sends SYN to a refused host port; expect immediate RST, not SYN-ACK
+host refuse
+< S  0:0(0) win 65535 <mss 1460>
+> R. 0:0(0) ack 1

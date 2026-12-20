@@ -1,0 +1,40 @@
+name: tcp_handshake_v4_v6
+backends: tap-tun, c-slirp, slirp
+
+# IPv4 3-way handshake, ready banner, and 2 KiB bidirectional transfer (> 1460 B MSS)
+flow ipv4
+< S  0:0(0) win 65535 <mss 1460>
+> S. 0:0(0) ack 1
+host accept
+< .  1:1(0) ack 1 win 65535
+host send 4
+> P. 1:5(4) ack 1
+< .  1:1(0) ack 5 win 65535
+< P. 1:2049(2048) ack 5
+host expect 2048
+host send 2048
+> P. 5:2053(2048) ack 2049
+< .  2049:2049(0) ack 2053 win 65535
+host shutdown
+> F. 2053:2053(0) ack 2049
+< F. 2049:2049(0) ack 2054
+> .  2054:2054(0) ack 2050
+
+# IPv6 (fec0::2) 3-way handshake, ready banner, and 2 KiB bidirectional transfer
+flow ipv6
+< S  0:0(0) win 65535 <mss 1440>
+> S. 0:0(0) ack 1
+host accept
+< .  1:1(0) ack 1 win 65535
+host send 4
+> P. 1:5(4) ack 1
+< .  1:1(0) ack 5 win 65535
+< P. 1:2049(2048) ack 5
+host expect 2048
+host send 2048
+> P. 5:2053(2048) ack 2049
+< .  2049:2049(0) ack 2053 win 65535
+host shutdown
+> F. 2053:2053(0) ack 2049
+< F. 2049:2049(0) ack 2054
+> .  2054:2054(0) ack 2050

@@ -1,0 +1,29 @@
+name: tcp_seq_ack_bounds_and_wrap
+bug: b/592762482
+backends: tap-tun, c-slirp, slirp
+xfail: slirp
+xfail_reason: timeout waiting for TCP flags 0x10
+guest_isn: 4294967200
+
+# Handshake near u32::MAX so payload wraps across 4 GiB, then test stale/future ACK + duplicate overlap trim
+< S  0:0(0) win 65535 <mss 1460>
+> S. 0:0(0) ack 1
+host accept
+< .  1:1(0) ack 1 win 65535
+host send 4
+> P. 1:5(4) ack 1
+< .  1:1(0) ack 5 win 65535
+< .  1:1(0) ack 2 win 65535
+expect_none
+< .  1:1(0) ack 9999 win 65535
+> .  5:5(0) ack 1
+< P. 1:257(256) ack 5
+< P. 129:385(256) ack 5
+host expect 384
+host send 64
+> P. 5:69(64) ack 385
+< .  385:385(0) ack 69 win 65535
+host shutdown
+> F. 69:69(0) ack 385
+< F. 385:385(0) ack 70
+> .  70:70(0) ack 386

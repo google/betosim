@@ -12,6 +12,7 @@ rust_library_host {
     crate_root: "src/lib.rs",
     srcs: [
         "src/lib.rs",
+        "tests/pkt/*.pkt",
     ],
     features: ["cuttlefish"],
     lints: "none",
@@ -40,6 +41,7 @@ rust_library_host {
     crate_root: "src/lib.rs",
     srcs: [
         "src/lib.rs",
+        "tests/pkt/*.pkt",
     ],
     features: [
         "cuttlefish",
@@ -73,6 +75,10 @@ rust_test_host {
     ],
     srcs: [
         "src/lib.rs",
+        "tests/pkt/*.pkt",
+    ],
+    data: [
+        "tests/pkt/*.pkt",
     ],
     features: [
         "cuttlefish",
@@ -123,6 +129,8 @@ rust_test_host {
         "tests/ndp_ipv6_test.rs",
         "tests/ndp_rfc4861_regression_test.rs",
         "tests/packet_helpers.rs",
+        "tests/pkt/*.pkt",
+        "tests/pkt_runner.rs",
         "tests/port_forwarding_test.rs",
         "tests/recent_fixes_test.rs",
         "tests/risk_areas_test.rs",
@@ -131,6 +139,9 @@ rust_test_host {
         "tests/tcp_state_test.rs",
         "tests/test_driver.rs",
         "tests/world.rs",
+    ],
+    data: [
+        "tests/pkt/*.pkt",
     ],
     features: [
         "cuttlefish",

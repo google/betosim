@@ -1,0 +1,23 @@
+name: tcp_guest_half_close
+bug: b/560172253
+backends: tap-tun, c-slirp, slirp
+xfail: slirp
+xfail_reason: timeout waiting for TCP data (0/512 bytes)
+
+# Guest closes its write side (CLOSE_WAIT); host reads EOF, sends trailing 512 B, then closes
+< S  0:0(0) win 65535 <mss 1460>
+> S. 0:0(0) ack 1
+host accept
+< .  1:1(0) ack 1 win 65535
+host send 4
+> P. 1:5(4) ack 1
+< .  1:1(0) ack 5 win 65535
+< F. 1:1(0) ack 5
+> .  5:5(0) ack 2
+host expect_eof
+host send 512
+> P. 5:517(512) ack 2
+< .  2:2(0) ack 517 win 65535
+host shutdown
+> F. 517:517(0) ack 2
+< .  2:2(0) ack 518 win 65535

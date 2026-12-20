@@ -1,0 +1,21 @@
+name: tcp_simultaneous_close
+bug: b/560172253
+backends: tap-tun, c-slirp, slirp
+xfail: slirp
+xfail_reason: timeout in host expect_eof
+
+# Host and guest cross FINs (FIN_WAIT_1 -> CLOSING -> TIME_WAIT)
+< S  0:0(0) win 65535 <mss 1460>
+> S. 0:0(0) ack 1
+host accept
+< .  1:1(0) ack 1 win 65535
+host send 4
+> P. 1:5(4) ack 1
+< .  1:1(0) ack 5 win 65535
+host shutdown
+> F. 5:5(0) ack 1
+< F. 1:1(0) ack 5
+# BSD libslirp re-sends FIN|ACK at seq 5 in TCPS_CLOSING; RFC 9293/Linux sends pure ACK at seq 6
+> .  6:6(0) ack 2 | F. 5:5(0) ack 2
+< .  2:2(0) ack 6 win 65535
+host expect_eof

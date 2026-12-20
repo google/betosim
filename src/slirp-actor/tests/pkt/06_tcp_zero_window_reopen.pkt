@@ -1,0 +1,20 @@
+name: tcp_zero_window_reopen
+bug: b/592762482
+backends: tap-tun, c-slirp, slirp
+xfail: slirp
+xfail_reason: timeout waiting for TCP data (0/2048 bytes)
+
+# Guest opens TCP connection with 4 KiB window, drops window to 0, then reopens
+< S  0:0(0) win 4096 <mss 1460>
+> S. 0:0(0) ack 1
+host accept
+< .  1:1(0) ack 1 win 0
+host send 2048
++50ms
+expect_none
+< .  1:1(0) ack 1 win 4096
+> P. 1:2049(2048) ack 1
+< .  1:1(0) ack 2049
+< F. 1:1(0) ack 2049
+> .  2049:2049(0) ack 2
+host expect_eof
