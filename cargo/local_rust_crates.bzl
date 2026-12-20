@@ -162,6 +162,7 @@ _CRATES = {
     "serde_yaml": ("0.9.34+deprecated", "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"),
     "sharded-slab": ("0.1.7", "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"),
     "signal-hook-registry": ("1.4.8", "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"),
+    "simple-dns": ("0.13.0", "6f6dbb5d714bdbc8d8f9d0f556c4e914384b794af849092033513f0898245f88"),
     "slab": ("0.4.12", "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"),
     "smallvec": ("1.16.6", "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"),
     "socket2": ("0.6.5", "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"),

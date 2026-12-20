@@ -27,6 +27,9 @@ pub enum Error {
     /// The HTTP request-line is malformed.
     #[error("Malformed request line: '{0}'")]
     MalformedRequestLine(String),
+    /// An HTTP header block exceeded the configured byte limit.
+    #[error("HTTP header exceeded {max} bytes")]
+    HeaderTooLarge { max: usize },
     /// The 'Host' header is missing.
     #[error("Mandatory 'Host' header is missing")]
     MissingHostHeader,
@@ -39,7 +42,7 @@ pub enum Error {
     /// The port number in the proxy configuration is invalid.
     #[error("Invalid port number: {0}")]
     InvalidPortNumber(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// The host in the proxy configuration is invalid.
+    /// The host in the proxy configuration or HTTP request is invalid.
     #[error("Invalid host: {0}")]
     InvalidHost(#[source] Box<dyn std::error::Error + Send + Sync>),
 }

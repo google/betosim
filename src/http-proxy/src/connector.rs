@@ -61,6 +61,27 @@ impl Connector {
         Connector { proxy_addr, username, password }
     }
 
+    /// Parses a proxy URL string and builds a [`Connector`] directly without
+    /// spawning a background runtime.
+    ///
+    /// Must be called from within a Tokio runtime because hostname resolution
+    /// runs via `tokio::task::spawn_blocking`.
+    ///
+    /// # Errors
+    /// - [`Error::MalformedConfigString`] if the proxy string is not valid URL syntax.
+    /// - [`Error::InvalidPortNumber`] if the port is invalid or missing for a scheme without a
+    ///   known default port.
+    /// - [`Error::InvalidHost`] if the host is invalid or fails hostname resolution.
+    /// - [`Error::IoError`] if the blocking hostname-resolution task fails to join.
+    pub async fn from_proxy_str(proxy: &str) -> Result<Self> {
+        let proxy = proxy.to_owned();
+        let config =
+            tokio::task::spawn_blocking(move || crate::util::ProxyConfig::from_string(&proxy))
+                .await
+                .map_err(|err| Error::IoError(std::io::Error::other(err)))??;
+        Ok(config.into_connector())
+    }
+
     /// Returns the proxy address.
     pub fn proxy_addr(&self) -> SocketAddr {
         self.proxy_addr
@@ -586,6 +607,27 @@ mod tests {
                 }
                 other => panic!("case {label}: expected ConnectionError, got {other:?}"),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_from_proxy_str_parses_valid_url() {
+        let connector = Connector::from_proxy_str("http://127.0.0.1:8080").await.expect("valid");
+        assert_eq!(connector.proxy_addr(), "127.0.0.1:8080".parse().expect("addr"));
+    }
+
+    #[tokio::test]
+    async fn test_from_proxy_str_rejects_invalid_url() {
+        let cases: [(&str, &str, fn(&Error) -> bool); 3] = [
+            ("malformed syntax", "http://", |err| matches!(err, Error::MalformedConfigString)),
+            ("invalid port", "http://127.0.0.1:bad", |err| {
+                matches!(err, Error::InvalidPortNumber(_))
+            }),
+            ("invalid host", "http://256.0.0.1:8080", |err| matches!(err, Error::InvalidHost(_))),
+        ];
+        for (label, input, matches_err) in cases {
+            let err = Connector::from_proxy_str(input).await.expect_err(label);
+            assert!(matches_err(&err), "{label}: {err:?}");
         }
     }
 

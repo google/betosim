@@ -299,6 +299,7 @@ use_repo(
     "serde_yaml",
     "sharded-slab",
     "signal-hook-registry",
+    "simple-dns",
     "slab",
     "smallvec",
     "socket2",
