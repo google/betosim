@@ -192,6 +192,13 @@ impl SlirpActor {
 
         MulticastDelivery::NonIsolatedOnly
     }
+
+    fn disconnect_client(&mut self, id: u32) {
+        self.mac_table.retain(|_, v| *v != id);
+        if let Some(client) = self.clients.remove(&id) {
+            client.notify_disconnected(id);
+        }
+    }
 }
 
 impl ActorLifecycle for SlirpActor {
@@ -217,8 +224,9 @@ impl ActorLifecycle for SlirpActor {
             tracing::warn!(
                 "SlirpActor: MAC conflict! Client {id} tried to claim {src_mac} owned by {existing_id}, disconnecting {id}"
             );
-            // Disconnect the offending client `id`
-            self.clients.remove(&id);
+            // Disconnect the offending client `id` using the same teardown
+            // as `on_stream_closed` since `ctx.remove_stream` bypasses it.
+            self.disconnect_client(id);
             ctx.remove_stream(id);
             return;
         }
@@ -236,10 +244,7 @@ impl ActorLifecycle for SlirpActor {
 
     async fn on_stream_closed(&mut self, id: u32, _ctx: &mut DynContext<Self>) {
         info!("SlirpActor: Client {id} disconnected");
-        self.mac_table.retain(|_, v| *v != id);
-        if let Some(client) = self.clients.remove(&id) {
-            client.notify_disconnected(id);
-        }
+        self.disconnect_client(id);
     }
 
     async fn on_typed_stream(
@@ -414,9 +419,10 @@ mod tests {
             .unwrap();
         ctx.streams.insert(1);
 
-        // Setup client 2
+        // Setup client 2 with a disconnect notifier (matching EthernetActor)
         let (tx2, _rx2) = mpsc::unbounded_channel();
         let (_stream_tx2, stream_rx2) = mpsc::unbounded_channel();
+        let (notifier_tx2, mut notifier_rx2) = mpsc::unbounded_channel();
         let stream2 = Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(stream_rx2));
         let sink2: netsim_model::PacketSink =
             Box::pin(futures::sink::unfold(tx2, |tx, bytes| async move {
@@ -432,14 +438,24 @@ mod tests {
                     client_id: 2,
                     stream: stream2,
                     sink: sink2,
-                    notifier: None,
+                    notifier: Some(notifier_tx2),
                     isolated: false,
                 },
                 &mut ctx,
             )
             .await
-            .unwrap();
+            .expect("register client 2");
         ctx.streams.insert(2);
+
+        // Learn an initial non-conflicting MAC for client 2
+        let prior_mac = netsim_packets::MacAddress::new([0x00, 0x11, 0x22, 0x33, 0x44, 0x66]);
+        let prior_packet = bytes::Bytes::from(vec![
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Dst MAC
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x66, // Src MAC
+            0x08, 0x00, // EtherType (IPv4)
+        ]);
+        actor.on_stream(2, prior_packet, &mut ctx).await;
+        assert_eq!(actor.mac_table.get(&prior_mac), Some(&2));
 
         // Create an Ethernet packet from client 1 with MAC 00:11:22:33:44:55
         let packet1 = bytes::Bytes::from(vec![
@@ -467,13 +483,23 @@ mod tests {
         // Deliver packet 2 from client 2
         actor.on_stream(2, packet2, &mut ctx).await;
 
-        // Assert client 2 is disconnected due to conflict
+        // Assert client 2 is disconnected due to conflict, its prior MAC is
+        // evicted, and its disconnect notifier receives client ID 2.
         assert!(!actor.clients.contains_key(&2), "Client 2 should be removed from clients map");
         assert!(!ctx.streams.contains(&2), "Client 2 stream should be removed from context");
         assert_eq!(
             actor.mac_table.get(&mac),
             Some(&1),
             "MAC route should still belong to client 1"
+        );
+        assert!(
+            !actor.mac_table.contains_key(&prior_mac),
+            "Client 2 prior MAC should be removed from mac_table on conflict disconnect"
+        );
+        assert_eq!(
+            notifier_rx2.try_recv(),
+            Ok(netsim_model::ChipId(2)),
+            "Client 2 disconnect notifier should receive chip ID 2"
         );
     }
 
