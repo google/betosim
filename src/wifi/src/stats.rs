@@ -101,8 +101,14 @@ pub struct WifiCounts {
 #[derive(Clone, Debug, Default)]
 struct ThroughputValues {
     max_throughput: u64,
-    window_start: Option<Duration>,
-    window_bytes: u64,
+    active_window: Option<ThroughputWindow>,
+}
+
+#[derive(Clone, Debug)]
+struct ThroughputWindow {
+    start: Duration,
+    end: Duration,
+    bytes: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -125,11 +131,11 @@ impl WifiStats {
     }
 
     pub fn max_download_mbps(&self) -> f32 {
-        Self::bytes_ps_to_mbps(self.values.download_throughput.max_throughput)
+        Self::bytes_ps_to_mbps(self.values.download_throughput.max_bytes_per_sec())
     }
 
     pub fn max_upload_mbps(&self) -> f32 {
-        Self::bytes_ps_to_mbps(self.values.upload_throughput.max_throughput)
+        Self::bytes_ps_to_mbps(self.values.upload_throughput.max_bytes_per_sec())
     }
 
     pub fn api_count(&self, api: WifiApi) -> u64 {
@@ -232,33 +238,57 @@ impl WifiStats {
     }
 }
 
+impl ThroughputWindow {
+    // Require one full second before reporting an unfinished window so sub-second
+    // bursts do not spike MAX() throughput dashboards.
+    const MIN_REPORT_DURATION: Duration = Duration::from_secs(1);
+
+    fn mature_rate(&self) -> Option<u64> {
+        let elapsed = self.end.saturating_sub(self.start);
+        if elapsed < Self::MIN_REPORT_DURATION {
+            return None;
+        }
+        Some((self.bytes as f64 / elapsed.as_secs_f64()) as u64)
+    }
+}
+
 impl ThroughputValues {
     fn record(&mut self, bytes: usize, now: Duration, name: &str) {
         const WINDOW: Duration = Duration::from_secs(5);
-        match self.window_start {
+        match &mut self.active_window {
             None => {
-                self.window_start = Some(now);
-                self.window_bytes = bytes as u64;
+                self.active_window =
+                    Some(ThroughputWindow { start: now, end: now, bytes: bytes as u64 });
             }
-            Some(start_time) => {
-                let elapsed = now.saturating_sub(start_time);
+            Some(window) => {
+                let elapsed = now.saturating_sub(window.start);
                 if elapsed < WINDOW {
-                    self.window_bytes += bytes as u64;
-                } else {
-                    let current_throughput =
-                        (self.window_bytes as f64 / elapsed.as_secs_f64()) as u64;
-                    debug!(
-                        "{name} Throughput: {:.1} Mbits/sec",
-                        WifiStats::bytes_ps_to_mbps(current_throughput)
-                    );
-                    if current_throughput > self.max_throughput {
-                        self.max_throughput = current_throughput;
+                    if now > window.end
+                        && let Some(prev_rate) = window.mature_rate()
+                    {
+                        self.max_throughput = self.max_throughput.max(prev_rate);
                     }
-                    self.window_start = Some(now);
-                    self.window_bytes = bytes as u64;
+                    window.bytes += bytes as u64;
+                    window.end = window.end.max(now);
+                    return;
                 }
+                let current_throughput = (window.bytes as f64 / elapsed.as_secs_f64()) as u64;
+                debug!(
+                    "{name} Throughput: {:.1} Mbits/sec",
+                    WifiStats::bytes_ps_to_mbps(current_throughput)
+                );
+                let window_peak = window.mature_rate().unwrap_or(0).max(current_throughput);
+                self.max_throughput = self.max_throughput.max(window_peak);
+                *window = ThroughputWindow { start: now, end: now, bytes: bytes as u64 };
             }
         }
+    }
+
+    fn max_bytes_per_sec(&self) -> u64 {
+        self.active_window
+            .as_ref()
+            .and_then(ThroughputWindow::mature_rate)
+            .map_or(self.max_throughput, |rate| self.max_throughput.max(rate))
     }
 }
 
@@ -447,6 +477,121 @@ mod tests {
 
         assert!(stats.max_download_mbps() > 0.0);
         assert!(stats.max_upload_mbps() > 0.0);
+    }
+
+    #[test]
+    fn test_throughput_reports_unfinished_window_without_resetting() {
+        let mut stats = WifiStats::new();
+
+        stats.record_download_bytes(500_000, Duration::from_millis(1000));
+        stats.record_upload_bytes(250_000, Duration::from_millis(1000));
+        stats.record_download_bytes(500_000, Duration::from_millis(3000));
+        stats.record_upload_bytes(250_000, Duration::from_millis(3000));
+
+        assert_eq!(stats.max_download_mbps(), 4.0);
+        assert_eq!(stats.max_upload_mbps(), 2.0);
+
+        stats.record_download_bytes(2_000_000, Duration::from_millis(5000));
+        stats.record_upload_bytes(1_000_000, Duration::from_millis(5000));
+
+        assert_eq!(stats.max_download_mbps(), 6.0);
+        assert_eq!(stats.max_upload_mbps(), 3.0);
+    }
+
+    #[test]
+    fn test_throughput_skips_zero_duration_window() {
+        let mut stats = WifiStats::new();
+
+        stats.record_download_bytes(500_000, Duration::from_millis(1000));
+        stats.record_upload_bytes(250_000, Duration::from_millis(1000));
+        assert_eq!(stats.max_download_mbps(), 0.0);
+        assert_eq!(stats.max_upload_mbps(), 0.0);
+
+        stats.record_download_bytes(500_000, Duration::from_millis(1000));
+        stats.record_upload_bytes(250_000, Duration::from_millis(1000));
+        assert_eq!(stats.max_download_mbps(), 0.0);
+        assert_eq!(stats.max_upload_mbps(), 0.0);
+    }
+
+    #[test]
+    fn test_throughput_enforces_minimum_unfinished_window_duration() {
+        let mut stats = WifiStats::new();
+
+        stats.record_download_bytes(500_000, Duration::from_millis(1000));
+        stats.record_upload_bytes(250_000, Duration::from_millis(1000));
+        stats.record_download_bytes(500_000, Duration::from_millis(1999));
+        stats.record_upload_bytes(250_000, Duration::from_millis(1999));
+        assert_eq!(stats.max_download_mbps(), 0.0);
+        assert_eq!(stats.max_upload_mbps(), 0.0);
+
+        stats.record_download_bytes(250_000, Duration::from_millis(2000));
+        stats.record_upload_bytes(125_000, Duration::from_millis(2000));
+        assert_eq!(stats.max_download_mbps(), 10.0);
+        assert_eq!(stats.max_upload_mbps(), 5.0);
+    }
+
+    #[test]
+    fn test_throughput_preserves_higher_completed_window() {
+        let mut stats = WifiStats::new();
+
+        stats.record_download_bytes(1_000_000, Duration::from_millis(1000));
+        stats.record_upload_bytes(500_000, Duration::from_millis(1000));
+        stats.record_download_bytes(250_000, Duration::from_millis(6000));
+        stats.record_upload_bytes(125_000, Duration::from_millis(6000));
+        assert_eq!(stats.max_download_mbps(), 1.6);
+        assert_eq!(stats.max_upload_mbps(), 0.8);
+
+        stats.record_download_bytes(100_000, Duration::from_millis(8000));
+        stats.record_upload_bytes(50_000, Duration::from_millis(8000));
+        assert_eq!(stats.max_download_mbps(), 1.6);
+        assert_eq!(stats.max_upload_mbps(), 0.8);
+    }
+
+    #[test]
+    fn test_throughput_non_monotonic_timestamp_keeps_latest_window_end() {
+        let mut stats = WifiStats::new();
+
+        stats.record_download_bytes(500_000, Duration::from_millis(1000));
+        stats.record_download_bytes(500_000, Duration::from_millis(3000));
+        stats.record_download_bytes(500_000, Duration::from_millis(2000));
+
+        assert_eq!(stats.max_download_mbps(), 6.0);
+    }
+
+    #[test]
+    fn test_throughput_stays_monotonic_across_rollover() {
+        let mut stats = WifiStats::new();
+
+        stats.record_download_bytes(500_000, Duration::from_millis(1000));
+        stats.record_upload_bytes(250_000, Duration::from_millis(1000));
+        stats.record_download_bytes(500_000, Duration::from_millis(3000));
+        stats.record_upload_bytes(250_000, Duration::from_millis(3000));
+        assert_eq!(stats.max_download_mbps(), 4.0);
+        assert_eq!(stats.max_upload_mbps(), 2.0);
+
+        // Idle gap triggers rollover where now - start (10s) dilutes the burst rate.
+        stats.record_download_bytes(100, Duration::from_secs(11));
+        stats.record_upload_bytes(50, Duration::from_secs(11));
+        assert_eq!(stats.max_download_mbps(), 4.0);
+        assert_eq!(stats.max_upload_mbps(), 2.0);
+    }
+
+    #[test]
+    fn test_throughput_stays_monotonic_within_active_window() {
+        let mut stats = WifiStats::new();
+
+        stats.record_download_bytes(500_000, Duration::from_secs(1));
+        stats.record_upload_bytes(250_000, Duration::from_secs(1));
+        stats.record_download_bytes(500_000, Duration::from_secs(2));
+        stats.record_upload_bytes(250_000, Duration::from_secs(2));
+        assert_eq!(stats.max_download_mbps(), 8.0);
+        assert_eq!(stats.max_upload_mbps(), 4.0);
+
+        // A late small packet still inside the 5s window must not dilute the earlier peak.
+        stats.record_download_bytes(100, Duration::from_secs(5));
+        stats.record_upload_bytes(50, Duration::from_secs(5));
+        assert_eq!(stats.max_download_mbps(), 8.0);
+        assert_eq!(stats.max_upload_mbps(), 4.0);
     }
 
     #[test]
