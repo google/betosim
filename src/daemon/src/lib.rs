@@ -29,6 +29,7 @@
 mod args;
 mod avd_config;
 mod cuttlefish;
+mod err;
 mod ini_file;
 mod logger;
 mod netsimd;
@@ -40,5 +41,7 @@ pub use args::{Args, ClapWifiMode};
 pub use avd_config::{
     is_valid_mac_address, resolve_bluetooth_mac, resolve_bluetooth_mac_for_device,
 };
+#[cfg(test)]
+use common::util::netsim_logger::isolated_error_stats;
 pub use ini_file::{IniFile, IniFileAccess, IniFileInitialized};
 pub use netsimd::{NetsimDaemon, RunResult, StartUpMode, run};

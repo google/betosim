@@ -36,6 +36,7 @@ DAEMON_SRCS = [
     "src/args.rs",
     "src/avd_config.rs",
     "src/cuttlefish.rs",
+    "src/err.rs",
     "src/ini_file.rs",
     "src/lib.rs",
     "src/logger.rs",

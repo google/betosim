@@ -29,6 +29,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use tracing::{info, warn};
 
+use crate::err;
+
 /// RIL network configuration for a Cuttlefish instance.
 ///
 /// Deserialized lazily per matched instance to isolate invalid configurations
@@ -69,7 +71,11 @@ async fn resolve_cuttlefish_network_config_from_file(
     let bytes = match tokio::fs::read(config_path).await {
         Ok(b) => b,
         Err(error) => {
-            warn!(%error, "Failed to read Cuttlefish config {config_path:?}");
+            warn!(
+                code = err::Code::CuttlefishConfigReadFailed as u32,
+                %error,
+                "Failed to read Cuttlefish config {config_path:?}"
+            );
             return None;
         }
     };
@@ -77,7 +83,11 @@ async fn resolve_cuttlefish_network_config_from_file(
     let config: CuttlefishConfig = match serde_json::from_slice(&bytes) {
         Ok(c) => c,
         Err(error) => {
-            warn!(%error, "Failed to parse Cuttlefish config {config_path:?}");
+            warn!(
+                code = err::Code::CuttlefishConfigParseFailed as u32,
+                %error,
+                "Failed to parse Cuttlefish config {config_path:?}"
+            );
             return None;
         }
     };
@@ -98,7 +108,7 @@ fn find_instance_network_config(
     let ril = match InstanceRilConfig::deserialize(inst) {
         Ok(ril) => ril,
         Err(error) => {
-            warn!(
+            info!(
                 %error,
                 "Cuttlefish device {device_name:?} has no usable RIL network config; cellular data will be unconfigured"
             );
@@ -236,6 +246,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_bad_instance_does_not_poison_good_instance() {
+        let (table, _guard) = crate::isolated_error_stats();
         let mut temp_file = NamedTempFile::new().unwrap();
         temp_file.write_all(CLOBBERED_JSON.as_bytes()).unwrap();
 
@@ -251,6 +262,7 @@ mod tests {
             .unwrap();
         assert_eq!(cfg.ip_address, IpAddr::V4(Ipv4Addr::new(192, 168, 97, 6)));
         assert_eq!(cfg.prefixlen, 30);
+        assert!(table.snapshot().is_empty());
     }
 
     #[tokio::test]
@@ -274,6 +286,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_file_not_found() {
+        let (table, _guard) = crate::isolated_error_stats();
         assert!(
             resolve_cuttlefish_network_config_from_file(
                 Path::new("/nonexistent/file.json"),
@@ -282,6 +295,7 @@ mod tests {
             .await
             .is_none()
         );
+        assert_eq!(table.snapshot(), vec![(err::Code::CuttlefishConfigReadFailed as u32, 1)]);
     }
 
     #[tokio::test]
@@ -299,5 +313,18 @@ mod tests {
         assert!(
             resolve_cuttlefish_network_config_from_file(temp_file.path(), "cvd-1").await.is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn test_resolve_cuttlefish_config_malformed_json_records_parse_failed() {
+        let (table, _guard) = crate::isolated_error_stats();
+
+        let mut malformed = NamedTempFile::new().unwrap();
+        malformed.write_all(b"{not valid json").unwrap();
+        assert!(
+            resolve_cuttlefish_network_config_from_file(malformed.path(), "cvd-1").await.is_none()
+        );
+
+        assert_eq!(table.snapshot(), vec![(err::Code::CuttlefishConfigParseFailed as u32, 1)]);
     }
 }

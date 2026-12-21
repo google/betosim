@@ -56,10 +56,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     args::Args,
-    ini_file::{
-        FileIdentity, IniFile, IniFileAccess, IniFileInitialized, IniFileUninitialized,
-        NetsimConfig,
-    },
+    err,
+    ini_file::{IniFile, IniFileAccess, IniFileInitialized, IniFileUninitialized, NetsimConfig},
     logger, platform,
     version::{get_version, strip_version_suffix},
 };
@@ -101,8 +99,19 @@ pub enum StartUpMode {
 /// only the packet-stream path: transport framing plus stream plumbing.
 async fn run_loopback(stream: PacketStream, sink: PacketSink, device_name: &str) {
     info!("Loopback packet stream for {device_name}");
-    if let Err(error) = stream.forward(sink).await {
-        warn!(%error, %device_name, "Loopback packet stream failed");
+    match stream.forward(sink).await {
+        Ok(()) => {}
+        Err(error) if error.is_expected_disconnect() => {
+            debug!(%error, %device_name, "Loopback packet stream closed");
+        }
+        Err(error) => {
+            warn!(
+                code = err::Code::LoopbackStreamFailed as u32,
+                %error,
+                %device_name,
+                "Loopback packet stream failed"
+            );
+        }
     }
     info!("Loopback packet stream for {device_name} closed");
 }
@@ -201,7 +210,10 @@ async fn handle_new_connection(
     };
 
     let Some(mut chip) = chip_info.chip else {
-        warn!("ChipInfo missing 'chip' field for {}. Dropping connection.", chip_info.name);
+        warn!(
+            code = err::Code::ChipInfoMissingChip as u32,
+            "ChipInfo missing 'chip' field for {}. Dropping connection.", chip_info.name
+        );
         return;
     };
 
@@ -218,7 +230,10 @@ async fn handle_new_connection(
     )
     .await
     else {
-        error!("Unsupported chip kind: {}", chip.kind);
+        error!(
+            code = err::Code::UnsupportedChipKind as u32,
+            "Unsupported chip kind: {}", chip.kind
+        );
         return;
     };
 
@@ -233,17 +248,11 @@ async fn handle_new_connection(
     };
 
     // Convert packet_stream types to netsim_model types
-    let api_stream: ApiPacketStream = Box::new(stream.filter_map(|item| {
-        Box::pin(async move {
-            match item {
-                Ok(bytes) => Some(bytes),
-                Err(error) => {
-                    error!(%error, "Error in packet stream");
-                    None
-                }
-            }
-        })
-    }));
+    let mut logged_stream_error = false;
+    let api_stream: ApiPacketStream =
+        Box::new(stream.filter_map(move |item| {
+            std::future::ready(packet_or_log(item, &mut logged_stream_error))
+        }));
 
     let api_sink: ApiPacketSink = Box::pin(sink.sink_map_err(io::Error::other));
 
@@ -261,7 +270,46 @@ async fn handle_new_connection(
     };
 
     if let Err(error) = device_client.add_chip(request).await {
-        error!(%error, name = %chip_info.name, "Failed to register stream");
+        // `is_expected_teardown_error` also matches `DeviceNotFound`, which
+        // should still count as a registration failure here.
+        if device_actor::DeviceError::downcast_from(&error).is_none()
+            && device_client.is_expected_teardown_error(&error)
+        {
+            debug!(
+                %error,
+                name = %chip_info.name,
+                "Skipping stream registration during daemon shutdown"
+            );
+        } else {
+            error!(
+                code = err::Code::StreamRegisterFailed as u32,
+                %error,
+                name = %chip_info.name,
+                "Failed to register stream"
+            );
+        }
+    }
+}
+
+fn packet_or_log<T>(item: packet_stream::error::Result<T>, logged_error: &mut bool) -> Option<T> {
+    match item {
+        Ok(packet) => Some(packet),
+        Err(error) if error.is_expected_disconnect() => {
+            debug!(%error, "Packet stream closed");
+            None
+        }
+        Err(error) if !std::mem::replace(logged_error, true) => {
+            error!(
+                code = err::Code::GuestPacketStreamFailed as u32,
+                %error,
+                "Error in packet stream"
+            );
+            None
+        }
+        Err(error) => {
+            debug!(%error, "Subsequent error in packet stream");
+            None
+        }
     }
 }
 
@@ -275,6 +323,7 @@ where
             Ok(port) => Some(port),
             Err(error) => {
                 warn!(
+                    code = err::Code::InvalidEnvPort as u32,
                     %error,
                     %var_name,
                     %val,
@@ -321,6 +370,18 @@ async fn is_netsimd_alive(grpc_port: u16) -> bool {
     false
 }
 
+/// Waits for `device_teardown` until `deadline`, then runs `cancel_calls`
+/// even on timeout so a stalled `DeviceActor` cannot leave gRPC calls open.
+async fn cancel_calls_after(
+    deadline: tokio::time::Instant,
+    device_teardown: impl Future<Output = ()>,
+    cancel_calls: impl FnOnce(),
+) -> Result<(), tokio::time::error::Elapsed> {
+    let result = tokio::time::timeout_at(deadline, device_teardown).await;
+    cancel_calls();
+    result
+}
+
 /// Runs `zip_fn` on Tokio's blocking pool and waits at most `timeout_duration`
 /// for it. Returns `true` when `zip_fn` returned before the deadline (a zip
 /// error is logged but still counts, because the task is finished) and `false`
@@ -335,17 +396,24 @@ where
     let Ok(join_result) =
         tokio::time::timeout(timeout_duration, tokio::task::spawn_blocking(zip_fn)).await
     else {
-        warn!("Artifact zip exceeded {timeout_duration:?}; leaving artifacts unzipped");
+        warn!(
+            code = err::Code::ArtifactZipTimeout as u32,
+            "Artifact zip exceeded {timeout_duration:?}; leaving artifacts unzipped"
+        );
         return false;
     };
     match join_result {
         Ok(Ok(())) => true,
         Ok(Err(error)) => {
-            error!(?error, "Failed to zip artifacts");
+            error!(code = err::Code::ArtifactZipFailed as u32, ?error, "Failed to zip artifacts");
             true
         }
         Err(error) => {
-            error!(%error, "Artifact zip task panicked");
+            error!(
+                code = err::Code::ArtifactZipTaskPanicked as u32,
+                %error,
+                "Artifact zip task panicked"
+            );
             false
         }
     }
@@ -431,10 +499,6 @@ pub struct NetsimDaemon {
     join_set: JoinSet<()>,
     /// Manages the network listeners (UDS, gRPC) for incoming connections.
     streams: Streams,
-    /// Path to the discovery INI file.
-    ini_path: PathBuf,
-    /// The platform file identity of the `.lock` file held by this daemon.
-    ini_lock_inode: Option<FileIdentity>,
     /// Client for interacting with the Device Service.
     device_client: DeviceClient,
     /// Client for interacting with the Capture Service.
@@ -482,7 +546,7 @@ pub struct NetsimDaemon {
     /// `netsim.ini.lock` is released only after `grpc_server`, actor clients,
     /// and task handles are dropped (Rust drops struct fields in declaration
     /// order).
-    _ini_guard: IniFileInitialized,
+    ini_guard: IniFileInitialized,
 }
 
 impl Drop for NetsimDaemon {
@@ -604,8 +668,10 @@ impl NetsimDaemon {
                         )));
                     }
                     warn!(
+                        code = err::Code::StaleDaemonDetected as u32,
                         "Existing netsimd (pid {:?}) on port {} is unresponsive; removing stale netsim.ini and starting new daemon",
-                        config.pid, config.grpc_port
+                        config.pid,
+                        config.grpc_port
                     );
                     if IniFile::evict_stale_lock(&discovery_dir, instance_num, &config)
                         .map_err(init_error)?
@@ -640,7 +706,7 @@ impl NetsimDaemon {
             if let Err(error) =
                 redirect_std_stream(&get_instance_name(args.instance, connector_instance))
             {
-                error!(?error);
+                error!(code = err::Code::StdStreamRedirectFailed as u32, ?error);
             }
 
             // Duplicating the previous two logs to be included in
@@ -869,7 +935,11 @@ impl NetsimDaemon {
                         "Failed to bind requested TCP forwarder port {tcp_port}: {error}"
                     )));
                 }
-                error!(%error, "Failed to start TCP forwarder listener");
+                error!(
+                    code = err::Code::TcpForwarderBindFailed as u32,
+                    %error,
+                    "Failed to start TCP forwarder listener"
+                );
             } else if let Some(packet_stream::StreamAddress::Tcp(socket_addr)) =
                 streams.listener_address("tcp")
             {
@@ -984,7 +1054,11 @@ impl NetsimDaemon {
             set_if_some!(ap_config.hw_mode, args.wifi.wifi_mode, Into::into);
 
             if let Err(error) = ap_client.create_ap(Some(0), ap_config).await {
-                warn!(%error, "Failed to create default AP");
+                warn!(
+                    code = err::Code::DefaultApCreateFailed as u32,
+                    %error,
+                    "Failed to create default AP"
+                );
             }
         }
 
@@ -1007,12 +1081,9 @@ impl NetsimDaemon {
         // Write netsim.ini atomically ONLY after DeviceActor, Default AP, and test beacons
         // are running so external launchers cannot connect before actors are ready.
         let initialized_guard = ini_guard.write(&ini_data).map_err(init_error)?;
-        let ini_path = initialized_guard.path().clone();
-        let ini_lock_inode = initialized_guard.lock_inode();
-        info!("Wrote to INI file {}", ini_path.display());
+        info!("Wrote to INI file {}", initialized_guard.path().display());
 
-        // Clone chip_clients for NetsimDaemon
-        let daemon_chip_clients = chip_clients.iter().map(|(k, v)| (*k, v.clone_box())).collect();
+        let daemon_chip_clients = daemon_shutdown_chip_clients(chip_clients);
 
         let http_task = tokio::spawn(netsim_rest_api::server::run(
             http_listener,
@@ -1048,14 +1119,12 @@ impl NetsimDaemon {
             bt_task,
             capture_task,
             artifact_dir,
-            ini_path,
-            ini_lock_inode,
             link_client: Box::new(link_client),
             slirp_client,
             #[cfg(any(test, feature = "testing"))]
             wifi_client: daemon_wifi_client,
             chip_clients: daemon_chip_clients,
-            _ini_guard: initialized_guard,
+            ini_guard: initialized_guard,
         }))
     }
     /// Gets the gRPC port, if the server is running.
@@ -1097,7 +1166,11 @@ impl NetsimDaemon {
         let link_fut = self.link_client.shutdown();
         let slirp_fut = async {
             if let Err(error) = self.slirp_client.shutdown().await {
-                warn!(%error, "SlirpActor shutdown error");
+                warn!(
+                    code = err::Code::SlirpActorShutdownFailed as u32,
+                    %error,
+                    "SlirpActor shutdown error"
+                );
             }
         };
         let chips_fut = futures::future::join_all(self.chip_clients.values().map(|c| c.shutdown()));
@@ -1106,11 +1179,19 @@ impl NetsimDaemon {
         let (link_res, (), chips_res) = tokio::join!(link_fut, slirp_fut, chips_fut);
 
         if let Err(error) = link_res {
-            warn!(%error, "LinkActor shutdown error");
+            warn!(
+                code = err::Code::LinkActorShutdownFailed as u32,
+                %error,
+                "LinkActor shutdown error"
+            );
         }
         for res in chips_res {
             if let Err(error) = res {
-                warn!(%error, "ChipActor shutdown error");
+                warn!(
+                    code = err::Code::ChipActorShutdownFailed as u32,
+                    %error,
+                    "ChipActor shutdown error"
+                );
             }
         }
         // Only drain bt_task if shutdown was dispatched via chip_clients;
@@ -1119,14 +1200,22 @@ impl NetsimDaemon {
             && !self.bt_task.is_finished()
             && let Err(error) = (&mut self.bt_task).await
         {
-            warn!(%error, "BluetoothActor task exited with error on shutdown");
+            warn!(
+                code = err::Code::BluetoothActorShutdownFailed as u32,
+                %error,
+                "BluetoothActor task exited with error on shutdown"
+            );
         }
         // Shut down CaptureActor after packet producers have stopped, and await
         // task completion so all buffered PCAP data is flushed and file handles
         // are closed before zipping.
         if !self.capture_task.is_finished() {
             if let Err(error) = self.capture_client.shutdown().await {
-                warn!(%error, "CaptureActor shutdown error");
+                warn!(
+                    code = err::Code::CaptureActorShutdownFailed as u32,
+                    %error,
+                    "CaptureActor shutdown error"
+                );
             }
             let _ = (&mut self.capture_task).await;
         }
@@ -1142,7 +1231,11 @@ impl NetsimDaemon {
                 RunResult::ExitedNormally
             }
             Err(error) => {
-                error!(%error, "DeviceActor exited abnormally");
+                error!(
+                    code = err::Code::DeviceActorPanicked as u32,
+                    %error,
+                    "DeviceActor exited abnormally"
+                );
                 RunResult::RuntimeError(format!("DeviceActor exited abnormally: {error}"))
             }
         }
@@ -1154,18 +1247,27 @@ impl NetsimDaemon {
     ) -> RunResult {
         match result {
             Ok(()) => {
-                error!(task = task_name, "Monitored task exited unexpectedly. Shutting down.");
+                error!(
+                    code = err::Code::SecondaryServerExitedEarly as u32,
+                    task = task_name,
+                    "Monitored task exited unexpectedly. Shutting down."
+                );
                 RunResult::RuntimeError(format!("{task_name} exited unexpectedly"))
             }
             Err(error) => {
-                error!(task = task_name, %error, "Monitored task exited abnormally");
+                error!(
+                    code = err::Code::SecondaryServerPanicked as u32,
+                    task = task_name,
+                    %error,
+                    "Monitored task exited abnormally"
+                );
                 RunResult::RuntimeError(format!("{task_name} exited abnormally: {error}"))
             }
         }
     }
 
     /// Runs the main event loop for the daemon, then tears it down while
-    /// `self._ini_guard` keeps `netsim.ini.lock` held; the guard is released only
+    /// `self.ini_guard` keeps `netsim.ini.lock` held; the guard is released only
     /// after `self` (actors, gRPC server, C++ FFI state) has been dropped.
     pub async fn run_daemon(mut self) -> RunResult {
         info!("Netsimd started {}", if self.args.no_shutdown { "--no-shutdown" } else { "" });
@@ -1191,6 +1293,7 @@ impl NetsimDaemon {
                         }
                         Err(error) => {
                             error!(
+                                code = err::Code::MainListenerAcceptFailed as u32,
                                 %error,
                                 "Error accepting connection. Stopping new connections."
                             );
@@ -1208,7 +1311,10 @@ impl NetsimDaemon {
                     break if let Some(result) = join_result {
                         Self::handle_secondary_task_completion("Secondary server task", result)
                     } else {
-                        error!("Secondary server task set is unexpectedly empty");
+                        error!(
+                            code = err::Code::SecondaryServerTaskSetEmpty as u32,
+                            "Secondary server task set is unexpectedly empty"
+                        );
                         RunResult::RuntimeError(
                             "Secondary server task set is unexpectedly empty".to_string(),
                         )
@@ -1244,31 +1350,45 @@ impl NetsimDaemon {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout)
             ) {
                 error!(
+                    code = err::Code::TeardownWatchdogFired as u32,
                     "Teardown watchdog fired after {TEARDOWN_WATCHDOG_TIMEOUT:?}; exiting without releasing resources gracefully"
                 );
                 std::process::exit(2);
             }
         });
 
-        IniFileInitialized::unlink_discovery_file_if_owner(&self.ini_path, self.ini_lock_inode);
-        let grpc_shutdown = self.grpc_server.as_mut().map(|s| {
-            let fut = s.shutdown();
-            s.cancel_all_calls();
-            fut
-        });
+        self.ini_guard.unlink_discovery_file_once();
+        let grpc_shutdown = self.grpc_server.as_mut().map(grpcio::Server::shutdown);
+        let deadline = tokio::time::Instant::now() + ACTOR_TEARDOWN_TIMEOUT;
         // Shut down DeviceActor sequentially before secondary actors so it can
         // query active chip stats during on_shutdown() without racing against
         // chip actor termination.
-        let teardown = async {
+        let device_teardown = async {
             if !self.device_task.is_finished() {
                 let _ = self.device_client.shutdown().await;
                 let _ = (&mut self.device_task).await;
             }
-            self.shutdown_actors(grpc_shutdown).await;
-            self.join_set.shutdown().await;
         };
-        if tokio::time::timeout(ACTOR_TEARDOWN_TIMEOUT, teardown).await.is_err() {
+        // Cancel active gRPC calls after DeviceActor flushes
+        // netsim_session_stats.json; later teardown codes and disconnects
+        // remain in logs and RAM but are not persisted in session stats.
+        let cancel_calls = || {
+            if let Some(server) = self.grpc_server.as_mut() {
+                server.cancel_all_calls();
+            }
+        };
+        let device_timed_out =
+            cancel_calls_after(deadline, device_teardown, cancel_calls).await.is_err();
+        let timed_out = device_timed_out
+            || tokio::time::timeout_at(deadline, async {
+                self.shutdown_actors(grpc_shutdown).await;
+                self.join_set.shutdown().await;
+            })
+            .await
+            .is_err();
+        if timed_out {
             warn!(
+                code = err::Code::ActorTeardownTimeout as u32,
                 "Actor teardown exceeded {ACTOR_TEARDOWN_TIMEOUT:?} timeout; continuing shutdown"
             );
         }
@@ -1280,13 +1400,23 @@ impl NetsimDaemon {
         let _ =
             run_zip_with_timeout(ARTIFACT_ZIP_TIMEOUT, move || zip_artifacts_in_dir(&artifact_dir))
                 .await;
-        // Drop `self` (C++ FFI / gRPC destructors and lastly `_ini_guard` to
+        // Drop `self` (C++ FFI / gRPC destructors and lastly `ini_guard` to
         // release `netsim.ini.lock`) while the teardown watchdog is still
         // armed, then disarm it.
         drop(self);
         drop(watchdog_tx);
         run_result
     }
+}
+
+/// Removes `ChipKind::CELLULAR_DATA` from `chip_clients` before storing it on
+/// `NetsimDaemon` for `shutdown_actors`, because it shares `EthernetActor`
+/// with `ChipKind::ETHERNET` and two concurrent shutdown requests race.
+fn daemon_shutdown_chip_clients(
+    mut chip_clients: HashMap<ChipKind, Box<dyn ChipClient>>,
+) -> HashMap<ChipKind, Box<dyn ChipClient>> {
+    chip_clients.remove(&ChipKind::CELLULAR_DATA);
+    chip_clients
 }
 
 /// Listens for process shutdown signals to enable graceful termination.
@@ -1305,7 +1435,11 @@ async fn shutdown_signal() {
             match signal::unix::signal(signal::unix::SignalKind::terminate()) {
                 Ok(sig) => Some(sig),
                 Err(error) => {
-                    warn!(%error, "Failed to listen for terminate signal");
+                    warn!(
+                        code = err::Code::SigtermListenFailed as u32,
+                        %error,
+                        "Failed to listen for terminate signal"
+                    );
                     None
                 }
             }
@@ -1315,7 +1449,11 @@ async fn shutdown_signal() {
             match signal::windows::ctrl_close() {
                 Ok(sig) => Some(sig),
                 Err(error) => {
-                    warn!(%error, "Failed to listen for ctrl_close signal");
+                    warn!(
+                        code = err::Code::CtrlCloseListenFailed as u32,
+                        %error,
+                        "Failed to listen for ctrl_close signal"
+                    );
                     None
                 }
             }
@@ -1339,7 +1477,11 @@ async fn shutdown_signal() {
         tokio::select! {
             res = &mut ctrl_c => {
                 if let Err(error) = res {
-                    warn!(%error, "Failed to listen for ctrl+c signal");
+                    warn!(
+                        code = err::Code::CtrlCListenFailed as u32,
+                        %error,
+                        "Failed to listen for ctrl+c signal"
+                    );
                 } else {
                     info!("Ctrl+C received");
                     break;
@@ -1363,7 +1505,7 @@ pub fn run() -> RunResult {
     let result = runtime.block_on(run_async());
     // Detach any wedged worker or timed-out `spawn_blocking` task immediately
     // once `run_async()` returns (`Runtime::drop` would block indefinitely, and
-    // waiting after `_ini_guard` is dropped would keep `.lock`-less cleanup alive).
+    // waiting after `ini_guard` is dropped would keep `.lock`-less cleanup alive).
     runtime.shutdown_background();
     result
 }
@@ -1386,10 +1528,13 @@ async fn run_async() -> RunResult {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+
     use super::*;
 
     #[test]
     fn test_get_env_port_impl() {
+        let (table, _guard) = crate::isolated_error_stats();
         let mock_env = |name: &str| match name {
             "VALID" => Ok("1234".to_string()),
             "WHITESPACE" => Ok("  5678  ".to_string()),
@@ -1405,6 +1550,7 @@ mod tests {
         assert_eq!(get_env_port_impl("EMPTY", mock_env), None);
         assert_eq!(get_env_port_impl("OVERFLOW", mock_env), None);
         assert_eq!(get_env_port_impl("NOT_PRESENT", mock_env), None);
+        assert_eq!(table.snapshot(), vec![(err::Code::InvalidEnvPort as u32, 3)]);
     }
 
     #[test]
@@ -1431,6 +1577,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_handle_new_connection_missing_chip() {
+        let (table, _guard) = crate::isolated_error_stats();
         let (_runner, device_client) = device_actor::new();
         let (_capture_runner, capture_client) = capture_actor::new();
         let stream: PacketStream = Box::pin(futures::stream::empty());
@@ -1447,10 +1594,12 @@ mod tests {
             "guid-1".to_string(),
         )
         .await;
+        assert_eq!(table.snapshot(), vec![(err::Code::ChipInfoMissingChip as u32, 1)]);
     }
 
     #[tokio::test]
     async fn test_handle_new_connection_unsupported_kind() {
+        let (table, _guard) = crate::isolated_error_stats();
         let (_runner, device_client) = device_actor::new();
         let (_capture_runner, capture_client) = capture_actor::new();
         let stream: PacketStream = Box::pin(futures::stream::empty());
@@ -1471,10 +1620,12 @@ mod tests {
             "guid-2".to_string(),
         )
         .await;
+        assert_eq!(table.snapshot(), vec![(err::Code::UnsupportedChipKind as u32, 1)]);
     }
 
     #[tokio::test]
     async fn test_handle_new_connection_add_chip_error() {
+        let (table, _guard) = crate::isolated_error_stats();
         let (runner, device_client) = device_actor::new();
         let (_capture_runner, capture_client) = capture_actor::new();
         // Dropping runner ensures device_client.add_chip fails with Send error
@@ -1493,6 +1644,31 @@ mod tests {
             "guid-3".to_string(),
         )
         .await;
+        assert_eq!(table.snapshot(), vec![(err::Code::StreamRegisterFailed as u32, 1)]);
+    }
+
+    #[tokio::test]
+    async fn test_handle_new_connection_add_chip_shutdown_records_no_code() {
+        let (table, _guard) = crate::isolated_error_stats();
+        let (runner, device_client) = device_actor::new();
+        let (_capture_runner, capture_client) = capture_actor::new();
+        drop(runner);
+        // Mark the client as shutting down, matching normal daemon exit.
+        let _ = device_client.shutdown().await;
+        let stream: PacketStream = Box::pin(futures::stream::empty());
+        let sink: PacketSink =
+            Box::pin(futures::sink::drain().sink_map_err(|never| match never {}));
+        handle_new_connection(
+            device_client,
+            capture_client,
+            Arc::new(AtomicU32::new(1)),
+            stream,
+            sink,
+            ChipInfo::new("Pixel 9", ChipKind::BLUETOOTH),
+            "guid-4".to_string(),
+        )
+        .await;
+        assert!(table.snapshot().is_empty(), "unexpected codes: {:?}", table.snapshot());
     }
 
     #[tokio::test]
@@ -1590,6 +1766,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_run_zip_with_timeout_bounds_a_stalled_zip() {
+        let (table, _guard) = crate::isolated_error_stats();
         assert!(run_zip_with_timeout(Duration::from_secs(1), || Ok::<(), io::Error>(())).await);
         // A zip error is logged but still counts as finished.
         assert!(
@@ -1615,6 +1792,14 @@ mod tests {
         assert!(!finished_in_time);
         assert!(start.elapsed() < Duration::from_secs(1));
         drop(unblock_zip_tx);
+        assert_eq!(
+            table.snapshot(),
+            vec![
+                (err::Code::ArtifactZipFailed as u32, 1),
+                (err::Code::ArtifactZipTimeout as u32, 1),
+                (err::Code::ArtifactZipTaskPanicked as u32, 1),
+            ]
+        );
     }
 
     #[test]
@@ -1661,7 +1846,7 @@ mod tests {
     struct TestDaemon {
         daemon: NetsimDaemon,
         device_client: DeviceClient,
-        // Dropped last so `_ini_guard` releases the lock before removal.
+        // Dropped last so `ini_guard` releases the lock before removal.
         _temp_dir: tempfile::TempDir,
     }
 
@@ -1672,8 +1857,6 @@ mod tests {
             panic!("expected IniFileAccess::Writer");
         };
         let ini_guard = uninit.write(&HashMap::new()).unwrap();
-        let ini_path = ini_guard.path().clone();
-        let ini_lock_inode = ini_guard.lock_inode();
 
         let (link_runner, link_client) = link_actor::new();
         drop(link_runner);
@@ -1712,8 +1895,6 @@ mod tests {
         let daemon = NetsimDaemon {
             join_set,
             streams: Streams::new(),
-            ini_path,
-            ini_lock_inode,
             device_client: device_client.clone(),
             capture_client,
             next_chip_id,
@@ -1735,7 +1916,7 @@ mod tests {
             slirp_client,
             wifi_client,
             chip_clients: HashMap::new(),
-            _ini_guard: ini_guard,
+            ini_guard,
         };
         TestDaemon { daemon, device_client, _temp_dir: temp_dir }
     }
@@ -1793,21 +1974,24 @@ mod tests {
 
     #[tokio::test]
     async fn test_run_daemon_returns_error_on_abnormal_monitored_task_exit() {
-        for (failure, expected_task) in [
-            (MonitoredTaskFailure::DevicePanics, "DeviceActor"),
-            (MonitoredTaskFailure::DeviceCancelled, "DeviceActor"),
-            (MonitoredTaskFailure::JoinSetPanics, "Secondary server task"),
-            (MonitoredTaskFailure::JoinSetExitsEarly, "Secondary server task"),
-            (MonitoredTaskFailure::JoinSetEmpty, "Secondary server task"),
-            (MonitoredTaskFailure::BtPanics, "BluetoothActor"),
-            (MonitoredTaskFailure::BtExitsEarly, "BluetoothActor"),
-            (MonitoredTaskFailure::CapturePanics, "CaptureActor"),
-            (MonitoredTaskFailure::CaptureExitsEarly, "CaptureActor"),
-            (MonitoredTaskFailure::HttpPanics, "HTTP server"),
-            (MonitoredTaskFailure::HttpExitsEarly, "HTTP server"),
+        use MonitoredTaskFailure::*;
+        use err::Code::*;
+        for (failure, expected_task, expected_code) in [
+            (DevicePanics, "DeviceActor", DeviceActorPanicked),
+            (DeviceCancelled, "DeviceActor", DeviceActorPanicked),
+            (JoinSetPanics, "Secondary server task", SecondaryServerPanicked),
+            (JoinSetExitsEarly, "Secondary server task", SecondaryServerExitedEarly),
+            (JoinSetEmpty, "Secondary server task", SecondaryServerTaskSetEmpty),
+            (BtPanics, "BluetoothActor", SecondaryServerPanicked),
+            (BtExitsEarly, "BluetoothActor", SecondaryServerExitedEarly),
+            (CapturePanics, "CaptureActor", SecondaryServerPanicked),
+            (CaptureExitsEarly, "CaptureActor", SecondaryServerExitedEarly),
+            (HttpPanics, "HTTP server", SecondaryServerPanicked),
+            (HttpExitsEarly, "HTTP server", SecondaryServerExitedEarly),
         ] {
+            let (table, _guard) = crate::isolated_error_stats();
             let mut harness = make_test_daemon();
-            let ini_path = harness.daemon.ini_path.clone();
+            let ini_path = harness.daemon.ini_guard.path().clone();
             apply_monitored_task_failure(&mut harness.daemon, failure);
             let result = harness.daemon.run_daemon().await;
             let RunResult::RuntimeError(message) = result else {
@@ -1818,6 +2002,155 @@ mod tests {
                 "case {failure:?}: expected {expected_task:?} in {message:?}"
             );
             assert!(!ini_path.exists(), "case {failure:?}: expected teardown to unlink netsim.ini");
+            assert!(
+                table.snapshot().contains(&(expected_code as u32, 1)),
+                "case {failure:?}: expected ({expected_code:?}, 1) in {:?}",
+                table.snapshot()
+            );
         }
+    }
+
+    #[test]
+    fn test_packet_or_log_records_code_only_once_for_unexpected_errors() {
+        use packet_stream::PacketStreamError::Io;
+        let packet = Bytes::from_static(b"pkt");
+        let cases = [
+            (false, Ok(packet.clone()), Some(packet), false, vec![]),
+            (false, Err(Io(io::ErrorKind::ConnectionReset.into())), None, false, vec![]),
+            (
+                false,
+                Err(Io(io::Error::other("stream broken"))),
+                None,
+                true,
+                vec![(err::Code::GuestPacketStreamFailed as u32, 1)],
+            ),
+            (true, Err(Io(io::Error::other("still broken"))), None, true, vec![]),
+        ];
+        for (mut logged_error, item, expected, expected_logged, codes) in cases {
+            let (table, _guard) = crate::isolated_error_stats();
+            assert_eq!(packet_or_log(item, &mut logged_error), expected);
+            assert_eq!(logged_error, expected_logged);
+            assert_eq!(table.snapshot(), codes);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_run_loopback_records_code_only_for_unexpected_sink_errors() {
+        let cases = [
+            (io::ErrorKind::ConnectionReset, vec![]),
+            (io::ErrorKind::Other, vec![(err::Code::LoopbackStreamFailed as u32, 1)]),
+        ];
+        for (kind, codes) in cases {
+            let (table, _guard) = crate::isolated_error_stats();
+            let stream: PacketStream =
+                Box::pin(futures::stream::once(async { Ok(Bytes::from_static(b"pkt")) }));
+            let sink: PacketSink =
+                Box::pin(futures::sink::unfold((), move |(), _: Bytes| async move {
+                    Err(packet_stream::PacketStreamError::Io(kind.into()))
+                }));
+            run_loopback(stream, sink, "loopback-test-dev").await;
+            assert_eq!(table.snapshot(), codes, "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cancel_calls_after_waits_for_device_teardown() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let result = cancel_calls_after(
+            tokio::time::Instant::now() + Duration::from_secs(60),
+            async { events.borrow_mut().push("device teardown") },
+            || events.borrow_mut().push("cancel calls"),
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(events.into_inner(), ["device teardown", "cancel calls"]);
+    }
+
+    #[tokio::test]
+    async fn test_cancel_calls_after_cancels_when_device_teardown_times_out() {
+        let mut cancelled = false;
+        let result = cancel_calls_after(
+            tokio::time::Instant::now() + Duration::from_millis(10),
+            std::future::pending(),
+            || cancelled = true,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(cancelled);
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_actors_records_code_per_failed_actor() {
+        let mut harness = make_test_daemon();
+        harness.daemon.device_task.abort();
+        let (wifi_tx, _) = mpsc::channel(1);
+        harness.daemon.chip_clients.insert(
+            ChipKind::WIFI,
+            Box::new(netsim_model::RadioChipClient::new(wifi_tx)) as Box<dyn ChipClient>,
+        );
+        let (bt_tx, mut bt_rx) = mpsc::channel(1);
+        harness.daemon.chip_clients.insert(
+            ChipKind::BLUETOOTH,
+            Box::new(netsim_model::RadioChipClient::new(bt_tx)) as Box<dyn ChipClient>,
+        );
+        // Blocks on shutdown dispatch so `!bt_task.is_finished()` stays true
+        // until `bt_task.await` polls it, then panics.
+        std::mem::replace(
+            &mut harness.daemon.bt_task,
+            tokio::spawn(async move {
+                let _ = bt_rx.recv().await;
+                tokio::task::yield_now().await;
+                panic!("bt actor failed during shutdown");
+            }),
+        )
+        .abort();
+        let (capture_tx, mut capture_rx) = mpsc::channel(1);
+        harness.daemon.capture_client =
+            CaptureClient::new(device_actor::ResourceClient::new(capture_tx));
+        std::mem::replace(
+            &mut harness.daemon.capture_task,
+            tokio::spawn(async move {
+                let _ = capture_rx.recv().await;
+            }),
+        )
+        .abort();
+        let (table, _guard) = crate::isolated_error_stats();
+        harness.daemon.shutdown_actors(None).await;
+        assert_eq!(
+            table.snapshot(),
+            vec![
+                (err::Code::SlirpActorShutdownFailed as u32, 1),
+                (err::Code::LinkActorShutdownFailed as u32, 1),
+                (err::Code::ChipActorShutdownFailed as u32, 1),
+                (err::Code::CaptureActorShutdownFailed as u32, 1),
+                (err::Code::BluetoothActorShutdownFailed as u32, 1),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_daemon_shutdown_chip_clients_shuts_down_ethernet_actor_once() {
+        let mut harness = make_test_daemon();
+        harness.daemon.device_task.abort();
+        let (eth_runner, eth_client) = ethernet_actor::new();
+        let eth_task = tokio::spawn(eth_runner.run(ethernet_actor::EthernetActor::new(
+            harness.daemon.slirp_client.clone(),
+            harness.device_client.clone(),
+        )));
+        let mut chip_clients: HashMap<ChipKind, Box<dyn ChipClient>> = HashMap::new();
+        chip_clients.insert(ChipKind::ETHERNET, Box::new(eth_client.clone()));
+        chip_clients.insert(ChipKind::CELLULAR_DATA, Box::new(eth_client));
+        let shutdown_clients = daemon_shutdown_chip_clients(chip_clients);
+        assert!(shutdown_clients.contains_key(&ChipKind::ETHERNET));
+        assert!(!shutdown_clients.contains_key(&ChipKind::CELLULAR_DATA));
+        harness.daemon.chip_clients = shutdown_clients;
+        let (table, _guard) = crate::isolated_error_stats();
+        harness.daemon.shutdown_actors(None).await;
+        eth_task.await.unwrap();
+        let codes = table.snapshot();
+        assert!(
+            !codes.iter().any(|(c, _)| *c == err::Code::ChipActorShutdownFailed as u32),
+            "unexpected ChipActorShutdownFailed in {codes:?}"
+        );
     }
 }

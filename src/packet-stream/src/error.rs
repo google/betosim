@@ -93,8 +93,70 @@ impl<T> From<tokio::sync::mpsc::error::SendError<T>> for PacketStreamError {
     }
 }
 
+/// Returns true when an I/O error represents a normal peer disconnect.
+pub fn is_expected_disconnect_io(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{
+        BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected, UnexpectedEof,
+    };
+    matches!(
+        error.kind(),
+        BrokenPipe | ConnectionReset | ConnectionAborted | NotConnected | UnexpectedEof
+    )
+}
+
+impl PacketStreamError {
+    /// Returns true when a packet-stream error represents a normal peer disconnect.
+    pub fn is_expected_disconnect(&self) -> bool {
+        match self {
+            Self::ConnectionClosed => true,
+            Self::Io(error) => is_expected_disconnect_io(error),
+            _ => false,
+        }
+    }
+}
+
 // Note: PacketStreamError implements std::error::Error for compatibility with
 // error handling libraries
 
 /// Result type alias for PacketStream operations
 pub type Result<T> = std::result::Result<T, PacketStreamError>;
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::*;
+
+    #[test]
+    fn test_is_expected_disconnect_io() {
+        for (kind, expected) in [
+            (io::ErrorKind::BrokenPipe, true),
+            (io::ErrorKind::ConnectionReset, true),
+            (io::ErrorKind::ConnectionAborted, true),
+            (io::ErrorKind::NotConnected, true),
+            (io::ErrorKind::UnexpectedEof, true),
+            (io::ErrorKind::Other, false),
+            (io::ErrorKind::InvalidData, false),
+        ] {
+            let error = io::Error::from(kind);
+            assert_eq!(is_expected_disconnect_io(&error), expected, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn test_packet_stream_error_is_expected_disconnect() {
+        for (error, expected) in [
+            (PacketStreamError::ConnectionClosed, true),
+            (PacketStreamError::Io(io::ErrorKind::BrokenPipe.into()), true),
+            (PacketStreamError::Io(io::ErrorKind::ConnectionReset.into()), true),
+            (PacketStreamError::Io(io::ErrorKind::ConnectionAborted.into()), true),
+            (PacketStreamError::Io(io::ErrorKind::NotConnected.into()), true),
+            (PacketStreamError::Io(io::ErrorKind::UnexpectedEof.into()), true),
+            (PacketStreamError::Io(io::ErrorKind::Other.into()), false),
+            (PacketStreamError::Timeout, false),
+            (PacketStreamError::Protocol(ProtocolError::IncompleteMessage), false),
+        ] {
+            assert_eq!(error.is_expected_disconnect(), expected, "{error:?}");
+        }
+    }
+}

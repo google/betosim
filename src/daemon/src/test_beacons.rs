@@ -17,6 +17,8 @@ use device_api::{ChipCreateVariant, DeviceChipCreate, DeviceCreate};
 use netsim_model::{AdvertiseData, AdvertiseSettings, BleBeacon, Interval, Pose};
 use tracing::warn;
 
+use crate::err;
+
 const DEFAULT_BEACON_INTERVAL_MS: u64 = 1000;
 
 /// Creates test beacons for dev mode.
@@ -59,6 +61,24 @@ async fn spawn_beacon(idx: u32, interval: u64, device_client: &DeviceClient) {
     };
 
     if let Err(error) = device_client.create_device(device_create).await {
-        warn!(%error, "Failed to create beacon device {idx}");
+        warn!(
+            code = err::Code::TestBeaconCreateFailed as u32,
+            %error,
+            "Failed to create beacon device {idx}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_create_test_beacons_dropped_actor_records_error_code() {
+        let (table, _guard) = crate::isolated_error_stats();
+        let (runner, device_client) = device_actor::new();
+        drop(runner);
+        create_test_beacons(&device_client).await;
+        assert_eq!(table.snapshot(), vec![(err::Code::TestBeaconCreateFailed as u32, 2)]);
     }
 }

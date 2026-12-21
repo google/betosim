@@ -31,9 +31,9 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
-use crate::{args::Args, netsimd::RunResult};
+use crate::{args::Args, err, netsimd::RunResult};
 
 const DEFAULT_ROOTCANAL_TEST_PORT: u16 = 7500;
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
@@ -86,17 +86,29 @@ fn init_dualfd_listener(fd_startup_str: &str, streams: &mut Streams) {
         Ok(config) => match DualFdListener::new(config) {
             Ok(listener) => {
                 if let Err(error) = streams.add_listener("netsim_dualfd", Box::new(listener)) {
-                    error!(%error, "Failed to add DualFdListener");
+                    error!(
+                        code = err::Code::DualFdListenerAddFailed as u32,
+                        %error,
+                        "Failed to add DualFdListener"
+                    );
                 } else {
                     info!("Added DualFdListener");
                 }
             }
             Err(error) => {
-                error!(%error, "Failed to create DualFdListener");
+                error!(
+                    code = err::Code::DualFdListenerCreateFailed as u32,
+                    %error,
+                    "Failed to create DualFdListener"
+                );
             }
         },
         Err(error) => {
-            error!(%error, "Failed to parse fd_startup_str JSON");
+            error!(
+                code = err::Code::InvalidFdStartup as u32,
+                %error,
+                "Failed to parse fd_startup_str JSON"
+            );
         }
     }
 }
@@ -185,37 +197,49 @@ where
     K: futures::Sink<Bytes, Error = io::Error> + Unpin,
 {
     enum BridgeError {
-        Guest(String),
-        Remote(String),
+        Guest(packet_stream::PacketStreamError),
+        Remote(io::Error),
     }
 
     select! {
         res = async {
             while let Some(packet) = packet_stream.next().await {
-                let packet =
-                    packet.map_err(|e| BridgeError::Guest(format!("read error: {e}")))?;
-                remote_sink
-                    .send(packet)
-                    .await
-                    .map_err(|e| BridgeError::Remote(format!("write error: {e}")))?;
+                let packet = packet.map_err(BridgeError::Guest)?;
+                remote_sink.send(packet).await.map_err(BridgeError::Remote)?;
             }
             Ok::<(), BridgeError>(())
         } => {
             match res {
+                Err(BridgeError::Guest(error)) if error.is_expected_disconnect() => {
+                    debug!(%error, %chip_id, "Upstream guest read disconnected");
+                    true
+                }
                 Err(BridgeError::Guest(error)) => {
                     error!(
+                        code = err::Code::BridgeUpstreamGuestFailed as u32,
                         %error,
                         %chip_id,
                         "Upstream bridge failed for chip (Guest)"
                     );
                     true
                 }
-                Err(BridgeError::Remote(error)) => {
-                    error!(
+                Err(BridgeError::Remote(error))
+                    if packet_stream::error::is_expected_disconnect_io(&error) =>
+                {
+                    info!(
                         %error,
                         %chip_id,
                         %transport_name,
-                        "Upstream bridge failed for chip"
+                        "Upstream bridge to primary daemon disconnected"
+                    );
+                    false
+                }
+                Err(BridgeError::Remote(error)) => {
+                    warn!(
+                        %error,
+                        %chip_id,
+                        %transport_name,
+                        "Upstream bridge to primary daemon failed"
                     );
                     false
                 }
@@ -224,36 +248,152 @@ where
         }
         res = async {
             while let Some(packet) = remote_stream.next().await {
-                let packet =
-                    packet.map_err(|e| BridgeError::Remote(format!("read error: {e}")))?;
-                packet_sink
-                    .send(packet)
-                    .await
-                    .map_err(|e| BridgeError::Guest(format!("write error: {e}")))?;
+                let packet = packet.map_err(BridgeError::Remote)?;
+                packet_sink.send(packet).await.map_err(BridgeError::Guest)?;
             }
             Ok::<(), BridgeError>(())
         } => {
             match res {
+                Err(BridgeError::Guest(error)) if error.is_expected_disconnect() => {
+                    debug!(%error, %chip_id, "Downstream guest write disconnected");
+                    true
+                }
                 Err(BridgeError::Guest(error)) => {
                     error!(
+                        code = err::Code::BridgeDownstreamGuestFailed as u32,
                         %error,
                         %chip_id,
                         "Downstream bridge failed for chip (Guest)"
                     );
                     true
                 }
-                Err(BridgeError::Remote(error)) => {
-                    error!(
+                Err(BridgeError::Remote(error))
+                    if packet_stream::error::is_expected_disconnect_io(&error) =>
+                {
+                    info!(
                         %error,
                         %chip_id,
                         %transport_name,
-                        "Downstream bridge failed for chip"
+                        "Downstream bridge from primary daemon disconnected"
+                    );
+                    false
+                }
+                Err(BridgeError::Remote(error)) => {
+                    warn!(
+                        %error,
+                        %chip_id,
+                        %transport_name,
+                        "Downstream bridge from primary daemon failed"
                     );
                     false
                 }
                 Ok(()) => false, // Remote stream disconnected, need to reconnect
             }
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BridgeOutcome {
+    Reconnect,
+    GuestDisconnected,
+    Abort,
+}
+
+async fn run_tcp_bridge_session(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    packet_stream: &mut PacketStream,
+    packet_sink: &mut PacketSink,
+    chip_info: &PsChipInfo,
+    chip_id: &str,
+) -> BridgeOutcome {
+    let mut framed_tcp = Framed::new(stream, LengthDelimitedCodec::new());
+    let init_json = match serde_json::to_vec(&PsInitInfo {
+        chip_info: chip_info.clone(),
+        transport_type: "TCP Forwarder".to_string(),
+    }) {
+        Ok(json) => json,
+        Err(error) => {
+            error!(
+                code = err::Code::InitInfoSerializeFailed as u32,
+                %error,
+                "Failed to serialize InitInfo"
+            );
+            return BridgeOutcome::Abort;
+        }
+    };
+
+    if let Err(error) = framed_tcp.send(Bytes::from(init_json)).await {
+        if packet_stream::error::is_expected_disconnect_io(&error) {
+            info!(%error, "Primary daemon disconnected while sending InitInfo");
+        } else {
+            error!(
+                code = err::Code::InitInfoSendFailed as u32,
+                %error,
+                "Failed to send InitInfo"
+            );
+        }
+        return BridgeOutcome::Reconnect;
+    }
+
+    info!("Sent initial ChipInfo to primary daemon for chip {chip_id}");
+
+    let (tcp_sink, tcp_stream) = framed_tcp.split();
+    let tcp_stream = tcp_stream.map(|res| res.map(bytes::BytesMut::freeze));
+    if bridge_packets(packet_stream, packet_sink, tcp_stream, tcp_sink, chip_id, "TCP").await {
+        BridgeOutcome::GuestDisconnected
+    } else {
+        BridgeOutcome::Reconnect
+    }
+}
+
+async fn run_bridge_session(
+    target: &ConnectorTarget,
+    packet_stream: &mut PacketStream,
+    packet_sink: &mut PacketSink,
+    chip_info: &PsChipInfo,
+    device_guid: &str,
+    chip_id: &str,
+) -> BridgeOutcome {
+    match target {
+        ConnectorTarget::WebSocket(server_addr) => {
+            let path = websocket_server::client::build_packet_stream_path(chip_info, device_guid);
+            match websocket_server::client::connect(server_addr, &path).await {
+                Ok((ws_stream, ws_sink)) => {
+                    info!(%chip_id, "Connected WebSocket forwarder to primary daemon");
+                    if bridge_packets(
+                        packet_stream,
+                        packet_sink,
+                        ws_stream,
+                        ws_sink,
+                        chip_id,
+                        "WebSocket",
+                    )
+                    .await
+                    {
+                        BridgeOutcome::GuestDisconnected
+                    } else {
+                        BridgeOutcome::Reconnect
+                    }
+                }
+                Err(error) => {
+                    info!(
+                        %error,
+                        "Failed to connect to primary daemon WebSocket {server_addr}{path}"
+                    );
+                    BridgeOutcome::Reconnect
+                }
+            }
+        }
+        ConnectorTarget::Tcp(server_addr) => match TcpStream::connect(server_addr).await {
+            Ok(stream) => {
+                run_tcp_bridge_session(stream, packet_stream, packet_sink, chip_info, chip_id).await
+            }
+            Err(error) => {
+                info!(%error, "Failed to connect to primary daemon TCP port");
+                BridgeOutcome::Reconnect
+            }
+        },
     }
 }
 
@@ -267,81 +407,23 @@ async fn run_chip_bridge(
     let chip_id = chip_info.chip.as_ref().map_or("Unknown".to_string(), |c| c.id.clone());
 
     loop {
-        let is_guest_disconnected = match &target {
-            ConnectorTarget::WebSocket(server_addr) => {
-                let path =
-                    websocket_server::client::build_packet_stream_path(&chip_info, &device_guid);
-                match websocket_server::client::connect(server_addr, &path).await {
-                    Ok((ws_stream, ws_sink)) => {
-                        info!(
-                            %chip_id,
-                            "Connected WebSocket forwarder to primary daemon"
-                        );
-                        bridge_packets(
-                            &mut packet_stream,
-                            &mut packet_sink,
-                            ws_stream,
-                            ws_sink,
-                            &chip_id,
-                            "WebSocket",
-                        )
-                        .await
-                    }
-                    Err(error) => {
-                        warn!(
-                            %error,
-                            "Failed to connect to primary daemon WebSocket {server_addr}{path}"
-                        );
-                        false
-                    }
-                }
+        let outcome = run_bridge_session(
+            &target,
+            &mut packet_stream,
+            &mut packet_sink,
+            &chip_info,
+            &device_guid,
+            &chip_id,
+        )
+        .await;
+
+        match outcome {
+            BridgeOutcome::GuestDisconnected => {
+                info!("Guest radio transport disconnected permanently for chip {chip_id}");
+                break;
             }
-            ConnectorTarget::Tcp(server_addr) => match TcpStream::connect(server_addr).await {
-                Ok(tcp_stream_raw) => {
-                    let init_info = PsInitInfo {
-                        chip_info: chip_info.clone(),
-                        transport_type: "TCP Forwarder".to_string(),
-                    };
-
-                    let mut framed_tcp = Framed::new(tcp_stream_raw, LengthDelimitedCodec::new());
-
-                    let init_json = match serde_json::to_vec(&init_info) {
-                        Ok(json) => json,
-                        Err(error) => {
-                            error!(%error, "Failed to serialize InitInfo");
-                            break;
-                        }
-                    };
-
-                    if let Err(error) = framed_tcp.send(Bytes::from(init_json)).await {
-                        error!(%error, "Failed to send InitInfo");
-                        false
-                    } else {
-                        info!("Sent initial ChipInfo to primary daemon for chip {chip_id}");
-
-                        let (tcp_sink, tcp_stream) = framed_tcp.split();
-                        let tcp_stream = tcp_stream.map(|res| res.map(bytes::BytesMut::freeze));
-                        bridge_packets(
-                            &mut packet_stream,
-                            &mut packet_sink,
-                            tcp_stream,
-                            tcp_sink,
-                            &chip_id,
-                            "TCP",
-                        )
-                        .await
-                    }
-                }
-                Err(error) => {
-                    warn!(%error, "Failed to connect to primary daemon TCP port");
-                    false
-                }
-            },
-        };
-
-        if is_guest_disconnected {
-            info!("Guest radio transport disconnected permanently for chip {chip_id}");
-            break;
+            BridgeOutcome::Abort => break,
+            BridgeOutcome::Reconnect => {}
         }
 
         info!(
@@ -373,7 +455,11 @@ async fn run_connector_loop(
                         ));
                     }
                     Err(error) => {
-                        error!(%error, "Error accepting connection");
+                        error!(
+                            code = err::Code::ConnectorAcceptFailed as u32,
+                            %error,
+                            "Error accepting connection"
+                        );
                         break;
                     }
                 }
@@ -464,15 +550,18 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn test_cuttlefish_init_transport_listeners_ignores_empty_and_malformed_json() {
+        let (table, _guard) = crate::isolated_error_stats();
         let mut streams = Streams::new();
         let args_empty = Args { fd_startup_str: Some(String::new()), ..Default::default() };
         init_transport_listeners(&args_empty, &mut streams).await;
         assert!(streams.listener_address("netsim_dualfd").is_none());
+        assert!(table.snapshot().is_empty());
 
         let args_malformed =
             Args { fd_startup_str: Some("invalid json".to_string()), ..Default::default() };
         init_transport_listeners(&args_malformed, &mut streams).await;
         assert!(streams.listener_address("netsim_dualfd").is_none());
+        assert_eq!(table.snapshot(), vec![(err::Code::InvalidFdStartup as u32, 1)]);
     }
 
     #[test]
@@ -658,5 +747,243 @@ mod tests {
 
         loop_handle.abort();
         ws_handle.abort();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_init_dualfd_listener_negative_fd_records_create_failed() {
+        let (table, _guard) = crate::isolated_error_stats();
+
+        let mut streams = Streams::new();
+        init_dualfd_listener(
+            r#"{"devices":[{"name":"cvd-1","chips":[{"kind":"BLUETOOTH","fdIn":-1}]}]}"#,
+            &mut streams,
+        );
+
+        assert!(streams.listener_address("netsim_dualfd").is_none());
+        assert_eq!(table.snapshot(), vec![(err::Code::DualFdListenerCreateFailed as u32, 1)]);
+    }
+
+    type BoxStream<E> =
+        std::pin::Pin<Box<dyn futures::Stream<Item = Result<Bytes, E>> + Send + Sync>>;
+    type BoxSink<E> = std::pin::Pin<Box<dyn futures::Sink<Bytes, Error = E> + Send + Sync>>;
+
+    fn drain_sink<E: Send + Sync + 'static>() -> BoxSink<E> {
+        Box::pin(futures::sink::drain().sink_map_err(|never| match never {}))
+    }
+
+    fn fail_sink<E: From<io::Error> + Send + Sync + 'static>(kind: io::ErrorKind) -> BoxSink<E> {
+        Box::pin(futures::sink::unfold((), move |(), _: Bytes| async move {
+            Err(E::from(io::Error::from(kind)))
+        }))
+    }
+
+    fn one_packet<E: Send + Sync + 'static>() -> BoxStream<E> {
+        Box::pin(futures::stream::once(async { Ok(Bytes::from_static(b"pkt")) }))
+    }
+
+    fn no_packets<E: Send + Sync + 'static>() -> BoxStream<E> {
+        Box::pin(futures::stream::pending())
+    }
+
+    fn fail_stream<E: From<io::Error> + Send + Sync + 'static>(
+        kind: io::ErrorKind,
+    ) -> BoxStream<E> {
+        Box::pin(futures::stream::once(async move { Err(E::from(io::Error::from(kind))) }))
+    }
+
+    #[tokio::test]
+    async fn test_bridge_packets_records_code_only_for_unexpected_guest_errors() {
+        let (reset, other) = (io::ErrorKind::ConnectionReset, io::ErrorKind::Other);
+        let upstream_failed = vec![(err::Code::BridgeUpstreamGuestFailed as u32, 1)];
+        let downstream_failed = vec![(err::Code::BridgeDownstreamGuestFailed as u32, 1)];
+        // (guest stream, guest sink, remote stream, remote sink, done, codes)
+        let cases = [
+            (fail_stream(other), drain_sink(), no_packets(), drain_sink(), true, upstream_failed),
+            (fail_stream(reset), drain_sink(), no_packets(), drain_sink(), true, vec![]),
+            (no_packets(), fail_sink(other), one_packet(), drain_sink(), true, downstream_failed),
+            (no_packets(), fail_sink(reset), one_packet(), drain_sink(), true, vec![]),
+            (one_packet(), drain_sink(), no_packets(), fail_sink(reset), false, vec![]),
+            (one_packet(), drain_sink(), no_packets(), fail_sink(other), false, vec![]),
+            (no_packets(), drain_sink(), fail_stream(reset), drain_sink(), false, vec![]),
+            (no_packets(), drain_sink(), fail_stream(other), drain_sink(), false, vec![]),
+        ];
+        for (
+            i,
+            (mut guest_stream, mut guest_sink, remote_stream, remote_sink, guest_done, codes),
+        ) in cases.into_iter().enumerate()
+        {
+            let (table, _guard) = crate::isolated_error_stats();
+
+            let done = bridge_packets(
+                &mut guest_stream,
+                &mut guest_sink,
+                remote_stream,
+                remote_sink,
+                "bt-0",
+                "TCP",
+            )
+            .await;
+
+            assert_eq!((done, table.snapshot()), (guest_done, codes), "case {i}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bridge_packets_logs_remote_level_by_disconnect_kind() {
+        use std::sync::{Arc, Mutex};
+        struct LevelCapture(Arc<Mutex<Vec<tracing::Level>>>);
+        impl tracing::Subscriber for LevelCapture {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if event.metadata().target() == module_path!().trim_end_matches("::tests") {
+                    self.0.lock().unwrap().push(*event.metadata().level());
+                }
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        // Keep >= 2 live Dispatchers so tracing-core does not cache `Interest::never`
+        // for other threads hitting callsites without a subscriber.
+        let _multi_dispatch =
+            tracing::Dispatch::new(LevelCapture(Arc::new(Mutex::new(Vec::new()))));
+        let (reset, other) = (io::ErrorKind::ConnectionReset, io::ErrorKind::Other);
+        let cases = [
+            (one_packet(), no_packets(), fail_sink(reset), tracing::Level::INFO),
+            (one_packet(), no_packets(), fail_sink(other), tracing::Level::WARN),
+            (no_packets(), fail_stream(reset), drain_sink(), tracing::Level::INFO),
+            (no_packets(), fail_stream(other), drain_sink(), tracing::Level::WARN),
+        ];
+        for (i, (mut guest_stream, remote_stream, remote_sink, expected)) in
+            cases.into_iter().enumerate()
+        {
+            let levels = Arc::new(Mutex::new(Vec::new()));
+            let _guard = tracing::subscriber::set_default(LevelCapture(Arc::clone(&levels)));
+            let done = bridge_packets(
+                &mut guest_stream,
+                &mut drain_sink(),
+                remote_stream,
+                remote_sink,
+                "bt-0",
+                "TCP",
+            )
+            .await;
+            assert!(!done, "case {i}");
+            assert_eq!(*levels.lock().unwrap(), vec![expected], "case {i}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_run_connector_loop_accept_failure_records_code() {
+        let (table, _guard) = crate::isolated_error_stats();
+
+        let (accept_tx, accept_rx) = mpsc::channel(1);
+        drop(accept_tx);
+        let listener = ChannelTransportListener {
+            rx: accept_rx,
+            local_addr: StreamAddress::Fd { in_fd: 0, out_fd: None },
+        };
+
+        let res = run_connector_loop(listener, ConnectorTarget::Tcp("127.0.0.1:1".into())).await;
+        assert!(res.is_err());
+        assert_eq!(table.snapshot(), vec![(err::Code::ConnectorAcceptFailed as u32, 1)]);
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn test_run_bridge_session_unreachable_target_reconnects_without_code() {
+        let listener = bind_tcp_loopback(0).expect("bind loopback listener");
+        let (addr, _port_guard) = common::util::net::release_loopback_listener(listener)
+            .await
+            .expect("release loopback listener");
+        let addr = addr.to_string();
+        let chip_info = PsChipInfo::new("cvd-1", ChipKind::BLUETOOTH);
+
+        for target in [ConnectorTarget::WebSocket(addr.clone()), ConnectorTarget::Tcp(addr)] {
+            let (table, _guard) = crate::isolated_error_stats();
+
+            let outcome = run_bridge_session(
+                &target,
+                &mut no_packets(),
+                &mut drain_sink(),
+                &chip_info,
+                "guid-1",
+                "bt-0",
+            )
+            .await;
+
+            assert_eq!(outcome, BridgeOutcome::Reconnect, "{target:?}");
+            assert!(table.snapshot().is_empty(), "{target:?}");
+        }
+    }
+
+    struct FailWriteStream(io::ErrorKind);
+
+    impl tokio::io::AsyncRead for FailWriteStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl tokio::io::AsyncWrite for FailWriteStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Ready(Err(io::Error::from(self.0)))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_run_tcp_bridge_session_init_info_send_records_only_unexpected_errors() {
+        let chip_info = PsChipInfo::new("cvd-1", ChipKind::BLUETOOTH);
+        let cases = [
+            (io::ErrorKind::BrokenPipe, vec![]),
+            (io::ErrorKind::ConnectionReset, vec![]),
+            (io::ErrorKind::Other, vec![(err::Code::InitInfoSendFailed as u32, 1)]),
+        ];
+
+        for (kind, expected_codes) in cases {
+            let (table, _guard) = crate::isolated_error_stats();
+
+            let outcome = run_tcp_bridge_session(
+                FailWriteStream(kind),
+                &mut no_packets(),
+                &mut drain_sink(),
+                &chip_info,
+                "bt-0",
+            )
+            .await;
+
+            assert_eq!(outcome, BridgeOutcome::Reconnect, "{kind:?}");
+            assert_eq!(table.snapshot(), expected_codes, "{kind:?}");
+        }
     }
 }

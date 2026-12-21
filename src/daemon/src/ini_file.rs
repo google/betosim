@@ -38,6 +38,8 @@ use std::{
 use common::util::ini_file::{IniParserOptions, parse_ini};
 use tracing::warn;
 
+use crate::err;
+
 // --- INI File Management ---
 
 /// Parsed configuration from the INI file.
@@ -101,7 +103,11 @@ impl IniFileUninitialized {
         // Release init_lock so readers know initialization is complete.
         self.init_lock_file.take();
 
-        Ok(IniFileInitialized { path: self.path.clone(), lock_file: self.lock_file.take() })
+        Ok(IniFileInitialized {
+            path: self.path.clone(),
+            lock_file: self.lock_file.take(),
+            discovery_unlinked: false,
+        })
     }
 
     pub fn path(&self) -> &PathBuf {
@@ -126,7 +132,7 @@ impl Drop for IniFileUninitialized {
 /// `BY_HANDLE_FILE_INFORMATION` on Windows. While a handle to the original
 /// file stays open, this identity survives same-volume renames and differs for
 /// a file recreated at the original path.
-pub type FileIdentity = (u64, u64);
+type FileIdentity = (u64, u64);
 
 /// Opens or creates a lock file for read/write lock coordination without
 /// truncating it, attaching the path to any I/O error while preserving
@@ -147,7 +153,11 @@ fn file_inode(file: &File) -> Option<FileIdentity> {
     match file.metadata() {
         Ok(m) => Some((m.dev(), m.ino())),
         Err(error) => {
-            warn!(%error, "Failed to query lock file identity");
+            warn!(
+                code = err::Code::IniLockIdentityFailed as u32,
+                %error,
+                "Failed to query lock file identity"
+            );
             None
         }
     }
@@ -161,7 +171,11 @@ fn file_inode(file: &File) -> Option<FileIdentity> {
     let info = match winapi_util::file::information(file) {
         Ok(info) => info,
         Err(error) => {
-            warn!(%error, "Failed to query lock file identity");
+            warn!(
+                code = err::Code::IniLockIdentityFailed as u32,
+                %error,
+                "Failed to query lock file identity"
+            );
             return None;
         }
     };
@@ -169,7 +183,10 @@ fn file_inode(file: &File) -> Option<FileIdentity> {
     // Per [MS-FSCC] §2.1.9, filesystems that do not support a unique 64-bit
     // file ID return 0 or 0xFFFF_FFFF_FFFF_FFFF ("MUST be ignored").
     if file_index == 0 || file_index == u64::MAX {
-        warn!("Lock file filesystem returned non-unique 64-bit file index: {file_index:#x}");
+        warn!(
+            code = err::Code::IniLockIndexNotUnique as u32,
+            "Lock file filesystem returned non-unique 64-bit file index: {file_index:#x}"
+        );
         return None;
     }
     Some((info.volume_serial_number(), file_index))
@@ -222,6 +239,7 @@ fn lock_file_retired(lock_path: &Path, lock_inode: Option<FileIdentity>) -> bool
 pub struct IniFileInitialized {
     lock_file: Option<File>,
     path: PathBuf,
+    discovery_unlinked: bool,
 }
 
 impl IniFileInitialized {
@@ -230,7 +248,7 @@ impl IniFileInitialized {
     }
 
     /// Returns the platform file identity of the held `.lock` file.
-    pub fn lock_inode(&self) -> Option<FileIdentity> {
+    fn lock_inode(&self) -> Option<FileIdentity> {
         self.lock_file.as_ref().and_then(file_inode)
     }
 
@@ -242,66 +260,93 @@ impl IniFileInitialized {
         path_matches_inode(&lock_path, self.lock_inode())
     }
 
+    /// Unlinks `netsim.ini` if this daemon still owns `netsim.ini.lock`,
+    /// recording final outcomes (removed, absent, evicted, or unverifiable
+    /// lock identity) so `Drop` skips duplicate cleanup while transient
+    /// lock-open or removal failures still retry on `Drop`.
+    pub fn unlink_discovery_file_once(&mut self) {
+        if !self.discovery_unlinked {
+            let expected_inode = self.lock_inode();
+            self.discovery_unlinked =
+                Self::unlink_discovery_file_if_owner(&self.path, expected_inode);
+        }
+    }
+
     /// Unlinks `netsim.ini` only if `expected_lock_inode` still matches the
     /// active `netsim.ini.lock` file on disk, serialized under
-    /// `netsim.ini.init.lock`. If `netsim.ini.init.lock` cannot be acquired,
-    /// `netsim.ini` is left for the next `Writer` to remove under that lock.
-    pub fn unlink_discovery_file_if_owner(
+    /// `netsim.ini.init.lock`. Returns `true` for final outcomes and `false`
+    /// on transient lock-open or removal failures.
+    fn unlink_discovery_file_if_owner(
         ini_path: &Path,
         expected_lock_inode: Option<FileIdentity>,
-    ) {
+    ) -> bool {
         let init_lock_path = ini_path.with_added_extension("init.lock");
         let init_lock =
             match open_lock_file(&init_lock_path).and_then(|file| file.lock().map(|()| file)) {
                 Ok(file) => file,
                 Err(error) => {
                     warn!(
+                        code = err::Code::IniUnlinkLockUnavailable as u32,
                         %error,
                         path = %ini_path.display(),
                         lock = %init_lock_path.display(),
                         "Skipping unlink because lock could not be acquired"
                     );
-                    return;
+                    return false;
                 }
             };
         let lock_path = ini_path.with_added_extension("lock");
-        if path_matches_inode(&lock_path, expected_lock_inode) {
-            Self::unlink_discovery_file(ini_path);
+        let final_outcome = if path_matches_inode(&lock_path, expected_lock_inode) {
+            Self::unlink_discovery_file(ini_path)
         } else if expected_lock_inode.is_some() {
             warn!(
+                code = err::Code::InstanceLockBusy as u32,
                 "Skipping unlink of {} because lock file was replaced by a newer daemon",
                 ini_path.display()
             );
+            true
         } else {
             warn!(
+                code = err::Code::IniUnlinkIdentityUnavailable as u32,
                 "Skipping unlink of {} because lock file identity was unavailable",
                 ini_path.display()
             );
-        }
+            true
+        };
         drop(init_lock);
+        final_outcome
     }
 
     /// Unlinks `netsim.ini` while the caller holds `netsim.ini.init.lock` (or
     /// `netsim.ini.lock` during normal teardown) so concurrent readers
-    /// immediately observe `IniFileAccess::Initializing`.
+    /// immediately observe `IniFileAccess::Initializing`. Returns `false` on a
+    /// non-`NotFound` removal error.
     /// Note: `netsim.ini.init.lock` is intentionally kept on disk so all
     /// processes always contend on the same coordination lock file.
-    fn unlink_discovery_file(ini_path: &Path) {
+    fn unlink_discovery_file(ini_path: &Path) -> bool {
         if let Err(error) = fs::remove_file(ini_path)
             && error.kind() != io::ErrorKind::NotFound
         {
-            warn!(%error, "Failed to remove {}", ini_path.display());
+            warn!(
+                code = err::Code::IniRemoveFailed as u32,
+                %error,
+                "Failed to remove {}",
+                ini_path.display()
+            );
+            return false;
         }
+        true
     }
 }
 
 impl Drop for IniFileInitialized {
     fn drop(&mut self) {
-        let expected_inode = self.lock_inode();
-        if let Some(file) = self.lock_file.take() {
+        if self.lock_file.is_some() {
             // Unlink netsim.ini while still holding `.lock` only if we were
-            // not evicted by a newer daemon.
-            Self::unlink_discovery_file_if_owner(&self.path, expected_inode);
+            // not evicted by a newer daemon and cleanup has not run yet.
+            self.unlink_discovery_file_once();
+        }
+        if let Some(file) = self.lock_file.take() {
             // Explicitly unlock before closing handle as belt-and-braces on
             // Windows so LockFileEx release never lags behind CloseHandle.
             let _ = file.unlock();
@@ -519,13 +564,7 @@ impl IniFile {
         let retired_lock_path =
             lock_path.with_added_extension(format!("retired.{}.{nanos}.{seq}", std::process::id()));
         match fs::rename(&lock_path, &retired_lock_path) {
-            Ok(()) => {
-                if let Err(error) = fs::remove_file(&retired_lock_path)
-                    && error.kind() != io::ErrorKind::NotFound
-                {
-                    warn!(%error, "Failed to remove {}", retired_lock_path.display());
-                }
-            }
+            Ok(()) => Self::remove_retired_lock_file(&retired_lock_path),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => {
                 return Err(io::Error::new(
@@ -544,6 +583,19 @@ impl IniFile {
         // also removes any leftover `netsim.ini` when the new Writer starts).
         IniFileInitialized::unlink_discovery_file(&path);
         Ok(true)
+    }
+
+    fn remove_retired_lock_file(retired_lock_path: &Path) {
+        if let Err(error) = fs::remove_file(retired_lock_path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            warn!(
+                code = err::Code::RetiredLockRemoveFailed as u32,
+                %error,
+                "Failed to remove {}",
+                retired_lock_path.display()
+            );
+        }
     }
 }
 
@@ -652,5 +704,103 @@ mod tests {
 
         drop(fa_new);
         drop(fa);
+    }
+
+    fn write_test_ini(dir: &Path) -> IniFileInitialized {
+        let ini_file = IniFile::new_for_dir(dir.to_path_buf(), 1).unwrap();
+        let IniFileAccess::Writer(guard) = ini_file.try_acquire().unwrap() else {
+            panic!("Expected Writer access");
+        };
+        guard.write(&HashMap::new()).unwrap()
+    }
+
+    #[test]
+    fn test_unlink_discovery_file_lock_is_dir_records_lock_unavailable() {
+        let (table, _guard) = crate::isolated_error_stats();
+        let dir = tempfile::tempdir().unwrap();
+        let ini = dir.path().join("netsim.ini");
+        fs::write(&ini, "grpc.port=8554\n").unwrap();
+        fs::create_dir(ini.with_added_extension("init.lock")).unwrap();
+        assert!(!IniFileInitialized::unlink_discovery_file_if_owner(&ini, Some((1, 1))));
+        assert!(ini.exists());
+        assert_eq!(table.snapshot(), vec![(err::Code::IniUnlinkLockUnavailable as u32, 1)]);
+    }
+
+    #[test]
+    fn test_unlink_discovery_file_mismatched_inode_records_instance_busy() {
+        let (table, _guard) = crate::isolated_error_stats();
+        let dir = tempfile::tempdir().unwrap();
+        let ini = dir.path().join("netsim.ini");
+        fs::write(&ini, "grpc.port=8554\n").unwrap();
+        let lock_file = File::create(ini.with_added_extension("lock")).unwrap();
+        let real = file_inode(&lock_file).unwrap();
+        let other = (real.0.wrapping_add(1), real.1.wrapping_add(1));
+        assert!(IniFileInitialized::unlink_discovery_file_if_owner(&ini, Some(other)));
+        assert!(ini.exists());
+        assert_eq!(table.snapshot(), vec![(err::Code::InstanceLockBusy as u32, 1)]);
+    }
+
+    #[test]
+    fn test_unlink_discovery_file_none_identity_records_identity_unavailable() {
+        let (table, _guard) = crate::isolated_error_stats();
+        let dir = tempfile::tempdir().unwrap();
+        let ini = dir.path().join("netsim.ini");
+        fs::write(&ini, "grpc.port=8554\n").unwrap();
+        let _lock_file = File::create(ini.with_added_extension("lock")).unwrap();
+        assert!(IniFileInitialized::unlink_discovery_file_if_owner(&ini, None));
+        assert!(ini.exists());
+        assert_eq!(table.snapshot(), vec![(err::Code::IniUnlinkIdentityUnavailable as u32, 1)]);
+    }
+
+    #[test]
+    fn test_unlink_discovery_file_on_directory_returns_false_and_records_code() {
+        let (table, _guard) = crate::isolated_error_stats();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!IniFileInitialized::unlink_discovery_file(dir.path()));
+        assert!(dir.path().is_dir());
+        assert_eq!(table.snapshot(), vec![(err::Code::IniRemoveFailed as u32, 1)]);
+    }
+
+    #[test]
+    fn test_remove_retired_lock_file_on_directory_records_code() {
+        let (table, _guard) = crate::isolated_error_stats();
+        let dir = tempfile::tempdir().unwrap();
+        IniFile::remove_retired_lock_file(dir.path());
+        assert!(dir.path().is_dir());
+        assert_eq!(table.snapshot(), vec![(err::Code::RetiredLockRemoveFailed as u32, 1)]);
+    }
+
+    #[test]
+    fn test_unlink_discovery_file_once_suppresses_duplicate_on_drop() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut initialized = write_test_ini(temp_dir.path());
+        // Replace `.lock` on disk so unlink hits `InstanceLockBusy`.
+        let lock_path = initialized.path().with_added_extension("lock");
+        fs::rename(&lock_path, initialized.path().with_added_extension("lock.retired")).unwrap();
+        let _new_lock = File::create(&lock_path).unwrap();
+        let (table, _guard) = crate::isolated_error_stats();
+        initialized.unlink_discovery_file_once();
+        drop(initialized);
+        assert_eq!(table.snapshot(), vec![(err::Code::InstanceLockBusy as u32, 1)]);
+    }
+
+    #[test]
+    fn test_unlink_discovery_file_once_retries_on_drop_after_failure() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut initialized = write_test_ini(temp_dir.path());
+        let ini_path = initialized.path().clone();
+        // Replace `netsim.ini` with a directory so the first unlink hits `IniRemoveFailed`.
+        fs::remove_file(&ini_path).unwrap();
+        fs::create_dir(&ini_path).unwrap();
+        let (table, _guard) = crate::isolated_error_stats();
+        initialized.unlink_discovery_file_once();
+        assert!(ini_path.is_dir());
+        assert_eq!(table.snapshot(), vec![(err::Code::IniRemoveFailed as u32, 1)]);
+        // Restore `netsim.ini` as a regular file and verify `Drop` retries cleanup.
+        fs::remove_dir(&ini_path).unwrap();
+        fs::write(&ini_path, "grpc.port=8554\n").unwrap();
+        drop(initialized);
+        assert!(!ini_path.exists());
+        assert_eq!(table.snapshot(), vec![(err::Code::IniRemoveFailed as u32, 1)]);
     }
 }

@@ -22,7 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use daemon::{IniFile, IniFileAccess, IniFileInitialized};
+use daemon::{IniFile, IniFileAccess};
 
 /// Creates a unique temp directory for a test.
 fn create_temp_dir(test_name: &str) -> PathBuf {
@@ -191,9 +191,7 @@ fn test_ini_evict_stale_lock_allows_new_writer_and_blocks_resurrected_owner() {
     };
     let mut data1 = HashMap::new();
     data1.insert("grpc.port".to_string(), "59299".to_string());
-    let initialized_guard1 = guard1.write(&data1).unwrap();
-    let guard1_ini_path = initialized_guard1.path().clone();
-    let guard1_lock_inode = initialized_guard1.lock_inode();
+    let mut initialized_guard1 = guard1.write(&data1).unwrap();
     assert!(initialized_guard1.still_owns_lock());
 
     let reader_check = IniFile::new_for_dir(temp_dir.clone(), 1).unwrap();
@@ -220,19 +218,19 @@ fn test_ini_evict_stale_lock_allows_new_writer_and_blocks_resurrected_owner() {
     };
     let mut data2 = HashMap::new();
     data2.insert("grpc.port".to_string(), "60123".to_string());
-    let initialized_guard2 = guard2.write(&data2).unwrap();
+    let mut initialized_guard2 = guard2.write(&data2).unwrap();
     assert!(initialized_guard2.still_owns_lock());
 
     // A second eviction for the old port must be a no-op.
     assert!(!IniFile::evict_stale_lock(&temp_dir, 1, &observed).unwrap());
     assert!(initialized_guard2.still_owns_lock());
 
-    // Simulate `NetsimDaemon::run_daemon` teardown of the evicted owner using
-    // its startup-cached `(ini_path, ini_lock_inode)` before dropping its
-    // guard: neither that call nor `drop(initialized_guard1)` may unlink the
-    // new owner's INI file, and the pre-eviction handle must observe
-    // `Initializing` rather than becoming a second Writer.
-    IniFileInitialized::unlink_discovery_file_if_owner(&guard1_ini_path, guard1_lock_inode);
+    // Simulate `NetsimDaemon::run_daemon` teardown of the evicted owner before
+    // dropping its guard: neither `unlink_discovery_file_once` nor
+    // `drop(initialized_guard1)` may unlink the new owner's INI file, and the
+    // pre-eviction handle must observe `Initializing` rather than becoming a
+    // second Writer.
+    initialized_guard1.unlink_discovery_file_once();
     drop(initialized_guard1);
     match orphan_ini.try_acquire() {
         Ok(IniFileAccess::Initializing) => {}
@@ -251,10 +249,9 @@ fn test_ini_evict_stale_lock_allows_new_writer_and_blocks_resurrected_owner() {
         other => panic!("Expected Reader(60123), got {other:?}"),
     }
 
-    // Legitimate owner teardown with its startup-cached identity removes `netsim.ini`.
+    // Legitimate owner teardown removes `netsim.ini` via `unlink_discovery_file_once`.
     let guard2_ini_path = initialized_guard2.path().clone();
-    let guard2_lock_inode = initialized_guard2.lock_inode();
-    IniFileInitialized::unlink_discovery_file_if_owner(&guard2_ini_path, guard2_lock_inode);
+    initialized_guard2.unlink_discovery_file_once();
     assert!(wait_until(|| !guard2_ini_path.exists()));
     drop(initialized_guard2);
     let _ = fs::remove_dir_all(&temp_dir);
