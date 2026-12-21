@@ -16,7 +16,14 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use base64::{Engine as _, engine::general_purpose};
+
 use crate::world::{DnsAnswerRecord, DnsQr, ProxyMode, World};
+
+fn basic_auth_header(credentials: &str) -> String {
+    let encoded = general_purpose::STANDARD.encode(credentials);
+    format!("Proxy-Authorization: Basic {encoded}\r\n")
+}
 
 // Scenario: HTTP CONNECT tunnel establishment and bidirectional payload relay on non-80 port
 // Given a mock target TCP server on a non-80 port and a mock HTTP proxy in CONNECT tunnel mode
@@ -45,14 +52,14 @@ async fn test_connect_tunnel_establishment_and_bidirectional_relay() {
 // Given a mock target server and a mock proxy requiring Basic auth for "user:password"
 // And a Connector configured with username "user" and password "password"
 // When the Connector connects to the target and exchanges data over the tunnel
-// Then the proxy receives the CONNECT request with Proxy-Authorization: Basic dXNlcjpwYXNzd29yZA==
+// Then the proxy receives the CONNECT request with Basic auth for "user:password"
 // And the tunneled payload round-trip succeeds
 #[tokio::test]
 async fn test_connect_with_basic_auth_credentials() {
     // Given
     let mut world = World::new();
-    let expected_auth = "Proxy-Authorization: Basic dXNlcjpwYXNzd29yZA==\r\n";
-    world.given_connect_tunnel(b"AUTH-TUNNEL-OK", Some(expected_auth)).await;
+    let expected_auth = basic_auth_header("user:password");
+    world.given_connect_tunnel(b"AUTH-TUNNEL-OK", Some(&expected_auth)).await;
     world.given_connector(Some("user"), Some("password"));
 
     // When
@@ -60,22 +67,21 @@ async fn test_connect_with_basic_auth_credentials() {
 
     // Then
     world
-        .then_connect_tunnel_round_trip_succeeded(Some(expected_auth), b"PING", b"AUTH-TUNNEL-OK")
+        .then_connect_tunnel_round_trip_succeeded(Some(&expected_auth), b"PING", b"AUTH-TUNNEL-OK")
         .await;
 }
 
 // Scenario: CONNECT with bare username defaults to empty password per RFC 7617
-// Given a mock target server and a mock proxy requiring Basic auth for "user:" (dXNlcjo=)
+// Given a mock target server and a mock proxy requiring Basic auth for "user:"
 // And a Connector configured with username "user" and no password
 // When the Connector connects to the target and exchanges data over the tunnel
-// Then the proxy receives Proxy-Authorization: Basic dXNlcjo= and relays the payload
+// Then the proxy receives Basic auth for "user:" and relays the payload
 #[tokio::test]
 async fn test_connect_with_bare_username_empty_password() {
     // Given
     let mut world = World::new();
-    world
-        .given_connect_tunnel(b"BARE-USER-OK", Some("Proxy-Authorization: Basic dXNlcjo=\r\n"))
-        .await;
+    let expected_auth = basic_auth_header("user:");
+    world.given_connect_tunnel(b"BARE-USER-OK", Some(&expected_auth)).await;
     world.given_connector(Some("user"), None);
 
     // When
@@ -84,11 +90,7 @@ async fn test_connect_with_bare_username_empty_password() {
     // Then
     world.then_connector_proxy_addr_matches();
     world
-        .then_connect_tunnel_round_trip_succeeded(
-            Some("Proxy-Authorization: Basic dXNlcjo=\r\n"),
-            b"HELLO",
-            b"BARE-USER-OK",
-        )
+        .then_connect_tunnel_round_trip_succeeded(Some(&expected_auth), b"HELLO", b"BARE-USER-OK")
         .await;
 }
 
@@ -135,12 +137,17 @@ async fn test_port_80_get_rewrite_with_proxy_authorization() {
     world.when_port_80_request_sent(get_request, upstream_reply.len()).await;
 
     // Then
-    let expected_rewritten = "GET http://example.com/index.html?lang=en HTTP/1.1\r\n\
-Host: example.com\r\n\
-User-Agent: netsim\r\n\
-Proxy-Authorization: Basic dXNlcjpwYXNzd29yZA==\r\n\r\n";
+    let expected_auth = basic_auth_header("user:password");
+    let expected_rewritten = [
+        "GET http://example.com/index.html?lang=en HTTP/1.1\r\n",
+        "Host: example.com\r\n",
+        "User-Agent: netsim\r\n",
+        &expected_auth,
+        "\r\n",
+    ]
+    .concat();
     world.then_connector_proxy_addr_matches();
-    world.then_port_80_exchange_succeeded(expected_rewritten, upstream_reply).await;
+    world.then_port_80_exchange_succeeded(&expected_rewritten, upstream_reply).await;
 }
 
 // Scenario: Port-80 HTTP POST rewriting with case-insensitive Host header and body forwarding
@@ -207,8 +214,8 @@ async fn test_port_80_missing_and_empty_host_header_passthrough() {
 async fn test_manager_try_connect_success_with_percent_encoded_auth_and_raw_fd() {
     // Given
     let mut world = World::new();
-    let expected_auth = "Proxy-Authorization: Basic dXNlciBuYW1lOnBhc3Mvd29yZA==\r\n";
-    world.given_connect_tunnel(b"SLIRP-RAW-FD-PONG", Some(expected_auth)).await;
+    let expected_auth = basic_auth_header("user name:pass/word");
+    world.given_connect_tunnel(b"SLIRP-RAW-FD-PONG", Some(&expected_auth)).await;
     let proxy_url = format!("http://user%20name:pass%2fword@{}", world.proxy_addr());
     world.given_manager_with_config(&proxy_url);
     let target_addr = world.target_addr();
@@ -219,7 +226,7 @@ async fn test_manager_try_connect_success_with_percent_encoded_auth_and_raw_fd()
 
     // Then
     world.then_callback_succeeded_for(target_addr);
-    world.then_manager_connect_handshake_succeeded(Some(expected_auth)).await;
+    world.then_manager_connect_handshake_succeeded(Some(&expected_auth)).await;
 }
 
 // Scenario: ProxyManager::try_connect delivers fd == -1 on 407 and Manager::new rejects bad config

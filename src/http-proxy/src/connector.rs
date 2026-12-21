@@ -217,6 +217,11 @@ mod tests {
 
     use super::*;
 
+    fn basic_auth_header(credentials: &str) -> String {
+        let encoded = general_purpose::STANDARD.encode(credentials);
+        format!("Proxy-Authorization: Basic {encoded}\r\n")
+    }
+
     #[tokio::test]
     async fn test_connect() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -262,10 +267,8 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
 
             // Server expects a client greeting with auth header
-            let expected_greeting = format!(
-                "CONNECT {} HTTP/1.1\r\nProxy-Authorization: Basic dXNlcjpwYXNzd29yZA==\r\n\r\n",
-                &addr
-            );
+            let expected_auth = basic_auth_header("user:password");
+            let expected_greeting = format!("CONNECT {addr} HTTP/1.1\r\n{expected_auth}\r\n");
 
             let mut buf = [0; 1024];
             let n = stream.read(&mut buf).await.unwrap();
@@ -349,10 +352,7 @@ mod tests {
             Some("user".into()),
             Some(String::new()),
         );
-        assert_eq!(
-            connector.auth_header(),
-            Some("Proxy-Authorization: Basic dXNlcjo=\r\n".to_string())
-        );
+        assert_eq!(connector.auth_header(), Some(basic_auth_header("user:")));
     }
 
     #[tokio::test]
@@ -363,10 +363,8 @@ mod tests {
 
         let handle = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let expected_greeting = format!(
-                "CONNECT {} HTTP/1.1\r\nProxy-Authorization: Basic dXNlcjpwYXNzL3dvcmQ=\r\n\r\n",
-                &addr
-            );
+            let expected_auth = basic_auth_header("user:pass/word");
+            let expected_greeting = format!("CONNECT {addr} HTTP/1.1\r\n{expected_auth}\r\n");
             let mut buf = [0; 1024];
             let n = stream.read(&mut buf).await.unwrap();
             let actual_greeting = String::from_utf8_lossy(&buf[..n]);
@@ -389,10 +387,8 @@ mod tests {
 
         let handle = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let expected_greeting = format!(
-                "CONNECT {} HTTP/1.1\r\nProxy-Authorization: Basic dXNlcjo=\r\n\r\n",
-                &addr
-            );
+            let expected_auth = basic_auth_header("user:");
+            let expected_greeting = format!("CONNECT {addr} HTTP/1.1\r\n{expected_auth}\r\n");
             let mut buf = [0; 1024];
             let n = stream.read(&mut buf).await.unwrap();
             let actual_greeting = String::from_utf8_lossy(&buf[..n]);
@@ -431,10 +427,7 @@ mod tests {
     #[test]
     fn test_auth_header_bare_username_defaults_to_empty_password() {
         let client = Connector::new("127.0.0.1:8080".parse().unwrap(), Some("user".into()), None);
-        assert_eq!(
-            client.auth_header(),
-            Some("Proxy-Authorization: Basic dXNlcjo=\r\n".to_string())
-        );
+        assert_eq!(client.auth_header(), Some(basic_auth_header("user:")));
     }
 
     #[tokio::test]
@@ -445,10 +438,8 @@ mod tests {
 
         let handle = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let expected_greeting = format!(
-                "CONNECT {} HTTP/1.1\r\nProxy-Authorization: Basic dXNlcjo=\r\n\r\n",
-                &addr
-            );
+            let expected_auth = basic_auth_header("user:");
+            let expected_greeting = format!("CONNECT {addr} HTTP/1.1\r\n{expected_auth}\r\n");
             let mut buf = [0; 1024];
             let n = stream.read(&mut buf).await.unwrap();
             let actual_greeting = String::from_utf8_lossy(&buf[..n]);
@@ -471,10 +462,8 @@ mod tests {
 
         let handle = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let expected_greeting = format!(
-                "CONNECT {} HTTP/1.1\r\nProxy-Authorization: Basic dXNlcjpwYXNzL3dvcmQ=\r\n\r\n",
-                &addr
-            );
+            let expected_auth = basic_auth_header("user:pass/word");
+            let expected_greeting = format!("CONNECT {addr} HTTP/1.1\r\n{expected_auth}\r\n");
             let mut buf = [0; 1024];
             let n = stream.read(&mut buf).await.unwrap();
             let actual_greeting = String::from_utf8_lossy(&buf[..n]);
