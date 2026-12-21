@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::fmt::Write as _;
+
 use common::util::websocket::{
     HandshakeError, WEBSOCKET_VERSION, accept_key, validate_upgrade_request,
 };
@@ -37,19 +39,28 @@ pub fn handle_websocket_handshake(
         .body(Vec::new())?)
 }
 
+/// Builds an empty HTTP response with `Connection: close` for the given status code.
+pub fn close_response(status: StatusCode) -> Result<Response<Vec<u8>>, ServerError> {
+    Ok(Response::builder().status(status).header(CONNECTION, "close").body(Vec::new())?)
+}
+
 /// Builds an HTTP error response corresponding to a WebSocket handshake failure.
 pub fn handshake_error_response(err: &HandshakeError) -> Result<Response<Vec<u8>>, ServerError> {
-    let builder = match err {
-        HandshakeError::UnsupportedVersion => Response::builder()
-            .status(StatusCode::UPGRADE_REQUIRED)
-            .header(SEC_WEBSOCKET_VERSION, WEBSOCKET_VERSION),
+    match err {
+        HandshakeError::UnsupportedVersion => {
+            let mut resp = close_response(StatusCode::UPGRADE_REQUIRED)?;
+            resp.headers_mut().insert(
+                SEC_WEBSOCKET_VERSION,
+                http::header::HeaderValue::from_static(WEBSOCKET_VERSION),
+            );
+            Ok(resp)
+        }
         HandshakeError::MissingUpgrade
         | HandshakeError::MissingConnection
         | HandshakeError::MissingKey
         | HandshakeError::InvalidKey
-        | HandshakeError::DuplicateHeader => Response::builder().status(StatusCode::BAD_REQUEST),
-    };
-    Ok(builder.header(CONNECTION, "close").body(Vec::new())?)
+        | HandshakeError::DuplicateHeader => close_response(StatusCode::BAD_REQUEST),
+    }
 }
 
 /// Helper to write an http::Response to a tokio TcpStream.
@@ -58,14 +69,22 @@ pub async fn write_http_response(
     response: Response<Vec<u8>>,
 ) -> Result<(), ServerError> {
     let status = response.status();
-    let status_line =
-        format!("HTTP/1.1 {} {}\r\n", status.as_u16(), status.canonical_reason().unwrap_or(""));
-    stream.write_all(status_line.as_bytes()).await?;
+    let status_code = status.as_str();
+    let reason = status.canonical_reason().unwrap_or("");
+    let headers_len: usize = response
+        .headers()
+        .iter()
+        .map(|(name, value)| name.as_str().len() + ": ".len() + value.len() + "\r\n".len())
+        .sum();
+    let status_and_blank_len =
+        "HTTP/1.1 ".len() + status_code.len() + " ".len() + reason.len() + "\r\n\r\n".len();
+    let mut header_buf = String::with_capacity(status_and_blank_len + headers_len);
+    let _ = write!(header_buf, "HTTP/1.1 {status_code} {reason}\r\n");
     for (name, value) in response.headers() {
-        let header_line = format!("{}: {}\r\n", name, value.to_str()?);
-        stream.write_all(header_line.as_bytes()).await?;
+        let _ = write!(header_buf, "{}: {}\r\n", name, value.to_str()?);
     }
-    stream.write_all(b"\r\n").await?;
+    header_buf.push_str("\r\n");
+    stream.write_all(header_buf.as_bytes()).await?;
     stream.write_all(response.body()).await?;
     stream.flush().await?;
     Ok(())

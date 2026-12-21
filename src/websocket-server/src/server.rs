@@ -16,7 +16,7 @@ use std::{collections::HashMap, future::Future, net::SocketAddr, str::FromStr, s
 
 use bytes::BytesMut;
 use device_actor::DeviceClient;
-use http::{Response, StatusCode, header::CONNECTION};
+use http::StatusCode;
 use netsim_model::ChipKind;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite},
@@ -27,7 +27,9 @@ use tracing::{debug, error, info, warn};
 use crate::{
     err::Code,
     error::ServerError,
-    handshake::{handle_websocket_handshake, handshake_error_response, write_http_response},
+    handshake::{
+        close_response, handle_websocket_handshake, handshake_error_response, write_http_response,
+    },
     transport::{RegisteredDevice, run_loopback, run_websocket_transport, setup_virtual_chip},
 };
 
@@ -35,12 +37,12 @@ const WEBSOCKET_PREFIX: &str = "/v1/websocket/";
 const MAX_HTTP_BUFFER_SIZE: usize = 2048;
 const CHANNEL_CAPACITY: usize = 100;
 
-type HandshakeSuccess = (
-    tungstenite::WebSocket<std::net::TcpStream>,
-    tungstenite::WebSocket<std::net::TcpStream>,
-    ChipKind,
-    HashMap<String, String>,
-);
+struct HandshakeOutcome {
+    reader: tungstenite::WebSocket<std::net::TcpStream>,
+    writer: tungstenite::WebSocket<std::net::TcpStream>,
+    chip_kind: ChipKind,
+    queries: HashMap<String, String>,
+}
 
 #[derive(Debug)]
 enum HandshakeFailure {
@@ -123,7 +125,7 @@ fn log_handshake_failure(addr: SocketAddr, failure: HandshakeFailure) {
 
 async fn handle_websocket_client(stream: TcpStream, addr: SocketAddr, device_client: DeviceClient) {
     // 1. Perform the WebSocket Handshake (RFC 6455, Section 1.3)
-    let (websocket_reader, websocket_writer, chip_kind, queries) =
+    let HandshakeOutcome { reader: websocket_reader, writer: websocket_writer, chip_kind, queries } =
         match perform_handshake(stream).await {
             Ok(res) => res,
             Err(failure) => {
@@ -196,14 +198,11 @@ fn resolve_chip_kind(base_path: &str) -> Option<ChipKind> {
     }
 }
 
-async fn write_bad_request_close<S: AsyncWrite + Unpin>(
+async fn write_close_response<S: AsyncWrite + Unpin>(
     stream: &mut S,
+    status: StatusCode,
 ) -> Result<(), HandshakeFailure> {
-    let response = Response::builder()
-        .status(StatusCode::BAD_REQUEST)
-        .header(CONNECTION, "close")
-        .body(Vec::new())
-        .map_err(|e| HandshakeFailure::Internal(e.into()))?;
+    let response = close_response(status).map_err(HandshakeFailure::Internal)?;
     let _ = write_http_response(stream, response).await;
     Ok(())
 }
@@ -211,7 +210,7 @@ async fn write_bad_request_close<S: AsyncWrite + Unpin>(
 /// Performs the initial HTTP handshake and upgrades to WebSocket.
 ///
 /// Ref: RFC 6455, Section 1.3 - Opening Handshake
-async fn perform_handshake(mut stream: TcpStream) -> Result<HandshakeSuccess, HandshakeFailure> {
+async fn perform_handshake(mut stream: TcpStream) -> Result<HandshakeOutcome, HandshakeFailure> {
     let (leftover, chip_kind, queries) = perform_handshake_io(&mut stream).await?;
     finish_handshake(stream, leftover, chip_kind, queries)
 }
@@ -221,7 +220,7 @@ fn finish_handshake(
     leftover: Vec<u8>,
     chip_kind: ChipKind,
     queries: HashMap<String, String>,
-) -> Result<HandshakeSuccess, HandshakeFailure> {
+) -> Result<HandshakeOutcome, HandshakeFailure> {
     // Transition to standard blocking stream for tungstenite
     let std_stream = stream.into_std().map_err(HandshakeFailure::StreamIntoStd)?;
     std_stream.set_nonblocking(false).map_err(HandshakeFailure::SetStreamBlocking)?;
@@ -239,7 +238,7 @@ fn finish_handshake(
         None,
     );
 
-    Ok((websocket_reader, websocket_writer, chip_kind, queries))
+    Ok(HandshakeOutcome { reader: websocket_reader, writer: websocket_writer, chip_kind, queries })
 }
 
 async fn perform_handshake_io<S>(
@@ -250,7 +249,7 @@ where
 {
     let mut buffer = BytesMut::with_capacity(MAX_HTTP_BUFFER_SIZE);
     // Wait until we have a full HTTP request or hit MAX_HTTP_BUFFER_SIZE
-    let header_len = loop {
+    let (header_len, chip_kind, queries, handshake_result) = loop {
         let n = stream.read_buf(&mut buffer).await.map_err(|e| {
             if crate::transport::is_expected_io_close(&e) {
                 HandshakeFailure::EarlyDisconnect
@@ -266,14 +265,35 @@ where
         let mut req = httparse::Request::new(&mut headers);
         match req.parse(&buffer) {
             Ok(httparse::Status::Complete(header_len)) => {
-                break header_len;
+                // 1. Path validation and query extraction before validating upgrade headers
+                let Some(path_str) = req.path else {
+                    return Err(HandshakeFailure::InvalidUpgrade(ServerError::HandshakeFailed(
+                        "Missing HTTP request path".to_string(),
+                    )));
+                };
+                let (base_path, query_string_opt) = match path_str.split_once('?') {
+                    Some((path, query)) => (path, Some(query)),
+                    None => (path_str, None),
+                };
+                let Some(chip_kind) = resolve_chip_kind(base_path) else {
+                    let invalid_path = path_str.to_owned();
+                    write_close_response(stream, StatusCode::NOT_FOUND).await?;
+                    return Err(HandshakeFailure::InvalidUpgrade(ServerError::InvalidPath(
+                        invalid_path,
+                    )));
+                };
+                let queries: HashMap<String, String> = query_string_opt
+                    .map_or_else(HashMap::new, |query| {
+                        form_urlencoded::parse(query.as_bytes()).into_owned().collect()
+                    });
+                break (header_len, chip_kind, queries, handle_websocket_handshake(&req));
             }
             Err(err) => {
-                write_bad_request_close(stream).await?;
+                write_close_response(stream, StatusCode::BAD_REQUEST).await?;
                 return Err(HandshakeFailure::InvalidUpgrade(err.into()));
             }
             Ok(httparse::Status::Partial) if buffer.len() >= MAX_HTTP_BUFFER_SIZE => {
-                write_bad_request_close(stream).await?;
+                write_close_response(stream, StatusCode::BAD_REQUEST).await?;
                 return Err(HandshakeFailure::InvalidUpgrade(ServerError::HandshakeFailed(
                     "Request too large".to_string(),
                 )));
@@ -282,39 +302,7 @@ where
         }
     };
 
-    let mut headers = [httparse::EMPTY_HEADER; 64];
-    let mut req = httparse::Request::new(&mut headers);
-    req.parse(&buffer).expect("validated parse is complete");
-
-    // 1. Path validation and query extraction
-    let path_str = req.path.ok_or_else(|| {
-        HandshakeFailure::InvalidUpgrade(ServerError::HandshakeFailed(
-            "Missing HTTP request path".to_string(),
-        ))
-    })?;
-
-    let (base_path, query_string_opt) = match path_str.split_once('?') {
-        Some((path, query)) => (path, Some(query)),
-        None => (path_str, None),
-    };
-
-    let queries: HashMap<String, String> = query_string_opt
-        .map(|query| form_urlencoded::parse(query.as_bytes()).into_owned().collect())
-        .unwrap_or_default();
-
-    let Some(chip_kind) = resolve_chip_kind(base_path) else {
-        let response = Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .header(CONNECTION, "close")
-            .body(Vec::new())
-            .map_err(|e| HandshakeFailure::Internal(e.into()))?;
-        let _ = write_http_response(stream, response).await;
-        return Err(HandshakeFailure::InvalidUpgrade(ServerError::InvalidPath(
-            path_str.to_string(),
-        )));
-    };
-
-    let response = match handle_websocket_handshake(&req) {
+    let response = match handshake_result {
         Ok(response) => response,
         Err(ServerError::Handshake(err)) => {
             if let Ok(error_response) = handshake_error_response(&err) {
@@ -395,7 +383,7 @@ mod tests {
 
     async fn run_handshake_with_bytes(
         request_bytes: &[u8],
-    ) -> (Result<HandshakeSuccess, HandshakeFailure>, Vec<u8>) {
+    ) -> (Result<HandshakeOutcome, HandshakeFailure>, Vec<u8>) {
         let (result, resp_bytes, _saw_reset) =
             run_handshake_with_options(request_bytes, true).await;
         (result, resp_bytes)
@@ -404,7 +392,7 @@ mod tests {
     async fn run_handshake_with_options(
         request_bytes: &[u8],
         close_write_half: bool,
-    ) -> (Result<HandshakeSuccess, HandshakeFailure>, Vec<u8>, bool) {
+    ) -> (Result<HandshakeOutcome, HandshakeFailure>, Vec<u8>, bool) {
         let (mut client, server_stream, _) = connected_stream_pair().await;
 
         client.write_all(request_bytes).await.expect("write request bytes");
@@ -579,7 +567,7 @@ mod tests {
         request_bytes.extend_from_slice(PIPELINED_MASKED_FRAME);
 
         let (result, _resp_bytes) = run_handshake_with_bytes(&request_bytes).await;
-        let (mut websocket_reader, _websocket_writer, _chip_kind, _queries) =
+        let HandshakeOutcome { reader: mut websocket_reader, .. } =
             result.expect("valid upgrade with pipelined frame should succeed");
 
         websocket_reader
@@ -596,7 +584,7 @@ mod tests {
         assert_eq!(data.as_ref(), PIPELINED_PAYLOAD);
     }
 
-    fn assert_request_too_large(result: Result<HandshakeSuccess, HandshakeFailure>) {
+    fn assert_request_too_large(result: Result<HandshakeOutcome, HandshakeFailure>) {
         assert!(
             matches!(
                 result,

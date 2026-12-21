@@ -81,7 +81,7 @@ pub async fn assert_error_stats_async<F: std::future::Future<Output = ()> + Send
         .with(ErrorStatsLayer::with_table(Arc::clone(&table)))
         .with(WarnOrErrorCounter(Arc::clone(&warns)));
     fut.with_subscriber(sub).await;
-    assert_eq!(table.snapshot(), expected.map(|c| vec![(c as u32, 1)]).unwrap_or_default());
+    assert_eq!(table.snapshot(), expected.map_or_else(Vec::new, |c| vec![(c as u32, 1)]));
     assert_eq!(warns.load(Relaxed), usize::from(expected.is_some()));
 }
 
