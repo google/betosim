@@ -1,0 +1,19 @@
+name: tcp_early_data_post_synack
+bug: b/597097294
+# TODO(b/597772092): re-add slirp once ag/44509427 lands; legacy slirp-host
+# connect_tcp races with immediate post-SYN-ACK < P., passing on Linux (would
+# XPASS) while timing out intermittently on macOS.
+backends: tap-tun, c-slirp
+
+# Guest sends data immediately after SYN-ACK without a host ready banner.
+< S  0:0(0) win 65535 <mss 1460>
+> S. 0:0(0) ack 1
+< P. 1:1025(1024) ack 1
+> .  1:1(0) ack 1025
+host expect 1024
+host send 512
+> P. 1:513(512) ack 1025
+< .  1025:1025(0) ack 513 win 65535
+< F. 1025:1025(0) ack 513
+> .  513:513(0) ack 1026
+host expect_eof

@@ -1,0 +1,36 @@
+name: tcp_window_scaling_bulk
+bug: b/598428798
+# c-slirp (libslirp tcp_dooptions) does not implement RFC 7323 TCPOPT_WINDOW.
+# tap-tun wiring is deferred, so this script currently runs only against slirp
+# (no reference kernel backend yet).
+backends: tap-tun, slirp
+xfail: slirp
+xfail_reason: line 35: unexpected TCP window scale option on non-wscale handshake
+
+# Flow 1: RFC 7323 window scale negotiation, scaled-window flight (> raw win),
+# and > 64 KiB (72 KiB) bidirectional byte-exact bulk transfer.
+flow 1 ipv4
+< S  0:0(0) win 1024 <mss 1460, wscale 4>
+> S. 0:0(0) ack 1 <wscale>
+host accept
+# Raw win 256 << 4 = 4096 B scaled; an unscaled stack stalls at 256 B.
+< .  1:1(0) ack 1 win 256
+host send 4096
+> P. 1:4097(4096) ack 1
+< .  1:1(0) ack 4097
+< P. 1:36865(36864) ack 4097
+host expect 36864
+< P. 36865:73729(36864) ack 4097
+host expect 36864
+host send_async 73728
+> P. 4097:77825(73728) ack 73729 auto_ack
+< F. 73729:73729(0) ack 77825
+> .  77825:77825(0) ack 73730
+host expect_eof
+
+# Flow 2: RFC 7323 section 2.2 requires omitting Window Scale on SYN-ACK when
+# the guest SYN did not offer Window Scale.
+flow 2 ipv4
+< S  0:0(0) win 65535 <mss 1460>
+> S. 0:0(0) ack 1 <no_wscale>
+< R. 1:1(0) ack 1

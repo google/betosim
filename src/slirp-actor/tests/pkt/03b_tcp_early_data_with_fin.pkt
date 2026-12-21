@@ -1,0 +1,15 @@
+name: tcp_early_data_with_fin
+bug: b/597097294
+backends: tap-tun, c-slirp, slirp
+xfail: slirp
+xfail_reason: line 14: host read_exact failed: early eof
+
+# Guest piggybacks early payload + FIN directly on the 3rd handshake ACK.
+# Peer must deliver all 1024 bytes before closing the host write side.
+< S  0:0(0) win 65535 <mss 1460>
+> S. 0:0(0) ack 1
+host accept
+< FP. 1:1025(1024) ack 1
+> .  1:1(0) ack 1026
+host expect 1024
+host expect_eof

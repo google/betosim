@@ -16,6 +16,7 @@
 //! across `tap-tun`, `c-slirp`, and `slirp` (b/598428798).
 
 use std::{
+    collections::HashMap,
     io::ErrorKind,
     mem::size_of,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -26,13 +27,18 @@ use bytes::Bytes;
 use netsim_packets::{
     EthernetFrame, IP_P_TCP, Ipv4Builder, Ipv4Header, Ipv6Builder, Ipv6Header, MacAddr,
     PacketBuilder, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN,
-    TcpBuilder, TcpHeader, TcpOptionMss, build_icmpv6_ns_frame, ether_type, option_kind,
+    TcpBuilder, TcpHeader, TcpOptionMss, TcpOptionWindowScale, build_icmpv6_ns_frame, ether_type,
+    option_kind,
 };
 use netsim_testing::ReservedClosedPort;
 use slirp_actor::SlirpBackend;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::{
+        TcpListener, TcpSocket,
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+    },
+    task::JoinHandle,
     time::{Instant, timeout, timeout_at},
 };
 use zerocopy::{FromBytes, IntoBytes};
@@ -51,6 +57,16 @@ const TCP_MIN_DATA_OFFSET: u8 = 5;
 const TCP_OPTION_ALIGN: usize = 4;
 const DEFAULT_MSS_V4: usize = 1460;
 const DEFAULT_MSS_V6: usize = 1440;
+const MAX_TCP_WSCALE: u8 = 14;
+// Small listener SO_RCVBUF so the stalled loopback peer stops draining once
+// the sender's OS socket buffer fills (about 2.7 MiB on Linux loopback).
+const STALLED_SO_RCVBUF: u32 = 4096;
+const STALLED_LISTEN_BACKLOG: u32 = 16;
+// Send 16 MSS segments (8 delayed-ACK pairs) per batch and break once ACKed
+// so a 6 MiB flood finishes promptly without stalling on per-batch timeouts.
+const FLOOD_BATCH_SEGMENTS: usize = 16;
+const FLOOD_ACK_POLL: Duration = Duration::from_millis(20);
+const FLOOD_FINAL_DRAIN: Duration = Duration::from_millis(200);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const EXPECT_NONE_WINDOW: Duration = Duration::from_millis(80);
 const TAP_IFACE_ENV: &str = "NETSIM_PKT_TAP_IFACE";
@@ -81,7 +97,13 @@ enum IpFamily {
     V6,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WscaleCheck {
+    Require,
+    Forbid,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct TcpExpectation {
     flags: u16,
     seq_start: u32,
@@ -89,13 +111,19 @@ struct TcpExpectation {
     ack: Option<u32>,
     window: Option<u16>,
     mss: Option<u16>,
+    wscale: Option<u8>,
+    wscale_check: Option<WscaleCheck>,
+    auto_ack: bool,
+    timeout: Option<Duration>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HostAction {
     Accept,
     Refuse,
+    Stall,
     Send(usize),
+    SendAsync(usize),
     Expect(usize),
     Shutdown,
     ExpectEof,
@@ -104,13 +132,22 @@ enum HostAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PktStep {
-    SwitchFlow(IpFamily),
+    SwitchFlow { id: Option<u32>, family: IpFamily },
+    SelectFlow(u32),
+    ReuseFlow(u32),
     GuestSend(TcpExpectation),
     GuestExpect(TcpExpectation),
     GuestExpectAny(Vec<TcpExpectation>),
+    FloodUntilWinShrink { seq_start: u32, max_bytes: usize, ack: u32 },
     AdvanceTime(Duration),
     ExpectNone,
     Host(HostAction),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScriptStep {
+    line: usize,
+    kind: PktStep,
 }
 
 #[derive(Debug, Clone)]
@@ -120,7 +157,7 @@ struct PktScript {
     xfail: Vec<PktBackend>,
     xfail_reason: Option<String>,
     guest_isn: u32,
-    steps: Vec<PktStep>,
+    steps: Vec<ScriptStep>,
 }
 
 fn parse_backend_list(val: &str) -> Result<Vec<PktBackend>, String> {
@@ -154,7 +191,7 @@ impl PktScript {
                 continue;
             }
             if in_body {
-                steps.push(Self::parse_step(line, line_no)?);
+                steps.push(ScriptStep { line: line_no, kind: Self::parse_step(line, line_no)? });
             } else {
                 let (key, val) = line
                     .split_once(':')
@@ -187,9 +224,19 @@ impl PktScript {
         Ok(Self { name, backends, xfail, xfail_reason, guest_isn, steps })
     }
 
+    fn step_kinds(&self) -> Vec<PktStep> {
+        self.steps.iter().map(|s| s.kind.clone()).collect()
+    }
+
     fn parse_step(line: &str, line_no: usize) -> Result<PktStep, String> {
         if let Some(rest) = line.strip_prefix('<') {
-            return Ok(PktStep::GuestSend(Self::parse_tcp_expr(rest.trim(), line_no)?));
+            let exp = Self::parse_tcp_expr(rest.trim(), line_no)?;
+            if exp.wscale_check.is_some() || exp.auto_ack || exp.timeout.is_some() {
+                return Err(format!(
+                    "line {line_no}: <wscale>/<no_wscale>/auto_ack/timeout are only valid on '>' expectations"
+                ));
+            }
+            return Ok(PktStep::GuestSend(exp));
         }
         if let Some(rest) = line.strip_prefix('>') {
             if rest.contains('|') {
@@ -197,7 +244,12 @@ impl PktScript {
                     .split('|')
                     .map(|part| {
                         let exp = Self::parse_tcp_expr(part.trim(), line_no)?;
-                        if exp.mss.is_some() || exp.len > 0 || (exp.flags & TCP_FLAG_SYN != 0) {
+                        let has_opts = exp.mss.is_some()
+                            || exp.wscale.is_some()
+                            || exp.wscale_check.is_some()
+                            || exp.auto_ack
+                            || exp.timeout.is_some();
+                        if has_opts || exp.len > 0 || (exp.flags & TCP_FLAG_SYN != 0) {
                             return Err(format!(
                                 "line {line_no}: '|' alternatives only support zero-length non-SYN expectations"
                             ));
@@ -208,8 +260,15 @@ impl PktScript {
                 return Ok(PktStep::GuestExpectAny(alts));
             }
             let exp = Self::parse_tcp_expr(rest.trim(), line_no)?;
-            if exp.mss.is_some() {
-                return Err(format!("line {line_no}: <mss> is not supported on '>' expectations"));
+            if exp.mss.is_some() || exp.wscale.is_some() {
+                return Err(format!(
+                    "line {line_no}: <mss>/<wscale N> are not supported on '>' expectations"
+                ));
+            }
+            if exp.auto_ack && (exp.len == 0 || exp.ack.is_none() || exp.window.is_some()) {
+                return Err(format!(
+                    "line {line_no}: auto_ack requires non-zero payload, explicit ack, and no win"
+                ));
             }
             return Ok(PktStep::GuestExpect(exp));
         }
@@ -219,21 +278,65 @@ impl PktScript {
         if line == "expect_none" {
             return Ok(PktStep::ExpectNone);
         }
+        if let Some(rest) = line.strip_prefix("flood_until_win_shrink ") {
+            return match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
+                [seq_s, max_s, "ack", ack_s] => {
+                    let max_bytes = parse_num(max_s, line_no, "max_bytes")?;
+                    if max_bytes == 0 {
+                        return Err(format!("line {line_no}: max_bytes must be non-zero"));
+                    }
+                    Ok(PktStep::FloodUntilWinShrink {
+                        seq_start: parse_num(seq_s, line_no, "seq_start")?,
+                        max_bytes,
+                        ack: parse_num(ack_s, line_no, "ack")?,
+                    })
+                }
+                _ => Err(format!(
+                    "line {line_no}: expected 'flood_until_win_shrink <seq> <max_bytes> ack <ack>'"
+                )),
+            };
+        }
         if let Some(rest) = line.strip_prefix("flow ") {
-            return match rest.trim() {
-                "ipv4" => Ok(PktStep::SwitchFlow(IpFamily::V4)),
-                "ipv6" => Ok(PktStep::SwitchFlow(IpFamily::V6)),
+            let parse_family = |tok: &str| match tok {
+                "ipv4" => Ok(IpFamily::V4),
+                "ipv6" => Ok(IpFamily::V6),
                 other => Err(format!("line {line_no}: unknown flow family '{other}'")),
+            };
+            let parse_id = |s: &str| -> Result<u32, String> {
+                let id = parse_num(s, line_no, "flow id")?;
+                if id == 0 { Err(format!("line {line_no}: flow id must be >= 1")) } else { Ok(id) }
+            };
+            return match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
+                [fam @ ("ipv4" | "ipv6")] => {
+                    Ok(PktStep::SwitchFlow { id: None, family: parse_family(fam)? })
+                }
+                ["reuse", off_s] => {
+                    let off = parse_num(off_s, line_no, "reuse offset")?;
+                    if off == 0 {
+                        return Err(format!("line {line_no}: reuse offset must be non-zero"));
+                    }
+                    Ok(PktStep::ReuseFlow(off))
+                }
+                [id_s, fam] => Ok(PktStep::SwitchFlow {
+                    id: Some(parse_id(id_s)?),
+                    family: parse_family(fam)?,
+                }),
+                [id_s] => Ok(PktStep::SelectFlow(parse_id(id_s)?)),
+                _ => Err(format!("line {line_no}: invalid flow directive '{rest}'")),
             };
         }
         if let Some(rest) = line.strip_prefix("host ") {
             return match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
                 ["accept"] => Ok(PktStep::Host(HostAction::Accept)),
                 ["refuse"] => Ok(PktStep::Host(HostAction::Refuse)),
+                ["stall"] => Ok(PktStep::Host(HostAction::Stall)),
                 ["shutdown"] => Ok(PktStep::Host(HostAction::Shutdown)),
                 ["expect_eof"] => Ok(PktStep::Host(HostAction::ExpectEof)),
                 ["expect_close"] => Ok(PktStep::Host(HostAction::ExpectClose)),
                 ["send", s] => Ok(PktStep::Host(HostAction::Send(parse_num(s, line_no, "send")?))),
+                ["send_async", s] => {
+                    Ok(PktStep::Host(HostAction::SendAsync(parse_num(s, line_no, "send_async")?)))
+                }
                 ["expect", s] => {
                     Ok(PktStep::Host(HostAction::Expect(parse_num(s, line_no, "expect")?)))
                 }
@@ -261,47 +364,66 @@ impl PktScript {
 
         let flags = Self::parse_flags(flags_tok, line_no)?;
         let (seq_start, len) = Self::parse_seq_range(seq_tok, line_no)?;
-
-        let mut ack = None;
-        let mut window = None;
-        let mut mss = None;
+        let mut exp = TcpExpectation { flags, seq_start, len, ..TcpExpectation::default() };
         let mut idx = 2;
         while let Some(tok) = tokens.get(idx) {
             match *tok {
-                "ack" | "win" => {
+                "ack" | "win" | "timeout" => {
                     let s = tokens
                         .get(idx + 1)
                         .ok_or_else(|| format!("line {line_no}: missing {tok} value"))?;
-                    if *tok == "ack" {
-                        ack = Some(parse_num(s, line_no, "ack")?);
-                    } else {
-                        window = Some(parse_num(s, line_no, "win")?);
+                    match *tok {
+                        "ack" => exp.ack = Some(parse_num(s, line_no, "ack")?),
+                        "win" => exp.window = Some(parse_num(s, line_no, "win")?),
+                        _ => exp.timeout = Some(Self::parse_duration(s, line_no)?),
                     }
                     idx += 2;
                 }
-                opt if opt.starts_with('<') && opt.ends_with('>') => {
-                    let inner = &opt[1..opt.len() - 1];
-                    let Some(m) = inner.strip_prefix("mss") else {
-                        return Err(format!("line {line_no}: unsupported tcp option '{opt}'"));
-                    };
-                    mss = Some(parse_num(m.trim(), line_no, "mss")?);
+                "auto_ack" => {
+                    exp.auto_ack = true;
                     idx += 1;
                 }
-                "<mss" => {
-                    let val_tok = tokens
-                        .get(idx + 1)
-                        .ok_or_else(|| format!("line {line_no}: missing mss value"))?;
-                    let cleaned = val_tok.strip_suffix('>').ok_or_else(|| {
-                        format!("line {line_no}: missing closing '>' in '{val_tok}'")
-                    })?;
-                    mss = Some(parse_num(cleaned, line_no, "mss")?);
-                    idx += 2;
+                opt if opt.starts_with('<') => {
+                    let Some(end_offset) =
+                        tokens[idx..].iter().position(|part| part.ends_with('>'))
+                    else {
+                        return Err(format!("line {line_no}: missing closing '>' in '{opt}'"));
+                    };
+                    let joined = tokens[idx..=idx + end_offset].join(" ");
+                    idx += end_offset + 1;
+                    for raw_item in joined[1..joined.len() - 1].split(',') {
+                        let item = raw_item.trim();
+                        if let Some(check) = match item {
+                            "wscale" => Some(WscaleCheck::Require),
+                            "no_wscale" => Some(WscaleCheck::Forbid),
+                            _ => None,
+                        } {
+                            if exp.wscale_check.is_some_and(|prev| prev != check) {
+                                return Err(format!(
+                                    "line {line_no}: cannot combine <wscale> and <no_wscale>"
+                                ));
+                            }
+                            exp.wscale_check = Some(check);
+                        } else if let Some(val) = item.strip_prefix("mss") {
+                            exp.mss = Some(parse_num(val.trim(), line_no, "mss")?);
+                        } else if let Some(val) = item.strip_prefix("wscale") {
+                            let shift: u8 = parse_num(val.trim(), line_no, "wscale")?;
+                            if shift > MAX_TCP_WSCALE {
+                                return Err(format!(
+                                    "line {line_no}: wscale {shift} exceeds RFC 7323 max {MAX_TCP_WSCALE}"
+                                ));
+                            }
+                            exp.wscale = Some(shift);
+                        } else {
+                            return Err(format!("line {line_no}: unsupported tcp option '{item}'"));
+                        }
+                    }
                 }
                 other => return Err(format!("line {line_no}: unexpected token '{other}'")),
             }
         }
 
-        Ok(TcpExpectation { flags, seq_start, len, ack, window, mss })
+        Ok(exp)
     }
 
     fn parse_flags(tok: &str, line_no: usize) -> Result<u16, String> {
@@ -335,30 +457,95 @@ impl PktScript {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WscaleOption {
+    Absent,
+    Valid,
+    Malformed,
+}
+
 struct TcpReply {
     seq: u32,
     ack: u32,
     flags: u16,
     window: u16,
+    wscale_opt: WscaleOption,
     payload: Vec<u8>,
+}
+
+impl TcpReply {
+    fn parse_wscale_option(ip_payload: &[u8], tcp: &TcpHeader) -> WscaleOption {
+        let header_len = tcp.header_length();
+        let Some(mut opts) = ip_payload.get(size_of::<TcpHeader>()..header_len) else {
+            return WscaleOption::Malformed;
+        };
+        while let Some(&kind) = opts.first() {
+            match kind {
+                option_kind::EOL => break,
+                option_kind::NOP => opts = &opts[1..],
+                option_kind::WS => {
+                    return match TcpOptionWindowScale::ref_from_prefix(opts) {
+                        Ok((o, _))
+                            if o.len == size_of::<TcpOptionWindowScale>() as u8
+                                && o.shift <= MAX_TCP_WSCALE =>
+                        {
+                            WscaleOption::Valid
+                        }
+                        _ => WscaleOption::Malformed,
+                    };
+                }
+                _ => match opts.get(1).copied().map(usize::from) {
+                    Some(len) if len >= 2 && len <= opts.len() => opts = &opts[len..],
+                    _ => return WscaleOption::Malformed,
+                },
+            }
+        }
+        WscaleOption::Absent
+    }
+}
+
+#[derive(Default)]
+struct TcpFrameArgs<'a> {
+    flags: u16,
+    window: u16,
+    mss: Option<u16>,
+    wscale: Option<u8>,
+    seq: u32,
+    ack: u32,
+    payload: &'a [u8],
 }
 
 struct FlowState {
     family: IpFamily,
     guest_port: u16,
+    guest_isn: u32,
     host_port: u16,
     listener: Option<TcpListener>,
     reserved_port: Option<ReservedClosedPort>,
-    stream: Option<TcpStream>,
+    reader: Option<OwnedReadHalf>,
+    writer: Option<OwnedWriteHalf>,
+    pending_write: Option<JoinHandle<Result<OwnedWriteHalf, String>>>,
     server_isn: Option<u32>,
+    server_init_win: Option<u16>,
+    guest_offered_wscale: bool,
+    server_wscale_negotiated: bool,
     host_bytes_written: usize,
     host_bytes_read: usize,
     gw_mac: [u8; 6],
     sent_any_packet: bool,
+    needs_uplink_barrier: bool,
+}
+
+impl Drop for FlowState {
+    fn drop(&mut self) {
+        if let Some(handle) = self.pending_write.take() {
+            handle.abort();
+        }
+    }
 }
 
 impl FlowState {
-    async fn new(family: IpFamily, guest_port: u16, gw_mac: [u8; 6]) -> Self {
+    async fn new(family: IpFamily, guest_port: u16, guest_isn: u32, gw_mac: [u8; 6]) -> Self {
         let bind_ip: IpAddr = match family {
             IpFamily::V4 => IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpFamily::V6 => IpAddr::V6(Ipv6Addr::LOCALHOST),
@@ -370,16 +557,27 @@ impl FlowState {
         Self {
             family,
             guest_port,
+            guest_isn,
             host_port,
             listener: Some(listener),
             reserved_port: None,
-            stream: None,
+            reader: None,
+            writer: None,
+            pending_write: None,
             server_isn: None,
+            server_init_win: None,
+            guest_offered_wscale: false,
+            server_wscale_negotiated: false,
             host_bytes_written: 0,
             host_bytes_read: 0,
             gw_mac,
             sent_any_packet: false,
+            needs_uplink_barrier: false,
         }
+    }
+
+    fn mss(&self) -> usize {
+        if self.family == IpFamily::V4 { DEFAULT_MSS_V4 } else { DEFAULT_MSS_V6 }
     }
 
     fn switch_to_refused(&mut self) -> Result<(), String> {
@@ -395,29 +593,80 @@ impl FlowState {
         Ok(())
     }
 
-    async fn ensure_accepted(&mut self) -> Result<&mut TcpStream, String> {
-        if self.stream.is_none() {
+    fn switch_to_stalled(&mut self) -> Result<(), String> {
+        if self.sent_any_packet {
+            return Err("host stall cannot run after packets were sent on the flow".to_string());
+        }
+        let (socket, ip) = match self.family {
+            IpFamily::V4 => (TcpSocket::new_v4(), IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            IpFamily::V6 => (TcpSocket::new_v6(), IpAddr::V6(Ipv6Addr::LOCALHOST)),
+        };
+        let socket = socket.map_err(|e| format!("TcpSocket failed: {e}"))?;
+        socket.set_recv_buffer_size(STALLED_SO_RCVBUF).map_err(|e| format!("SO_RCVBUF: {e}"))?;
+        socket.bind(SocketAddr::new(ip, 0)).map_err(|e| format!("stalled bind: {e}"))?;
+        let listener = socket.listen(STALLED_LISTEN_BACKLOG).map_err(|e| format!("listen: {e}"))?;
+        self.host_port = listener.local_addr().expect("Failed to get local_addr").port();
+        self.listener = Some(listener);
+        self.reserved_port = None;
+        Ok(())
+    }
+
+    async fn reuse(&mut self, seq_offset: u32) -> Result<(), String> {
+        if self.listener.is_none() {
+            return Err("flow reuse requires an active host listener".to_string());
+        }
+        self.finish_pending_write().await?;
+        self.reader = None;
+        self.writer = None;
+        self.server_isn = None;
+        self.server_init_win = None;
+        self.guest_offered_wscale = false;
+        self.server_wscale_negotiated = false;
+        self.host_bytes_written = 0;
+        self.host_bytes_read = 0;
+        self.sent_any_packet = false;
+        self.needs_uplink_barrier = false;
+        self.guest_isn = self.guest_isn.wrapping_add(seq_offset);
+        Ok(())
+    }
+
+    async fn finish_pending_write(&mut self) -> Result<(), String> {
+        if let Some(handle) = self.pending_write.take() {
+            let writer = handle.await.map_err(|err| format!("host write task failed: {err}"))??;
+            self.writer = Some(writer);
+        }
+        Ok(())
+    }
+
+    async fn ensure_accepted(&mut self) -> Result<(), String> {
+        if self.reader.is_none() {
             let listener = self
                 .listener
                 .as_ref()
                 .ok_or_else(|| "host stream requested on refused/missing listener".to_string())?;
             let (stream, _) = io_timeout(listener.accept(), "host accept").await?;
-            self.stream = Some(stream);
+            let (reader, writer) = stream.into_split();
+            self.reader = Some(reader);
+            self.writer = Some(writer);
         }
-        self.stream.as_mut().ok_or_else(|| "missing accepted stream".to_string())
+        Ok(())
     }
 
-    fn build_tcp_frame(
-        &self,
-        flags: u16,
-        window: u16,
-        mss: Option<u16>,
-        seq: u32,
-        ack: u32,
-        payload: &[u8],
-    ) -> Bytes {
-        if let Some(mss_val) = mss {
-            return self.build_tcp_with_mss_frame(flags, window, mss_val, seq, ack, payload);
+    async fn ensure_reader(&mut self) -> Result<&mut OwnedReadHalf, String> {
+        self.ensure_accepted().await?;
+        self.reader.as_mut().ok_or_else(|| "missing accepted reader".to_string())
+    }
+
+    async fn ensure_writer(&mut self) -> Result<&mut OwnedWriteHalf, String> {
+        self.ensure_accepted().await?;
+        self.finish_pending_write().await?;
+        self.writer.as_mut().ok_or_else(|| "missing accepted writer".to_string())
+    }
+
+    fn build_tcp_frame(&self, args: &TcpFrameArgs<'_>) -> Bytes {
+        let TcpFrameArgs { flags, window, mss, wscale, seq, ack, payload } = *args;
+        if mss.is_some() || wscale.is_some() {
+            return self.build_tcp_with_options_frame(args);
         }
         match self.family {
             IpFamily::V4 => Bytes::from(
@@ -435,22 +684,31 @@ impl FlowState {
         }
     }
 
-    fn build_tcp_with_mss_frame(
-        &self,
-        flags: u16,
-        window: u16,
-        mss: u16,
-        seq: u32,
-        ack: u32,
-        payload: &[u8],
-    ) -> Bytes {
-        let opt = TcpOptionMss {
-            kind: option_kind::MSS,
-            len: size_of::<TcpOptionMss>() as u8,
-            mss: mss.into(),
-        };
-        let opt_bytes = opt.as_bytes();
+    fn build_tcp_with_options_frame(&self, args: &TcpFrameArgs<'_>) -> Bytes {
+        let TcpFrameArgs { flags, window, mss, wscale, seq, ack, payload } = *args;
+        let mut opt_bytes = Vec::new();
+        if let Some(mss_val) = mss {
+            opt_bytes.extend_from_slice(
+                TcpOptionMss {
+                    kind: option_kind::MSS,
+                    len: size_of::<TcpOptionMss>() as u8,
+                    mss: mss_val.into(),
+                }
+                .as_bytes(),
+            );
+        }
+        if let Some(shift) = wscale {
+            opt_bytes.extend_from_slice(
+                TcpOptionWindowScale {
+                    kind: option_kind::WS,
+                    len: size_of::<TcpOptionWindowScale>() as u8,
+                    shift,
+                }
+                .as_bytes(),
+            );
+        }
         let padded_options_len = opt_bytes.len().div_ceil(TCP_OPTION_ALIGN) * TCP_OPTION_ALIGN;
+        opt_bytes.resize(padded_options_len, option_kind::NOP);
         let tcp_header_len = size_of::<TcpHeader>() + padded_options_len;
         let data_offset = TCP_MIN_DATA_OFFSET + (padded_options_len / TCP_OPTION_ALIGN) as u8;
         let mut tcp_data = vec![0u8; tcp_header_len + payload.len()];
@@ -468,7 +726,7 @@ impl FlowState {
             .window_size(window)
             .data_offset(data_offset);
         if let Some(opt_buf) = tcp_builder.options_mut() {
-            opt_buf[..opt_bytes.len()].copy_from_slice(opt_bytes);
+            opt_buf[..opt_bytes.len()].copy_from_slice(&opt_bytes);
         }
         tcp_builder.payload(payload).unwrap();
         tcp_builder.build().unwrap();
@@ -532,11 +790,13 @@ impl FlowState {
         if tcp.source_port.get() != self.host_port || tcp.dest_port.get() != self.guest_port {
             return None;
         }
+        let wscale_opt = TcpReply::parse_wscale_option(ip_payload, &tcp);
         Some(TcpReply {
             seq: tcp.sequence_num.get(),
             ack: tcp.ack_num.get(),
             flags: tcp.flags() & TRACKED_TCP_FLAGS,
             window: tcp.window_size.get(),
+            wscale_opt,
             payload: payload.to_vec(),
         })
     }
@@ -568,19 +828,51 @@ async fn execute_script_on_backend(
     script: &PktScript,
     backend: SlirpBackend,
 ) -> Result<(), String> {
+    let mut current_line = None;
+    execute_script_steps(script, backend, &mut current_line).await.map_err(|err| match current_line
+    {
+        Some(line_no) => format!("line {line_no}: {err}"),
+        None => err,
+    })
+}
+
+async fn execute_script_steps(
+    script: &PktScript,
+    backend: SlirpBackend,
+    current_line: &mut Option<usize>,
+) -> Result<(), String> {
     let mut driver = SlirpTestDriver::new(backend, None).await;
     let gw_mac = driver.resolve_gateway_mac(GUEST_MAC, GUEST_IPV4).await;
 
     let mut next_guest_port: u16 = 40000;
-    let mut flow = FlowState::new(IpFamily::V4, next_guest_port, gw_mac).await;
-    let mut needs_uplink_barrier = false;
+    let mut next_flow_id: u32 = 0;
+    let mut active_flow: u32 = 1;
+    let mut flows: HashMap<u32, FlowState> = HashMap::new();
 
-    for step in &script.steps {
+    for ScriptStep { line, kind: step } in &script.steps {
+        *current_line = Some(*line);
+        if !matches!(step, PktStep::SwitchFlow { .. } | PktStep::SelectFlow(_))
+            && !flows.contains_key(&active_flow)
+        {
+            next_flow_id = next_flow_id.max(active_flow);
+            flows.insert(
+                active_flow,
+                FlowState::new(IpFamily::V4, next_guest_port, script.guest_isn, gw_mac).await,
+            );
+        }
         match step {
-            PktStep::SwitchFlow(family) => {
-                next_guest_port += 1;
-                flow = FlowState::new(*family, next_guest_port, gw_mac).await;
-                needs_uplink_barrier = false;
+            PktStep::SwitchFlow { id, family } => {
+                let target_id = match *id {
+                    Some(id) if flows.contains_key(&id) => {
+                        return Err(format!("flow {id} already exists"));
+                    }
+                    Some(id) => id,
+                    None => next_flow_id + 1,
+                };
+                next_flow_id = next_flow_id.max(target_id);
+                next_guest_port += u16::from(!flows.is_empty());
+                let mut flow =
+                    FlowState::new(*family, next_guest_port, script.guest_isn, gw_mac).await;
                 if *family == IpFamily::V6 {
                     // C libslirp only records guest IPv6 MACs in ndp_input.
                     let ns = build_icmpv6_ns_frame(
@@ -594,55 +886,79 @@ async fn execute_script_on_backend(
                         .send_packet(ns)
                         .await
                         .map_err(|()| "NDP priming send_packet failed".to_string())?;
-                    needs_uplink_barrier = true;
+                    flow.needs_uplink_barrier = true;
                 }
+                flows.insert(target_id, flow);
+                active_flow = target_id;
+            }
+            PktStep::SelectFlow(id) => {
+                if !flows.contains_key(id) {
+                    return Err(format!("flow {id} has not been created"));
+                }
+                active_flow = *id;
+            }
+            PktStep::ReuseFlow(seq_offset) => {
+                flows.get_mut(&active_flow).expect("active flow").reuse(*seq_offset).await?;
             }
             PktStep::GuestSend(exp) => {
+                let flow = flows.get_mut(&active_flow).expect("active flow");
                 let ack_abs =
                     exp.ack.map_or(0, |rel| flow.server_isn.unwrap_or(0).wrapping_add(rel));
                 let win = exp.window.unwrap_or(DEFAULT_TCP_WINDOW);
-                let mss = match flow.family {
-                    IpFamily::V4 => DEFAULT_MSS_V4,
-                    IpFamily::V6 => DEFAULT_MSS_V6,
-                };
+                let mss = flow.mss();
                 let mut sent = 0usize;
                 loop {
                     let chunk = (exp.len - sent).min(mss);
                     let is_first = sent == 0;
                     let is_last = sent + chunk == exp.len;
                     let mut flags = exp.flags & !(TCP_FLAG_SYN | TCP_FLAG_PSH | TCP_FLAG_FIN);
-                    if is_first {
-                        flags |= exp.flags & TCP_FLAG_SYN;
-                    }
-                    if is_last {
-                        flags |= exp.flags & (TCP_FLAG_PSH | TCP_FLAG_FIN);
-                    }
+                    flags |= if is_first { exp.flags & TCP_FLAG_SYN } else { 0 };
+                    flags |= if is_last { exp.flags & (TCP_FLAG_PSH | TCP_FLAG_FIN) } else { 0 };
                     let seq_abs =
-                        script.guest_isn.wrapping_add(exp.seq_start).wrapping_add(sent as u32);
+                        flow.guest_isn.wrapping_add(exp.seq_start).wrapping_add(sent as u32);
                     let data = deterministic_payload(exp.seq_start as usize + sent, chunk);
-                    let chunk_mss = if is_first { exp.mss } else { None };
-                    let pkt = flow.build_tcp_frame(flags, win, chunk_mss, seq_abs, ack_abs, &data);
+                    let pkt = flow.build_tcp_frame(&TcpFrameArgs {
+                        flags,
+                        window: win,
+                        mss: is_first.then_some(exp.mss).flatten(),
+                        wscale: is_first.then_some(exp.wscale).flatten(),
+                        seq: seq_abs,
+                        ack: ack_abs,
+                        payload: &data,
+                    });
                     driver.send_packet(pkt).await.map_err(|()| "send_packet failed".to_string())?;
                     sent += chunk;
                     if sent >= exp.len {
                         break;
                     }
                 }
+                if exp.flags & TCP_FLAG_SYN != 0 && exp.wscale.is_some() {
+                    flow.guest_offered_wscale = true;
+                }
                 flow.sent_any_packet = true;
-                needs_uplink_barrier = true;
+                flow.needs_uplink_barrier = true;
             }
             PktStep::GuestExpect(exp) => {
-                run_guest_expect(&mut driver, &mut flow, exp, script.guest_isn).await?;
-                needs_uplink_barrier = false;
+                let flow = flows.get_mut(&active_flow).expect("active flow");
+                run_guest_expect(&mut driver, flow, exp).await?;
+                flow.needs_uplink_barrier = exp.auto_ack;
+                flow.sent_any_packet |= exp.auto_ack;
             }
             PktStep::GuestExpectAny(alts) => {
-                run_guest_expect_any(&mut driver, &flow, alts, script.guest_isn).await?;
-                needs_uplink_barrier = false;
+                let flow = flows.get_mut(&active_flow).expect("active flow");
+                run_guest_expect_any(&mut driver, flow, alts).await?;
+                flow.needs_uplink_barrier = false;
+            }
+            PktStep::FloodUntilWinShrink { seq_start, max_bytes, ack } => {
+                let flow = flows.get_mut(&active_flow).expect("active flow");
+                run_flood_until_win_shrink(&mut driver, flow, *seq_start, *max_bytes, *ack).await?;
+                flow.needs_uplink_barrier = false;
             }
             PktStep::AdvanceTime(dur) => {
                 tokio::time::sleep(*dur).await;
             }
             PktStep::ExpectNone => {
+                let flow = flows.get(&active_flow).expect("active flow");
                 let pred = |raw: &bytes::Bytes| flow.parse_tcp_frame(raw).is_some();
                 match timeout(EXPECT_NONE_WINDOW, driver.recv_matching(pred)).await {
                     Ok(Some(raw)) => {
@@ -659,52 +975,65 @@ async fn execute_script_on_backend(
                 }
             }
             PktStep::Host(action) => {
+                let flow = flows.get_mut(&active_flow).expect("active flow");
                 if matches!(
                     action,
-                    HostAction::Send(_) | HostAction::Expect(_) | HostAction::Shutdown
-                ) && needs_uplink_barrier
+                    HostAction::Send(_)
+                        | HostAction::SendAsync(_)
+                        | HostAction::Expect(_)
+                        | HostAction::Shutdown
+                ) && flow.needs_uplink_barrier
                 {
                     let _ = driver.resolve_gateway_mac(GUEST_MAC, GUEST_IPV4).await;
-                    needs_uplink_barrier = false;
+                    flow.needs_uplink_barrier = false;
                 }
                 match action {
-                    HostAction::Accept => {
-                        let _ = flow.ensure_accepted().await?;
-                    }
+                    HostAction::Accept => flow.ensure_accepted().await?,
                     HostAction::Refuse => flow.switch_to_refused()?,
+                    HostAction::Stall => flow.switch_to_stalled()?,
                     HostAction::Send(len) => {
                         let data = deterministic_payload(1 + flow.host_bytes_written, *len);
-                        let stream = flow.ensure_accepted().await?;
-                        io_timeout(stream.write_all(&data), "host write_all").await?;
+                        let writer = flow.ensure_writer().await?;
+                        io_timeout(writer.write_all(&data), "host write_all").await?;
                         flow.host_bytes_written += *len;
+                    }
+                    HostAction::SendAsync(len) => {
+                        let data = deterministic_payload(1 + flow.host_bytes_written, *len);
+                        let _ = flow.ensure_writer().await?;
+                        let mut writer = flow.writer.take().expect("writer ensured");
+                        flow.host_bytes_written += *len;
+                        flow.pending_write = Some(tokio::spawn(async move {
+                            io_timeout(writer.write_all(&data), "host write_all").await?;
+                            Ok(writer)
+                        }));
                     }
                     HostAction::Expect(len) => {
                         let expected = deterministic_payload(1 + flow.host_bytes_read, *len);
-                        let stream = flow.ensure_accepted().await?;
+                        let reader = flow.ensure_reader().await?;
                         let mut buf = vec![0u8; *len];
-                        io_timeout(stream.read_exact(&mut buf), "host read_exact").await?;
+                        io_timeout(reader.read_exact(&mut buf), "host read_exact").await?;
                         if buf != expected {
                             return Err("host received corrupted payload".to_string());
                         }
                         flow.host_bytes_read += *len;
                     }
                     HostAction::Shutdown => {
-                        let stream = flow.ensure_accepted().await?;
-                        io_timeout(stream.shutdown(), "host shutdown").await?;
+                        let writer = flow.ensure_writer().await?;
+                        io_timeout(writer.shutdown(), "host shutdown").await?;
                     }
                     HostAction::ExpectEof => {
-                        let stream = flow.ensure_accepted().await?;
+                        let reader = flow.ensure_reader().await?;
                         let mut buf = [0u8; 64];
-                        let n = io_timeout(stream.read(&mut buf), "host expect_eof").await?;
+                        let n = io_timeout(reader.read(&mut buf), "host expect_eof").await?;
                         if n != 0 {
                             return Err(format!("expected host EOF, read {n} bytes"));
                         }
                     }
                     HostAction::ExpectClose => {
                         // Accept clean EOF or RST error (libslirp closes the socket on TCP RST).
-                        let stream = flow.ensure_accepted().await?;
+                        let reader = flow.ensure_reader().await?;
                         let mut buf = [0u8; 64];
-                        match timeout(IO_TIMEOUT, stream.read(&mut buf)).await {
+                        match timeout(IO_TIMEOUT, reader.read(&mut buf)).await {
                             Ok(Ok(0)) => {}
                             Ok(Ok(n)) => {
                                 return Err(format!("expected host close, read {n} bytes"));
@@ -719,6 +1048,11 @@ async fn execute_script_on_backend(
                 }
             }
         }
+    }
+
+    *current_line = None;
+    for flow in flows.values_mut() {
+        flow.finish_pending_write().await?;
     }
 
     Ok(())
@@ -757,16 +1091,114 @@ fn verify_reply_headers(
     {
         return Err(format!("expected window {want_win}, got {}", reply.window));
     }
+    match exp.wscale_check {
+        Some(WscaleCheck::Require) if reply.wscale_opt != WscaleOption::Valid => {
+            return Err("expected valid TCP window scale option on wscale handshake".to_string());
+        }
+        Some(WscaleCheck::Forbid) if reply.wscale_opt != WscaleOption::Absent => {
+            return Err("unexpected TCP window scale option on non-wscale handshake".to_string());
+        }
+        _ => {}
+    }
     Ok(())
+}
+
+async fn poll_for_win_shrink(
+    driver: &mut SlirpTestDriver,
+    flow: &FlowState,
+    deadline: Instant,
+    target_win: u16,
+    stop_ack: Option<u32>,
+    last_win: &mut u16,
+) -> Result<bool, String> {
+    while let Ok(res) =
+        timeout_at(deadline, driver.recv_matching(|f| flow.parse_tcp_frame(f).is_some())).await
+    {
+        let raw = res.ok_or_else(|| "downlink closed during flood".to_string())?;
+        let reply = flow.parse_tcp_frame(&raw).unwrap();
+        if (reply.flags & !TCP_FLAG_PSH) != TCP_FLAG_ACK || !reply.payload.is_empty() {
+            return Err(format!(
+                "unexpected flood frame: flags={:#x} len={}",
+                reply.flags,
+                reply.payload.len()
+            ));
+        }
+        *last_win = reply.window;
+        if reply.window < target_win {
+            return Ok(true);
+        }
+        if stop_ack == Some(reply.ack) {
+            break;
+        }
+    }
+    Ok(false)
+}
+
+async fn run_flood_until_win_shrink(
+    driver: &mut SlirpTestDriver,
+    flow: &mut FlowState,
+    seq_start: u32,
+    max_bytes: usize,
+    rel_ack: u32,
+) -> Result<(), String> {
+    if flow.server_wscale_negotiated {
+        return Err("flood_until_win_shrink is not supported on window-scaled flows".to_string());
+    }
+    let server_isn = flow.server_isn.ok_or("flood requires established server_isn")?;
+    let init_win = flow.server_init_win.ok_or("flood requires SYN-ACK window")?;
+    // Require a >50% window drop so 1-MSS jitter cannot mask missing backpressure.
+    let target_win = init_win / 2;
+    let ack_abs = server_isn.wrapping_add(rel_ack);
+    let mss = flow.mss();
+
+    let mut sent = 0usize;
+    let mut last_win = init_win;
+    while sent < max_bytes {
+        for _ in 0..FLOOD_BATCH_SEGMENTS {
+            if sent >= max_bytes {
+                break;
+            }
+            let chunk = (max_bytes - sent).min(mss);
+            let seq_abs = flow.guest_isn.wrapping_add(seq_start).wrapping_add(sent as u32);
+            let data = deterministic_payload(seq_start as usize + sent, chunk);
+            let pkt = flow.build_tcp_frame(&TcpFrameArgs {
+                flags: TCP_FLAG_ACK | TCP_FLAG_PSH,
+                window: DEFAULT_TCP_WINDOW,
+                seq: seq_abs,
+                ack: ack_abs,
+                payload: &data,
+                ..TcpFrameArgs::default()
+            });
+            driver.send_packet(pkt).await.map_err(|()| "flood send_packet failed".to_string())?;
+            sent += chunk;
+        }
+        flow.sent_any_packet = true;
+
+        let batch_end_ack = flow.guest_isn.wrapping_add(seq_start).wrapping_add(sent as u32);
+        let dl = Instant::now() + FLOOD_ACK_POLL;
+        if poll_for_win_shrink(driver, flow, dl, target_win, Some(batch_end_ack), &mut last_win)
+            .await?
+        {
+            return Ok(());
+        }
+    }
+
+    let dl = Instant::now() + FLOOD_FINAL_DRAIN;
+    if poll_for_win_shrink(driver, flow, dl, target_win, None, &mut last_win).await? {
+        return Ok(());
+    }
+
+    Err(format!(
+        "peer receive window never shrank below {target_win} after {sent} bytes (last={last_win})"
+    ))
 }
 
 async fn run_guest_expect(
     driver: &mut SlirpTestDriver,
     flow: &mut FlowState,
     exp: &TcpExpectation,
-    guest_isn: u32,
 ) -> Result<(), String> {
-    let deadline = Instant::now() + IO_TIMEOUT;
+    let deadline = Instant::now() + exp.timeout.unwrap_or(IO_TIMEOUT);
 
     if exp.len > 0 {
         let mut received = Vec::with_capacity(exp.len);
@@ -791,7 +1223,7 @@ async fn run_guest_expect(
                 &reply,
                 exp,
                 flow.server_isn,
-                guest_isn,
+                flow.guest_isn,
                 received.len() as u32,
                 false,
             )?;
@@ -804,6 +1236,25 @@ async fn run_guest_expect(
                 ));
             }
             received.extend_from_slice(&reply.payload);
+            if exp.auto_ack {
+                let ack_abs = flow
+                    .server_isn
+                    .unwrap_or(0)
+                    .wrapping_add(exp.seq_start)
+                    .wrapping_add(received.len() as u32);
+                let seq_abs = flow.guest_isn.wrapping_add(exp.ack.expect("auto_ack validated"));
+                let ack_pkt = flow.build_tcp_frame(&TcpFrameArgs {
+                    flags: TCP_FLAG_ACK,
+                    window: DEFAULT_TCP_WINDOW,
+                    seq: seq_abs,
+                    ack: ack_abs,
+                    ..TcpFrameArgs::default()
+                });
+                driver
+                    .send_packet(ack_pkt)
+                    .await
+                    .map_err(|()| "auto_ack send_packet failed".to_string())?;
+            }
         }
         let expected = deterministic_payload(exp.seq_start as usize, exp.len);
         if received != expected {
@@ -835,9 +1286,12 @@ async fn run_guest_expect(
         }
 
         let isn_before = flow.server_isn;
-        verify_reply_headers(&reply, exp, isn_before, guest_isn, 0, true)?;
+        verify_reply_headers(&reply, exp, isn_before, flow.guest_isn, 0, true)?;
         if want_syn && flow.server_isn.is_none() {
             flow.server_isn = Some(reply.seq);
+            flow.server_init_win = Some(reply.window);
+            flow.server_wscale_negotiated =
+                flow.guest_offered_wscale && reply.wscale_opt == WscaleOption::Valid;
         }
         return Ok(());
     }
@@ -847,7 +1301,6 @@ async fn run_guest_expect_any(
     driver: &mut SlirpTestDriver,
     flow: &FlowState,
     alts: &[TcpExpectation],
-    guest_isn: u32,
 ) -> Result<(), String> {
     let raw = timeout(IO_TIMEOUT, driver.recv_matching(|f| flow.parse_tcp_frame(f).is_some()))
         .await
@@ -857,10 +1310,9 @@ async fn run_guest_expect_any(
     if !reply.payload.is_empty() {
         return Err(format!("expected 0 payload bytes, got {} bytes", reply.payload.len()));
     }
-    if alts
-        .iter()
-        .any(|exp| verify_reply_headers(&reply, exp, flow.server_isn, guest_isn, 0, true).is_ok())
-    {
+    if alts.iter().any(|exp| {
+        verify_reply_headers(&reply, exp, flow.server_isn, flow.guest_isn, 0, true).is_ok()
+    }) {
         return Ok(());
     }
     Err(format!(
@@ -918,6 +1370,16 @@ async fn pkt_02_tcp_connect_refused_rst() {
 }
 
 #[tokio::test]
+async fn pkt_03a_tcp_early_data_post_synack() {
+    run_pkt(include_str!("pkt/03a_tcp_early_data_post_synack.pkt")).await;
+}
+
+#[tokio::test]
+async fn pkt_03b_tcp_early_data_with_fin() {
+    run_pkt(include_str!("pkt/03b_tcp_early_data_with_fin.pkt")).await;
+}
+
+#[tokio::test]
 async fn pkt_04_tcp_seq_ack_bounds_and_wrap() {
     run_pkt(include_str!("pkt/04_tcp_seq_ack_bounds_and_wrap.pkt")).await;
 }
@@ -930,6 +1392,16 @@ async fn pkt_05_tcp_ooo_reassembly() {
 #[tokio::test]
 async fn pkt_06_tcp_zero_window_reopen() {
     run_pkt(include_str!("pkt/06_tcp_zero_window_reopen.pkt")).await;
+}
+
+#[tokio::test]
+async fn pkt_07_tcp_hol_backpressure() {
+    run_pkt(include_str!("pkt/07_tcp_hol_backpressure.pkt")).await;
+}
+
+#[tokio::test]
+async fn pkt_08_tcp_window_scaling_bulk() {
+    run_pkt(include_str!("pkt/08_tcp_window_scaling_bulk.pkt")).await;
 }
 
 #[tokio::test]
@@ -950,6 +1422,16 @@ async fn pkt_11_tcp_simultaneous_close() {
 #[tokio::test]
 async fn pkt_12_tcp_rst_seq_validation() {
     run_pkt(include_str!("pkt/12_tcp_rst_seq_validation.pkt")).await;
+}
+
+#[tokio::test]
+async fn pkt_13a_tcp_time_wait_reuse() {
+    run_pkt(include_str!("pkt/13a_tcp_time_wait_reuse.pkt")).await;
+}
+
+#[tokio::test]
+async fn pkt_13b_tcp_rto_retransmit() {
+    run_pkt(include_str!("pkt/13b_tcp_rto_retransmit.pkt")).await;
 }
 
 #[test]
@@ -977,10 +1459,17 @@ host expect_close
     assert_eq!(script.xfail, vec![PktBackend::Slirp]);
     assert_eq!(script.xfail_reason.as_deref(), Some("expected flags 0x14"));
     assert_eq!(script.guest_isn, 4_294_967_200);
-    let tcp =
-        |flags, ack, window, mss| TcpExpectation { flags, seq_start: 0, len: 0, ack, window, mss };
+    let tcp = |flags, ack, window, mss| TcpExpectation {
+        flags,
+        ack,
+        window,
+        mss,
+        ..TcpExpectation::default()
+    };
+    let lines: Vec<usize> = script.steps.iter().map(|s| s.line).collect();
+    assert_eq!(lines, vec![9, 10, 11, 12, 13, 14, 15]);
     assert_eq!(
-        script.steps,
+        script.step_kinds(),
         vec![
             PktStep::GuestSend(tcp(TCP_FLAG_SYN, None, Some(4096), Some(1460))),
             PktStep::GuestExpect(tcp(TCP_FLAG_SYN | TCP_FLAG_ACK, Some(1), None, None)),
@@ -992,20 +1481,65 @@ host expect_close
                 TcpExpectation {
                     flags: TCP_FLAG_ACK,
                     seq_start: 6,
-                    len: 0,
                     ack: Some(2),
-                    window: None,
-                    mss: None,
+                    ..TcpExpectation::default()
                 },
                 TcpExpectation {
                     flags: TCP_FLAG_FIN | TCP_FLAG_ACK,
                     seq_start: 5,
-                    len: 0,
                     ack: Some(2),
-                    window: None,
-                    mss: None,
+                    ..TcpExpectation::default()
                 },
             ]),
+        ]
+    );
+}
+
+#[test]
+fn pkt_parser_parses_flow_control_and_reuse_steps() {
+    use PktStep::{
+        FloodUntilWinShrink, GuestExpect, GuestSend, Host, ReuseFlow, SelectFlow, SwitchFlow,
+    };
+    let src = "name: flow_ctrl\nbackends: slirp\n\n\
+flow 1 ipv4\nhost stall\n< S 0:0(0) win 4096 <mss 1460, wscale 4>\n\
+> S. 0:0(0) ack 1 <wscale>\n> S. 0:0(0) ack 1 <no_wscale>\n\
+flood_until_win_shrink 1 1048576 ack 5\nflow 2 ipv4\nflow 1\nflow reuse 10000\n\
+host send_async 73728\n> P. 5:69(64) ack 1 auto_ack timeout 5s\n";
+    let script = PktScript::parse(src).expect("valid script should parse");
+    let syn_ack = |c| TcpExpectation {
+        flags: TCP_FLAG_SYN | TCP_FLAG_ACK,
+        ack: Some(1),
+        wscale_check: Some(c),
+        ..TcpExpectation::default()
+    };
+    assert_eq!(
+        script.step_kinds(),
+        vec![
+            SwitchFlow { id: Some(1), family: IpFamily::V4 },
+            Host(HostAction::Stall),
+            GuestSend(TcpExpectation {
+                flags: TCP_FLAG_SYN,
+                window: Some(4096),
+                mss: Some(1460),
+                wscale: Some(4),
+                ..TcpExpectation::default()
+            }),
+            GuestExpect(syn_ack(WscaleCheck::Require)),
+            GuestExpect(syn_ack(WscaleCheck::Forbid)),
+            FloodUntilWinShrink { seq_start: 1, max_bytes: 1_048_576, ack: 5 },
+            SwitchFlow { id: Some(2), family: IpFamily::V4 },
+            SelectFlow(1),
+            ReuseFlow(10_000),
+            Host(HostAction::SendAsync(73_728)),
+            GuestExpect(TcpExpectation {
+                flags: TCP_FLAG_PSH | TCP_FLAG_ACK,
+                seq_start: 5,
+                len: 64,
+                ack: Some(1),
+                auto_ack: true,
+                timeout: Some(Duration::from_secs(5)),
+                ..TcpExpectation::default()
+            }),
         ]
     );
 }
@@ -1016,16 +1550,60 @@ fn pkt_parser_rejects_invalid_inputs() {
         let err = PktScript::parse(src).unwrap_err();
         assert!(err.contains(needle), "expected '{needle}' in '{err}'");
     };
+    let expect_step = |step: &str, needle: &str| {
+        expect_err(&format!("name: x\nbackends: slirp\n\n{step}\n"), needle);
+    };
     expect_err("backends: slirp\n\n< S 0:0(0)\n", "missing 'name:'");
     expect_err("name:\nbackends: slirp\n\n< S 0:0(0)\n", "empty 'name:'");
     expect_err("name: x\nbackends: slirp\nhostfwd: a\n\n< S 0:0(0)\n", "not implemented");
-    expect_err("name: x\nbackends: slirp\n\n< P. 1:999(4096)\n", "does not match length");
-    expect_err("name: x\nbackends: slirp\n\n< S 0:0(0) <mss 1460\n", "missing closing '>'");
-    expect_err("name: x\nbackends: slirp\n\n> S. 0:0(0) <mss 1460>\n", "not supported on '>'");
     expect_err("name: x\nbackends: slirp\nxfail: slirp\n\n< S 0:0(0)\n", "xfail_reason");
     expect_err("name: x\nbackends: slirp\nguest_isn: abc\n\n< S 0:0(0)\n", "invalid guest_isn");
-    expect_err(
-        "name: x\nbackends: slirp\n\n> . 1:5(4) ack 1 | F. 1:1(0) ack 1\n",
-        "only support zero-length",
-    );
+    for (step, needle) in [
+        ("< P. 1:999(4096)", "does not match length"),
+        ("< S 0:0(0) <mss 1460", "missing closing '>'"),
+        ("> S. 0:0(0) <mss 1460>", "not supported on '>'"),
+        ("< S 0:0(0) <wscale 15>", "exceeds RFC 7323 max"),
+        ("< S 0:0(0) <wscale>", "only valid on '>'"),
+        ("< S 0:0(0) <no_wscale>", "only valid on '>'"),
+        ("< P. 1:5(4) ack 1 auto_ack", "only valid on '>'"),
+        ("< S 0:0(0) timeout 1s", "only valid on '>'"),
+        ("> S. 0:0(0) ack 1 <wscale, no_wscale>", "cannot combine"),
+        ("> . 1:1(0) ack 1 auto_ack", "non-zero payload"),
+        ("> P. 1:5(4) auto_ack", "explicit ack"),
+        ("> P. 1:5(4) ack 1 win 4096 auto_ack", "no win"),
+        ("flood_until_win_shrink 1 0 ack 5", "max_bytes must be non-zero"),
+        ("flood_until_win_shrink 1 1024", "expected 'flood_until_win_shrink"),
+        ("flow reuse 0", "reuse offset must be non-zero"),
+        ("flow 0 ipv4", "flow id must be >= 1"),
+        ("> . 1:5(4) ack 1 | F. 1:1(0) ack 1", "only support zero-length"),
+    ] {
+        expect_step(step, needle);
+    }
+}
+
+#[test]
+fn pkt_parse_wscale_option_validates_framing_and_shift() {
+    use option_kind::{EOL, MSS, NOP, WS};
+    let check = |opts: &[u8]| {
+        let padded = opts.len().div_ceil(TCP_OPTION_ALIGN) * TCP_OPTION_ALIGN;
+        let mut buf = vec![0u8; size_of::<TcpHeader>() + padded];
+        buf[12] = (TCP_MIN_DATA_OFFSET + (padded / TCP_OPTION_ALIGN) as u8) << 4;
+        buf[size_of::<TcpHeader>()..size_of::<TcpHeader>() + opts.len()].copy_from_slice(opts);
+        let (tcp, _) = TcpHeader::parse(&buf).unwrap();
+        TcpReply::parse_wscale_option(&buf, &tcp)
+    };
+    let cases: &[(&[u8], WscaleOption)] = &[
+        (&[NOP, MSS, 4, 0x05, 0xb4, WS, 3, 0], WscaleOption::Valid),
+        (&[NOP, MSS, 4, 0x05, 0xb4, WS, 3, 14], WscaleOption::Valid),
+        (&[MSS, 4, 0x05, 0xb4], WscaleOption::Absent),
+        (&[EOL, WS, 3, 4], WscaleOption::Absent),
+        (&[WS, 4, 4, 0], WscaleOption::Malformed),
+        (&[NOP, NOP, WS, 3], WscaleOption::Malformed),
+        (&[WS, 3, 15], WscaleOption::Malformed),
+        (&[MSS, 1, 0, 0], WscaleOption::Malformed),
+        (&[MSS, 20, 0, 0], WscaleOption::Malformed),
+    ];
+    for &(opts, want) in cases {
+        assert_eq!(check(opts), want, "opts={opts:?}");
+    }
 }

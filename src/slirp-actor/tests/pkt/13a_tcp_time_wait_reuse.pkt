@@ -1,0 +1,35 @@
+name: tcp_time_wait_reuse
+bug: b/592762500
+# tap-tun excluded: kernel TIME_WAIT 4-tuple reuse timing depends on host TCP stack.
+backends: c-slirp, slirp
+xfail: slirp
+xfail_reason: line 27: timeout waiting for TCP flags 0x12
+
+# Active close into TIME_WAIT, then rapid 4-tuple reuse with a higher ISN.
+< S  0:0(0) win 65535 <mss 1460>
+> S. 0:0(0) ack 1
+host accept
+< .  1:1(0) ack 1 win 65535
+host send 4
+> P. 1:5(4) ack 1
+< .  1:1(0) ack 5 win 65535
+host shutdown
+> F. 5:5(0) ack 1
+< .  1:1(0) ack 6
+< F. 1:1(0) ack 6
+> .  6:6(0) ack 2
+
+# Advance ISN past old rcv_nxt + rcv_wnd (libslirp TCP_RCVSPACE = 128 KiB,
+# rounded up to 131400 B for MSS 1460) so 4.4BSD/libslirp and RFC 9293
+# accept the new SYN on the same 4-tuple while the prior TCB is in TIME_WAIT.
+flow reuse 200000
+< S  0:0(0) win 65535 <mss 1460>
+> S. 0:0(0) ack 1
+host accept
+< .  1:1(0) ack 1 win 65535
+host send 4
+> P. 1:5(4) ack 1
+< .  1:1(0) ack 5 win 65535
+< F. 1:1(0) ack 5
+> .  5:5(0) ack 2
+host expect_eof

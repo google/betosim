@@ -1,0 +1,33 @@
+name: tcp_rto_retransmit
+bug: b/592762500
+# tap-tun excluded: RTO timing depends on host kernel TCP timer configuration.
+backends: c-slirp, slirp
+xfail: slirp
+xfail_reason: line 21: timeout waiting for TCP data (0/64 bytes)
+
+# Establish a flow, measure one RTT, drop ACK on segment 1 to verify RTO #1,
+# ACK a fresh non-retransmitted segment, then drop ACK on segment 3 to verify
+# RTO #2 fires within the same 5s bound.
+< S  0:0(0) win 65535 <mss 1460>
+> S. 0:0(0) ack 1
+host accept
+< .  1:1(0) ack 1 win 65535
+host send 4
+> P. 1:5(4) ack 1
+< .  1:1(0) ack 5 win 65535
+host send 64
+> P. 5:69(64) ack 1
+expect_none
+> P. 5:69(64) ack 1 timeout 5s
+< .  1:1(0) ack 69 win 65535
+host send 64
+> P. 69:133(64) ack 1
+< .  1:1(0) ack 133 win 65535
+host send 64
+> P. 133:197(64) ack 1
+expect_none
+> P. 133:197(64) ack 1 timeout 5s
+< .  1:1(0) ack 197 win 65535
+< F. 1:1(0) ack 197
+> .  197:197(0) ack 2
+host expect_eof

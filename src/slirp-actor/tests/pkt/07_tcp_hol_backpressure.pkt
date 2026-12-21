@@ -1,0 +1,44 @@
+name: tcp_hol_backpressure
+bug: b/597097294
+backends: tap-tun, c-slirp, slirp
+xfail: slirp
+xfail_reason: line 19: peer receive window never shrank below
+
+# Flow 1 connects to a non-reading host socket with a small receive buffer.
+# Peer must shrink its advertised TCP window under backpressure without
+# head-of-line blocking an independent Flow 2.
+flow 1 ipv4
+host stall
+< S  0:0(0) win 65535 <mss 1460>
+> S. 0:0(0) ack 1
+host accept
+< .  1:1(0) ack 1 win 65535
+host send 4
+> P. 1:5(4) ack 1
+< .  1:1(0) ack 5 win 65535
+flood_until_win_shrink 1 6291456 ack 5
+
+# Flow 2 connects and echoes 2 KiB while Flow 1 remains open and stalled.
+flow 2 ipv4
+< S  0:0(0) win 65535 <mss 1460>
+> S. 0:0(0) ack 1
+host accept
+< .  1:1(0) ack 1 win 65535
+host send 4
+> P. 1:5(4) ack 1
+< .  1:1(0) ack 5 win 65535
+< P. 1:2049(2048) ack 5
+host expect 2048
+host send 2048
+> P. 5:2053(2048) ack 2049
+< .  2049:2049(0) ack 2053 win 65535
+host shutdown
+> F. 2053:2053(0) ack 2049
+< F. 2049:2049(0) ack 2054
+> .  2054:2054(0) ack 2050
+
+# Switch back to Flow 1 and confirm its stalled socket stayed open and intact.
+flow 1
+host expect 4096
+host send 4
+> P. 5:9(4)
