@@ -20,6 +20,7 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use netsim_packets::{
     EthernetFrame, IP_P_ICMPV6, IP_P_TCP, Icmpv6Header, Icmpv6Type, Ipv4Header, Ipv6Header,
     PacketBuilder, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_SYN, TcpHeader, ether_type,
@@ -31,7 +32,7 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 
-use super::test_driver::SlirpTestDriver;
+use super::test_driver::{SlirpTestDriver, TEST_DNS_SERVER};
 
 pub const GUEST_MAC: [u8; 6] = [0x02, 0x15, 0xb2, 0x00, 0x00, 0x00];
 pub const GUEST_IPV4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
@@ -60,51 +61,90 @@ impl IpVersion {
 }
 
 #[derive(Clone, Copy)]
-struct TcpFlow {
-    ip_version: IpVersion,
-    gw_mac: [u8; 6],
-    guest_port: u16,
-    host_port: u16,
+pub enum TcpEndpoints {
+    V4 { guest: Ipv4Addr, dest: Ipv4Addr },
+    V6 { guest: Ipv6Addr, dest: Ipv6Addr },
+}
+
+#[derive(Clone, Copy)]
+pub struct TcpFlow {
+    pub gw_mac: [u8; 6],
+    pub guest_mac: [u8; 6],
+    pub endpoints: TcpEndpoints,
+    pub guest_port: u16,
+    pub host_port: u16,
 }
 
 impl TcpFlow {
-    fn build_frame(self, seq: u32, ack: u32, flags: u16, window: u16, payload: &[u8]) -> Vec<u8> {
-        match self.ip_version {
-            IpVersion::V4 => PacketBuilder::new(self.gw_mac, GUEST_MAC, ether_type::IPV4)
-                .ipv4(GUEST_IPV4.octets(), GATEWAY_IPV4.octets(), IP_P_TCP)
-                .tcp(self.guest_port, self.host_port, seq, ack, flags, window)
-                .payload(payload),
-            IpVersion::V6 => PacketBuilder::new(self.gw_mac, GUEST_MAC, ether_type::IPV6)
-                .ipv6(GUEST_IPV6.octets(), GATEWAY_IPV6.octets(), IP_P_TCP)
-                .tcp(self.guest_port, self.host_port, seq, ack, flags, window)
-                .payload(payload),
+    pub const fn v4(gw_mac: [u8; 6], guest_port: u16, host_port: u16) -> Self {
+        Self::for_version(IpVersion::V4, gw_mac, guest_port, host_port)
+    }
+
+    const fn for_version(
+        ip_version: IpVersion,
+        gw_mac: [u8; 6],
+        guest_port: u16,
+        host_port: u16,
+    ) -> Self {
+        let endpoints = match ip_version {
+            IpVersion::V4 => TcpEndpoints::V4 { guest: GUEST_IPV4, dest: GATEWAY_IPV4 },
+            IpVersion::V6 => TcpEndpoints::V6 { guest: GUEST_IPV6, dest: GATEWAY_IPV6 },
+        };
+        Self { gw_mac, guest_mac: GUEST_MAC, endpoints, guest_port, host_port }
+    }
+
+    pub fn frame(self, seq: u32, ack: u32, flags: u16, payload: &[u8]) -> Bytes {
+        Bytes::from(self.build_frame(seq, ack, flags, DEFAULT_TCP_WINDOW, payload))
+    }
+
+    pub fn build_frame(
+        self,
+        seq: u32,
+        ack: u32,
+        flags: u16,
+        window: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        match self.endpoints {
+            TcpEndpoints::V4 { guest, dest } => {
+                PacketBuilder::new(self.gw_mac, self.guest_mac, ether_type::IPV4)
+                    .ipv4(guest.octets(), dest.octets(), IP_P_TCP)
+                    .tcp(self.guest_port, self.host_port, seq, ack, flags, window)
+                    .payload(payload)
+            }
+            TcpEndpoints::V6 { guest, dest } => {
+                PacketBuilder::new(self.gw_mac, self.guest_mac, ether_type::IPV6)
+                    .ipv6(guest.octets(), dest.octets(), IP_P_TCP)
+                    .tcp(self.guest_port, self.host_port, seq, ack, flags, window)
+                    .payload(payload)
+            }
         }
     }
 
-    fn parse_reply(self, frame: &[u8]) -> Option<TcpReply> {
+    pub fn parse_reply(self, frame: &[u8]) -> Option<TcpReply> {
         let (eth, eth_payload) = EthernetFrame::parse(frame)?;
-        let ip_payload = match self.ip_version {
-            IpVersion::V4 => {
+        let ip_payload = match self.endpoints {
+            TcpEndpoints::V4 { guest, dest } => {
                 if eth.ethertype.get() != ether_type::IPV4 {
                     return None;
                 }
                 let (ip, payload) = Ipv4Header::parse(eth_payload)?;
                 if ip.protocol != IP_P_TCP
-                    || ip.source_addr != GATEWAY_IPV4.octets()
-                    || ip.dest_addr != GUEST_IPV4.octets()
+                    || ip.source_addr != dest.octets()
+                    || ip.dest_addr != guest.octets()
                 {
                     return None;
                 }
                 payload
             }
-            IpVersion::V6 => {
+            TcpEndpoints::V6 { guest, dest } => {
                 if eth.ethertype.get() != ether_type::IPV6 {
                     return None;
                 }
                 let (ip, payload) = Ipv6Header::parse(eth_payload)?;
                 if ip.next_header != IP_P_TCP
-                    || ip.source_addr != GATEWAY_IPV6.octets()
-                    || ip.dest_addr != GUEST_IPV6.octets()
+                    || ip.source_addr != dest.octets()
+                    || ip.dest_addr != guest.octets()
                 {
                     return None;
                 }
@@ -118,6 +158,7 @@ impl TcpFlow {
         Some(TcpReply {
             seq: tcp.sequence_num.get(),
             ack_num: tcp.ack_num.get(),
+            window: tcp.window_size.get(),
             syn: tcp.syn(),
             ack: tcp.ack(),
             fin: tcp.fin(),
@@ -130,6 +171,7 @@ impl TcpFlow {
 pub struct TcpReply {
     pub seq: u32,
     pub ack_num: u32,
+    pub window: u16,
     pub syn: bool,
     pub ack: bool,
     pub fin: bool,
@@ -153,9 +195,9 @@ impl TcpTestSession {
             .expect("Failed to bind loopback TCP listener");
         let host_port = listener.local_addr().expect("Failed to read TCP listener addr").port();
 
-        let mut driver = SlirpTestDriver::new(backend, None).await;
+        let mut driver = SlirpTestDriver::new(backend, Some(TEST_DNS_SERVER.to_string())).await;
         let gw_mac = driver.resolve_gateway_mac(GUEST_MAC, GUEST_IPV4).await;
-        let flow = TcpFlow { ip_version, gw_mac, guest_port, host_port };
+        let flow = TcpFlow::for_version(ip_version, gw_mac, guest_port, host_port);
 
         if matches!(ip_version, IpVersion::V6) {
             // Prime SLiRP's IPv6 neighbor table before SYN because C libslirp
@@ -256,19 +298,21 @@ impl TcpTestSession {
     }
 
     pub async fn send_segment(&mut self, flags: u16, payload: &[u8]) {
-        let frame = self.flow.build_frame(
-            self.guest_seq,
-            self.server_seq,
-            flags,
-            DEFAULT_TCP_WINDOW,
-            payload,
-        );
+        self.send_segment_with_window(flags, DEFAULT_TCP_WINDOW, payload).await;
+    }
+
+    pub async fn send_segment_with_window(&mut self, flags: u16, window: u16, payload: &[u8]) {
+        let frame = self.flow.build_frame(self.guest_seq, self.server_seq, flags, window, payload);
         self.driver
             .send_packet(bytes::Bytes::from(frame))
             .await
             .expect("Failed to send TCP segment");
         let seq_advance = payload.len() as u32 + u32::from((flags & TCP_FLAG_FIN) != 0);
         self.guest_seq = self.guest_seq.wrapping_add(seq_advance);
+    }
+
+    pub fn advance_server_seq(&mut self, bytes: u32) {
+        self.server_seq = self.server_seq.wrapping_add(bytes);
     }
 
     pub async fn send_ack(&mut self) {

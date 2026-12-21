@@ -32,6 +32,8 @@ mod dhcp_compact_test;
 #[cfg(test)]
 mod dhcp_dns_test;
 #[cfg(test)]
+mod equivalence_test;
+#[cfg(test)]
 mod http_proxy_test;
 #[cfg(test)]
 mod ip_frag_multicast_test;

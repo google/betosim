@@ -26,6 +26,66 @@ use slirp_actor::{SlirpActor, SlirpBackend, SlirpReq};
 use tokio::sync::mpsc;
 use tokio_stream::{StreamExt, StreamMap};
 
+/// Non-routable upstream DNS server (RFC 5737 TEST-NET-2) for non-discovery
+/// tests so `Native` startup skips host DNS discovery instead of racing `IO_TIMEOUT`.
+pub const TEST_DNS_SERVER: &str = "198.51.100.53";
+
+/// Returns all SLIRP backends compiled into this build (`CFfi` and `Native`,
+/// or `Native` alone under the `cuttlefish` feature).
+pub fn available_backends() -> &'static [SlirpBackend] {
+    #[cfg(not(feature = "cuttlefish"))]
+    {
+        &[SlirpBackend::CFfi, SlirpBackend::Native]
+    }
+    #[cfg(feature = "cuttlefish")]
+    {
+        &[SlirpBackend::Native]
+    }
+}
+
+/// Runs a single future targeting legacy `SlirpBackend::Native` (`slirp-host`,
+/// replaced in the following cutover CL) and asserts it panics with a message
+/// containing one of `expected_legacy_failures`. Fails on XPASS so the cutover
+/// CL must remove this wrapper once the new backend passes.
+pub async fn xfail_legacy_native<Fut>(expected_legacy_failures: &[&str], fut: Fut)
+where
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let err = tokio::spawn(fut)
+        .await
+        .expect_err("XPASS: test passed on legacy Native; remove xfail wrapper");
+    let panic = err.into_panic();
+    let msg = panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("<non-string panic>");
+    assert!(
+        expected_legacy_failures.iter().any(|needle| msg.contains(needle)),
+        "legacy Native panicked with {msg:?}, expected one of {expected_legacy_failures:?}"
+    );
+}
+
+/// Runs `test_fn` on every compiled backend, expecting legacy `SlirpBackend::Native`
+/// (`slirp-host`, replaced in the following cutover CL) to panic with a message
+/// containing one of `expected_legacy_failures`. Fails on XPASS so the cutover
+/// CL must remove this wrapper once the new backend passes.
+pub async fn run_backends_xfail_legacy_native<F, Fut>(
+    expected_legacy_failures: &[&str],
+    mut test_fn: F,
+) where
+    F: FnMut(SlirpBackend) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    for &backend in available_backends() {
+        if backend == SlirpBackend::Native {
+            xfail_legacy_native(expected_legacy_failures, test_fn(backend)).await;
+        } else {
+            test_fn(backend).await;
+        }
+    }
+}
+
 /// A minimal `Context` for driving `SlirpActor` outside the actor runtime.
 ///
 /// Unlike a throwaway stub, this retains the typed streams the actor registers.
@@ -114,8 +174,13 @@ impl SlirpTestDriver {
 
     /// Creates a new SlirpTestDriver configured with an upstream HTTP proxy URL.
     pub async fn new_with_http_proxy(backend: SlirpBackend, http_proxy: String) -> Self {
-        Self::new_with_config(backend, slirp_actor::SlirpConfig::default(), Some(http_proxy), None)
-            .await
+        Self::new_with_config(
+            backend,
+            slirp_actor::SlirpConfig::default(),
+            Some(http_proxy),
+            Some(TEST_DNS_SERVER.to_string()),
+        )
+        .await
     }
 
     /// Resolves the active backend's gateway MAC via ARP and populates C `libslirp`'s

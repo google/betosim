@@ -15,14 +15,22 @@
 //! Integration Tests: Backend-Agnostic TCP Wire-Level Conformance: Tier 1
 //! Required 1-Hop Contract (b/565451967).
 
-use netsim_packets::{TCP_FLAG_ACK, TCP_FLAG_FIN};
+use std::{net::Ipv4Addr, time::Duration};
+
+use netsim_packets::{TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_SYN};
 use slirp_actor::SlirpBackend;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
     time::timeout,
 };
 
-use super::tcp_test_helpers::{IO_TIMEOUT, IpVersion, TcpTestSession};
+use super::{
+    tcp_test_helpers::{GUEST_IPV4, GUEST_MAC, IO_TIMEOUT, IpVersion, TcpFlow, TcpTestSession},
+    test_driver::{
+        SlirpTestDriver, TEST_DNS_SERVER, available_backends, run_backends_xfail_legacy_native,
+    },
+};
 
 const BULK_TOTAL_BYTES: usize = 16 * 1024;
 const UPLOAD_CHUNK_BYTES: usize = 1024;
@@ -76,7 +84,7 @@ async fn run_bulk_bidirectional_transfer_test(backend: SlirpBackend) {
 
 #[tokio::test]
 async fn test_tcp_tier1_bulk_bidirectional_transfer() {
-    for backend in [SlirpBackend::CFfi, SlirpBackend::Native] {
+    for &backend in available_backends() {
         run_bulk_bidirectional_transfer_test(backend).await;
     }
 }
@@ -104,7 +112,7 @@ async fn run_host_initiated_fin_close_test(backend: SlirpBackend) {
 
 #[tokio::test]
 async fn test_tcp_tier1_host_initiated_fin_close() {
-    for backend in [SlirpBackend::CFfi, SlirpBackend::Native] {
+    for &backend in available_backends() {
         run_host_initiated_fin_close_test(backend).await;
     }
 }
@@ -136,7 +144,7 @@ async fn run_host_initiated_rst_abort_test(backend: SlirpBackend) {
 
 #[tokio::test]
 async fn test_tcp_tier1_host_initiated_rst_abort() {
-    for backend in [SlirpBackend::CFfi, SlirpBackend::Native] {
+    for &backend in available_backends() {
         run_host_initiated_rst_abort_test(backend).await;
     }
 }
@@ -178,7 +186,143 @@ async fn run_ipv6_loopback_transfer_test(backend: SlirpBackend) {
 
 #[tokio::test]
 async fn test_tcp_tier1_ipv6_loopback_transfer() {
-    for backend in [SlirpBackend::CFfi, SlirpBackend::Native] {
+    for &backend in available_backends() {
         run_ipv6_loopback_transfer_test(backend).await;
     }
+}
+
+// -----------------------------------------------------------------------------
+// 5. TIME_WAIT 4-Tuple Reuse and Zero-Window Flow Control
+// -----------------------------------------------------------------------------
+
+async fn run_time_wait_port_reuse_test(backend: SlirpBackend) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("bind");
+    let host_port = listener.local_addr().expect("addr").port();
+    let guest_port = 14105;
+    let mut driver = SlirpTestDriver::new(backend, Some(TEST_DNS_SERVER.to_string())).await;
+    let gw_mac = driver.resolve_gateway_mac(GUEST_MAC, GUEST_IPV4).await;
+    let flow = TcpFlow::v4(gw_mac, guest_port, host_port);
+
+    let isn1 = 10_000u32;
+    driver.send_packet(flow.frame(isn1, 0, TCP_FLAG_SYN, &[])).await.expect("syn1");
+    let syn_ack1 = timeout(
+        IO_TIMEOUT,
+        driver.recv_matching(|f| flow.parse_reply(f).is_some_and(|r| r.syn && r.ack)),
+    )
+    .await
+    .expect("syn-ack1 timeout")
+    .expect("closed");
+    let srv_isn1 = flow.parse_reply(&syn_ack1).expect("tcp1").seq;
+    let (mut peer1, _) =
+        timeout(IO_TIMEOUT, listener.accept()).await.expect("accept1").expect("ok");
+    driver
+        .send_packet(flow.frame(isn1 + 1, srv_isn1.wrapping_add(1), TCP_FLAG_ACK, &[]))
+        .await
+        .expect("ack1");
+    // Round-trip ARP to flush the FIFO uplink queue before shutting down peer1
+    // (discards any intervening downlink frames).
+    let _ = driver.resolve_gateway_mac(GUEST_MAC, GUEST_IPV4).await;
+    peer1.shutdown().await.expect("shutdown1");
+    let fin1 =
+        timeout(IO_TIMEOUT, driver.recv_matching(|f| flow.parse_reply(f).is_some_and(|r| r.fin)))
+            .await
+            .expect("fin1 timeout")
+            .expect("closed");
+    let fin_seq1 = flow.parse_reply(&fin1).expect("fin1").seq;
+    driver
+        .send_packet(flow.frame(
+            isn1 + 1,
+            fin_seq1.wrapping_add(1),
+            TCP_FLAG_FIN | TCP_FLAG_ACK,
+            &[],
+        ))
+        .await
+        .expect("guest fin1");
+    let _ = timeout(
+        IO_TIMEOUT,
+        driver
+            .recv_matching(|f| flow.parse_reply(f).is_some_and(|r| r.ack && r.ack_num == isn1 + 2)),
+    )
+    .await
+    .expect("fin-ack1 timeout")
+    .expect("closed");
+    drop(peer1);
+
+    // C libslirp accepts an immediate higher-ISN SYN; the replacement native
+    // backend uses a 10 ms TIME_WAIT, whereas legacy native keeps 30 s.
+    let isn2 = isn1.wrapping_add(1_000_000);
+    let syn_ack2 = timeout(IO_TIMEOUT, async {
+        loop {
+            driver.send_packet(flow.frame(isn2, 0, TCP_FLAG_SYN, &[])).await.expect("syn2");
+            match timeout(
+                Duration::from_millis(50),
+                driver.recv_matching(|f| {
+                    flow.parse_reply(f).is_some_and(|r| r.syn && r.ack && r.ack_num == isn2 + 1)
+                }),
+            )
+            .await
+            {
+                Ok(Some(frame)) => break frame,
+                Ok(None) => panic!("downlink closed while waiting for reused-port SYN-ACK"),
+                Err(_) => {}
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timeout waiting for reused-port SYN-ACK on {backend:?}"));
+    let srv_isn2 = flow.parse_reply(&syn_ack2).expect("tcp2").seq;
+    let (mut peer2, _) =
+        timeout(IO_TIMEOUT, listener.accept()).await.expect("accept2").expect("ok");
+
+    driver
+        .send_packet(flow.frame(isn2 + 1, srv_isn2.wrapping_add(1), TCP_FLAG_ACK, b"reused"))
+        .await
+        .expect("ack2");
+    let mut buf = [0u8; 6];
+    timeout(IO_TIMEOUT, peer2.read_exact(&mut buf)).await.expect("read2 timeout").expect("read2");
+    assert_eq!(&buf, b"reused", "backend={backend:?}");
+}
+
+#[tokio::test]
+async fn test_tcp_tier1_time_wait_port_reuse() {
+    run_backends_xfail_legacy_native(
+        &["timeout waiting for reused-port SYN-ACK on Native"],
+        run_time_wait_port_reuse_test,
+    )
+    .await;
+}
+
+async fn run_zero_window_pause_and_reopen_test(backend: SlirpBackend) {
+    let mut session = TcpTestSession::establish(backend, IpVersion::V4, 14106).await;
+    let fill = b"fill";
+    session.peer_stream().write_all(fill).await.expect("host fill write");
+    let reply = session.recv_matching(|r| !r.payload.is_empty(), "fill segment").await;
+    assert_eq!(reply.payload, fill, "backend={backend:?}");
+    session.advance_server_seq(fill.len() as u32);
+    session.send_segment_with_window(TCP_FLAG_ACK, 0, &[]).await;
+    session.flush_uplink().await;
+
+    let payload = b"deferred_until_window_reopens";
+    session.peer_stream().write_all(payload).await.expect("host write");
+
+    let leaked = timeout(Duration::from_millis(100), async {
+        session
+            .recv_matching(|r| !r.payload.is_empty(), "unexpected payload during zero window")
+            .await
+    })
+    .await;
+    assert!(leaked.is_err(), "data transmitted while guest window was zero on {backend:?}");
+
+    session.send_ack().await;
+    let received = session.recv_downlink_bytes(payload.len()).await;
+    assert_eq!(received, payload, "backend={backend:?}");
+}
+
+#[tokio::test]
+async fn test_tcp_tier1_zero_window_pause_and_reopen() {
+    run_backends_xfail_legacy_native(
+        &["Timeout waiting for downlink TCP bytes (0/29 received) on Native"],
+        run_zero_window_pause_and_reopen_test,
+    )
+    .await;
 }

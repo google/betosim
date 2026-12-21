@@ -3263,16 +3263,17 @@ impl World {
         host_port: u16,
         payload: &[u8],
     ) {
-        use netsim_packets::test_utils::PacketBuilder;
+        use netsim_packets::{
+            ArpPacket, EthernetFrame, arp_op, ether_type, test_utils::PacketBuilder,
+        };
 
         let client_mac = self.chips[chip_idx].mac;
         let client_ip = [10, 0, 2, 15];
         let gateway_ip = [10, 0, 2, 2];
-        let gateway_mac = [0xde, 0xad, 0xbe, 0xef, 0x12, 0x35];
 
-        // Announce Guest MAC -> IP mapping to Slirp's ARP table via an ARP Request.
-        let arp_req = PacketBuilder::new([0xff; 6], client_mac, 0x0806)
-            .arp(1, client_mac, client_ip, [0; 6], gateway_ip)
+        // Resolve the SLIRP gateway MAC via ARP (and announce Guest MAC -> IP).
+        let arp_req = PacketBuilder::new([0xff; 6], client_mac, ether_type::ARP)
+            .arp(arp_op::REQUEST, client_mac, client_ip, [0; 6], gateway_ip)
             .build();
         let arp_hwsim = wrap_ethernet_in_hwsim(&arp_req, &AP_BSSID, &AP_BSSID, &client_mac, 2412)
             .expect("Failed to wrap ARP request in HWSIM");
@@ -3281,7 +3282,23 @@ impl World {
             .send(Bytes::from(arp_hwsim))
             .await
             .expect("Failed to send ARP request to sink_tx");
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let gateway_mac = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let msg_bytes =
+                    self.chips[chip_idx].stream_rx.recv().await.expect("stream_rx closed");
+                if let Ok(eth_frame) = crate::hwsim_helper::unwrap_hwsim_to_ethernet(&msg_bytes)
+                    && let Some((eth, eth_payload)) = EthernetFrame::parse(&eth_frame)
+                    && eth.ethertype.get() == ether_type::ARP
+                    && let Some(arp) = ArpPacket::parse(eth_payload)
+                    && arp.opcode.get() == arp_op::REPLY
+                    && arp.sender_protocol_addr == gateway_ip
+                {
+                    return arp.sender_hardware_addr.bytes;
+                }
+            }
+        })
+        .await
+        .expect("Timed out waiting for SLIRP gateway ARP reply");
 
         let eth_frame = PacketBuilder::new(gateway_mac, client_mac, 0x0800)
             .ipv4(client_ip, gateway_ip, 17)
