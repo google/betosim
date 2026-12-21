@@ -16,6 +16,8 @@ mod beacon_rest_test;
 mod capture_stream_test;
 mod client_test;
 mod device_bdd_test;
+mod events_stream_test;
 mod openapi_test;
+mod origin_test;
 mod server_test;
 mod world;

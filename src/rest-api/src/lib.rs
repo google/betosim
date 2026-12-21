@@ -33,9 +33,11 @@ mod capture_stream;
 mod client;
 pub mod device_api;
 mod err;
+mod events_stream;
 mod keepalive;
 pub mod link_api;
 pub mod openapi;
+mod origin;
 pub mod server;
 
 pub use ap_api::*;
@@ -67,6 +69,9 @@ pub mod path {
     /// HTTP connection upgrade keeping `netsimd` alive while open:
     /// `GET /v1/keepalive` with `Connection: Upgrade` and `Upgrade: netsim-keepalive`.
     pub const KEEPALIVE: &str = "/v1/keepalive";
+    /// WebSocket streaming `DeviceActor` state snapshots as JSON:
+    /// `GET /v1/events[?device_id=<u32>&chip_kind=<ChipKind>]`.
+    pub const EVENTS: &str = "/v1/events";
 }
 
 include!(concat!(env!("OUT_DIR"), "/openapi_generated.rs"));

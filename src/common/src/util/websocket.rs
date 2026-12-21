@@ -24,6 +24,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::mpsc,
+    time::{Duration, timeout},
 };
 
 /// GUID appended to `Sec-WebSocket-Key` to compute `Sec-WebSocket-Accept`
@@ -33,13 +34,14 @@ const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// Supported WebSocket protocol version (`13`, RFC 6455, Section 4.2.1).
 pub const WEBSOCKET_VERSION: &str = "13";
 
+pub const OPCODE_TEXT: u8 = 0x1;
 const OPCODE_BINARY: u8 = 0x2;
-const OPCODE_CLOSE: u8 = 0x8;
+pub const OPCODE_CLOSE: u8 = 0x8;
 const OPCODE_PING: u8 = 0x9;
 const OPCODE_PONG: u8 = 0xA;
 
 const MAX_CONTROL_PAYLOAD: usize = 125;
-const CLOSE_NORMAL: u16 = 1000;
+pub const CLOSE_NORMAL: u16 = 1000;
 const WEBSOCKET_NONCE_LEN: usize = 16;
 
 const FIN_BIT: u8 = 0x80;
@@ -52,6 +54,8 @@ const PAYLOAD_LEN_16: u8 = 126;
 const PAYLOAD_LEN_64: u8 = 127;
 const MAX_EXTENDED_FRAME_HEADER_LEN: usize = 10;
 const CONTROL_CHANNEL_CAPACITY: usize = 4;
+// Bounds slow or half-open text stream peers without dropping idle reads.
+const TEXT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Errors returned when validating an HTTP/1.1 WebSocket opening handshake
 /// request (RFC 6455, Section 4.2.1).
@@ -205,20 +209,30 @@ enum Control {
     Close,
 }
 
-/// Streams each binary payload in `packets` as an unmasked binary WebSocket frame
-/// (`OPCODE_BINARY`) until the channel closes or the client closes/errors.
-pub async fn forward_binary(
+async fn run_with_timeout(
+    fut: impl Future<Output = std::io::Result<()>> + Send,
+    limit: Option<Duration>,
+) -> bool {
+    match limit {
+        Some(limit) => matches!(timeout(limit, fut).await, Ok(Ok(()))),
+        None => fut.await.is_ok(),
+    }
+}
+
+async fn forward_frames<T: Into<Bytes> + Send>(
     io: impl AsyncRead + AsyncWrite + Send + 'static,
-    mut packets: mpsc::Receiver<Bytes>,
+    opcode: u8,
+    mut payloads: mpsc::Receiver<T>,
+    write_timeout: Option<Duration>,
 ) {
     let (reader, mut writer) = tokio::io::split(io);
     let (control_tx, mut control_rx) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
     let _reader_guard = AbortOnDrop(tokio::spawn(read_client_frames(reader, control_tx)));
 
     loop {
-        let (opcode, payload, close) = tokio::select! {
-            item = packets.recv() => match item {
-                Some(payload) => (OPCODE_BINARY, payload, false),
+        let (frame_opcode, payload, close) = tokio::select! {
+            item = payloads.recv() => match item {
+                Some(payload) => (opcode, payload.into(), false),
                 None => (OPCODE_CLOSE, Bytes::copy_from_slice(&CLOSE_NORMAL.to_be_bytes()), true),
             },
             control = control_rx.recv() => match control {
@@ -229,11 +243,28 @@ pub async fn forward_binary(
                 None => break,
             },
         };
-        if writer.write_all(&encode_frame(opcode, &payload)).await.is_err() || close {
+        let frame = encode_frame(frame_opcode, &payload);
+        if !run_with_timeout(writer.write_all(&frame), write_timeout).await || close {
             break;
         }
     }
-    let _ = writer.shutdown().await;
+    let _ = run_with_timeout(writer.shutdown(), write_timeout).await;
+}
+
+/// Streams binary payloads as unmasked WebSocket frames until closed.
+pub async fn forward_binary(
+    io: impl AsyncRead + AsyncWrite + Send + 'static,
+    packets: mpsc::Receiver<Bytes>,
+) {
+    forward_frames(io, OPCODE_BINARY, packets, None).await;
+}
+
+/// Streams UTF-8 text messages as unmasked WebSocket frames with a write timeout.
+pub async fn forward_text(
+    io: impl AsyncRead + AsyncWrite + Send + 'static,
+    messages: mpsc::Receiver<String>,
+) {
+    forward_frames(io, OPCODE_TEXT, messages, Some(TEXT_WRITE_TIMEOUT)).await;
 }
 
 /// Returns `true` if `code` is a valid WebSocket Close frame status code on
@@ -322,14 +353,32 @@ async fn read_client_frames(
     }
 }
 
+/// Reads one final unmasked server-to-client frame as `(opcode, payload)`.
+#[cfg(any(test, feature = "testing"))]
+pub async fn read_server_frame(
+    stream: &mut (impl AsyncRead + Unpin + Send),
+) -> std::io::Result<(u8, Vec<u8>)> {
+    use std::io::{Error, ErrorKind::InvalidData};
+    let [b0, b1] = [stream.read_u8().await?, stream.read_u8().await?];
+    if b0 & FIN_BIT == 0 || b1 & MASK_BIT != 0 {
+        return Err(Error::new(InvalidData, "expected final unmasked server frame"));
+    }
+    let len = match b1 & PAYLOAD_LEN_MASK {
+        PAYLOAD_LEN_16 => u64::from(stream.read_u16().await?),
+        PAYLOAD_LEN_64 => stream.read_u64().await?,
+        len => u64::from(len),
+    };
+    let payload_len = usize::try_from(len).map_err(|err| Error::new(InvalidData, err))?;
+    let mut payload = vec![0; payload_len];
+    stream.read_exact(&mut payload).await?;
+    Ok((b0 & OPCODE_MASK, payload))
+}
+
 #[cfg(test)]
 mod tests {
-    use tokio::time::{Duration, timeout};
-
     use super::*;
 
     const IO_TIMEOUT: Duration = Duration::from_secs(2);
-    const OPCODE_TEXT: u8 = 0x1;
 
     #[test]
     fn accept_key_matches_rfc_6455_vector() {
@@ -464,22 +513,7 @@ mod tests {
     }
 
     async fn read_server_frame(stream: &mut tokio::io::DuplexStream) -> (u8, Vec<u8>) {
-        timeout(IO_TIMEOUT, async {
-            let b0 = stream.read_u8().await.unwrap();
-            let b1 = stream.read_u8().await.unwrap();
-            assert_eq!(b0 & FIN_BIT, FIN_BIT);
-            assert_eq!(b1 & MASK_BIT, 0);
-            let len = match b1 & PAYLOAD_LEN_MASK {
-                PAYLOAD_LEN_16 => u64::from(stream.read_u16().await.unwrap()),
-                PAYLOAD_LEN_64 => stream.read_u64().await.unwrap(),
-                len => u64::from(len),
-            };
-            let mut payload = vec![0; usize::try_from(len).unwrap()];
-            stream.read_exact(&mut payload).await.unwrap();
-            (b0 & OPCODE_MASK, payload)
-        })
-        .await
-        .unwrap()
+        timeout(IO_TIMEOUT, super::read_server_frame(stream)).await.unwrap().unwrap()
     }
 
     #[tokio::test]
@@ -524,6 +558,31 @@ mod tests {
             (OPCODE_CLOSE, CLOSE_NORMAL.to_be_bytes().to_vec())
         );
         timeout(IO_TIMEOUT, task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn forward_text_sends_utf8_text_frame() {
+        let (server_io, mut client_io) = tokio::io::duplex(4096);
+        let (tx, rx) = mpsc::channel(4);
+        let task = tokio::spawn(forward_text(server_io, rx));
+        tx.send(r#"{"name":"pixél"}"#.into()).await.unwrap();
+        assert_eq!(
+            read_server_frame(&mut client_io).await,
+            (OPCODE_TEXT, r#"{"name":"pixél"}"#.into())
+        );
+        drop(tx);
+        let close = (OPCODE_CLOSE, CLOSE_NORMAL.to_be_bytes().to_vec());
+        assert_eq!(read_server_frame(&mut client_io).await, close);
+        timeout(IO_TIMEOUT, task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn forward_text_exits_on_stalled_writer() {
+        let (server_io, _stalled_client) = tokio::io::duplex(16);
+        let (tx, rx) = mpsc::channel(1);
+        tx.send("x".repeat(64)).await.unwrap();
+        let fut = forward_frames(server_io, OPCODE_TEXT, rx, Some(Duration::from_millis(50)));
+        timeout(IO_TIMEOUT, fut).await.expect("stalled writer must time out");
     }
 
     #[tokio::test]

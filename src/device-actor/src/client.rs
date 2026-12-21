@@ -223,6 +223,22 @@ impl DeviceClient {
         }
     }
 
+    /// Subscribes to device and chip state mutation notifications.
+    pub async fn subscribe_events(
+        &self,
+    ) -> Result<tokio::sync::watch::Receiver<std::time::SystemTime>, ClientError> {
+        debug!("Sending subscribe events request");
+        match self
+            .inner
+            .perform_action(None, DeviceAction::SubscribeEvents)
+            .err_into::<ClientError>()
+            .await?
+        {
+            DeviceActionResult::EventsSubscription(rx) => Ok(rx),
+            _other => Err(ClientError::Recv("Unexpected action result".to_string())),
+        }
+    }
+
     /// Deletes a device (restricted to internal devices).
     pub async fn delete_device(&self, id: DeviceId) -> Result<(), ClientError> {
         debug!("Sending DeleteDevice request for device {}", id);

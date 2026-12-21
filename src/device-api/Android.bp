@@ -18,6 +18,7 @@ rust_library_host {
     rustlibs: [
         "libnetsim_next_model",
         "libserde",
+        "libtokio",
     ],
 }
 
@@ -38,6 +39,7 @@ rust_library_host {
     rustlibs: [
         "libnetsim_next_model_testing",
         "libserde",
+        "libtokio",
     ],
 }
 
@@ -60,5 +62,6 @@ rust_test_host {
     rustlibs: [
         "libnetsim_next_model_testing",
         "libserde",
+        "libtokio",
     ],
 }

@@ -284,6 +284,10 @@ impl InternalDevice {
 }
 
 impl DeviceActor {
+    fn record_modification(&self) {
+        self.last_modified.send_replace(SystemTime::now());
+    }
+
     fn has_active_clients(&self) -> bool {
         self.devices.values().any(|d| !d.device.builtin) || !self.keepalives.is_empty()
     }
@@ -475,13 +479,18 @@ impl DeviceActor {
         let fetched = FetchedChipRadioData::fetch(&self.chip_clients, state_chips).await;
 
         let mut stats_list = Vec::new();
+        let mut modified = false;
         for device_entry in self.devices.values_mut() {
             for chip in &mut device_entry.device.chips {
                 let chip_id = ChipId(chip.id);
                 if let Some(fresh_chip) = fetched.chip_state_map.get(&chip_id) {
-                    if chip.kind == ChipKind::CELLULAR {
+                    if chip.kind == ChipKind::CELLULAR
+                        && (chip.enabled != fresh_chip.enabled
+                            || chip.variant != fresh_chip.variant)
+                    {
                         chip.enabled = fresh_chip.enabled;
                         chip.variant.clone_from(&fresh_chip.variant);
+                        modified = true;
                     } else if chip.kind == ChipKind::BLUETOOTH
                         && let (
                             Some(netsim_model::ChipVariant::Bluetooth(bt)),
@@ -492,7 +501,7 @@ impl DeviceActor {
                         && bt.address != fresh_bt.address
                     {
                         bt.address.clone_from(&fresh_bt.address);
-                        self.last_modified = SystemTime::now();
+                        modified = true;
                     }
                 }
 
@@ -511,6 +520,9 @@ impl DeviceActor {
                     last_known,
                 ));
             }
+        }
+        if modified {
+            self.record_modification();
         }
         stats_list
     }
@@ -689,7 +701,7 @@ impl DeviceActor {
         {
             self.guid_to_id.remove(guid);
         }
-        self.last_modified = SystemTime::now();
+        self.record_modification();
         self.stats.update_device_count(self.devices.len(), false);
         self.update_idle_state(ctx);
         self.schedule_stats_save();
@@ -751,7 +763,7 @@ impl DeviceActor {
             info!("DeviceActor: Device {} is empty, auto-deleting", device_id);
             self.handle_delete(device_id, ctx).await?;
         } else {
-            self.last_modified = SystemTime::now();
+            self.record_modification();
             // Save stats if we didn't delete the device (partial update)
             self.schedule_stats_save();
             info!("DeviceActor: Device {} is NOT empty after chip removal", device_id);
@@ -1017,6 +1029,9 @@ impl DeviceActor {
                 links: chip.links.clone(),
             },
         );
+        if let Some(netsim_model::ChipVariant::Cell(cell)) = &mut chip.variant {
+            cell.clear_provisioning();
+        }
         entity.device.chips.push(chip);
 
         if let Err(error) = link_client.notify_chip_added(chip_id, chip_kind).await {
@@ -1066,7 +1081,7 @@ impl DeviceActor {
             self.next_device_id += 1;
         }
         self.devices.insert(id, entity);
-        self.last_modified = SystemTime::now();
+        self.record_modification();
         self.stats.update_device_count(self.devices.len(), true);
 
         if let Some(device_info) = &params.device_config.device_info {
@@ -1146,7 +1161,7 @@ impl DeviceActor {
                     return Err(err);
                 }
             };
-            self.last_modified = SystemTime::now();
+            self.record_modification();
 
             // Trigger immediate save
             self.schedule_stats_save();
@@ -1371,7 +1386,7 @@ impl DeviceActor {
         }
 
         self.schedule_stats_save();
-        self.last_modified = SystemTime::now();
+        self.record_modification();
 
         if chip_reset_errors.is_empty() {
             Ok(())
@@ -1596,8 +1611,10 @@ impl ActorService for DeviceActor {
         {
             info!("DeviceActor: Updating device {id} with {:?}", update);
         }
+        let before = entity.device.clone();
         update.apply(&mut entity.device);
 
+        let mut chip_err = None;
         for (idx, chip) in entity.device.chips.iter_mut().enumerate() {
             let Some(chip_client) = self.chip_clients.get(&chip.kind) else {
                 continue;
@@ -1616,16 +1633,26 @@ impl ActorService for DeviceActor {
                     "DeviceActor: Updating chip {} (kind {}) with {:?}",
                     chip.id, chip.kind, chip_update
                 );
-                let updated_chip = chip_client.update(ChipId(chip.id), chip_update.clone()).await?;
-                chip_update.apply(chip);
-                chip.enabled = updated_chip.enabled;
-                chip.variant = updated_chip.variant;
+                match chip_client.update(ChipId(chip.id), chip_update.clone()).await {
+                    Ok(updated_chip) => {
+                        chip_update.apply(chip);
+                        chip.enabled = updated_chip.enabled;
+                        chip.variant = updated_chip.variant;
+                    }
+                    Err(e) => {
+                        chip_err = Some(e);
+                        break;
+                    }
+                }
             }
         }
 
-        self.last_modified = SystemTime::now();
-
-        Ok(entity.device.clone())
+        let modified = chip_err.is_none() || entity.device != before;
+        let res = chip_err.map_or_else(|| Ok(entity.device.clone()), |e| Err(e.into()));
+        if modified {
+            self.record_modification();
+        }
+        res
     }
 
     async fn handle_delete(
@@ -1649,7 +1676,13 @@ impl ActorService for DeviceActor {
                 Ok(DeviceActionResult::Statistics(stats))
             }
             DeviceAction::GetLastModified => {
-                Ok(DeviceActionResult::LastModified(self.last_modified))
+                Ok(DeviceActionResult::LastModified(*self.last_modified.borrow()))
+            }
+            DeviceAction::SubscribeEvents => {
+                if self.shutting_down {
+                    return Err(DeviceError::ShuttingDown);
+                }
+                Ok(DeviceActionResult::EventsSubscription(self.last_modified.subscribe()))
             }
             DeviceAction::SaveStats => {
                 self.schedule_stats_save();
@@ -1686,6 +1719,7 @@ impl ActorService for DeviceActor {
                 let Some(entity) = self.devices.get_mut(&device_id) else {
                     return Err(DeviceError::DeviceNotFound(device_id.to_string()));
                 };
+                let mut modified = false;
                 if !address.is_empty()
                     && let Some(chip) = entity.device.chips.iter_mut().find(|c| c.id == chip_id.0)
                     && let Some(netsim_model::ChipVariant::Bluetooth(bt)) = &mut chip.variant
@@ -1693,7 +1727,7 @@ impl ActorService for DeviceActor {
                 {
                     if bt.address != address {
                         bt.address = address;
-                        self.last_modified = SystemTime::now();
+                        modified = true;
                     }
                 } else {
                     debug!(
@@ -1702,6 +1736,9 @@ impl ActorService for DeviceActor {
                         %address,
                         "Ignoring NotifyChipAddress for empty address or missing/non-device Bluetooth chip"
                     );
+                }
+                if modified {
+                    self.record_modification();
                 }
                 Ok(DeviceActionResult::Success)
             }
@@ -1760,7 +1797,7 @@ impl ActorService for DeviceActor {
                 .await;
                 match chip_id_res {
                     Ok(chip_id) => {
-                        self.last_modified = SystemTime::now();
+                        self.record_modification();
                         self.schedule_stats_save();
                         Ok(DeviceActionResult::ChipId(chip_id))
                     }
@@ -2099,6 +2136,88 @@ mod tests {
 
         let result = actor.handle_action(None, DeviceAction::AcquireKeepalive, &mut ctx).await;
         assert!(matches!(result, Err(DeviceError::ShuttingDown)));
+    }
+
+    #[tokio::test]
+    async fn test_subscribe_events_rejected_when_shutting_down() {
+        let mut actor = test_actor();
+        let mut ctx = DummyContext;
+        actor.on_startup_timeout(&mut ctx);
+        let result = actor.handle_action(None, DeviceAction::SubscribeEvents, &mut ctx).await;
+        assert!(matches!(result, Err(DeviceError::ShuttingDown)));
+    }
+
+    #[test]
+    fn test_record_modification_advances_last_modified_with_zero_subscribers() {
+        let mut actor = test_actor();
+        actor.last_modified = tokio::sync::watch::channel(SystemTime::UNIX_EPOCH).0;
+        actor.record_modification();
+        assert!(*actor.last_modified.borrow() > SystemTime::UNIX_EPOCH);
+    }
+
+    #[tokio::test]
+    async fn test_collect_radio_stats_notifies_only_when_cellular_state_changes() {
+        use netsim_model::{
+            Cell, CellCreate, ChipCreateVariant, ChipVariant, DeviceChipCreate,
+            MODEM_STATE_RINGING, MockChipClient,
+        };
+        let fresh = Arc::new(std::sync::Mutex::new(Chip {
+            kind: ChipKind::CELLULAR,
+            variant: Some(ChipVariant::Cell(Cell::default())),
+            ..Default::default()
+        }));
+        let reader = Arc::clone(&fresh);
+        let mut client = MockChipClient::new();
+        client.expect_create().returning(|_, p| {
+            let Some(ChipVariant::Cell(c)) = &p.chip.variant else { panic!("expected Cell") };
+            assert_eq!((c.sim_type, c.sim_profile.as_deref()), (Some(1), Some("<sim/>")));
+            let extra = (c.phone_number.as_deref(), c.timezone_override.as_deref());
+            assert_eq!(extra, (Some("+15550100"), Some("UTC")));
+            Ok(())
+        });
+        client.expect_read_statistics().returning(|| Ok(Box::from([])));
+        client.expect_read().returning(move |id| {
+            let mut chip = reader.lock().unwrap().clone();
+            chip.id = id.0;
+            Ok(chip)
+        });
+        let mut link_client = link_api::MockLinkClient::new();
+        link_client.expect_notify_chip_added().returning(|_, _| Ok(()));
+        let mut actor = test_actor();
+        let cell_client: Box<dyn ChipClient> = Box::new(client);
+        actor.chip_clients = Arc::new(HashMap::from([(ChipKind::CELLULAR, cell_client)]));
+        actor.link_client = Box::new(link_client);
+        let cell = CellCreate {
+            sim_type: Some(1),
+            sim_profile: Some("<sim/>".into()),
+            phone_number: Some("+15550100".into()),
+            timezone_override: Some("UTC".into()),
+            ..Default::default()
+        };
+        let chip = DeviceChipCreate { chip: ChipCreateVariant::Cell(cell), ..Default::default() };
+        let req = DeviceCreate { chip, ..Default::default() };
+        let device_id = actor.handle_create(None, req, &mut DummyContext).await.unwrap();
+        let v = &actor.devices[&device_id].device.chips[0].variant;
+        let Some(ChipVariant::Cell(c)) = v else { panic!("expected Cell") };
+        assert_eq!(
+            (c.sim_type, &c.sim_profile, &c.phone_number, &c.timezone_override),
+            (None, &None, &None, &None),
+        );
+        let mut rx = actor.last_modified.subscribe();
+        actor.collect_radio_stats_async().await;
+        assert!(!rx.has_changed().unwrap());
+        let ringing = Cell { state: MODEM_STATE_RINGING.into(), ..Default::default() };
+        fresh.lock().unwrap().variant = Some(ChipVariant::Cell(ringing));
+        actor.collect_radio_stats_async().await;
+        assert!(rx.has_changed().unwrap());
+        let v = &actor.devices[&device_id].device.chips[0].variant;
+        let Some(ChipVariant::Cell(c)) = v else { panic!("expected Cell") };
+        assert_eq!(c.state, MODEM_STATE_RINGING);
+        let _ = rx.borrow_and_update();
+        fresh.lock().unwrap().enabled = false;
+        actor.collect_radio_stats_async().await;
+        assert!(rx.has_changed().unwrap());
+        assert!(!actor.devices[&device_id].device.chips[0].enabled);
     }
 
     #[test]

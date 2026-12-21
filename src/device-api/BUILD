@@ -19,6 +19,7 @@ package(default_visibility = ["//visibility:public"])
 DEPS = [
     "//src/model",
     "@serde",
+    "@tokio",
 ]
 
 netsim_rust_library(

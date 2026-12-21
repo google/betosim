@@ -557,6 +557,10 @@ impl RestServer {
     /// The error type is [`Infallible`] because every failure is reported as an
     /// HTTP status rather than by dropping the connection.
     async fn serve(&self, req: Request<Incoming>) -> Result<Response<ResponseBody>, Infallible> {
+        if !crate::origin::is_allowed_origin(req.headers()) {
+            return Ok(error_response(StatusCode::FORBIDDEN, "Forbidden Origin").map(Either::Left));
+        }
+
         if req.method() == Method::GET {
             match req.uri().path().trim_end_matches('/') {
                 crate::path::CAPTURE => {
@@ -584,6 +588,11 @@ impl RestServer {
                 }
                 crate::path::KEEPALIVE => {
                     return Ok(crate::keepalive::upgrade(&self.device_client, req)
+                        .await
+                        .map(Either::Left));
+                }
+                crate::path::EVENTS => {
+                    return Ok(crate::events_stream::upgrade(&self.device_client, req)
                         .await
                         .map(Either::Left));
                 }

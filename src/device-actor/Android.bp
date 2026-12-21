@@ -130,6 +130,7 @@ rust_test_host {
         "tests/reset_device_test.rs",
         "tests/stats_collection_test.rs",
         "tests/stats_lifecycle_test.rs",
+        "tests/subscribe_device_test.rs",
         "tests/update_device_test.rs",
         "tests/world.rs",
     ],

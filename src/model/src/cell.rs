@@ -150,6 +150,16 @@ impl Default for Cell {
     }
 }
 
+impl Cell {
+    /// Clears creation-only provisioning fields that are not part of live modem state.
+    pub fn clear_provisioning(&mut self) {
+        self.sim_type = None;
+        self.sim_profile = None;
+        self.phone_number = None;
+        self.timezone_override = None;
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
 pub struct Call {
     pub number: String,

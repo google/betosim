@@ -95,5 +95,6 @@ netsim_rust_library(
         "@tokio-stream",
         "@tokio-util",
         "@tracing",
+        "@url",
     ],
 )

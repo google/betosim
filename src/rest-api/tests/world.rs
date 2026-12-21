@@ -29,6 +29,9 @@ use std::{
 
 use ap_actor::ApClient;
 use capture_actor::CaptureActor;
+use common::util::websocket::{
+    CLOSE_NORMAL, OPCODE_CLOSE, OPCODE_TEXT, WEBSOCKET_VERSION, read_server_frame,
+};
 use device_actor::{DeviceActor, DeviceClient};
 use netsim_model::{
     ApCreate, BluetoothCreate, BluetoothMode, CellCreate, Chip, ChipClient, ChipCreateVariant,
@@ -50,6 +53,60 @@ use tokio::{
 use crate::server_test::MockLinkClient;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Example client key from RFC 6455, section 1.3.
+const WS_CLIENT_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+/// Expected `Sec-WebSocket-Accept` value for `WS_CLIENT_KEY` (RFC 6455, section 1.3).
+const WS_EXPECTED_ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+
+fn append_headers(head: &mut String, extra_headers: &[(&str, &str)]) {
+    for (name, value) in extra_headers {
+        let _ = write!(head, "{name}: {value}\r\n");
+    }
+}
+
+fn parse_http_head(head_part: &str) -> (u16, HashMap<String, String>) {
+    let mut lines = head_part.lines();
+    let status_line = lines.next().unwrap_or_default();
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .expect("Invalid HTTP status line");
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    (status_code, headers)
+}
+
+async fn read_http_head(stream: &mut TcpStream) -> String {
+    let mut raw_head = Vec::new();
+    while !raw_head.ends_with(b"\r\n\r\n") {
+        raw_head.push(stream.read_u8().await.unwrap());
+    }
+    raw_head.truncate(raw_head.len() - 4);
+    String::from_utf8(raw_head).expect("Non-UTF8 HTTP headers")
+}
+
+/// Builds an HTTP/1.1 WebSocket upgrade request string.
+fn websocket_upgrade_request(host: &str, target: &str, extra_headers: &[(&str, &str)]) -> String {
+    let mut head = format!(
+        "GET {target} HTTP/1.1\r\nHost: {host}\r\n\
+         Upgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Version: {WEBSOCKET_VERSION}\r\n\
+         Sec-WebSocket-Key: {WS_CLIENT_KEY}\r\n"
+    );
+    append_headers(&mut head, extra_headers);
+    head.push_str("\r\n");
+    head
+}
+
+/// Reads one server WebSocket frame and returns `(opcode, payload)`.
+async fn read_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+    timeout(IO_TIMEOUT, read_server_frame(stream)).await.unwrap().unwrap()
+}
 
 /// Parsed raw HTTP/1.1 response from the in-process REST server.
 #[derive(Debug, Clone)]
@@ -394,6 +451,19 @@ impl World {
             .await;
     }
 
+    /// BDD Step: When a client sends an HTTP/1.1 request with custom headers
+    /// over the TCP socket.
+    pub async fn when_http_request_with_headers(
+        &mut self,
+        method: &str,
+        path: &str,
+        content_type: Option<&str>,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+    ) {
+        self.send_http_request(method, path, content_type, extra_headers, body.len(), body).await;
+    }
+
     /// BDD Step: When a client sends an HTTP/1.1 request with an explicit
     /// `declared_content_length` (useful for testing `413 Payload Too Large`
     /// without transmitting a full multi-megabyte buffer).
@@ -405,6 +475,19 @@ impl World {
         declared_content_length: usize,
         body: &[u8],
     ) {
+        self.send_http_request(method, path, content_type, &[], declared_content_length, body)
+            .await;
+    }
+
+    async fn send_http_request(
+        &mut self,
+        method: &str,
+        path: &str,
+        content_type: Option<&str>,
+        extra_headers: &[(&str, &str)],
+        declared_content_length: usize,
+        body: &[u8],
+    ) {
         let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {}\r\n", self.addr);
         if let Some(ct) = content_type {
             let _ = write!(head, "Content-Type: {ct}\r\n");
@@ -412,6 +495,7 @@ impl World {
         if declared_content_length > 0 || content_type.is_some() {
             let _ = write!(head, "Content-Length: {declared_content_length}\r\n");
         }
+        append_headers(&mut head, extra_headers);
         head.push_str("Connection: close\r\n\r\n");
 
         let raw_bytes = timeout(IO_TIMEOUT, async {
@@ -437,19 +521,33 @@ impl World {
         let head_part = std::str::from_utf8(&raw_bytes[..sep]).expect("Non-UTF8 HTTP headers");
         let body_bytes = raw_bytes[sep + 4..].to_vec();
         let body = String::from_utf8_lossy(&body_bytes).into_owned();
-        let mut lines = head_part.lines();
-        let status_line = lines.next().unwrap_or_default();
-        let status_code = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .expect("Invalid HTTP status line");
-        let mut headers = HashMap::new();
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        let (status_code, headers) = parse_http_head(head_part);
+        self.last_response = Some(RawHttpResponse { status_code, headers, body, body_bytes });
+    }
+
+    /// BDD Step: When a client sends a WebSocket upgrade handshake to `target`
+    /// with explicit `extra_headers`.
+    pub async fn when_websocket_handshake(&mut self, target: &str, extra_headers: &[(&str, &str)]) {
+        let head = websocket_upgrade_request(&self.addr.to_string(), target, extra_headers);
+
+        let (status_code, headers, body_bytes) = timeout(IO_TIMEOUT, async {
+            let mut stream = TcpStream::connect(self.addr).await.unwrap();
+            stream.write_all(head.as_bytes()).await.unwrap();
+
+            let head_str = read_http_head(&mut stream).await;
+            let (status_code, headers) = parse_http_head(&head_str);
+            let content_len =
+                headers.get("content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+            let mut body_bytes = vec![0u8; content_len];
+            if content_len > 0 {
+                stream.read_exact(&mut body_bytes).await.unwrap();
             }
-        }
+            (status_code, headers, body_bytes)
+        })
+        .await
+        .expect("WebSocket handshake timed out");
+
+        let body = String::from_utf8_lossy(&body_bytes).into_owned();
         self.last_response = Some(RawHttpResponse { status_code, headers, body, body_bytes });
     }
 
@@ -517,6 +615,17 @@ impl World {
             aps.iter().any(|a| a.id == ap_id),
             expected,
             "Expected AP {ap_id} existence to be {expected} in {aps:?}"
+        );
+    }
+
+    /// BDD Step: Then the response does not contain header `name` (case-insensitive).
+    pub fn then_response_lacks_header(&self, name: &str) {
+        let resp = self.last_response();
+        let key = name.to_ascii_lowercase();
+        assert!(
+            !resp.headers.contains_key(&key),
+            "Expected response to omit header {name}, got headers: {:?}",
+            resp.headers
         );
     }
 
@@ -640,5 +749,94 @@ impl World {
         .unwrap()
         .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), resp.body_bytes);
+    }
+
+    pub async fn given_device_with_bt_and_wifi_chips(&self, expected_id: DeviceId, name: &str) {
+        self.given_bluetooth_device(expected_id, name, Position::default()).await;
+        let chip = DeviceChipCreate {
+            chip: ChipCreateVariant::Wifi(Default::default()),
+            ..Default::default()
+        };
+        self.device_client.add_chip_to_device(expected_id, chip).await.unwrap();
+    }
+
+    pub async fn connect_and_expect_events_stream(
+        &self,
+        target: &str,
+        hdrs: &[(&str, &str)],
+    ) -> TcpStream {
+        let req = websocket_upgrade_request(&self.addr.to_string(), target, hdrs);
+        let (stream, head) = timeout(IO_TIMEOUT, async {
+            let mut s = TcpStream::connect(self.addr).await.unwrap();
+            s.write_all(req.as_bytes()).await.unwrap();
+            let head = read_http_head(&mut s).await;
+            (s, head)
+        })
+        .await
+        .expect("WebSocket connect timed out");
+        let (code, hdrs) = parse_http_head(&head);
+        assert_eq!(code, 101);
+        assert_eq!(hdrs.get("sec-websocket-accept").map(String::as_str), Some(WS_EXPECTED_ACCEPT));
+        stream
+    }
+
+    pub async fn given_connected_events_stream(&self, target: &str) -> TcpStream {
+        let mut stream = self.connect_and_expect_events_stream(target, &[]).await;
+        let _ = self.read_and_expect_events_snapshot(&mut stream).await;
+        stream
+    }
+
+    pub async fn read_and_expect_events_snapshot(&self, ws: &mut TcpStream) -> ListDeviceResponse {
+        let (opcode, payload) = read_frame(ws).await;
+        assert_eq!(opcode, OPCODE_TEXT, "expected UTF-8 text frame from /v1/events");
+        serde_json::from_slice(&payload).unwrap()
+    }
+
+    pub async fn when_create_beacon_via_rest(&self, name: &str) -> DeviceId {
+        let req = DeviceCreate {
+            device_config: DeviceConfig::new(name, true, Pose::default(), false),
+            ..Default::default()
+        };
+        DeviceId(self.rest_client.create_device(&req).send().await.unwrap().id)
+    }
+
+    pub async fn when_patch_device_x(&self, id: DeviceId, x: f32) {
+        let mut update = netsim_model::DeviceUpdate { id: id.0, ..Default::default() };
+        update.pose.position = Some(Position { x, y: 0.0, z: 0.0 });
+        self.rest_client.patch_device(id.0, &update).send().await.unwrap();
+    }
+
+    pub async fn when_delete_device_via_rest(&self, id: DeviceId) {
+        self.rest_client.delete_device(id.0).send().await.unwrap();
+    }
+
+    pub async fn when_shutdown_device_actor(&self) {
+        self.device_client.shutdown().await.unwrap();
+    }
+
+    pub async fn then_events_stream_closed(&self, stream: &mut TcpStream) {
+        assert_eq!(read_frame(stream).await, (OPCODE_CLOSE, CLOSE_NORMAL.to_be_bytes().to_vec()));
+    }
+
+    fn snapshot_device(snap: &ListDeviceResponse, id: DeviceId) -> &Device {
+        snap.devices.iter().find(|d| d.id == id.0).expect("device missing from snapshot")
+    }
+
+    pub fn then_snapshot_device_ids_are(&self, snap: &ListDeviceResponse, expected: &[DeviceId]) {
+        assert_eq!(snap.devices.iter().map(|d| DeviceId(d.id)).collect::<Vec<_>>(), expected);
+    }
+
+    pub fn then_snapshot_device_x_is(&self, snap: &ListDeviceResponse, id: DeviceId, x: f32) {
+        assert_eq!(Self::snapshot_device(snap, id).pose.position.x, x);
+    }
+
+    pub fn then_snapshot_device_chip_kinds_are(
+        &self,
+        s: &ListDeviceResponse,
+        id: DeviceId,
+        exp: &[ChipKind],
+    ) {
+        let actual: Vec<_> = Self::snapshot_device(s, id).chips.iter().map(|c| c.kind).collect();
+        assert_eq!(actual, exp);
     }
 }

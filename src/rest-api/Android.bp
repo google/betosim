@@ -75,6 +75,7 @@ rust_library_host {
         "libtokio_stream",
         "libtokio_util",
         "libtracing",
+        "liburl",
     ],
 }
 
@@ -115,6 +116,7 @@ rust_library_host {
         "libtokio_stream",
         "libtokio_util",
         "libtracing",
+        "liburl",
     ],
 }
 
@@ -165,6 +167,7 @@ rust_test_host {
         "libtokio_stream",
         "libtokio_util",
         "libtracing",
+        "liburl",
     ],
     proc_macros: [
         "libasync_trait",
@@ -185,9 +188,11 @@ rust_test_host {
         "tests/capture_stream_test.rs",
         "tests/client_test.rs",
         "tests/device_bdd_test.rs",
+        "tests/events_stream_test.rs",
         "tests/mod.rs",
         "tests/openapi.yaml",
         "tests/openapi_test.rs",
+        "tests/origin_test.rs",
         "tests/server_test.rs",
         "tests/world.rs",
     ],
@@ -225,6 +230,7 @@ rust_test_host {
         "libtokio_stream",
         "libtokio_util",
         "libtracing",
+        "liburl",
     ],
     proc_macros: [
         "libasync_trait",

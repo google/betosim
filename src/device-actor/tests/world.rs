@@ -3033,7 +3033,42 @@ impl World {
         let content = std::fs::read_to_string(path).expect("read persisted stats JSON");
         protobuf_json_mapping::parse_from_str(&content).expect("parse persisted NetsimStats JSON")
     }
+
+    pub async fn given_event_subscriber(&self) -> EventRx {
+        self.client.subscribe_events().await.expect("subscribe_events should succeed")
+    }
+
+    async fn await_event_changed(
+        rx: &mut EventRx,
+    ) -> Result<(), tokio::sync::watch::error::RecvError> {
+        tokio::time::timeout(time::Duration::from_secs(2), rx.changed())
+            .await
+            .expect("Timed out waiting for DeviceActor event")
+    }
+
+    pub async fn then_event_notified(&self, rx: &mut EventRx) {
+        Self::await_event_changed(rx).await.expect("Event subscription closed unexpectedly");
+    }
+
+    pub async fn then_event_channel_closed(&self, rx: &mut EventRx) {
+        assert!(
+            Self::await_event_changed(rx).await.is_err(),
+            "Expected channel closed on shutdown"
+        );
+    }
+
+    pub async fn then_subscribe_events_fails(&self) {
+        assert!(self.client.subscribe_events().await.is_err(), "Expected error after shutdown");
+    }
+
+    pub async fn when_try_patch_name_and_bluetooth_chip(&self, id: DeviceId, name: &str) {
+        let mut update = DeviceUpdate { id: id.0, name: Some(name.into()), ..Default::default() };
+        update.chips = Some(vec![Self::create_bluetooth_chip_update(Some(true), None)]);
+        *self.last_error.lock().unwrap() = self.client.update(id, update).await.err();
+    }
 }
+
+pub type EventRx = tokio::sync::watch::Receiver<time::SystemTime>;
 
 /// Test gate that blocks the calling thread until released, so a runtime timeout cannot
 /// cancel the gated RPC while the test inspects the actor.

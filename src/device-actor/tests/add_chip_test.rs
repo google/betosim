@@ -624,10 +624,12 @@ async fn test_notify_chip_address_updates_bluetooth_mac_without_chip_update() {
     let world = World::new().await;
     let id = world.given_emulator_device("guid-bt-1", "Pixel_9", "emulator-5554", "").await;
     let cid = netsim_model::ChipId(world.client.get(id).await.unwrap().unwrap().chips[0].id);
+    let mut rx = world.given_event_subscriber().await;
     // When BluetoothActor sends a NotifyChipAddress back-update
     world.client.notify_chip_address(id, cid, "BB:BB:BB:00:00:01".into()).await.unwrap();
-    // Then DeviceActor stores the assigned MAC without bouncing an Update back to the chip actor
+    // Then DeviceActor stores the MAC, notifies subscribers, and avoids echoing a chip Update
     assert_eq!(bt_addr(&world.client.get(id).await.unwrap().unwrap()), "BB:BB:BB:00:00:01");
+    world.then_event_notified(&mut rx).await;
     world.then_chips_received_updates(&[]);
 }
 
@@ -661,10 +663,12 @@ async fn test_get_radio_stats_refreshes_bluetooth_device_address() {
         };
         bt.address = "BB:BB:BB:00:00:07".into();
     }
+    let mut rx = world.given_event_subscriber().await;
     // When GetRadioStats runs (as performed by ListDevices)
     world.client.get_radio_stats().await.unwrap();
-    // Then DeviceActor reflects the assigned MAC from BluetoothActor
+    // Then DeviceActor reflects the assigned MAC from BluetoothActor and notifies subscribers
     assert_eq!(bt_addr(&world.client.get(id).await.unwrap().unwrap()), "BB:BB:BB:00:00:07");
+    world.then_event_notified(&mut rx).await;
 }
 
 // Scenario: NotifyChipAddress ignores an empty address and preserves the chip's MAC
