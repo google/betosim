@@ -214,6 +214,7 @@ pub async fn connect_with_header_rewrite(
 mod tests {
     use std::{net::SocketAddr, time::Duration};
 
+    use base64::{Engine as _, engine::general_purpose};
     use netsim_testing::ReservedClosedPort;
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -223,6 +224,11 @@ mod tests {
 
     use super::*;
     use crate::Connector;
+
+    fn basic_auth_header(credentials: &str) -> String {
+        let encoded = general_purpose::STANDARD.encode(credentials);
+        format!("Proxy-Authorization: Basic {encoded}\r\n")
+    }
 
     async fn rewrite_str(raw: &[u8], auth: Option<&str>) -> Result<String> {
         let mut cursor = raw;
@@ -295,7 +301,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_rewrite_rejects_malformed_framing() {
-        let auth = Some("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n");
+        let auth = basic_auth_header("user:pass");
         let cases: [(&str, &[u8]); 6] = [
             ("bare lf terminator", b"GET / HTTP/1.1\r\nHost: a\r\n\n"),
             ("mixed lf request line", b"GET / HTTP/1.1\nHost: example.com\r\n\r\n"),
@@ -305,7 +311,7 @@ mod tests {
             ("truncated eof", b"GET / HTTP/1.1\r\nHost: a\r\n"),
         ];
         for (label, raw) in cases {
-            let err = rewrite_str(raw, auth).await.expect_err(label);
+            let err = rewrite_str(raw, Some(auth.as_str())).await.expect_err(label);
             assert!(matches!(err, Error::MalformedRequestLine(_)), "{label}: {err:?}");
         }
     }
@@ -392,10 +398,16 @@ mod tests {
         )
         .await
         .expect("ok");
-        assert_eq!(
-            result,
-            "GET http://example.com/path/to/page.html HTTP/1.1\r\nHost: example.com\r\nUser-Agent: test\r\nProxy-Authorization: Basic dXNlcjpwYXNzd29yZA==\r\n\r\n"
-        );
+        let expected_auth = basic_auth_header("user:password");
+        let expected = [
+            "GET http://example.com/path/to/page.html HTTP/1.1\r\n",
+            "Host: example.com\r\n",
+            "User-Agent: test\r\n",
+            &expected_auth,
+            "\r\n",
+        ]
+        .concat();
+        assert_eq!(result, expected);
     }
 
     async fn read_http_request(socket: &mut TcpStream) -> (String, Vec<u8>) {
