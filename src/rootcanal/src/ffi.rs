@@ -87,9 +87,34 @@ unsafe extern "C" {
     ) -> *mut c_void;
 
     /// Deletes a Bluetooth controller.
+    ///
+    /// # Safety
+    /// * `controller` must be null (a no-op) or a valid pointer returned by
+    ///   `ffi_controller_new` that has not already been deleted.
+    /// * When non-null, the caller must have exclusive access to `controller`
+    ///   (no concurrent calls on other threads and no re-entrant call from a
+    ///   callback) and must not use `controller` again once this call starts.
     pub fn ffi_controller_delete(controller: *mut c_void);
 
     /// Receives an HCI packet from the host.
+    ///
+    /// # Safety
+    /// * `controller` must be a valid, non-null pointer returned by
+    ///   `ffi_controller_new` that has not been deleted.
+    /// * The caller must have exclusive access to `controller` for the
+    ///   duration of the call (no concurrent calls on other threads and no
+    ///   re-entrant calls on `controller` from callbacks).
+    /// * `[data, data + data_len)` must be a valid C++ pointer range (copied
+    ///   synchronously before `idc` is inspected, and not retained after
+    ///   return): when `data_len > 0`, `data` must be non-null and valid for
+    ///   reads of `data_len` contiguous, initialized bytes in a single
+    ///   allocation (`data_len <= isize::MAX as usize`) with no concurrent
+    ///   mutation during the call; when `data_len == 0`, `data` must be null
+    ///   or point within or one past the end of a live allocation.
+    /// * Registered callbacks and `cookie` from `ffi_controller_new` must
+    ///   remain valid for the duration of the call, as they may be invoked
+    ///   synchronously (`send_hci` and `send_ll` must be non-null if a packet
+    ///   is emitted).
     pub fn ffi_controller_receive_hci(
         controller: *mut c_void,
         idc: c_int,
@@ -98,6 +123,24 @@ unsafe extern "C" {
     );
 
     /// Receives a link layer packet from a peer.
+    ///
+    /// # Safety
+    /// * `controller` must be a valid, non-null pointer returned by
+    ///   `ffi_controller_new` that has not been deleted.
+    /// * The caller must have exclusive access to `controller` for the
+    ///   duration of the call (no concurrent calls on other threads and no
+    ///   re-entrant calls on `controller` from callbacks).
+    /// * `[data, data + data_len)` must be a valid C++ pointer range (copied
+    ///   synchronously before decoding, and not retained after return): when
+    ///   `data_len > 0`, `data` must be non-null and valid for reads of
+    ///   `data_len` contiguous, initialized bytes in a single allocation
+    ///   (`data_len <= isize::MAX as usize`) with no concurrent mutation
+    ///   during the call; when `data_len == 0`, `data` must be null or point
+    ///   within or one past the end of a live allocation.
+    /// * Registered callbacks and `cookie` from `ffi_controller_new` must
+    ///   remain valid for the duration of the call, as they may be invoked
+    ///   synchronously (`send_hci` and `send_ll` must be non-null if a packet
+    ///   is emitted).
     pub fn ffi_controller_receive_ll(
         controller: *mut c_void,
         data: *const uint8_t,
@@ -107,6 +150,22 @@ unsafe extern "C" {
     );
 
     /// Reconfigures the controller with new properties.
+    ///
+    /// # Safety
+    /// * `controller` must be a valid, non-null pointer returned by
+    ///   `ffi_controller_new` that has not been deleted.
+    /// * The caller must have exclusive access to `controller` for the
+    ///   duration of the call (no concurrent calls on other threads and no
+    ///   re-entrant calls on `controller` from callbacks).
+    /// * `proto_bytes` may be null and `proto_len` may be `0` (either causes
+    ///   the function to return `false` without reading `proto_bytes`).
+    /// * When `proto_bytes` is non-null and `proto_len > 0`, `proto_bytes`
+    ///   must be valid for reads of `proto_len` contiguous, initialized bytes
+    ///   in a single allocation (`proto_len <= isize::MAX as usize`) with no
+    ///   concurrent mutation for the duration of the call; the buffer is
+    ///   parsed synchronously and not retained. (C++ implicitly converts
+    ///   `proto_len` to `int` for `ParseFromArray`, so values above
+    ///   `c_int::MAX` may truncate or return `false`.)
     pub fn ffi_controller_set_properties(
         controller: *mut c_void,
         proto_bytes: *const uint8_t,
@@ -114,6 +173,17 @@ unsafe extern "C" {
     ) -> bool;
 
     /// Advances the controller's state by one tick.
+    ///
+    /// # Safety
+    /// * `controller` must be a valid, non-null pointer returned by
+    ///   `ffi_controller_new` that has not been deleted.
+    /// * The caller must have exclusive access to `controller` for the
+    ///   duration of the call (no concurrent calls on other threads and no
+    ///   re-entrant calls on `controller` from callbacks).
+    /// * Registered callbacks and `cookie` from `ffi_controller_new` must
+    ///   remain valid for the duration of the call, as they may be invoked
+    ///   synchronously (`send_hci` and `send_ll` must be non-null if a packet
+    ///   is emitted).
     pub fn ffi_controller_tick(controller: *mut c_void);
 
     /// Returns true if the controller has a connection to the given address.
