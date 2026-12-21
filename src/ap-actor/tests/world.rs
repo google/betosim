@@ -29,7 +29,7 @@ use netsim_packets::{
 use rand::prelude::*;
 use tokio::sync::mpsc;
 use tracing::info;
-use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::{Layer, layer::SubscriberExt};
 use zerocopy::{FromBytes, IntoBytes, Ref, U16};
 
 const MGMT_AUTH_FC: u16 = 0x00B0;
@@ -99,7 +99,11 @@ impl ApWorld {
         let client = ApClient::new(client_base);
 
         let handle = if record_error_stats {
+            let test_layer = tracing_subscriber::fmt::layer()
+                .with_test_writer()
+                .with_filter(tracing_subscriber::filter::LevelFilter::WARN);
             let subscriber = tracing_subscriber::registry()
+                .with(test_layer)
                 .with(ErrorStatsLayer::with_table(Arc::clone(&error_stats)));
             tokio::spawn(tracing::instrument::WithSubscriber::with_subscriber(
                 runner.run(ap_actor_impl),

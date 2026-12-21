@@ -36,7 +36,7 @@ use pdl_runtime::Packet;
 use pica::packets::uci::{self, ShortAddressTwoWayRangingMeasurement};
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tracing::instrument::WithSubscriber;
-use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::{Layer, layer::SubscriberExt};
 use uwb_actor::{UwbActor, UwbClient};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -204,7 +204,11 @@ impl World {
         let error_stats = Arc::new(ErrorStatsTable::new());
         let (actor_task, multi_dispatch_guard) = if record_error_stats {
             let guard = tracing::Dispatch::new(tracing_subscriber::registry());
+            let test_layer = tracing_subscriber::fmt::layer()
+                .with_test_writer()
+                .with_filter(tracing_subscriber::filter::LevelFilter::WARN);
             let subscriber = tracing_subscriber::registry()
+                .with(test_layer)
                 .with(ErrorStatsLayer::with_table(Arc::clone(&error_stats)));
             (tokio::spawn(runner.run(actor).with_subscriber(subscriber)), Some(guard))
         } else {
