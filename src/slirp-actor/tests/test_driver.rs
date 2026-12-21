@@ -77,10 +77,13 @@ impl SlirpTestDriver {
     async fn new_with_config(
         backend: SlirpBackend,
         config: slirp_actor::SlirpConfig,
+        http_proxy: Option<String>,
         host_dns: Option<String>,
     ) -> Self {
         let (tx_out, rx_out) = mpsc::unbounded_channel::<bytes::Bytes>();
-        let mut actor = SlirpActor::new_with_backend(config, None, host_dns, backend).await;
+        let mut actor =
+            SlirpActor::new_with_backend(config, http_proxy.map(Into::into), host_dns, backend)
+                .await;
         let mut ctx = MockContext::default();
 
         let (_stream_tx, stream_rx) = mpsc::unbounded_channel::<bytes::Bytes>();
@@ -106,7 +109,13 @@ impl SlirpTestDriver {
 
     /// Creates a new SlirpTestDriver for the given backend.
     pub async fn new(backend: SlirpBackend, host_dns: Option<String>) -> Self {
-        Self::new_with_config(backend, slirp_actor::SlirpConfig::default(), host_dns).await
+        Self::new_with_config(backend, slirp_actor::SlirpConfig::default(), None, host_dns).await
+    }
+
+    /// Creates a new SlirpTestDriver configured with an upstream HTTP proxy URL.
+    pub async fn new_with_http_proxy(backend: SlirpBackend, http_proxy: String) -> Self {
+        Self::new_with_config(backend, slirp_actor::SlirpConfig::default(), Some(http_proxy), None)
+            .await
     }
 
     /// Resolves the active backend's gateway MAC via ARP and populates C `libslirp`'s

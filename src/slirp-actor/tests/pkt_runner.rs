@@ -19,7 +19,7 @@ use std::{
     collections::HashMap,
     io::ErrorKind,
     mem::size_of,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
     time::Duration,
 };
 
@@ -35,7 +35,7 @@ use slirp_actor::SlirpBackend;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{
-        TcpListener, TcpSocket,
+        TcpListener, TcpSocket, TcpStream,
         tcp::{OwnedReadHalf, OwnedWriteHalf},
     },
     task::JoinHandle,
@@ -69,6 +69,8 @@ const FLOOD_ACK_POLL: Duration = Duration::from_millis(20);
 const FLOOD_FINAL_DRAIN: Duration = Duration::from_millis(200);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const EXPECT_NONE_WINDOW: Duration = Duration::from_millis(80);
+// Upper bound on request headers accepted by the in-process mock HTTP proxy.
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const TAP_IFACE_ENV: &str = "NETSIM_PKT_TAP_IFACE";
 const TRACKED_TCP_FLAGS: u16 =
     TCP_FLAG_SYN | TCP_FLAG_ACK | TCP_FLAG_FIN | TCP_FLAG_RST | TCP_FLAG_PSH;
@@ -115,6 +117,15 @@ struct TcpExpectation {
     wscale_check: Option<WscaleCheck>,
     auto_ack: bool,
     timeout: Option<Duration>,
+    payload_text: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProxyAction {
+    AllowConnect { target: SocketAddrV4, early_bytes: usize },
+    AllowRaw,
+    Accept,
+    ExpectLine(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,7 +143,7 @@ enum HostAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PktStep {
-    SwitchFlow { id: Option<u32>, family: IpFamily },
+    SwitchFlow { id: Option<u32>, family: IpFamily, dst: Option<SocketAddrV4> },
     SelectFlow(u32),
     ReuseFlow(u32),
     GuestSend(TcpExpectation),
@@ -142,6 +153,7 @@ enum PktStep {
     AdvanceTime(Duration),
     ExpectNone,
     Host(HostAction),
+    Proxy(ProxyAction),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +169,7 @@ struct PktScript {
     xfail: Vec<PktBackend>,
     xfail_reason: Option<String>,
     guest_isn: u32,
+    http_proxy: bool,
     steps: Vec<ScriptStep>,
 }
 
@@ -172,11 +185,30 @@ fn non_empty(val: &str, line_no: usize, key: &str) -> Result<String, String> {
     }
 }
 
+fn strip_line_comment(raw: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes => return raw[..idx].trim(),
+            _ => {}
+        }
+    }
+    raw.trim()
+}
+
 impl PktScript {
     fn parse(src: &str) -> Result<Self, String> {
         let (mut name, mut backends, mut xfail, mut xfail_reason) =
             (None, Vec::new(), Vec::new(), None);
         let mut guest_isn = GUEST_ISN;
+        let mut http_proxy = false;
         let mut steps = Vec::new();
         let mut in_body = false;
 
@@ -186,7 +218,7 @@ impl PktScript {
                 in_body = name.is_some() || !backends.is_empty();
                 continue;
             }
-            let line = raw_line.split('#').next().unwrap_or("").trim();
+            let line = strip_line_comment(raw_line);
             if line.is_empty() {
                 continue;
             }
@@ -200,10 +232,21 @@ impl PktScript {
                 match key {
                     "name" => name = Some(non_empty(val, line_no, "name")?),
                     "bug" => {}
-                    "hostfwd" | "guestfwd" | "http_proxy" | "ipv6" => {
+                    "hostfwd" | "guestfwd" | "ipv6" => {
                         return Err(format!(
                             "line {line_no}: header '{key}' is not implemented yet"
                         ));
+                    }
+                    "http_proxy" => {
+                        http_proxy = match val {
+                            "true" => true,
+                            "false" => false,
+                            other => {
+                                return Err(format!(
+                                    "line {line_no}: invalid http_proxy value '{other}'"
+                                ));
+                            }
+                        };
                     }
                     "backends" => backends = parse_backend_list(val)?,
                     "xfail" => xfail = parse_backend_list(val)?,
@@ -221,7 +264,17 @@ impl PktScript {
         if !xfail.is_empty() && xfail_reason.is_none() {
             return Err("missing 'xfail_reason:' header for xfail script".to_string());
         }
-        Ok(Self { name, backends, xfail, xfail_reason, guest_isn, steps })
+        if !http_proxy
+            && steps.iter().any(|s| {
+                matches!(s.kind, PktStep::Proxy(_) | PktStep::SwitchFlow { dst: Some(_), .. })
+            })
+        {
+            return Err(
+                "proxy steps and custom flow destinations require 'http_proxy: true' header"
+                    .to_string(),
+            );
+        }
+        Ok(Self { name, backends, xfail, xfail_reason, guest_isn, http_proxy, steps })
     }
 
     fn step_kinds(&self) -> Vec<PktStep> {
@@ -248,7 +301,8 @@ impl PktScript {
                             || exp.wscale.is_some()
                             || exp.wscale_check.is_some()
                             || exp.auto_ack
-                            || exp.timeout.is_some();
+                            || exp.timeout.is_some()
+                            || exp.payload_text.is_some();
                         if has_opts || exp.len > 0 || (exp.flags & TCP_FLAG_SYN != 0) {
                             return Err(format!(
                                 "line {line_no}: '|' alternatives only support zero-length non-SYN expectations"
@@ -263,6 +317,11 @@ impl PktScript {
             if exp.mss.is_some() || exp.wscale.is_some() {
                 return Err(format!(
                     "line {line_no}: <mss>/<wscale N> are not supported on '>' expectations"
+                ));
+            }
+            if exp.payload_text.is_some() {
+                return Err(format!(
+                    "line {line_no}: text payload is only valid on '<' guest sends"
                 ));
             }
             if exp.auto_ack && (exp.len == 0 || exp.ack.is_none() || exp.window.is_some()) {
@@ -306,9 +365,21 @@ impl PktScript {
                 let id = parse_num(s, line_no, "flow id")?;
                 if id == 0 { Err(format!("line {line_no}: flow id must be >= 1")) } else { Ok(id) }
             };
+            let parse_dst = |fam: IpFamily, s: &str| -> Result<SocketAddrV4, String> {
+                if fam != IpFamily::V4 {
+                    return Err(format!(
+                        "line {line_no}: custom flow destination only supports ipv4"
+                    ));
+                }
+                let addr: SocketAddrV4 = parse_num(s, line_no, "flow destination")?;
+                if addr.port() == 0 {
+                    return Err(format!("line {line_no}: flow destination port must be non-zero"));
+                }
+                Ok(addr)
+            };
             return match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
                 [fam @ ("ipv4" | "ipv6")] => {
-                    Ok(PktStep::SwitchFlow { id: None, family: parse_family(fam)? })
+                    Ok(PktStep::SwitchFlow { id: None, family: parse_family(fam)?, dst: None })
                 }
                 ["reuse", off_s] => {
                     let off = parse_num(off_s, line_no, "reuse offset")?;
@@ -320,7 +391,16 @@ impl PktScript {
                 [id_s, fam] => Ok(PktStep::SwitchFlow {
                     id: Some(parse_id(id_s)?),
                     family: parse_family(fam)?,
+                    dst: None,
                 }),
+                [id_s, fam, dst_s] => {
+                    let family = parse_family(fam)?;
+                    Ok(PktStep::SwitchFlow {
+                        id: Some(parse_id(id_s)?),
+                        family,
+                        dst: Some(parse_dst(family, dst_s)?),
+                    })
+                }
                 [id_s] => Ok(PktStep::SelectFlow(parse_id(id_s)?)),
                 _ => Err(format!("line {line_no}: invalid flow directive '{rest}'")),
             };
@@ -343,6 +423,37 @@ impl PktScript {
                 _ => Err(format!("line {line_no}: unsupported host action '{rest}'")),
             };
         }
+        if let Some(rest) = line.strip_prefix("proxy ") {
+            if let Some(quoted) = rest.strip_prefix("expect_line ") {
+                let bytes = parse_quoted_string(quoted, line_no)?;
+                let expected = String::from_utf8(bytes)
+                    .map_err(|e| format!("line {line_no}: non-UTF-8 expect_line: {e}"))?;
+                if expected.is_empty() {
+                    return Err(format!("line {line_no}: empty proxy expect_line"));
+                }
+                return Ok(PktStep::Proxy(ProxyAction::ExpectLine(expected)));
+            }
+            let parse_connect = |target_s: &str,
+                                 early_s: Option<&str>|
+             -> Result<PktStep, String> {
+                let target: SocketAddrV4 = parse_num(target_s, line_no, "proxy target")?;
+                if target.port() == 0 {
+                    return Err(format!("line {line_no}: proxy target port must be non-zero"));
+                }
+                let early_bytes =
+                    early_s.map(|s| parse_num(s, line_no, "early bytes")).transpose()?.unwrap_or(0);
+                Ok(PktStep::Proxy(ProxyAction::AllowConnect { target, early_bytes }))
+            };
+            return match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
+                ["allow_connect", target_s] => parse_connect(target_s, None),
+                ["allow_connect", target_s, "early", early_s] => {
+                    parse_connect(target_s, Some(early_s))
+                }
+                ["allow_raw"] => Ok(PktStep::Proxy(ProxyAction::AllowRaw)),
+                ["accept"] => Ok(PktStep::Proxy(ProxyAction::Accept)),
+                _ => Err(format!("line {line_no}: unsupported proxy action '{rest}'")),
+            };
+        }
         Err(format!("line {line_no}: unrecognized step '{line}'"))
     }
 
@@ -357,7 +468,14 @@ impl PktScript {
     }
 
     fn parse_tcp_expr(expr: &str, line_no: usize) -> Result<TcpExpectation, String> {
-        let tokens: Vec<&str> = expr.split_whitespace().collect();
+        let (expr_head, payload_text) = if let Some((before, after)) = expr.split_once(" text ") {
+            (before, Some(parse_quoted_string(after, line_no)?))
+        } else if expr.ends_with(" text") {
+            return Err(format!("line {line_no}: missing text value"));
+        } else {
+            (expr, None)
+        };
+        let tokens: Vec<&str> = expr_head.split_whitespace().collect();
         let flags_tok = tokens.first().ok_or_else(|| format!("line {line_no}: missing flags"))?;
         let seq_tok =
             tokens.get(1).ok_or_else(|| format!("line {line_no}: missing seq:end(len)"))?;
@@ -421,6 +539,17 @@ impl PktScript {
                 }
                 other => return Err(format!("line {line_no}: unexpected token '{other}'")),
             }
+        }
+
+        if let Some(bytes) = payload_text {
+            if bytes.len() != exp.len {
+                return Err(format!(
+                    "line {line_no}: text payload length {} does not match seq len {}",
+                    bytes.len(),
+                    exp.len
+                ));
+            }
+            exp.payload_text = Some(bytes);
         }
 
         Ok(exp)
@@ -517,6 +646,7 @@ struct TcpFrameArgs<'a> {
 
 struct FlowState {
     family: IpFamily,
+    dst_ipv4: Ipv4Addr,
     guest_port: u16,
     guest_isn: u32,
     host_port: u16,
@@ -545,21 +675,33 @@ impl Drop for FlowState {
 }
 
 impl FlowState {
-    async fn new(family: IpFamily, guest_port: u16, guest_isn: u32, gw_mac: [u8; 6]) -> Self {
-        let bind_ip: IpAddr = match family {
-            IpFamily::V4 => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpFamily::V6 => IpAddr::V6(Ipv6Addr::LOCALHOST),
+    async fn new(
+        family: IpFamily,
+        dst: Option<SocketAddrV4>,
+        guest_port: u16,
+        guest_isn: u32,
+        gw_mac: [u8; 6],
+    ) -> Self {
+        let (dst_ipv4, host_port, listener) = if let Some(v4) = dst {
+            (*v4.ip(), v4.port(), None)
+        } else {
+            let bind_ip: IpAddr = match family {
+                IpFamily::V4 => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpFamily::V6 => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            };
+            let listener = TcpListener::bind(SocketAddr::new(bind_ip, 0))
+                .await
+                .expect("Failed to bind loopback TcpListener");
+            let host_port = listener.local_addr().expect("Failed to get local_addr").port();
+            (GATEWAY_IPV4, host_port, Some(listener))
         };
-        let listener = TcpListener::bind(SocketAddr::new(bind_ip, 0))
-            .await
-            .expect("Failed to bind loopback TcpListener");
-        let host_port = listener.local_addr().expect("Failed to get local_addr").port();
         Self {
             family,
+            dst_ipv4,
             guest_port,
             guest_isn,
             host_port,
-            listener: Some(listener),
+            listener,
             reserved_port: None,
             reader: None,
             writer: None,
@@ -584,6 +726,9 @@ impl FlowState {
         if self.sent_any_packet {
             return Err("host refuse cannot run after packets were sent on the flow".to_string());
         }
+        if self.listener.is_none() {
+            return Err("host refuse requires a direct gateway flow".to_string());
+        }
         if self.family != IpFamily::V4 {
             return Err("ReservedClosedPort::try_new() only supports IPv4".to_string());
         }
@@ -596,6 +741,9 @@ impl FlowState {
     fn switch_to_stalled(&mut self) -> Result<(), String> {
         if self.sent_any_packet {
             return Err("host stall cannot run after packets were sent on the flow".to_string());
+        }
+        if self.listener.is_none() {
+            return Err("host stall requires a direct gateway flow".to_string());
         }
         let (socket, ip) = match self.family {
             IpFamily::V4 => (TcpSocket::new_v4(), IpAddr::V4(Ipv4Addr::LOCALHOST)),
@@ -671,7 +819,7 @@ impl FlowState {
         match self.family {
             IpFamily::V4 => Bytes::from(
                 PacketBuilder::new(self.gw_mac, GUEST_MAC, ether_type::IPV4)
-                    .ipv4(GUEST_IPV4.octets(), GATEWAY_IPV4.octets(), IP_P_TCP)
+                    .ipv4(GUEST_IPV4.octets(), self.dst_ipv4.octets(), IP_P_TCP)
                     .tcp(self.guest_port, self.host_port, seq, ack, flags, window)
                     .payload(payload),
             ),
@@ -714,7 +862,7 @@ impl FlowState {
         let mut tcp_data = vec![0u8; tcp_header_len + payload.len()];
 
         let mut tcp_builder = match self.family {
-            IpFamily::V4 => TcpBuilder::new(&mut tcp_data, GUEST_IPV4, GATEWAY_IPV4).unwrap(),
+            IpFamily::V4 => TcpBuilder::new(&mut tcp_data, GUEST_IPV4, self.dst_ipv4).unwrap(),
             IpFamily::V6 => TcpBuilder::new_v6(&mut tcp_data, GUEST_IPV6, GATEWAY_IPV6).unwrap(),
         };
         tcp_builder
@@ -734,7 +882,8 @@ impl FlowState {
         let (ethertype, ip_data) = match self.family {
             IpFamily::V4 => {
                 let mut buf = vec![0u8; size_of::<Ipv4Header>() + tcp_data.len()];
-                let mut b = Ipv4Builder::new(&mut buf, IP_P_TCP, GUEST_IPV4, GATEWAY_IPV4).unwrap();
+                let mut b =
+                    Ipv4Builder::new(&mut buf, IP_P_TCP, GUEST_IPV4, self.dst_ipv4).unwrap();
                 b.ttl(DEFAULT_TTL);
                 b.payload(&tcp_data).unwrap();
                 b.build().unwrap();
@@ -766,7 +915,7 @@ impl FlowState {
             (IpFamily::V4, ether_type::IPV4) => {
                 let (ip, rest) = Ipv4Header::parse(eth_payload)?;
                 if ip.protocol != IP_P_TCP
-                    || ip.source_addr != GATEWAY_IPV4.octets()
+                    || ip.source_addr != self.dst_ipv4.octets()
                     || ip.dest_addr != GUEST_IPV4.octets()
                 {
                     return None;
@@ -809,6 +958,143 @@ where
     s.parse::<T>().map_err(|err| format!("line {line_no}: invalid {what} '{s}': {err}"))
 }
 
+fn parse_quoted_string(raw: &str, line_no: usize) -> Result<Vec<u8>, String> {
+    let inner = raw
+        .trim()
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .ok_or_else(|| format!("line {line_no}: expected quoted string '\"...\"'"))?;
+    let mut out = Vec::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next() {
+                Some('r') => out.push(b'\r'),
+                Some('n') => out.push(b'\n'),
+                Some('t') => out.push(b'\t'),
+                Some('\\') => out.push(b'\\'),
+                Some('"') => out.push(b'"'),
+                Some(other) => {
+                    return Err(format!("line {line_no}: unsupported escape '\\{other}'"));
+                }
+                None => return Err(format!("line {line_no}: trailing backslash in quoted string")),
+            },
+            '"' => return Err(format!("line {line_no}: unescaped '\"' in quoted string")),
+            c => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn read_http_request_line<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    what: &str,
+) -> Result<String, String> {
+    let fut = async {
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while !buf.ends_with(b"\r\n\r\n") {
+            if buf.len() >= MAX_HTTP_HEADER_BYTES {
+                return Err(format!("{what}: HTTP headers exceeded {MAX_HTTP_HEADER_BYTES} bytes"));
+            }
+            let n = reader.read(&mut byte).await.map_err(|e| format!("{what} failed: {e}"))?;
+            if n == 0 {
+                return Err(format!("{what}: unexpected EOF before end of HTTP headers"));
+            }
+            buf.push(byte[0]);
+        }
+        let text = String::from_utf8(buf).map_err(|e| format!("{what}: non-UTF-8 headers: {e}"))?;
+        text.split_once("\r\n")
+            .map(|(first, _)| first.to_string())
+            .ok_or_else(|| format!("{what}: missing CRLF in HTTP headers"))
+    };
+    timeout(IO_TIMEOUT, fut).await.map_err(|err| format!("timeout in {what}: {err}"))?
+}
+
+struct ProxyAcceptOutput {
+    listener: TcpListener,
+    stream: TcpStream,
+    early_bytes: usize,
+}
+
+struct MockHttpProxy {
+    listener: Option<TcpListener>,
+    addr: SocketAddr,
+    pending_accept: Option<JoinHandle<Result<ProxyAcceptOutput, String>>>,
+}
+
+impl Drop for MockHttpProxy {
+    fn drop(&mut self) {
+        if let Some(handle) = self.pending_accept.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl MockHttpProxy {
+    async fn bind() -> Result<Self, String> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .map_err(|e| format!("bind mock http proxy: {e}"))?;
+        let addr = listener.local_addr().map_err(|e| format!("mock http proxy addr: {e}"))?;
+        Ok(Self { listener: Some(listener), addr, pending_accept: None })
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn spawn_accept(&mut self, connect: Option<(SocketAddrV4, usize)>) -> Result<(), String> {
+        if self.pending_accept.is_some() {
+            return Err("proxy already has an active pending accept".to_string());
+        }
+        let listener = self
+            .listener
+            .take()
+            .ok_or_else(|| "mock http proxy listener unavailable".to_string())?;
+        self.pending_accept = Some(tokio::spawn(async move {
+            let (mut stream, _) = io_timeout(listener.accept(), "proxy accept").await?;
+            let early_bytes = if let Some((target, early_bytes)) = connect {
+                let first_line = read_http_request_line(&mut stream, "proxy CONNECT").await?;
+                let want = format!("CONNECT {target} HTTP/1.1");
+                if first_line != want {
+                    return Err(format!("proxy expected '{want}', got '{first_line}'"));
+                }
+                let resp = [
+                    b"HTTP/1.1 200 Connection Established\r\n\r\n".as_slice(),
+                    &deterministic_payload(1, early_bytes),
+                ]
+                .concat();
+                io_timeout(stream.write_all(&resp), "proxy CONNECT response").await?;
+                early_bytes
+            } else {
+                0
+            };
+            Ok(ProxyAcceptOutput { listener, stream, early_bytes })
+        }));
+        Ok(())
+    }
+
+    async fn accept(&mut self) -> Result<(TcpStream, usize), String> {
+        let joined = self
+            .pending_accept
+            .as_mut()
+            .ok_or_else(|| "proxy accept requires a prior proxy allow_* step".to_string())?
+            .await;
+        self.pending_accept = None;
+        let out = joined.map_err(|err| format!("proxy accept task failed: {err}"))??;
+        self.listener = Some(out.listener);
+        Ok((out.stream, out.early_bytes))
+    }
+
+    fn has_pending_accept(&self) -> bool {
+        self.pending_accept.is_some()
+    }
+}
+
 async fn io_timeout<F, T, E>(fut: F, what: &str) -> Result<T, String>
 where
     F: std::future::Future<Output = Result<T, E>>,
@@ -841,7 +1127,11 @@ async fn execute_script_steps(
     backend: SlirpBackend,
     current_line: &mut Option<usize>,
 ) -> Result<(), String> {
-    let mut driver = SlirpTestDriver::new(backend, None).await;
+    let mut mock_proxy = if script.http_proxy { Some(MockHttpProxy::bind().await?) } else { None };
+    let mut driver = match &mock_proxy {
+        Some(proxy) => SlirpTestDriver::new_with_http_proxy(backend, proxy.url()).await,
+        None => SlirpTestDriver::new(backend, None).await,
+    };
     let gw_mac = driver.resolve_gateway_mac(GUEST_MAC, GUEST_IPV4).await;
 
     let mut next_guest_port: u16 = 40000;
@@ -857,11 +1147,11 @@ async fn execute_script_steps(
             next_flow_id = next_flow_id.max(active_flow);
             flows.insert(
                 active_flow,
-                FlowState::new(IpFamily::V4, next_guest_port, script.guest_isn, gw_mac).await,
+                FlowState::new(IpFamily::V4, None, next_guest_port, script.guest_isn, gw_mac).await,
             );
         }
         match step {
-            PktStep::SwitchFlow { id, family } => {
+            PktStep::SwitchFlow { id, family, dst } => {
                 let target_id = match *id {
                     Some(id) if flows.contains_key(&id) => {
                         return Err(format!("flow {id} already exists"));
@@ -872,7 +1162,7 @@ async fn execute_script_steps(
                 next_flow_id = next_flow_id.max(target_id);
                 next_guest_port += u16::from(!flows.is_empty());
                 let mut flow =
-                    FlowState::new(*family, next_guest_port, script.guest_isn, gw_mac).await;
+                    FlowState::new(*family, *dst, next_guest_port, script.guest_isn, gw_mac).await;
                 if *family == IpFamily::V6 {
                     // C libslirp only records guest IPv6 MACs in ndp_input.
                     let ns = build_icmpv6_ns_frame(
@@ -916,7 +1206,10 @@ async fn execute_script_steps(
                     flags |= if is_last { exp.flags & (TCP_FLAG_PSH | TCP_FLAG_FIN) } else { 0 };
                     let seq_abs =
                         flow.guest_isn.wrapping_add(exp.seq_start).wrapping_add(sent as u32);
-                    let data = deterministic_payload(exp.seq_start as usize + sent, chunk);
+                    let data = match exp.payload_text.as_deref() {
+                        Some(text) => text[sent..sent + chunk].to_vec(),
+                        None => deterministic_payload(exp.seq_start as usize + sent, chunk),
+                    };
                     let pkt = flow.build_tcp_frame(&TcpFrameArgs {
                         flags,
                         window: win,
@@ -1047,12 +1340,48 @@ async fn execute_script_steps(
                     }
                 }
             }
+            PktStep::Proxy(action) => {
+                let proxy = mock_proxy.as_mut().expect("http_proxy validated at parse");
+                let flow = flows.get_mut(&active_flow).expect("active flow");
+                match action {
+                    ProxyAction::AllowConnect { target, early_bytes } => {
+                        proxy.spawn_accept(Some((*target, *early_bytes)))?;
+                    }
+                    ProxyAction::AllowRaw => proxy.spawn_accept(None)?,
+                    ProxyAction::Accept => {
+                        if flow.reader.is_some() || flow.writer.is_some() {
+                            return Err("proxy accept called on a flow that already has a stream"
+                                .to_string());
+                        }
+                        let (stream, early_bytes) = proxy.accept().await?;
+                        let (reader, writer) = stream.into_split();
+                        flow.reader = Some(reader);
+                        flow.writer = Some(writer);
+                        flow.host_bytes_written += early_bytes;
+                    }
+                    ProxyAction::ExpectLine(expected) => {
+                        let reader = flow.reader.as_mut().ok_or_else(|| {
+                            "proxy expect_line requires a prior proxy accept".to_string()
+                        })?;
+                        let got = read_http_request_line(reader, "proxy expect_line").await?;
+                        if got != *expected {
+                            return Err(format!(
+                                "proxy expected request line '{expected}', got '{got}'"
+                            ));
+                        }
+                        flow.needs_uplink_barrier = false;
+                    }
+                }
+            }
         }
     }
 
     *current_line = None;
     for flow in flows.values_mut() {
         flow.finish_pending_write().await?;
+    }
+    if mock_proxy.as_ref().is_some_and(MockHttpProxy::has_pending_accept) {
+        return Err("script ended with unconsumed proxy allow_* (missing proxy accept)".to_string());
     }
 
     Ok(())
@@ -1434,6 +1763,11 @@ async fn pkt_13b_tcp_rto_retransmit() {
     run_pkt(include_str!("pkt/13b_tcp_rto_retransmit.pkt")).await;
 }
 
+#[tokio::test]
+async fn pkt_16_http_proxy_connect_and_port80() {
+    run_pkt(include_str!("pkt/16_http_proxy_connect_and_port80.pkt")).await;
+}
+
 #[test]
 fn pkt_parser_parses_headers_and_steps() {
     let src = "\
@@ -1515,7 +1849,7 @@ host send_async 73728\n> P. 5:69(64) ack 1 auto_ack timeout 5s\n";
     assert_eq!(
         script.step_kinds(),
         vec![
-            SwitchFlow { id: Some(1), family: IpFamily::V4 },
+            SwitchFlow { id: Some(1), family: IpFamily::V4, dst: None },
             Host(HostAction::Stall),
             GuestSend(TcpExpectation {
                 flags: TCP_FLAG_SYN,
@@ -1527,7 +1861,7 @@ host send_async 73728\n> P. 5:69(64) ack 1 auto_ack timeout 5s\n";
             GuestExpect(syn_ack(WscaleCheck::Require)),
             GuestExpect(syn_ack(WscaleCheck::Forbid)),
             FloodUntilWinShrink { seq_start: 1, max_bytes: 1_048_576, ack: 5 },
-            SwitchFlow { id: Some(2), family: IpFamily::V4 },
+            SwitchFlow { id: Some(2), family: IpFamily::V4, dst: None },
             SelectFlow(1),
             ReuseFlow(10_000),
             Host(HostAction::SendAsync(73_728)),
@@ -1558,6 +1892,12 @@ fn pkt_parser_rejects_invalid_inputs() {
     expect_err("name: x\nbackends: slirp\nhostfwd: a\n\n< S 0:0(0)\n", "not implemented");
     expect_err("name: x\nbackends: slirp\nxfail: slirp\n\n< S 0:0(0)\n", "xfail_reason");
     expect_err("name: x\nbackends: slirp\nguest_isn: abc\n\n< S 0:0(0)\n", "invalid guest_isn");
+    expect_err("name: x\nbackends: slirp\nhttp_proxy: maybe\n\n< S 0:0(0)\n", "invalid http_proxy");
+    expect_err("name: x\nbackends: slirp\n\nproxy allow_raw\n", "require 'http_proxy: true'");
+    expect_err(
+        "name: x\nbackends: slirp\n\nflow 1 ipv4 198.51.100.1:443\n",
+        "require 'http_proxy: true'",
+    );
     for (step, needle) in [
         ("< P. 1:999(4096)", "does not match length"),
         ("< S 0:0(0) <mss 1460", "missing closing '>'"),
@@ -1578,6 +1918,16 @@ fn pkt_parser_rejects_invalid_inputs() {
         ("> . 1:5(4) ack 1 | F. 1:1(0) ack 1", "only support zero-length"),
     ] {
         expect_step(step, needle);
+    }
+    for (step, needle) in [
+        ("flow 1 ipv6 [::1]:443", "only supports ipv4"),
+        ("flow 1 ipv4 198.51.100.1:0", "flow destination port must be non-zero"),
+        ("proxy allow_connect 198.51.100.1:0", "proxy target port must be non-zero"),
+        ("< P. 1:5(4) ack 1 text \"abc\"", "does not match seq len"),
+        ("> P. 1:4(3) ack 1 text \"abc\"", "only valid on '<'"),
+        ("< P. 1:3(2) ack 1 text \"\\x\"", "unsupported escape"),
+    ] {
+        expect_err(&format!("name: x\nbackends: slirp\nhttp_proxy: true\n\n{step}\n"), needle);
     }
 }
 
@@ -1606,4 +1956,39 @@ fn pkt_parse_wscale_option_validates_framing_and_shift() {
     for &(opts, want) in cases {
         assert_eq!(check(opts), want, "opts={opts:?}");
     }
+}
+
+#[test]
+fn pkt_parser_parses_http_proxy_steps() {
+    let dst: SocketAddrV4 = "198.51.100.1:443".parse().unwrap();
+    let src = "name: proxy_test\nbackends: slirp\nhttp_proxy: true\n\n\
+flow 1 ipv4 198.51.100.1:443\n\
+proxy allow_connect 198.51.100.1:443\n\
+proxy allow_connect 198.51.100.1:443 early 16\n\
+proxy accept\nproxy allow_raw\n\
+< P. 1:11(10) ack 1 text \"GET /#1\\r\\n\\n\" # trailing comment\n\
+proxy expect_line \"GET http://example.test/#1 HTTP/1.1\"\n";
+    let script = PktScript::parse(src).expect("valid proxy script should parse");
+    assert!(script.http_proxy);
+    assert_eq!(
+        script.step_kinds(),
+        vec![
+            PktStep::SwitchFlow { id: Some(1), family: IpFamily::V4, dst: Some(dst) },
+            PktStep::Proxy(ProxyAction::AllowConnect { target: dst, early_bytes: 0 }),
+            PktStep::Proxy(ProxyAction::AllowConnect { target: dst, early_bytes: 16 }),
+            PktStep::Proxy(ProxyAction::Accept),
+            PktStep::Proxy(ProxyAction::AllowRaw),
+            PktStep::GuestSend(TcpExpectation {
+                flags: TCP_FLAG_PSH | TCP_FLAG_ACK,
+                seq_start: 1,
+                len: 10,
+                ack: Some(1),
+                payload_text: Some(b"GET /#1\r\n\n".to_vec()),
+                ..TcpExpectation::default()
+            }),
+            PktStep::Proxy(ProxyAction::ExpectLine(
+                "GET http://example.test/#1 HTTP/1.1".to_string()
+            )),
+        ]
+    );
 }

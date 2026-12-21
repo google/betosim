@@ -1,0 +1,43 @@
+name: http_proxy_connect_and_port80
+bug: b/560171805
+# tap-tun excluded: HTTP proxy interception is a SLiRP-layer feature.
+backends: c-slirp, slirp
+xfail: slirp
+xfail_reason: line 14: timeout in proxy accept
+http_proxy: true
+
+# Flow 1: HTTPS CONNECT tunnel to a non-gateway destination with 16 early tunnel
+# bytes concatenated immediately after the HTTP/1.1 200 response headers.
+flow 1 ipv4 198.51.100.1:443
+proxy allow_connect 198.51.100.1:443 early 16
+< S  0:0(0) win 65535 <mss 1460>
+proxy accept
+> S. 0:0(0) ack 1
+< .  1:1(0) ack 1 win 65535
+> P. 1:17(16) ack 1
+< .  1:1(0) ack 17 win 65535
+< P. 1:65(64) ack 17
+host expect 64
+host send 32
+> P. 17:49(32) ack 65
+< .  65:65(0) ack 49 win 65535
+< F. 65:65(0) ack 49
+> .  49:49(0) ack 66
+host expect_eof
+
+# Flow 2: Port-80 HTTP/1.1 origin-form request rewritten to absolute-form using
+# the Host header, followed by a proxied response and clean teardown.
+flow 2 ipv4 198.51.100.1:80
+proxy allow_raw
+< S  0:0(0) win 65535 <mss 1460>
+proxy accept
+> S. 0:0(0) ack 1
+< .  1:1(0) ack 1 win 65535
+< P. 1:44(43) ack 1 text "GET /hello HTTP/1.1\r\nHost: example.test\r\n\r\n"
+proxy expect_line "GET http://example.test/hello HTTP/1.1"
+host send 32
+> P. 1:33(32) ack 44
+< .  44:44(0) ack 33 win 65535
+< F. 44:44(0) ack 33
+> .  33:33(0) ack 45
+host expect_eof
