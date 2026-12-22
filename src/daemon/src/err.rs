@@ -67,19 +67,8 @@ pub enum Code {
     LoopbackStreamFailed = 14000,
     StreamRegisterFailed = 14001,
     MainListenerAcceptFailed = 14002,
-    /// Cuttlefish forwarder read failed on the guest packet stream.
-    #[cfg_attr(not(feature = "cuttlefish"), allow(dead_code))]
-    BridgeUpstreamGuestFailed = 14003,
-    #[cfg_attr(not(feature = "cuttlefish"), allow(dead_code))]
-    InitInfoSerializeFailed = 14004,
-    /// Cuttlefish forwarder write failed on the guest packet sink.
-    #[cfg_attr(not(feature = "cuttlefish"), allow(dead_code))]
-    BridgeDownstreamGuestFailed = 14005,
-    #[cfg_attr(not(feature = "cuttlefish"), allow(dead_code))]
-    ConnectorAcceptFailed = 14006,
+    // 14003..=14006 and 14008 retired: Cuttlefish connector mode is log-only.
     GuestPacketStreamFailed = 14007,
-    #[cfg_attr(not(feature = "cuttlefish"), allow(dead_code))]
-    InitInfoSendFailed = 14008,
 
     // +6000..+7999: Internal & State
     /// Lock owner `netsimd` failed liveness probes; evicting stale lock.
@@ -135,12 +124,7 @@ mod tests {
             LoopbackStreamFailed,
             StreamRegisterFailed,
             MainListenerAcceptFailed,
-            BridgeUpstreamGuestFailed,
-            InitInfoSerializeFailed,
-            BridgeDownstreamGuestFailed,
-            ConnectorAcceptFailed,
             GuestPacketStreamFailed,
-            InitInfoSendFailed,
             StaleDaemonDetected,
             DefaultApCreateFailed,
             SlirpActorShutdownFailed,
@@ -187,12 +171,7 @@ mod tests {
                 LoopbackStreamFailed
                 | StreamRegisterFailed
                 | MainListenerAcceptFailed
-                | BridgeUpstreamGuestFailed
-                | InitInfoSerializeFailed
-                | BridgeDownstreamGuestFailed
-                | ConnectorAcceptFailed
-                | GuestPacketStreamFailed
-                | InitInfoSendFailed => 14_000..=15_999,
+                | GuestPacketStreamFailed => 14_000..=15_999,
                 StaleDaemonDetected
                 | DefaultApCreateFailed
                 | SlirpActorShutdownFailed

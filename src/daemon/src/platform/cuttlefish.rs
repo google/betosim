@@ -31,9 +31,13 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
-use tracing::{debug, error, info, warn};
+#[cfg(unix)]
+use tracing::error;
+use tracing::{debug, info, warn};
 
-use crate::{args::Args, err, netsimd::RunResult};
+#[cfg(unix)]
+use crate::err;
+use crate::{args::Args, netsimd::RunResult};
 
 const DEFAULT_ROOTCANAL_TEST_PORT: u16 = 7500;
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
@@ -42,6 +46,63 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 enum ConnectorTarget {
     WebSocket(String),
     Tcp(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NonTransientConnectError {
+    WsHttpParse,
+    WsRejected(u16),
+    WsInvalidAccept,
+    WsResponseTooLarge,
+    Io(io::ErrorKind),
+}
+
+impl NonTransientConnectError {
+    fn from_ws(error: &websocket_server::client::ClientError) -> Option<Self> {
+        use websocket_server::client::ClientError;
+        match error {
+            ClientError::Io(io_err) => Self::from_io(io_err),
+            ClientError::HttpParse(_) => Some(Self::WsHttpParse),
+            ClientError::Rejected(status) => Some(Self::WsRejected(*status)),
+            ClientError::InvalidAccept => Some(Self::WsInvalidAccept),
+            ClientError::ResponseTooLarge => Some(Self::WsResponseTooLarge),
+        }
+    }
+
+    fn from_io(error: &io::Error) -> Option<Self> {
+        use io::ErrorKind::{ConnectionRefused, Interrupted, TimedOut};
+        if packet_stream::error::is_expected_disconnect_io(error)
+            || matches!(error.kind(), ConnectionRefused | TimedOut | Interrupted)
+        {
+            None
+        } else {
+            Some(Self::Io(error.kind()))
+        }
+    }
+}
+
+/// Deduplicates repeated identical non-transient connect failures across 1s
+/// retries until a primary connection succeeds or the failure kind changes.
+#[derive(Debug, Default)]
+struct ConnectWarnTracker {
+    last_warned: Option<NonTransientConnectError>,
+}
+
+impl ConnectWarnTracker {
+    fn should_warn(&mut self, error: Option<NonTransientConnectError>) -> bool {
+        match error {
+            None => false,
+            Some(key) if self.last_warned == Some(key) => false,
+            Some(key) => {
+                self.last_warned = Some(key);
+                true
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.last_warned = None;
+    }
 }
 
 #[derive(Debug, Default)]
@@ -166,7 +227,9 @@ pub const fn default_test_beacons() -> bool {
 ///   `result` immediately without starting the primary daemon.
 ///
 /// As a side effect on Cuttlefish, this redirects daemon logs for the connector
-/// instance before establishing packet bridges.
+/// instance before establishing packet bridges. Connector mode does not run
+/// `DeviceActor` or export `ErrorStats`, so unexpected connector-only failures
+/// log at untyped `warn!` rather than `error!`.
 pub async fn run_connector_mode_if_requested(args: &Args) -> Option<RunResult> {
     let connector_instance = args.connector_instance?;
     crate::netsimd::NetsimDaemon::redirect_daemon_logs(args, Some(connector_instance));
@@ -219,12 +282,7 @@ where
                     true
                 }
                 Err(BridgeError::Guest(error)) => {
-                    error!(
-                        code = err::Code::BridgeUpstreamGuestFailed as u32,
-                        %error,
-                        %chip_id,
-                        "Upstream bridge failed for chip (Guest)"
-                    );
+                    warn!(%error, %chip_id, "Upstream bridge failed for chip (Guest)");
                     true
                 }
                 Err(BridgeError::Remote(error))
@@ -263,12 +321,7 @@ where
                     true
                 }
                 Err(BridgeError::Guest(error)) => {
-                    error!(
-                        code = err::Code::BridgeDownstreamGuestFailed as u32,
-                        %error,
-                        %chip_id,
-                        "Downstream bridge failed for chip (Guest)"
-                    );
+                    warn!(%error, %chip_id, "Downstream bridge failed for chip (Guest)");
                     true
                 }
                 Err(BridgeError::Remote(error))
@@ -318,11 +371,7 @@ async fn run_tcp_bridge_session(
     }) {
         Ok(json) => json,
         Err(error) => {
-            error!(
-                code = err::Code::InitInfoSerializeFailed as u32,
-                %error,
-                "Failed to serialize InitInfo"
-            );
+            warn!(%error, "Failed to serialize InitInfo");
             return BridgeOutcome::Abort;
         }
     };
@@ -331,11 +380,7 @@ async fn run_tcp_bridge_session(
         if packet_stream::error::is_expected_disconnect_io(&error) {
             info!(%error, "Primary daemon disconnected while sending InitInfo");
         } else {
-            error!(
-                code = err::Code::InitInfoSendFailed as u32,
-                %error,
-                "Failed to send InitInfo"
-            );
+            warn!(%error, "Failed to send InitInfo");
         }
         return BridgeOutcome::Reconnect;
     }
@@ -358,12 +403,14 @@ async fn run_bridge_session(
     chip_info: &PsChipInfo,
     device_guid: &str,
     chip_id: &str,
+    connect_warn_tracker: &mut ConnectWarnTracker,
 ) -> BridgeOutcome {
     match target {
         ConnectorTarget::WebSocket(server_addr) => {
             let path = websocket_server::client::build_packet_stream_path(chip_info, device_guid);
             match websocket_server::client::connect(server_addr, &path).await {
                 Ok((ws_stream, ws_sink)) => {
+                    connect_warn_tracker.reset();
                     info!(%chip_id, "Connected WebSocket forwarder to primary daemon");
                     if bridge_packets(
                         packet_stream,
@@ -381,20 +428,32 @@ async fn run_bridge_session(
                     }
                 }
                 Err(error) => {
-                    info!(
-                        %error,
-                        "Failed to connect to primary daemon WebSocket {server_addr}{path}"
-                    );
+                    if connect_warn_tracker.should_warn(NonTransientConnectError::from_ws(&error)) {
+                        warn!(
+                            %error,
+                            "Failed to connect to primary daemon WebSocket {server_addr}{path}"
+                        );
+                    } else {
+                        info!(
+                            %error,
+                            "Failed to connect to primary daemon WebSocket {server_addr}{path}"
+                        );
+                    }
                     BridgeOutcome::Reconnect
                 }
             }
         }
         ConnectorTarget::Tcp(server_addr) => match TcpStream::connect(server_addr).await {
             Ok(stream) => {
+                connect_warn_tracker.reset();
                 run_tcp_bridge_session(stream, packet_stream, packet_sink, chip_info, chip_id).await
             }
             Err(error) => {
-                info!(%error, "Failed to connect to primary daemon TCP port");
+                if connect_warn_tracker.should_warn(NonTransientConnectError::from_io(&error)) {
+                    warn!(%error, "Failed to connect to primary daemon TCP port");
+                } else {
+                    info!(%error, "Failed to connect to primary daemon TCP port");
+                }
                 BridgeOutcome::Reconnect
             }
         },
@@ -409,6 +468,7 @@ async fn run_chip_bridge(
     target: ConnectorTarget,
 ) {
     let chip_id = chip_info.chip.as_ref().map_or("Unknown".to_string(), |c| c.id.clone());
+    let mut connect_warn_tracker = ConnectWarnTracker::default();
 
     loop {
         let outcome = run_bridge_session(
@@ -418,6 +478,7 @@ async fn run_chip_bridge(
             &chip_info,
             &device_guid,
             &chip_id,
+            &mut connect_warn_tracker,
         )
         .await;
 
@@ -459,11 +520,7 @@ async fn run_connector_loop(
                         ));
                     }
                     Err(error) => {
-                        error!(
-                            code = err::Code::ConnectorAcceptFailed as u32,
-                            %error,
-                            "Error accepting connection"
-                        );
+                        warn!(%error, "Error accepting connection");
                         break;
                     }
                 }
@@ -796,29 +853,94 @@ mod tests {
         Box::pin(futures::stream::once(async move { Err(E::from(io::Error::from(kind))) }))
     }
 
+    struct LevelCapture(std::sync::Arc<std::sync::Mutex<Vec<tracing::Level>>>);
+
+    impl tracing::Subscriber for LevelCapture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if event.metadata().target() == module_path!().trim_end_matches("::tests") {
+                self.0.lock().unwrap().push(*event.metadata().level());
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    struct CapturedLevels {
+        levels: std::sync::Arc<std::sync::Mutex<Vec<tracing::Level>>>,
+        _default_guard: tracing::subscriber::DefaultGuard,
+        _multi_dispatch: tracing::Dispatch,
+    }
+
+    impl CapturedLevels {
+        fn start() -> Self {
+            use std::sync::{Arc, Mutex};
+            let levels = Arc::new(Mutex::new(Vec::new()));
+            // Keep >= 2 live Dispatchers so tracing-core does not cache `Interest::never`
+            // for other threads hitting callsites without a subscriber.
+            let multi_dispatch =
+                tracing::Dispatch::new(LevelCapture(Arc::new(Mutex::new(Vec::new()))));
+            let default_guard = tracing::subscriber::set_default(LevelCapture(Arc::clone(&levels)));
+            Self { levels, _default_guard: default_guard, _multi_dispatch: multi_dispatch }
+        }
+
+        fn take(&self) -> Vec<tracing::Level> {
+            std::mem::take(&mut *self.levels.lock().unwrap())
+        }
+    }
+
     #[tokio::test]
-    async fn test_bridge_packets_records_code_only_for_unexpected_guest_errors() {
+    async fn test_bridge_packets_logs_level_without_recording_error_stats() {
+        use tracing::Level;
+
         let (reset, other) = (io::ErrorKind::ConnectionReset, io::ErrorKind::Other);
-        let upstream_failed = vec![(err::Code::BridgeUpstreamGuestFailed as u32, 1)];
-        let downstream_failed = vec![(err::Code::BridgeDownstreamGuestFailed as u32, 1)];
-        // (guest stream, guest sink, remote stream, remote sink, done, codes)
-        let cases = [
-            (fail_stream(other), drain_sink(), no_packets(), drain_sink(), true, upstream_failed),
-            (fail_stream(reset), drain_sink(), no_packets(), drain_sink(), true, vec![]),
-            (no_packets(), fail_sink(other), one_packet(), drain_sink(), true, downstream_failed),
-            (no_packets(), fail_sink(reset), one_packet(), drain_sink(), true, vec![]),
-            (one_packet(), drain_sink(), no_packets(), fail_sink(reset), false, vec![]),
-            (one_packet(), drain_sink(), no_packets(), fail_sink(other), false, vec![]),
-            (no_packets(), drain_sink(), fail_stream(reset), drain_sink(), false, vec![]),
-            (no_packets(), drain_sink(), fail_stream(other), drain_sink(), false, vec![]),
-        ];
+        // (guest stream, guest sink, remote stream, remote sink, done, level)
+        let make_cases = || {
+            [
+                (fail_stream(other), drain_sink(), no_packets(), drain_sink(), true, Level::WARN),
+                (fail_stream(reset), drain_sink(), no_packets(), drain_sink(), true, Level::DEBUG),
+                (no_packets(), fail_sink(other), one_packet(), drain_sink(), true, Level::WARN),
+                (no_packets(), fail_sink(reset), one_packet(), drain_sink(), true, Level::DEBUG),
+                (one_packet(), drain_sink(), no_packets(), fail_sink(reset), false, Level::INFO),
+                (one_packet(), drain_sink(), no_packets(), fail_sink(other), false, Level::WARN),
+                (no_packets(), drain_sink(), fail_stream(reset), drain_sink(), false, Level::INFO),
+                (no_packets(), drain_sink(), fail_stream(other), drain_sink(), false, Level::WARN),
+            ]
+        };
+
+        // Run ErrorStats and level capture in separate passes because both install a
+        // thread-local tracing subscriber and ErrorStats also catches cross-crate logs.
         for (
             i,
-            (mut guest_stream, mut guest_sink, remote_stream, remote_sink, guest_done, codes),
-        ) in cases.into_iter().enumerate()
+            (mut guest_stream, mut guest_sink, remote_stream, remote_sink, _guest_done, _level),
+        ) in make_cases().into_iter().enumerate()
         {
             let (table, _guard) = crate::isolated_error_stats();
+            let _ = bridge_packets(
+                &mut guest_stream,
+                &mut guest_sink,
+                remote_stream,
+                remote_sink,
+                "bt-0",
+                "TCP",
+            )
+            .await;
+            assert_eq!(table.snapshot(), [], "stats case {i}");
+        }
 
+        let captured = CapturedLevels::start();
+        for (
+            i,
+            (mut guest_stream, mut guest_sink, remote_stream, remote_sink, guest_done, expected),
+        ) in make_cases().into_iter().enumerate()
+        {
             let done = bridge_packets(
                 &mut guest_stream,
                 &mut guest_sink,
@@ -828,82 +950,44 @@ mod tests {
                 "TCP",
             )
             .await;
-
-            assert_eq!((done, table.snapshot()), (guest_done, codes), "case {i}");
+            assert_eq!(done, guest_done, "level case {i}");
+            assert_eq!(captured.take(), vec![expected], "level case {i}");
         }
     }
 
     #[tokio::test]
-    async fn test_bridge_packets_logs_remote_level_by_disconnect_kind() {
-        use std::sync::{Arc, Mutex};
-        struct LevelCapture(Arc<Mutex<Vec<tracing::Level>>>);
-        impl tracing::Subscriber for LevelCapture {
-            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-                true
+    async fn test_run_connector_loop_accept_failure_warns_without_error_stats() {
+        let make_closed_listener = || {
+            let (accept_tx, accept_rx) = mpsc::channel(1);
+            drop(accept_tx);
+            ChannelTransportListener {
+                rx: accept_rx,
+                local_addr: StreamAddress::Fd { in_fd: 0, out_fd: None },
             }
-            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                tracing::span::Id::from_u64(1)
-            }
-            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-            fn event(&self, event: &tracing::Event<'_>) {
-                if event.metadata().target() == module_path!().trim_end_matches("::tests") {
-                    self.0.lock().unwrap().push(*event.metadata().level());
-                }
-            }
-            fn enter(&self, _: &tracing::span::Id) {}
-            fn exit(&self, _: &tracing::span::Id) {}
-        }
-
-        // Keep >= 2 live Dispatchers so tracing-core does not cache `Interest::never`
-        // for other threads hitting callsites without a subscriber.
-        let _multi_dispatch =
-            tracing::Dispatch::new(LevelCapture(Arc::new(Mutex::new(Vec::new()))));
-        let (reset, other) = (io::ErrorKind::ConnectionReset, io::ErrorKind::Other);
-        let cases = [
-            (one_packet(), no_packets(), fail_sink(reset), tracing::Level::INFO),
-            (one_packet(), no_packets(), fail_sink(other), tracing::Level::WARN),
-            (no_packets(), fail_stream(reset), drain_sink(), tracing::Level::INFO),
-            (no_packets(), fail_stream(other), drain_sink(), tracing::Level::WARN),
-        ];
-        for (i, (mut guest_stream, remote_stream, remote_sink, expected)) in
-            cases.into_iter().enumerate()
-        {
-            let levels = Arc::new(Mutex::new(Vec::new()));
-            let _guard = tracing::subscriber::set_default(LevelCapture(Arc::clone(&levels)));
-            let done = bridge_packets(
-                &mut guest_stream,
-                &mut drain_sink(),
-                remote_stream,
-                remote_sink,
-                "bt-0",
-                "TCP",
-            )
-            .await;
-            assert!(!done, "case {i}");
-            assert_eq!(*levels.lock().unwrap(), vec![expected], "case {i}");
-        }
-    }
-
-    #[tokio::test]
-    async fn test_run_connector_loop_accept_failure_records_code() {
-        let (table, _guard) = crate::isolated_error_stats();
-
-        let (accept_tx, accept_rx) = mpsc::channel(1);
-        drop(accept_tx);
-        let listener = ChannelTransportListener {
-            rx: accept_rx,
-            local_addr: StreamAddress::Fd { in_fd: 0, out_fd: None },
         };
 
-        let res = run_connector_loop(listener, ConnectorTarget::Tcp("127.0.0.1:1".into())).await;
+        {
+            let (table, _guard) = crate::isolated_error_stats();
+            let res = run_connector_loop(
+                make_closed_listener(),
+                ConnectorTarget::Tcp("127.0.0.1:1".into()),
+            )
+            .await;
+            assert!(res.is_err());
+            assert_eq!(table.snapshot(), []);
+        }
+
+        let captured = CapturedLevels::start();
+        let res =
+            run_connector_loop(make_closed_listener(), ConnectorTarget::Tcp("127.0.0.1:1".into()))
+                .await;
         assert!(res.is_err());
-        assert_eq!(table.snapshot(), vec![(err::Code::ConnectorAcceptFailed as u32, 1)]);
+        assert_eq!(captured.take(), vec![tracing::Level::WARN, tracing::Level::INFO]);
     }
 
     #[cfg(not(windows))]
     #[tokio::test]
-    async fn test_run_bridge_session_unreachable_target_reconnects_without_code() {
+    async fn test_run_bridge_session_unreachable_target_logs_info_without_error_stats() {
         let listener = bind_tcp_loopback(0).expect("bind loopback listener");
         let (addr, _port_guard) = common::util::net::release_loopback_listener(listener)
             .await
@@ -912,8 +996,23 @@ mod tests {
         let chip_info = PsChipInfo::new("cvd-1", ChipKind::BLUETOOTH);
 
         for target in [ConnectorTarget::WebSocket(addr.clone()), ConnectorTarget::Tcp(addr)] {
-            let (table, _guard) = crate::isolated_error_stats();
+            {
+                let (table, _guard) = crate::isolated_error_stats();
+                let outcome = run_bridge_session(
+                    &target,
+                    &mut no_packets(),
+                    &mut drain_sink(),
+                    &chip_info,
+                    "guid-1",
+                    "bt-0",
+                    &mut ConnectWarnTracker::default(),
+                )
+                .await;
+                assert_eq!(outcome, BridgeOutcome::Reconnect, "{target:?}");
+                assert_eq!(table.snapshot(), [], "{target:?}");
+            }
 
+            let captured = CapturedLevels::start();
             let outcome = run_bridge_session(
                 &target,
                 &mut no_packets(),
@@ -921,12 +1020,263 @@ mod tests {
                 &chip_info,
                 "guid-1",
                 "bt-0",
+                &mut ConnectWarnTracker::default(),
             )
             .await;
-
             assert_eq!(outcome, BridgeOutcome::Reconnect, "{target:?}");
-            assert!(table.snapshot().is_empty(), "{target:?}");
+            assert_eq!(captured.take(), vec![tracing::Level::INFO], "{target:?}");
         }
+    }
+
+    #[test]
+    fn test_non_transient_connect_error_classifies_io_and_ws_errors() {
+        use websocket_server::client::ClientError;
+
+        for kind in [
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::NotConnected,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::Interrupted,
+        ] {
+            let io_err = io::Error::from(kind);
+            assert_eq!(NonTransientConnectError::from_io(&io_err), None, "{kind:?}");
+            assert_eq!(
+                NonTransientConnectError::from_ws(&ClientError::Io(io_err)),
+                None,
+                "{kind:?}"
+            );
+        }
+
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::AddrNotAvailable,
+            io::ErrorKind::Other,
+        ] {
+            let io_err = io::Error::from(kind);
+            let expected = Some(NonTransientConnectError::Io(kind));
+            assert_eq!(NonTransientConnectError::from_io(&io_err), expected, "{kind:?}");
+            assert_eq!(
+                NonTransientConnectError::from_ws(&ClientError::Io(io_err)),
+                expected,
+                "{kind:?}"
+            );
+        }
+
+        assert_eq!(
+            NonTransientConnectError::from_ws(&ClientError::Rejected(404)),
+            Some(NonTransientConnectError::WsRejected(404))
+        );
+        assert_eq!(
+            NonTransientConnectError::from_ws(&ClientError::InvalidAccept),
+            Some(NonTransientConnectError::WsInvalidAccept)
+        );
+        assert_eq!(
+            NonTransientConnectError::from_ws(&ClientError::ResponseTooLarge),
+            Some(NonTransientConnectError::WsResponseTooLarge)
+        );
+    }
+
+    #[test]
+    fn test_connect_warn_tracker_dedups_consecutive_and_resets() {
+        let mut tracker = ConnectWarnTracker::default();
+        assert!(!tracker.should_warn(None));
+        assert!(tracker.should_warn(Some(NonTransientConnectError::WsRejected(404))));
+        assert!(!tracker.should_warn(Some(NonTransientConnectError::WsRejected(404))));
+        assert!(!tracker.should_warn(None));
+        assert!(!tracker.should_warn(Some(NonTransientConnectError::WsRejected(404))));
+        assert!(tracker.should_warn(Some(NonTransientConnectError::WsRejected(500))));
+        assert!(!tracker.should_warn(Some(NonTransientConnectError::WsRejected(500))));
+        assert!(tracker.should_warn(Some(NonTransientConnectError::WsRejected(404))));
+
+        tracker.reset();
+        assert!(tracker.should_warn(Some(NonTransientConnectError::WsRejected(404))));
+    }
+
+    async fn read_http_request(stream: &mut TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 512];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk))
+                .await
+                .expect("timeout reading HTTP request")
+                .expect("read HTTP request");
+            assert_ne!(n, 0, "unexpected EOF reading HTTP request");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn test_run_bridge_session_websocket_connect_dedup_and_reset_on_reconnect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        enum WsStep {
+            Raw(&'static [u8]),
+            AcceptAndClose,
+        }
+
+        let listener = bind_tcp_loopback(0).expect("bind loopback listener");
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let steps = [
+                WsStep::Raw(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"),
+                WsStep::Raw(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"),
+                WsStep::Raw(b"NOT_HTTP\r\n\r\n"),
+                WsStep::AcceptAndClose,
+                WsStep::Raw(b"NOT_HTTP\r\n\r\n"),
+                WsStep::Raw(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"),
+            ];
+            for step in steps {
+                let (mut stream, _) = listener.accept().await.expect("accept client");
+                let req = read_http_request(&mut stream).await;
+                match step {
+                    WsStep::Raw(bytes) => {
+                        stream.write_all(bytes).await.expect("write raw response");
+                        let _ = stream.shutdown().await;
+                    }
+                    WsStep::AcceptAndClose => {
+                        let key = req
+                            .lines()
+                            .find_map(|line| {
+                                let (name, val) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("sec-websocket-key")
+                                    .then(|| val.trim().to_string())
+                            })
+                            .expect("Sec-WebSocket-Key header");
+                        let accept = common::util::websocket::accept_key(key);
+                        let resp = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\n\
+                             Upgrade: websocket\r\n\
+                             Connection: Upgrade\r\n\
+                             Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                        );
+                        stream.write_all(resp.as_bytes()).await.expect("write 101");
+                        // RFC 6455 unmasked Close frame (FIN=1, opcode=8, len=0) avoids RST error.
+                        const WS_CLOSE_FRAME: [u8; 2] = [0x88, 0x00];
+                        stream.write_all(&WS_CLOSE_FRAME).await.expect("write close frame");
+                        let mut drain = [0u8; 64];
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(2), stream.read(&mut drain))
+                                .await;
+                    }
+                }
+            }
+        });
+
+        let target = ConnectorTarget::WebSocket(addr);
+        let chip_info = PsChipInfo::new("cvd-1", ChipKind::BLUETOOTH);
+        let mut tracker = ConnectWarnTracker::default();
+
+        let captured = CapturedLevels::start();
+        for (step, expected_level) in [
+            ("first 404 warns", tracing::Level::WARN),
+            ("repeat 404 dedups to info", tracing::Level::INFO),
+            ("distinct parse error warns", tracing::Level::WARN),
+            ("successful connect logs info and resets tracker", tracing::Level::INFO),
+            ("same parse error warns again after reconnect", tracing::Level::WARN),
+        ] {
+            let outcome = run_bridge_session(
+                &target,
+                &mut no_packets(),
+                &mut drain_sink(),
+                &chip_info,
+                "guid-1",
+                "bt-0",
+                &mut tracker,
+            )
+            .await;
+            assert_eq!(outcome, BridgeOutcome::Reconnect, "{step}");
+            assert_eq!(captured.take(), vec![expected_level], "{step}");
+        }
+        drop(captured);
+
+        let (table, _guard) = crate::isolated_error_stats();
+        let outcome = run_bridge_session(
+            &target,
+            &mut no_packets(),
+            &mut drain_sink(),
+            &chip_info,
+            "guid-1",
+            "bt-0",
+            &mut ConnectWarnTracker::default(),
+        )
+        .await;
+        assert_eq!(outcome, BridgeOutcome::Reconnect);
+        assert_eq!(table.snapshot(), []);
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_run_bridge_session_tcp_connect_dedup_and_reset_on_reconnect() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = bind_tcp_loopback(0).expect("bind loopback listener");
+        let valid_addr = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept TCP client");
+            let mut framed = Framed::new(stream, LengthDelimitedCodec::new());
+            let init = tokio::time::timeout(Duration::from_secs(2), framed.next())
+                .await
+                .expect("timeout reading InitInfo")
+                .expect("expected InitInfo frame")
+                .expect("read InitInfo frame");
+            assert!(!init.is_empty());
+            let _ = framed.into_inner().shutdown().await;
+        });
+
+        let invalid_target = ConnectorTarget::Tcp("127.0.0.1:notaport".into());
+        let valid_target = ConnectorTarget::Tcp(valid_addr);
+        let chip_info = PsChipInfo::new("cvd-1", ChipKind::BLUETOOTH);
+        let mut tracker = ConnectWarnTracker::default();
+
+        let captured = CapturedLevels::start();
+        for (step, target, expected_level) in [
+            ("first invalid addr warns", &invalid_target, tracing::Level::WARN),
+            ("repeat invalid addr dedups to info", &invalid_target, tracing::Level::INFO),
+            ("successful TCP connect resets tracker", &valid_target, tracing::Level::INFO),
+            (
+                "same invalid addr warns again after reconnect",
+                &invalid_target,
+                tracing::Level::WARN,
+            ),
+        ] {
+            let outcome = run_bridge_session(
+                target,
+                &mut no_packets(),
+                &mut drain_sink(),
+                &chip_info,
+                "guid-1",
+                "bt-0",
+                &mut tracker,
+            )
+            .await;
+            assert_eq!(outcome, BridgeOutcome::Reconnect, "{step}");
+            assert_eq!(captured.take(), vec![expected_level], "{step}");
+        }
+        drop(captured);
+
+        let (table, _guard) = crate::isolated_error_stats();
+        let outcome = run_bridge_session(
+            &invalid_target,
+            &mut no_packets(),
+            &mut drain_sink(),
+            &chip_info,
+            "guid-1",
+            "bt-0",
+            &mut ConnectWarnTracker::default(),
+        )
+        .await;
+        assert_eq!(outcome, BridgeOutcome::Reconnect);
+        assert_eq!(table.snapshot(), []);
+
+        server.await.unwrap();
     }
 
     struct FailWriteStream(io::ErrorKind);
@@ -966,17 +1316,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_run_tcp_bridge_session_init_info_send_records_only_unexpected_errors() {
+    async fn test_run_tcp_bridge_session_init_info_send_logs_level_without_error_stats() {
         let chip_info = PsChipInfo::new("cvd-1", ChipKind::BLUETOOTH);
         let cases = [
-            (io::ErrorKind::BrokenPipe, vec![]),
-            (io::ErrorKind::ConnectionReset, vec![]),
-            (io::ErrorKind::Other, vec![(err::Code::InitInfoSendFailed as u32, 1)]),
+            (io::ErrorKind::BrokenPipe, tracing::Level::INFO),
+            (io::ErrorKind::ConnectionReset, tracing::Level::INFO),
+            (io::ErrorKind::Other, tracing::Level::WARN),
         ];
 
-        for (kind, expected_codes) in cases {
-            let (table, _guard) = crate::isolated_error_stats();
+        for (kind, expected_level) in cases {
+            {
+                let (table, _guard) = crate::isolated_error_stats();
+                let outcome = run_tcp_bridge_session(
+                    FailWriteStream(kind),
+                    &mut no_packets(),
+                    &mut drain_sink(),
+                    &chip_info,
+                    "bt-0",
+                )
+                .await;
+                assert_eq!(outcome, BridgeOutcome::Reconnect, "stats {kind:?}");
+                assert_eq!(table.snapshot(), [], "stats {kind:?}");
+            }
 
+            let captured = CapturedLevels::start();
             let outcome = run_tcp_bridge_session(
                 FailWriteStream(kind),
                 &mut no_packets(),
@@ -985,9 +1348,8 @@ mod tests {
                 "bt-0",
             )
             .await;
-
-            assert_eq!(outcome, BridgeOutcome::Reconnect, "{kind:?}");
-            assert_eq!(table.snapshot(), expected_codes, "{kind:?}");
+            assert_eq!(outcome, BridgeOutcome::Reconnect, "level {kind:?}");
+            assert_eq!(captured.take(), vec![expected_level], "level {kind:?}");
         }
     }
 }
