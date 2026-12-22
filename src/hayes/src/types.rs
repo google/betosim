@@ -309,23 +309,28 @@ impl Plmn {
 
     /// Constructs a PLMN from separate MCC and MNC strings.
     pub fn from_mcc_mnc(mcc: &str, mnc: &str) -> Result<Self, PlmnError> {
-        let mcc = mcc.trim();
+        let [c0, c1, c2] = Self::parse_mcc_bytes(mcc.trim())?;
         let mnc = mnc.trim();
-        let &[c0, c1, c2] = mcc.as_bytes() else {
-            return Err(PlmnError::InvalidMcc(mcc.to_string()));
-        };
-        if !c0.is_ascii_digit() || !c1.is_ascii_digit() || !c2.is_ascii_digit() {
-            return Err(PlmnError::InvalidMcc(mcc.to_string()));
+        let bytes = mnc.as_bytes();
+        if !bytes.iter().all(u8::is_ascii_digit) {
+            return Err(PlmnError::InvalidMnc(mnc.to_string()));
         }
-        match *mnc.as_bytes() {
-            [n0, n1] if n0.is_ascii_digit() && n1.is_ascii_digit() => {
-                Ok(Self::TwoDigitMnc([c0, c1, c2, n0, n1]))
-            }
-            [n0, n1, n2] if n0.is_ascii_digit() && n1.is_ascii_digit() && n2.is_ascii_digit() => {
-                Ok(Self::ThreeDigitMnc([c0, c1, c2, n0, n1, n2]))
-            }
+        match *bytes {
+            [n0, n1] => Ok(Self::TwoDigitMnc([c0, c1, c2, n0, n1])),
+            [n0, n1, n2] => Ok(Self::ThreeDigitMnc([c0, c1, c2, n0, n1, n2])),
             _ => Err(PlmnError::InvalidMnc(mnc.to_string())),
         }
+    }
+
+    /// Validates and extracts a 3-digit ASCII MCC byte array.
+    fn parse_mcc_bytes(mcc: &str) -> Result<[u8; 3], PlmnError> {
+        let Ok(arr) = <[u8; 3]>::try_from(mcc.as_bytes()) else {
+            return Err(PlmnError::InvalidMcc(mcc.to_string()));
+        };
+        if !arr.iter().all(u8::is_ascii_digit) {
+            return Err(PlmnError::InvalidMcc(mcc.to_string()));
+        }
+        Ok(arr)
     }
 
     /// Derives the home PLMN from an IMSI string.
@@ -556,43 +561,38 @@ impl AdnRecord {
             return None;
         }
 
-        let alpha_len = record.len().checked_sub(ADN_FOOTER_LEN)?;
-        let (alpha_bytes, after_alpha) = record.split_at_checked(alpha_len)?;
+        let (alpha_bytes, footer) = record.split_last_chunk::<ADN_FOOTER_LEN>()?;
+        let alpha_tag = Self::decode_alpha_tag(alpha_bytes);
+        let number = Self::decode_dialing_number(footer);
+        Some(Self { alpha_tag, number })
+    }
+
+    /// Extracts the UTF-8 alpha identifier from `alpha_bytes`, stripping
+    /// trailing `0xFF` padding.
+    fn decode_alpha_tag(alpha_bytes: &[u8]) -> Option<String> {
         let trimmed = alpha_bytes
             .iter()
             .rposition(|&b| b != 0xFF)
             .and_then(|last| alpha_bytes.get(..=last))
             .unwrap_or_default();
-        let alpha_tag = if trimmed.is_empty() {
-            None
-        } else {
-            Some(String::from_utf8_lossy(trimmed).into_owned())
-        };
+        (!trimmed.is_empty()).then(|| String::from_utf8_lossy(trimmed).into_owned())
+    }
 
-        let &[len_byte, ton_npi, ref rest @ ..] = after_alpha else {
-            return None;
-        };
-        if len_byte <= 1 || len_byte == 0xFF {
-            return Some(Self { alpha_tag, number: None });
-        }
-
+    /// Decodes the BCD dialing number from the 14-byte ADN footer.
+    fn decode_dialing_number(footer: &[u8; ADN_FOOTER_LEN]) -> Option<PhoneNumber> {
+        let &[len_byte, ton_npi, ref rest @ ..] = footer;
         let bcd_content_len = len_byte as usize;
-        if bcd_content_len > 1 + ADN_DIALING_NUMBER_LEN {
-            return Some(Self { alpha_tag, number: None });
+        if len_byte <= 1 || len_byte == 0xFF || bcd_content_len > 1 + ADN_DIALING_NUMBER_LEN {
+            return None;
         }
 
-        let is_international = (ton_npi & 0xF0) == 0x90 || (ton_npi & 0x70) == 0x10;
-
-        let bcd_digits_len = bcd_content_len - 1;
-        let bcd_bytes = rest.get(..bcd_digits_len)?;
+        let bcd_bytes = rest.get(..bcd_content_len - 1)?;
         let mut digits = crate::pdu::bcd::bcd_to_string(bcd_bytes);
-
+        let is_international = (ton_npi & 0xF0) == 0x90 || (ton_npi & 0x70) == 0x10;
         if is_international && !digits.is_empty() && !digits.starts_with('+') {
             digits.insert(0, '+');
         }
-
-        let number = PhoneNumber::try_from(digits).ok();
-        Some(Self { alpha_tag, number })
+        PhoneNumber::try_from(digits).ok()
     }
 
     /// Encodes this record into a linear-fixed ADN record of `record_len`
@@ -1002,66 +1002,46 @@ impl fmt::Display for CmeError {
 impl std::error::Error for CmeError {}
 
 impl CmeError {
-    pub fn code(&self) -> u32 {
+    /// Returns the `(numeric_code, verbose_message)` pair for this error.
+    fn spec(&self) -> (u32, &'static str) {
         match *self {
-            Self::PhoneFailure => 0,
-            Self::OperationNotAllowed => 3,
-            Self::OperationNotSupported => 4,
-            Self::SimNotInserted => 10,
-            Self::SimPinRequired => 11,
-            Self::SimPukRequired => 12,
-            Self::SimFailure => 13,
-            Self::SimBusy => 14,
-            Self::IncorrectPassword => 16,
-            Self::SimPin2Required => 17,
-            Self::SimPuk2Required => 18,
-            Self::MemoryFull => 20,
-            Self::InvalidIndex => 21,
-            Self::NotFound => 22,
-            Self::MemoryFailure => 23,
-            Self::TextStringTooLong => 24,
-            Self::InvalidCharacters => 25,
-            Self::NoNetworkService => 30,
-            Self::NetworkNotAllowedEmergencyCallsOnly => 32,
-            Self::NetworkNotAttachedDueToMTFunctionalRestrictions => 53,
-            Self::NoResources => 142,
-            Self::IncorrectParameters => 50,
-            Self::FixedDialNumberOnlyAllowed => 56,
-            Self::Custom(c, _) => c,
+            Self::PhoneFailure => (0, "phone failure"),
+            Self::OperationNotAllowed => (3, "operation not allowed"),
+            Self::OperationNotSupported => (4, "operation not supported"),
+            Self::SimNotInserted => (10, "SIM not inserted"),
+            Self::SimPinRequired => (11, "SIM PIN required"),
+            Self::SimPukRequired => (12, "SIM PUK required"),
+            Self::SimFailure => (13, "SIM failure"),
+            Self::SimBusy => (14, "SIM busy"),
+            Self::IncorrectPassword => (16, "incorrect password"),
+            Self::SimPin2Required => (17, "SIM PIN2 required"),
+            Self::SimPuk2Required => (18, "SIM PUK2 required"),
+            Self::MemoryFull => (20, "memory full"),
+            Self::InvalidIndex => (21, "invalid index"),
+            Self::NotFound => (22, "not found"),
+            Self::MemoryFailure => (23, "memory failure"),
+            Self::TextStringTooLong => (24, "text string too long"),
+            Self::InvalidCharacters => (25, "invalid characters in text string"),
+            Self::NoNetworkService => (30, "no network service"),
+            Self::NetworkNotAllowedEmergencyCallsOnly => {
+                (32, "network not allowed - emergency calls only")
+            }
+            Self::NetworkNotAttachedDueToMTFunctionalRestrictions => {
+                (53, "network not attached due to MT functional restrictions")
+            }
+            Self::NoResources => (142, "no resources"),
+            Self::IncorrectParameters => (50, "incorrect parameters"),
+            Self::FixedDialNumberOnlyAllowed => (56, "fixed dialing number only allowed"),
+            Self::Custom(c, msg) => (c, msg),
         }
     }
 
+    pub fn code(&self) -> u32 {
+        self.spec().0
+    }
+
     pub fn verbose_str(&self) -> &'static str {
-        match *self {
-            Self::PhoneFailure => "phone failure",
-            Self::OperationNotAllowed => "operation not allowed",
-            Self::OperationNotSupported => "operation not supported",
-            Self::SimNotInserted => "SIM not inserted",
-            Self::SimPinRequired => "SIM PIN required",
-            Self::SimPukRequired => "SIM PUK required",
-            Self::SimFailure => "SIM failure",
-            Self::SimBusy => "SIM busy",
-            Self::IncorrectPassword => "incorrect password",
-            Self::SimPin2Required => "SIM PIN2 required",
-            Self::SimPuk2Required => "SIM PUK2 required",
-            Self::MemoryFull => "memory full",
-            Self::InvalidIndex => "invalid index",
-            Self::NotFound => "not found",
-            Self::MemoryFailure => "memory failure",
-            Self::TextStringTooLong => "text string too long",
-            Self::InvalidCharacters => "invalid characters in text string",
-            Self::NoNetworkService => "no network service",
-            Self::NetworkNotAllowedEmergencyCallsOnly => {
-                "network not allowed - emergency calls only"
-            }
-            Self::NetworkNotAttachedDueToMTFunctionalRestrictions => {
-                "network not attached due to MT functional restrictions"
-            }
-            Self::NoResources => "no resources",
-            Self::IncorrectParameters => "incorrect parameters",
-            Self::FixedDialNumberOnlyAllowed => "fixed dialing number only allowed",
-            Self::Custom(_, msg) => msg,
-        }
+        self.spec().1
     }
 
     pub fn format_response(&self, mode: CmeeMode) -> String {
@@ -3347,6 +3327,30 @@ mod tests {
         let other_11 = AdnRecord::new(None::<&str>, Some(PhoneNumber::new_for_test("25551234567")));
         let enc_other = other_11.encode(28);
         assert_eq!(enc_other[15], 0x81);
+    }
+
+    #[test]
+    fn test_adn_record_decode_international_ton_0x11() {
+        let mut raw = vec![0xFF; 28];
+        raw[..4].copy_from_slice(b"Intl");
+        raw[14] = 3; // 1 TON + 2 BCD bytes
+        raw[15] = 0x11; // (ton_npi & 0x70) == 0x10 -> international '+' prefix
+        raw[16] = 0x21;
+        raw[17] = 0x43;
+        let dec = AdnRecord::decode(&raw).unwrap();
+        assert_eq!(dec.alpha_tag.as_deref(), Some("Intl"));
+        assert_eq!(dec.number.as_ref().map(PhoneNumber::as_str), Some("+1234"));
+    }
+
+    #[test]
+    fn test_cme_error_custom_format_response() {
+        let custom = CmeError::Custom(777, "custom msg");
+        assert_eq!(custom.code(), 777);
+        assert_eq!(custom.verbose_str(), "custom msg");
+        assert_eq!(format!("{custom}"), "custom msg");
+        assert_eq!(custom.format_response(CmeeMode::Disable), "ERROR\r\n");
+        assert_eq!(custom.format_response(CmeeMode::Numeric), "+CME ERROR: 777\r\n");
+        assert_eq!(custom.format_response(CmeeMode::Verbose), "+CME ERROR: custom msg\r\n");
     }
 
     #[test]
