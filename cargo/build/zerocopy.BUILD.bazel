@@ -14,13 +14,21 @@
 
 """zerocopy bazel build rule"""
 
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 load("@rules_rust//rust:defs.bzl", "rust_library")
 
 package(default_visibility = ["//visibility:public"])
 
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    data = ["Cargo.toml"],
+    edition = "2021",
+)
+
 rust_library(
     name = "zerocopy",
-    srcs = glob(["**/*.rs"]),
+    srcs = glob(["src/**/*.rs"]),
     compile_data = glob(
         ["benches/**"],
         allow_empty = True,
@@ -38,7 +46,5 @@ rust_library(
     proc_macro_deps = [
         "@zerocopy-derive",
     ],
-    rustc_flags = [
-        "--cfg=no_zerocopy_allocator_api_1_100_0",
-    ],
+    deps = [":build_script"],
 )
