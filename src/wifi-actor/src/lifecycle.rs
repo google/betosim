@@ -208,6 +208,35 @@ mod tests {
     const AP_TEST_FREQ_MHZ: u32 = 2462;
     const SCAN_TEST_FREQ_MHZ: u32 = 5180;
     const AP_TEST_BSSID: [u8; 6] = [0x02, 0xAA, 0x00, 0x00, 0x00, 0x11];
+    const MGMT_HEADER_LEN: usize = 24;
+    const ASSOC_STATUS_SUCCESS: u16 = 0;
+    const TEST_FREQ_MHZ: u32 = 2412;
+    const DEAUTH_REASON_STA_LEAVING: [u8; 2] = [0x03, 0x00];
+    const DISASSOC_REASON_STA_LEAVING: [u8; 2] = [0x08, 0x00];
+    const OPEN_AUTH_SEQ1_BODY: [u8; 6] = [0x00, 0x00, 0x01, 0x00, 0x00, 0x00];
+    const ASSOC_REQ_BODY: [u8; 4] = [0x11, 0x04, 0x0a, 0x00];
+
+    fn build_mgmt_hwsim(
+        stype: u8,
+        sta_mac: MacAddress,
+        hw_mac: MacAddress,
+        bssid: MacAddress,
+        body: &[u8],
+    ) -> bytes::Bytes {
+        let header = MacHeader3Addr::new(
+            FrameControl::new(u16::from(stype) << FC_SUBTYPE_SHIFT),
+            0,
+            bssid,
+            sta_mac,
+            bssid,
+            SequenceControl::new(0),
+        );
+        let raw = [header.as_bytes(), body].concat();
+        let ieee = Ieee80211::decode(&raw).unwrap();
+        let msg =
+            wifi::create_hwsim_msg_from_frame(&ieee, &bssid, TEST_FREQ_MHZ, Some(&hw_mac)).unwrap();
+        bytes::Bytes::from(msg.encode_to_vec().unwrap())
+    }
 
     fn test_actor() -> (WifiActor, tokio::sync::mpsc::UnboundedReceiver<bytes::Bytes>) {
         let (_dev_runner, dev_base) = ResourceActor::<device_actor::DeviceActor>::new(1);
@@ -359,5 +388,119 @@ mod tests {
         let delivered = rx.try_recv().unwrap();
         let hwsim = HwsimMsg::decode_full(&delivered).unwrap();
         assert_eq!(HwsimAttrSet::parse(&hwsim.attributes).unwrap().freq, Some(AP_TEST_FREQ_MHZ));
+    }
+
+    #[tokio::test]
+    async fn test_pipelined_reset_before_assoc_promotes_hwsim_alias() {
+        use std::time::Duration;
+
+        use ap_actor::ApConfig;
+        use netsim_packets::AssociationResponseFixedFields;
+        use zerocopy::FromBytes;
+
+        let bssid = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        let sta_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x22]);
+        let old_hw_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x21]);
+        let hw_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x23]);
+        let reassoc_body = [&ASSOC_REQ_BODY[..], &bssid.bytes[..]].concat();
+
+        let cases = [
+            (
+                "deauth_then_assoc",
+                management_subtype::DEAUTHENTICATION,
+                &DEAUTH_REASON_STA_LEAVING[..],
+                management_subtype::ASSOCIATION_REQUEST,
+                &ASSOC_REQ_BODY[..],
+                management_subtype::ASSOCIATION_RESPONSE,
+            ),
+            (
+                "disassoc_then_assoc",
+                management_subtype::DISASSOCIATION,
+                &DISASSOC_REASON_STA_LEAVING[..],
+                management_subtype::ASSOCIATION_REQUEST,
+                &ASSOC_REQ_BODY[..],
+                management_subtype::ASSOCIATION_RESPONSE,
+            ),
+            (
+                "auth_seq1_then_assoc",
+                management_subtype::AUTHENTICATION,
+                &OPEN_AUTH_SEQ1_BODY[..],
+                management_subtype::ASSOCIATION_REQUEST,
+                &ASSOC_REQ_BODY[..],
+                management_subtype::ASSOCIATION_RESPONSE,
+            ),
+            (
+                "deauth_then_reassoc",
+                management_subtype::DEAUTHENTICATION,
+                &DEAUTH_REASON_STA_LEAVING[..],
+                management_subtype::REASSOCIATION_REQUEST,
+                &reassoc_body[..],
+                management_subtype::REASSOCIATION_RESPONSE,
+            ),
+        ];
+
+        for (label, reset_stype, reset_body, assoc_stype, assoc_body, resp_stype) in cases {
+            let shared_keys = Arc::new(SharedKeyStore::new());
+            let (ap_runner, ap_client) = ap_actor::new();
+            let ap_handle = tokio::spawn(ap_runner.run(ApActor::new(Arc::clone(&shared_keys))));
+            ap_client.create_ap(Some(1), ApConfig { bssid, ..ApConfig::default() }).await.unwrap();
+            shared_keys.associate_station_for_bssid(sta_mac, bssid);
+            shared_keys.set_hwsim_alias(old_hw_mac, sta_mac, bssid);
+
+            let (_dev_runner, dev_base) = ResourceActor::<device_actor::DeviceActor>::new(1);
+            let mut wifi_actor = WifiActor::new(
+                None,
+                None,
+                device_actor::DeviceClient::new(Box::new(dev_base)),
+                None,
+                Arc::clone(&shared_keys),
+                Arc::new(MockClock::new()),
+                false,
+            );
+            let (ap_uplink_tx, ap_uplink_rx) = create_channel_stream();
+            wifi_actor.medium.add(1);
+            wifi_actor.to_ap = Some(ap_uplink_tx);
+
+            // Queue both frames before registering the uplink stream with
+            // ApActor so the reset frame cannot drain before Assoc/Reassoc.
+            let reset_pkt = build_mgmt_hwsim(reset_stype, sta_mac, hw_mac, bssid, reset_body);
+            let assoc_pkt = build_mgmt_hwsim(assoc_stype, sta_mac, hw_mac, bssid, assoc_body);
+            wifi_actor.process_guest_packet(1, reset_pkt).await;
+            wifi_actor.process_guest_packet(1, assoc_pkt).await;
+
+            let (ap_downlink_tx, mut ap_downlink_rx) = tokio::sync::mpsc::unbounded_channel();
+            ap_client
+                .register(
+                    Box::pin(ap_uplink_rx),
+                    ap_downlink_tx,
+                    Arc::clone(&shared_keys),
+                    Duration::from_secs(10),
+                )
+                .await
+                .unwrap();
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let downlink = tokio::time::timeout_at(deadline, ap_downlink_rx.recv())
+                    .await
+                    .expect("timed out waiting for assoc response")
+                    .expect("ap downlink closed");
+                let frame = Ieee80211::decode(&downlink.frame).unwrap();
+                if frame.is_mgmt() && frame.stype() == resp_stype && frame.get_addr1() == sta_mac {
+                    let body = downlink.frame.get(MGMT_HEADER_LEN..).unwrap();
+                    let (fixed, _) =
+                        AssociationResponseFixedFields::read_from_prefix(body).unwrap();
+                    assert_eq!(fixed.status.get(), ASSOC_STATUS_SUCCESS, "{label}");
+                    break;
+                }
+            }
+
+            assert_eq!(shared_keys.resolve_hwsim_alias(&old_hw_mac), None, "{label}");
+            assert_eq!(shared_keys.resolve_hwsim_alias(&hw_mac), Some(sta_mac), "{label}");
+            assert_eq!(shared_keys.get_station_bssid(&hw_mac), Some(bssid), "{label}");
+
+            ap_handle.abort();
+            let _ = ap_handle.await;
+        }
     }
 }

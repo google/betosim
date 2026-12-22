@@ -12,7 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use bytes::Bytes;
 use netsim_packets::MacAddress;
+
+/// An 802.11 uplink frame paired with its originating `mac80211_hwsim`
+/// transmitter address, when present.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApUplinkFrame {
+    pub frame: Bytes,
+    pub hwsim_addr: Option<MacAddress>,
+}
 
 /// Standard Ethernet II header length in bytes: 6B dst MAC + 6B src MAC + 2B EtherType.
 pub const ETHERNET_HEADER_LEN: usize = 6 + 6 + 2;

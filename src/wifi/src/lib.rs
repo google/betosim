@@ -34,4 +34,6 @@ pub use medium::{
 #[cfg(any(test, feature = "testing"))]
 pub use pmsr::testing as pmsr_testing;
 pub use stats::{WifiApi, WifiApiArray, WifiCounts, WifiStats};
-pub use types::{ApFtmTarget, DebugArgs, DownlinkEthernetOutcome, ETHERNET_HEADER_LEN, Position};
+pub use types::{
+    ApFtmTarget, ApUplinkFrame, DebugArgs, DownlinkEthernetOutcome, ETHERNET_HEADER_LEN, Position,
+};

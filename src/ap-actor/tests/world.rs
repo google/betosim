@@ -16,8 +16,8 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use actor_framework::ResourceActor;
 use ap_actor::{
-    ApActor, ApClient, ApConfig, ApDownlinkFrame, DownlinkPortAction, Position, SharedKeyStore,
-    WifiMode,
+    ApActor, ApClient, ApConfig, ApDownlinkFrame, ApUplinkFrame, DownlinkPortAction, Position,
+    SharedKeyStore, WifiMode,
 };
 use common::util::netsim_logger::{ErrorStatsLayer, ErrorStatsTable};
 use netsim_packets::{
@@ -71,7 +71,7 @@ pub struct TestApId(u32);
 
 pub struct ApWorld {
     pub client: ApClient,
-    pub tx_to_ap: Option<mpsc::UnboundedSender<bytes::Bytes>>,
+    pub tx_to_ap: Option<mpsc::UnboundedSender<ApUplinkFrame>>,
     pub rx_from_ap: Option<mpsc::UnboundedReceiver<ApDownlinkFrame>>,
     pub ap_id: Option<u32>,
     pub ap_bssid: MacAddr,
@@ -161,7 +161,7 @@ impl ApWorld {
         self.ap_id = Some(id);
 
         if self.tx_to_ap.is_none() {
-            let (tx_to_ap, rx_for_ap) = mpsc::unbounded_channel::<bytes::Bytes>();
+            let (tx_to_ap, rx_for_ap) = mpsc::unbounded_channel::<ApUplinkFrame>();
             let (tx_from_ap, rx_from_ap) = mpsc::unbounded_channel();
 
             let stream = Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(rx_for_ap));
@@ -369,15 +369,51 @@ impl ApWorld {
         self.when_station_sends_assoc_req_to_bssid(src_mac, self.ap_bssid).await;
     }
 
-    fn send_assoc_req_frame(&mut self, fc: u16, src_mac: MacAddr, bssid: MacAddr, trailer: &[u8]) {
-        let header = self.header_to_bssid(fc, src_mac, bssid);
+    fn send_to_ap_with_hwsim(&self, frame: impl Into<bytes::Bytes>, hwsim_addr: Option<MacAddr>) {
+        self.tx_to_ap
+            .as_ref()
+            .expect("AP not registered")
+            .send(ApUplinkFrame::new(frame.into(), hwsim_addr))
+            .expect("Failed to send AP uplink frame");
+    }
+
+    pub fn send_to_ap(&self, frame: impl Into<bytes::Bytes>) {
+        self.send_to_ap_with_hwsim(frame, None);
+    }
+
+    fn send_assoc_req_frame(
+        &self,
+        fc: u16,
+        addr1: MacAddr,
+        src_mac: MacAddr,
+        bssid: MacAddr,
+        trailer: &[u8],
+        hwsim_addr: Option<MacAddr>,
+    ) {
+        let header = MacHeader3Addr::new(
+            FrameControl::new(fc),
+            0,
+            addr1,
+            src_mac,
+            bssid,
+            SequenceControl::new(0),
+        );
         let fixed = AssociationRequestFixedFields {
             capabilities: U16::new(ASSOC_REQ_CAPABILITIES),
             listen_interval: U16::new(ASSOC_REQ_LISTEN_INTERVAL),
         };
         let frame = [header.as_bytes(), fixed.as_bytes(), trailer].concat();
-        let tx = self.tx_to_ap.as_mut().expect("AP not registered");
-        tx.send(bytes::Bytes::from(frame)).expect("Failed to send Assoc/Reassoc Req");
+        self.send_to_ap_with_hwsim(frame, hwsim_addr);
+    }
+
+    pub fn when_station_sends_assoc_req_with_hwsim(
+        &self,
+        addr1: MacAddr,
+        src_mac: MacAddr,
+        bssid: MacAddr,
+        hwsim_addr: Option<MacAddr>,
+    ) {
+        self.send_assoc_req_frame(FC_MGMT_ASSOC_REQ, addr1, src_mac, bssid, &[], hwsim_addr);
     }
 
     pub async fn when_station_sends_assoc_req_to_bssid<M>(&mut self, src_mac: M, bssid: MacAddr)
@@ -387,7 +423,7 @@ impl ApWorld {
     {
         let src_mac = src_mac.try_into().expect("Invalid MAC address");
         info!("When a Station sends an Association Request from {}", src_mac);
-        self.send_assoc_req_frame(FC_MGMT_ASSOC_REQ, src_mac, bssid, &[]);
+        self.send_assoc_req_frame(FC_MGMT_ASSOC_REQ, bssid, src_mac, bssid, &[], None);
     }
 
     pub async fn when_station_sends_reassoc_req_to_bssid<M>(
@@ -404,7 +440,14 @@ impl ApWorld {
             "When a Station sends a Reassociation Request from {src_mac} to {bssid} (current_ap \
              {current_ap})"
         );
-        self.send_assoc_req_frame(FC_MGMT_REASSOC_REQ, src_mac, bssid, &current_ap.bytes);
+        self.send_assoc_req_frame(
+            FC_MGMT_REASSOC_REQ,
+            bssid,
+            src_mac,
+            bssid,
+            &current_ap.bytes,
+            None,
+        );
     }
 
     pub async fn then_station_receives_assoc_resp<M>(&mut self, dst_mac: M)
@@ -483,7 +526,7 @@ impl ApWorld {
             status: U16::new(0),
         };
         let frame = [hdr.as_bytes(), fixed.as_bytes()].concat();
-        self.tx_to_ap.as_mut().expect("AP not registered").send(frame.into()).expect("send auth");
+        self.send_to_ap(frame);
     }
 
     pub async fn when_station_sends_open_auth(&mut self, src_mac: MacAddr) {
@@ -517,18 +560,13 @@ impl ApWorld {
         auth_frame.extend_from_slice(fixed.as_bytes());
         auth_frame.extend_from_slice(body);
 
-        let tx = self.tx_to_ap.as_mut().expect("AP not registered");
-        tx.send(bytes::Bytes::from(auth_frame)).expect("Failed to send SAE Auth frame");
+        self.send_to_ap(auth_frame);
     }
 
     fn send_mgmt_reason_frame(&mut self, fc: u16, src: MacAddr, bssid: MacAddr, reason: u16) {
         let hdr = self.header_to_bssid(fc, src, bssid);
         let frame = [hdr.as_bytes(), &reason.to_le_bytes()].concat();
-        self.tx_to_ap
-            .as_mut()
-            .expect("AP not registered")
-            .send(frame.into())
-            .expect("send mgmt frame");
+        self.send_to_ap(frame);
     }
 
     pub async fn when_station_sends_deauth(&mut self, station_mac: MacAddr, reason_code: u16) {
@@ -560,7 +598,7 @@ impl ApWorld {
         let mut req =
             self.header_to_bssid(FC_MGMT_PROBE_REQ, sta, self.ap_bssid).as_bytes().to_vec();
         write_ie(&mut req, tags::SSID, &[]).unwrap();
-        self.tx_to_ap.as_mut().expect("AP").send(bytes::Bytes::from(req)).expect("send");
+        self.send_to_ap(req);
         let rx = self.rx_from_ap.as_mut().expect("AP registered");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(BARRIER_TIMEOUT_SECS);
         loop {
@@ -633,8 +671,7 @@ impl ApWorld {
 
         let start_frame =
             self.build_eapol_frame(client_mac, FC_DATA_TO_DS, 1, EAPOL_TYPE_START, &[]);
-        let tx = self.tx_to_ap.as_mut().expect("AP not registered");
-        tx.send(bytes::Bytes::from(start_frame)).expect("Failed to send EAPOL-Start");
+        self.send_to_ap(start_frame);
     }
 
     pub async fn when_station_sends_eap_response_identity(
@@ -667,8 +704,7 @@ impl ApWorld {
         body.extend_from_slice(eap_type_and_data);
 
         let frame = self.build_eapol_frame(client_mac, FC_DATA_TO_DS, 1, EAPOL_TYPE_PACKET, &body);
-        let tx = self.tx_to_ap.as_mut().expect("AP not registered");
-        tx.send(bytes::Bytes::from(frame)).expect("Failed to send EAP packet");
+        self.send_to_ap(frame);
     }
 
     pub async fn when_station_sends_raw_eapol_packet(
@@ -680,8 +716,7 @@ impl ApWorld {
 
         let frame =
             self.build_eapol_frame(client_mac, FC_DATA_TO_DS, 1, EAPOL_TYPE_PACKET, raw_body);
-        let tx = self.tx_to_ap.as_mut().expect("AP not registered");
-        tx.send(bytes::Bytes::from(frame)).expect("Failed to send raw EAPOL packet");
+        self.send_to_ap(frame);
     }
 
     async fn recv_eap_packet_frame(&mut self) -> Vec<u8> {
@@ -703,8 +738,7 @@ impl ApWorld {
         let action_header =
             ActionHeader { category: category::PUBLIC, action: public_action::FTM_REQUEST };
         let frame = [header.as_bytes(), action_header.as_bytes(), payload].concat();
-        let tx = self.tx_to_ap.as_mut().expect("AP not registered");
-        tx.send(bytes::Bytes::from(frame)).expect("Failed to send FTM Request frame");
+        self.send_to_ap(frame);
     }
 
     pub async fn when_station_sends_ftm_request(&mut self, station_mac: MacAddr, trigger: u8) {
@@ -877,8 +911,7 @@ impl ApWorld {
         // FC(2) + Duration(2) + Addr1(6) + Addr2(6), without Addr3 and
         // Sequence Control.
         let truncated = header.as_bytes().get(..16).expect("header shorter than 16 bytes");
-        let tx = self.tx_to_ap.as_mut().expect("AP not registered");
-        tx.send(bytes::Bytes::copy_from_slice(truncated)).expect("Failed to send Auth frame");
+        self.send_to_ap(bytes::Bytes::copy_from_slice(truncated));
     }
 
     pub async fn given_station_is_associated(&mut self, src_mac: &str) {
@@ -989,8 +1022,7 @@ impl ApWorld {
     }
 
     pub async fn when_malformed_raw_bytes_sent(&mut self, raw: &[u8]) {
-        let tx = self.tx_to_ap.as_mut().expect("AP not registered");
-        tx.send(bytes::Bytes::copy_from_slice(raw)).expect("Failed to send malformed frame");
+        self.send_to_ap(bytes::Bytes::copy_from_slice(raw));
     }
 
     pub async fn when_station_sends_auth_frame_with_truncated_fixed_fields(
@@ -1002,18 +1034,13 @@ impl ApWorld {
         let header = self.header_to_ap(MGMT_AUTH_FC, src_mac);
         let mut frame = header.as_bytes().to_vec();
         frame.extend_from_slice(&TRUNCATED_AUTH_FIXED_BYTES);
-        let tx = self.tx_to_ap.as_mut().expect("AP not registered");
-        tx.send(bytes::Bytes::from(frame)).expect("Failed to send Auth frame");
+        self.send_to_ap(frame);
     }
 
     pub async fn when_station_sends_truncated_eapol_key(&mut self, src_mac: MacAddr) {
         let frame =
             self.build_eapol_frame(src_mac, FC_DATA_TO_DS, EAPOL_VERSION, EAPOL_TYPE_KEY, &[]);
-        self.tx_to_ap
-            .as_mut()
-            .expect("AP not registered")
-            .send(bytes::Bytes::from(frame))
-            .expect("Failed to send EAPOL data frame");
+        self.send_to_ap(frame);
     }
 
     /// Waits up to 2s for the recorded error stats to equal `expected`.

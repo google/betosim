@@ -25,7 +25,6 @@ path = "tests/mod.rs"
 [dependencies]
 actor-framework = { path = "../actor-framework" }
 ap = { path = "../ap" }
-bytes = "1"
 futures = "0.3"
 netsim-model = { path = "../model" }
 netsim-packets = { path = "../packets" }
@@ -36,6 +35,7 @@ tracing = "0.1"
 
 [dev-dependencies]
 ap-actor = { path = ".", features = ["testing"] }
+bytes = "1"
 common = { package = "netsim-common", path = "../common", features = [
   "testing",
 ] }

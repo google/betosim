@@ -171,10 +171,6 @@ fn decode_eapol_key(raw_msg: &[u8]) -> EapolKeyFrame {
 }
 
 impl ApWorld {
-    fn send_to_ap(&self, frame: Vec<u8>) {
-        self.tx_to_ap.as_ref().expect("AP").send(bytes::Bytes::from(frame)).expect("send");
-    }
-
     fn build_eapol_key_frame(&self, sta: MacAddr, info: u16, rc: [u8; 8], ptk: &[u8]) -> Vec<u8> {
         let eapol = EapolHeader::new(EAPOL_VERSION, EAPOL_TYPE_KEY, EAPOL_KEY_BODY_LEN);
         let key_nonce = if info == KEY_INFO_M2 { TEST_SNONCE } else { [0; 32] };
@@ -993,4 +989,33 @@ async fn test_reset_blocks_reassociated_station_on_default_wpa_ap() {
     world.given_station_is_associated(TEST_STA_99).await;
     // Then the station starts with a blocked controlled port
     world.then_station_port_state_is(TEST_STA_99, world.ap_bssid, true);
+}
+
+// Scenario: Broadcast and mismatched-BSSID Association Requests do not promote
+// a bogus hwsim alias, while a matching unicast request does.
+#[tokio::test]
+async fn test_assoc_req_hwsim_alias_staging_guards() {
+    // Given a registered AP and three association request cases
+    let mut world = ApWorld::new().await;
+    world.given_a_registered_ap("AssocAP").await;
+    let ap_bssid = world.ap_bssid;
+    let sta_bcast = MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x81]);
+    let hw_bcast = MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x82]);
+    let sta_mismatch = MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x83]);
+    let hw_mismatch = MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x84]);
+    let sta_ok = MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x86]);
+    let hw_ok = MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x87]);
+
+    let cases = [
+        ("broadcast_addr1", MacAddr::BROADCAST, sta_bcast, ap_bssid, hw_bcast, None),
+        ("mismatched_addr3", ap_bssid, sta_mismatch, OLD_BSSID, hw_mismatch, None),
+        ("matching_unicast", ap_bssid, sta_ok, ap_bssid, hw_ok, Some(sta_ok)),
+    ];
+    for (label, addr1, sta, bssid, hwsim, expected) in cases {
+        // When the station sends an association request with an hwsim address
+        world.when_station_sends_assoc_req_with_hwsim(addr1, sta, bssid, Some(hwsim));
+        // Then only the matching unicast request promotes an hwsim alias
+        world.then_station_receives_assoc_resp(sta).await;
+        assert_eq!(world.shared_keys.resolve_hwsim_alias(&hwsim), expected, "{label}");
+    }
 }

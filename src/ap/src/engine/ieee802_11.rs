@@ -17,9 +17,9 @@ use std::{ops::RangeInclusive, time::Duration};
 use netsim_packets::{
     ActionHeader, AssociationResponseFixedFields, AuthenticationFixedFields, BeaconFixedFields,
     BeaconFrameHeader, CountrySubbandTriplet, EAPOL_TYPE_KEY, EAPOL_TYPE_PACKET, EAPOL_TYPE_START,
-    FrameControl, FtmRequest, IeIterator, IeLengthError, Ieee80211, LlcSnapHeader, MacHeader3Addr,
-    category, control_field, management_subtype, public_action, sap, tags, write_country_ie,
-    write_ie, write_ie_fixed, write_wmm_param_element,
+    FrameControl, FtmRequest, IeIterator, IeLengthError, Ieee80211, LlcSnapHeader, MacAddr,
+    MacHeader3Addr, category, control_field, management_subtype, public_action, sap, tags,
+    write_country_ie, write_ie, write_ie_fixed, write_wmm_param_element,
 };
 use tracing::{debug, error, info, warn};
 use zerocopy::{FromBytes, IntoBytes, U16};
@@ -255,11 +255,12 @@ impl Ieee80211Manager {
     pub fn handle_frame(
         &mut self,
         ap: &mut ApState,
-        frame: &[u8],
+        uplink: &crate::types::ApUplinkFrame,
         shared_keys: &SharedKeyStore,
         beacon_interval: u16,
         now: Duration,
     ) -> Result<Vec<bytes::Bytes>, ApError> {
+        let frame = &uplink.frame;
         let ieee80211_frame = match Ieee80211::decode(frame) {
             Ok(f) => f,
             Err(error) => {
@@ -287,7 +288,7 @@ impl Ieee80211Manager {
                 self.handle_auth(ap, &ieee80211_frame, frame, shared_keys)
             }
             management_subtype::ASSOCIATION_REQUEST | management_subtype::REASSOCIATION_REQUEST => {
-                self.handle_assoc(ap, &ieee80211_frame, shared_keys, now)
+                self.handle_assoc(ap, &ieee80211_frame, uplink.hwsim_addr, shared_keys, now)
             }
             management_subtype::PROBE_REQUEST => {
                 self.handle_probe_req(ap, &ieee80211_frame, frame, beacon_interval, now)
@@ -608,6 +609,7 @@ impl Ieee80211Manager {
         &mut self,
         ap: &mut ApState,
         frame: &Ieee80211,
+        hwsim_addr: Option<MacAddr>,
         shared_keys: &SharedKeyStore,
         now: Duration,
     ) -> Result<Vec<bytes::Bytes>, ApError> {
@@ -633,6 +635,12 @@ impl Ieee80211Manager {
         ap.wpa_sessions.remove(&src);
         ap.eap_sessions.remove(&src);
         ap.purge_delayed_frames(&src);
+        if let Some(hwsim_addr) = hwsim_addr
+            && frame.get_addr1() == ap.config.bssid
+            && frame.get_bssid() == Some(ap.config.bssid)
+        {
+            shared_keys.stage_hwsim_alias(hwsim_addr, src, ap.config.bssid);
+        }
         shared_keys.associate_station(src, ap.config.bssid);
 
         // Init WPA if configured
@@ -1181,8 +1189,10 @@ mod tests {
 
         let _multi_dispatch_guard = tracing::Dispatch::new(tracing_subscriber::registry());
         tracing::subscriber::with_default(subscriber, || {
+            let uplink =
+                crate::types::ApUplinkFrame::new(bytes::Bytes::from_static(&[0x01, 0x02]), None);
             let out = manager
-                .handle_frame(&mut ap, &[0x01, 0x02], &shared_keys, 100, Duration::ZERO)
+                .handle_frame(&mut ap, &uplink, &shared_keys, 100, Duration::ZERO)
                 .expect("short frame returns empty Ok");
             assert!(out.is_empty());
         });
@@ -1393,5 +1403,51 @@ mod tests {
     fn test_handle_action_ftm_rejects_to_ds() {
         let fc = netsim_packets::FRAME_CONTROL_ACTION | FC_TO_DS_BIT;
         assert_eq!(handle_ftm_action_frame_count(true, fc, FTM_AP_BSSID), None);
+    }
+
+    #[test]
+    fn test_handle_assoc_acl_rejected_does_not_stage_hwsim_alias() {
+        const ASSOC_REQ_FC: u16 = (management_subtype::ASSOCIATION_REQUEST as u16) << 4;
+        const ASSOC_REQ_BODY: [u8; 4] = [0x11, 0x04, 0x0a, 0x00];
+        const MAC_ACL_MODE_DENY: u8 = 1;
+        const ACL_REJECT_STATUS: u16 = 1;
+        let bssid = MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        let sta = MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x91]);
+        let hwsim = MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x92]);
+
+        let mut mgr = Ieee80211Manager::new();
+        let mut ap = ApState::default();
+        ap.config.bssid = bssid;
+        ap.config.mac_acl_mode = MAC_ACL_MODE_DENY;
+        ap.config.mac_acl_list.push(sta);
+        let shared_keys = SharedKeyStore::new();
+        shared_keys.register_bssid(bssid, false, false, None);
+
+        let hdr = MacHeader3Addr::new(
+            FrameControl::new(ASSOC_REQ_FC),
+            0,
+            bssid,
+            sta,
+            bssid,
+            netsim_packets::SequenceControl::new(0),
+        );
+        let raw = [hdr.as_bytes(), &ASSOC_REQ_BODY].concat();
+        let uplink = crate::types::ApUplinkFrame::new(bytes::Bytes::from(raw), Some(hwsim));
+
+        let resp = mgr
+            .handle_frame(&mut ap, &uplink, &shared_keys, 100, Duration::ZERO)
+            .expect("ACL-rejected assoc returns status response");
+        assert_eq!(resp.len(), 1);
+        let body = resp
+            .first()
+            .expect("ACL reject frame")
+            .get(std::mem::size_of::<MacHeader3Addr>()..)
+            .expect("assoc resp body");
+        let (fixed, _) = AssociationResponseFixedFields::read_from_prefix(body).unwrap();
+        assert_eq!(fixed.status.get(), ACL_REJECT_STATUS);
+        assert_eq!(shared_keys.resolve_hwsim_alias(&hwsim), None);
+
+        shared_keys.associate_station(sta, bssid);
+        assert_eq!(shared_keys.resolve_hwsim_alias(&hwsim), None);
     }
 }

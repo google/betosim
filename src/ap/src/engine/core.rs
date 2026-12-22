@@ -318,8 +318,8 @@ impl ApEngine {
         }
     }
 
-    pub fn handle_frame(&mut self, raw: &[u8], now: Duration) {
-        let Ok(ieee_frame) = Ieee80211::decode(raw) else {
+    pub fn handle_frame(&mut self, uplink: &crate::types::ApUplinkFrame, now: Duration) {
+        let Ok(ieee_frame) = Ieee80211::decode(&uplink.frame) else {
             warn!(code = Code::StreamFrameParseFailed as u32, "Failed to parse IEEE 802.11 frame");
             return;
         };
@@ -329,7 +329,7 @@ impl ApEngine {
             for ap in self.aps.values_mut() {
                 if let Ok(frames) = self.manager.handle_frame(
                     ap,
-                    raw,
+                    uplink,
                     &self.shared_keys,
                     self.beacon_interval_tus,
                     now,
@@ -356,7 +356,7 @@ impl ApEngine {
         };
 
         let Ok(frames) =
-            self.manager.handle_frame(ap, raw, &self.shared_keys, self.beacon_interval_tus, now)
+            self.manager.handle_frame(ap, uplink, &self.shared_keys, self.beacon_interval_tus, now)
         else {
             return;
         };
@@ -600,7 +600,10 @@ mod tests {
         assert_eq!(first_tick[0].kind, TxFrameKind::Beacon);
         assert_eq!(engine.next_deadline(), Some(Duration::from_millis(100)));
 
-        let assoc_req = build_assoc_req(TEST_STA, SHARED_BSSID, "SecureAP");
+        let assoc_req = crate::types::ApUplinkFrame::new(
+            build_assoc_req(TEST_STA, SHARED_BSSID, "SecureAP").into(),
+            None,
+        );
         engine.handle_frame(&assoc_req, Duration::from_millis(10));
         let assoc_out: Vec<_> = engine.drain_tx_frames().collect();
         assert_eq!(assoc_out.len(), 1);
@@ -629,12 +632,23 @@ mod tests {
             engine.create_ap(Some(id), cfg, Duration::ZERO, 0).unwrap();
         }
 
-        engine.handle_frame(&build_assoc_req(TEST_STA, SHARED_BSSID, "AP1"), Duration::ZERO);
+        engine.handle_frame(
+            &crate::types::ApUplinkFrame::new(
+                build_assoc_req(TEST_STA, SHARED_BSSID, "AP1").into(),
+                None,
+            ),
+            Duration::ZERO,
+        );
         let _ = engine.drain_tx_frames().count();
         assert!(engine.get_ap(ApId(1)).unwrap().associations.contains(&TEST_STA));
 
-        engine
-            .handle_frame(&build_assoc_req(TEST_STA, ROAM_BSSID, "AP2"), Duration::from_millis(50));
+        engine.handle_frame(
+            &crate::types::ApUplinkFrame::new(
+                build_assoc_req(TEST_STA, ROAM_BSSID, "AP2").into(),
+                None,
+            ),
+            Duration::from_millis(50),
+        );
         let _ = engine.drain_tx_frames().count();
         assert!(!engine.get_ap(ApId(1)).unwrap().associations.contains(&TEST_STA));
         assert!(engine.get_ap(ApId(2)).unwrap().associations.contains(&TEST_STA));
@@ -940,7 +954,13 @@ mod tests {
     #[test]
     fn test_broadcast_probe_response_carries_ap_channel_freq() {
         let (_, mut engine) = engine_with_ap(SURVIVOR_AP_ID, CH_36, None);
-        engine.handle_frame(&build_probe_req(MacAddr::BROADCAST, TEST_STA), Duration::ZERO);
+        engine.handle_frame(
+            &crate::types::ApUplinkFrame::new(
+                build_probe_req(MacAddr::BROADCAST, TEST_STA).into(),
+                None,
+            ),
+            Duration::ZERO,
+        );
 
         let resp = engine
             .drain_tx_frames()
@@ -956,7 +976,13 @@ mod tests {
     #[test]
     fn test_unicast_probe_response_carries_ap_channel_freq() {
         let (_, mut engine) = engine_with_ap(SURVIVOR_AP_ID, CH_36, None);
-        engine.handle_frame(&build_probe_req(SHARED_BSSID, OTHER_STA), Duration::ZERO);
+        engine.handle_frame(
+            &crate::types::ApUplinkFrame::new(
+                build_probe_req(SHARED_BSSID, OTHER_STA).into(),
+                None,
+            ),
+            Duration::ZERO,
+        );
 
         let resp = engine
             .drain_tx_frames()

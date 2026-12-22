@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use ap_actor::{Position, WifiMode};
+use ap_actor::{ApUplinkFrame, Position, WifiMode};
 use netsim_packets::{
     FrameControl, Ieee80211, MacAddr, MacHeader3Addr, SequenceControl, management_subtype,
 };
@@ -176,7 +176,7 @@ async fn test_probe_response() {
     let mut frame = Vec::new();
     frame.extend_from_slice(header.as_bytes());
     // Body can be empty for our lax parser (Wildcard behavior)
-    tx.send(bytes::Bytes::from(frame)).expect("Send Probe Req");
+    tx.send(ApUplinkFrame::new(bytes::Bytes::from(frame), None)).expect("Send Probe Req");
 
     // Verify Response
     info!("Then the AP responds with a Probe Response");
@@ -227,7 +227,7 @@ async fn test_probe_response_ssid_match() {
     frame.push(7);
     frame.extend_from_slice(b"MatchAP");
 
-    tx.send(bytes::Bytes::from(frame)).expect("Send Probe Req");
+    tx.send(ApUplinkFrame::new(bytes::Bytes::from(frame), None)).expect("Send Probe Req");
 
     // Then
     info!("Then the AP responds with a Probe Response");
@@ -271,7 +271,7 @@ async fn test_probe_response_ssid_mismatch() {
     frame.push(7);
     frame.extend_from_slice(b"OtherAP");
 
-    tx.send(bytes::Bytes::from(frame)).expect("Send Probe Req");
+    tx.send(ApUplinkFrame::new(bytes::Bytes::from(frame), None)).expect("Send Probe Req");
 
     // Then
     info!("Then the AP does NOT respond (ignores request)"); // No helper call
@@ -335,7 +335,7 @@ async fn test_probe_response_bssid_mismatch() {
     frame.push(10);
     frame.extend_from_slice(b"SpecificAP");
 
-    tx.send(bytes::Bytes::from(frame)).expect("Send Probe Req");
+    tx.send(ApUplinkFrame::new(bytes::Bytes::from(frame), None)).expect("Send Probe Req");
 
     // Then
     info!("Then the AP does NOT respond");
@@ -512,7 +512,7 @@ async fn test_hidden_ssid() {
     frame.push(0);
     frame.push(0);
 
-    tx.send(bytes::Bytes::from(frame)).expect("Send Wildcard Probe");
+    tx.send(ApUplinkFrame::new(bytes::Bytes::from(frame), None)).expect("Send Wildcard Probe");
 
     // Then 2: Drain rx for a moment to ensure NO Probe Resp (0x50)
     let start = std::time::Instant::now();
@@ -539,7 +539,7 @@ async fn test_hidden_ssid() {
     frame2.push(8);
     frame2.extend_from_slice(b"HiddenAP");
 
-    tx.send(bytes::Bytes::from(frame2)).expect("Send Specific Probe");
+    tx.send(ApUplinkFrame::new(bytes::Bytes::from(frame2), None)).expect("Send Specific Probe");
 
     // Then 3: Receive Probe Response
     let resp =
@@ -656,7 +656,7 @@ async fn test_beacon_and_probe_response_frame_structure_parity() {
     probe_req.push(0); // Tag 0 (SSID)
     probe_req.push(8); // Len
     probe_req.extend_from_slice(b"ParityAP");
-    tx.send(bytes::Bytes::from(probe_req)).expect("Send Probe Req");
+    tx.send(ApUplinkFrame::new(bytes::Bytes::from(probe_req), None)).expect("Send Probe Req");
 
     let probe_resp_msg =
         world.recv_frame(|frame, _| frame.stype() == management_subtype::PROBE_RESPONSE).await;

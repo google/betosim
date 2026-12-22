@@ -22,7 +22,7 @@ use netsim_packets::{HwsimCmd, HwsimFrame, Ieee80211, MacAddress};
 use tracing::{info, warn};
 
 use crate::{
-    DebugArgs, KeyStore, Position,
+    ApUplinkFrame, DebugArgs, KeyStore, Position,
     err::Code,
     error::{WifiError, WifiResult},
     medium::{
@@ -86,7 +86,7 @@ pub struct Medium<K: KeyStore> {
     link_rssi_overrides: HashMap<(u32, u32), i32>,
     chip_positions: HashMap<u32, Position>,
     pub(super) guest_tx_queue: Vec<(u32, Bytes)>,
-    pub(super) ap_tx_queue: VecDeque<Bytes>,
+    pub(super) ap_tx_queue: VecDeque<ApUplinkFrame>,
     pub(super) infra_tx_queue: VecDeque<(u32, Ieee80211)>,
 }
 
@@ -132,7 +132,7 @@ impl<K: KeyStore> Medium<K> {
     }
 
     /// Pops the next queued 802.11 frame targeting the AP backend, if any.
-    pub fn pop_ap_frame(&mut self) -> Option<Bytes> {
+    pub fn pop_ap_frame(&mut self) -> Option<ApUplinkFrame> {
         self.ap_tx_queue.pop_front()
     }
 

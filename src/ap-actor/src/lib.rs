@@ -26,8 +26,8 @@ use actor_framework::ResourceActor;
 #[doc(hidden)]
 pub use ap::ffi;
 pub use ap::{
-    ApConfig, ApDownlinkFrame, ApId, ApState, ApStationInfo, DEFAULT_AP_BSSID, DownlinkPortAction,
-    EXPECTED_DEFAULT_AP_BSSID, HostedRxPolicy, MAX_BUFFERED_FRAMES_PER_STATION,
+    ApConfig, ApDownlinkFrame, ApId, ApState, ApStationInfo, ApUplinkFrame, DEFAULT_AP_BSSID,
+    DownlinkPortAction, EXPECTED_DEFAULT_AP_BSSID, HostedRxPolicy, MAX_BUFFERED_FRAMES_PER_STATION,
     PortAuthorizedEvent, Position, SaeStateMachine, SharedKeyStore, WifiMode, channel_to_freq,
     expected_default_ap_bssid,
 };

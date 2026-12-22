@@ -15,7 +15,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use actor_framework::{ActorService, DynContext};
-use ap::{ApConfig, ApId, ApPatch, ApState};
+use ap::{ApConfig, ApId, ApPatch, ApState, ApUplinkFrame};
 use tracing::info;
 
 use crate::{
@@ -36,7 +36,7 @@ impl ActorService for ApActor {
 
     type Error = ApError;
     type Entity = ApState;
-    type TypedStream = ();
+    type TypedStream = ApUplinkFrame;
 
     async fn handle_create(
         &mut self,
@@ -107,7 +107,7 @@ impl ActorService for ApActor {
                 self.engine.set_shared_keys(shared_keys);
                 let now = self.now();
                 self.engine.set_beacon_interval(beacon_interval, now);
-                ctx.add_stream(ApId(WIFI_STREAM_ID), stream);
+                ctx.add_typed_stream(WIFI_STREAM_ID, stream);
                 self.reschedule_tick(ctx);
                 Ok(ApResponse::Ok)
             }

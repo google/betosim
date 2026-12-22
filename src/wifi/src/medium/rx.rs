@@ -17,12 +17,11 @@ use std::time::Duration;
 use bytes::Bytes;
 use netsim_packets::{
     DataSubType, HwsimCmd, HwsimFrame, HwsimMsg, HwsimMsgHdr, Ieee80211, MacAddress, NlMsgHdr,
-    management_subtype,
 };
 use tracing::debug;
 
 use crate::{
-    ApFtmTarget, KeyStore,
+    ApFtmTarget, ApUplinkFrame, KeyStore,
     error::{WifiError, WifiResult},
     ftm,
     medium::{
@@ -163,26 +162,14 @@ impl<K: KeyStore> Medium<K> {
             if updated_station_bssid {
                 self.key_store.set_station_bssid(src_mac, bssid);
             }
-            if let Some(hwsim_addr) = frame.transmitter {
-                if !policy.is_uplink_port_blocked
-                    && (plaintext_ieee80211.is_some() || !policy.is_secure)
-                    && (to_slirp_or_open_nodata
-                        || (infra_target == InfraTarget::Ap && routing_frame.is_data()))
-                {
-                    if updated_station_bssid || !policy.hwsim_alias_current {
-                        self.key_store.set_hwsim_alias_if_same_bssid(hwsim_addr, src_mac, bssid);
-                    }
-                } else if routing_frame.is_mgmt()
-                    && matches!(
-                        routing_frame.stype(),
-                        management_subtype::ASSOCIATION_REQUEST
-                            | management_subtype::REASSOCIATION_REQUEST
-                    )
-                    && infra_target == InfraTarget::Ap
-                    && routing_frame.get_addr1() == bssid
-                {
-                    self.key_store.stage_hwsim_alias(hwsim_addr, src_mac, bssid);
-                }
+            if let Some(hwsim_addr) = frame.transmitter
+                && !policy.is_uplink_port_blocked
+                && (plaintext_ieee80211.is_some() || !policy.is_secure)
+                && (to_slirp_or_open_nodata
+                    || (infra_target == InfraTarget::Ap && routing_frame.is_data()))
+                && (updated_station_bssid || !policy.hwsim_alias_current)
+            {
+                self.key_store.set_hwsim_alias_if_same_bssid(hwsim_addr, src_mac, bssid);
             }
         }
 
@@ -364,7 +351,10 @@ impl<K: KeyStore> Medium<K> {
                     }));
                 }
                 debug!("ROUTING: Guest -> AP");
-                self.ap_tx_queue.push_back(tx_state.ieee80211_bytes());
+                self.ap_tx_queue.push_back(ApUplinkFrame {
+                    frame: tx_state.ieee80211_bytes(),
+                    hwsim_addr: tx_state.frame.transmitter,
+                });
             }
             InfraTarget::Slirp => {
                 debug!("ROUTING: Guest -> Infra");
@@ -406,7 +396,10 @@ impl<K: KeyStore> Medium<K> {
 
         debug!("ROUTING: Guest -> AP");
         let ack_pos = self.guest_tx_queue.len();
-        self.ap_tx_queue.push_back(pending.tx_state.ieee80211_bytes());
+        self.ap_tx_queue.push_back(ApUplinkFrame {
+            frame: pending.tx_state.ieee80211_bytes(),
+            hwsim_addr: pending.tx_state.frame.transmitter,
+        });
         self.finish_tx_after_infra(
             pending.client_id,
             &pending.tx_state,
@@ -585,7 +578,7 @@ mod tests {
 
     use super::PAE_GROUP_ADDR;
     use crate::{
-        DebugArgs, HostedRxPolicy,
+        DebugArgs, GuestPacketOutcome, HostedRxPolicy,
         key_store::testing::{KeyStoreCall, TestKeyStore},
         medium::{core::Medium, tx_packet_state::InfraTarget, utils::create_hwsim_msg_from_frame},
         stats::WifiStats,
@@ -849,7 +842,7 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_tx_packet_stages_hwsim_alias_on_assoc_request() {
+    fn test_handle_guest_packet_queues_hwsim_addr_on_assoc_request() {
         const FC_MGMT_ASSOC_REQ: u16 = 0x0000;
         const ASSOC_REQ_BODY: [u8; 4] = [0x11, 0x04, 0x0a, 0x00];
         let bssid = MacAddress::new([0x00, 0x13, 0x10, 0x85, 0xfe, 0x01]);
@@ -862,13 +855,19 @@ mod tests {
 
         let assoc_bytes =
             build_mgmt_bytes(FC_MGMT_ASSOC_REQ, &sta_mac, &bssid, &hwsim_addr, &ASSOC_REQ_BODY);
-        let tx_state = medium.resolve_tx_packet(1, &assoc_bytes, Duration::ZERO).unwrap();
+        assert!(matches!(
+            medium.handle_guest_packet(1, &assoc_bytes, Duration::ZERO),
+            GuestPacketOutcome::Done
+        ));
 
-        assert_eq!(tx_state.infra_target, super::InfraTarget::Ap);
+        let uplink = medium.pop_ap_frame().expect("expected queued AP uplink frame");
         assert_eq!(
-            key_store.take_calls(),
-            vec![KeyStoreCall::StageHwsimAlias { hwsim_addr, sta_addr: sta_mac, bssid }]
+            Ieee80211::decode(&uplink.frame).unwrap().stype(),
+            management_subtype::ASSOCIATION_REQUEST
         );
+        assert_eq!(uplink.hwsim_addr, Some(hwsim_addr));
+        assert!(medium.pop_ap_frame().is_none());
+        assert!(key_store.take_calls().is_empty());
     }
 
     fn test_medium_with_roamed_hwsim_alias()
@@ -1023,31 +1022,34 @@ mod tests {
         assert_non_data_preserves_alias(pkt, InfraTarget::Ap);
     }
 
-    fn assert_hosted_mgmt_stages_alias(req: Bytes) {
+    fn assert_hosted_mgmt_queues_hwsim_addr(req: Bytes, expected_stype: u8) {
         let (mut medium, key_store) = setup_open_hosted_medium();
-        assert_eq!(
-            medium.resolve_tx_packet(1, &req, Duration::ZERO).unwrap().infra_target,
-            InfraTarget::Ap
-        );
-        assert_eq!(
-            key_store.take_calls(),
-            vec![KeyStoreCall::StageHwsimAlias {
-                hwsim_addr: HWSIM_ADDR,
-                sta_addr: STA_R2,
-                bssid: HOSTED_BSSID,
-            }]
-        );
+        assert!(matches!(
+            medium.handle_guest_packet(1, &req, Duration::ZERO),
+            GuestPacketOutcome::Done
+        ));
+        let uplink = medium.pop_ap_frame().expect("expected queued AP uplink frame");
+        assert_eq!(Ieee80211::decode(&uplink.frame).unwrap().stype(), expected_stype);
+        assert_eq!(uplink.hwsim_addr, Some(HWSIM_ADDR));
+        assert!(medium.pop_ap_frame().is_none());
+        assert!(key_store.take_calls().is_empty());
     }
 
     #[test]
-    fn test_resolve_tx_packet_hosted_reassoc_req_stages_alias_until_associated() {
+    fn test_handle_guest_packet_hosted_reassoc_req_queues_hwsim_addr() {
         let fc_reassoc = fc(FrameType::Management, management_subtype::REASSOCIATION_REQUEST, 0);
-        assert_hosted_mgmt_stages_alias(hosted_pkt(fc_reassoc, &[0; REASSOC_REQ_FIXED_FIELDS_LEN]));
+        assert_hosted_mgmt_queues_hwsim_addr(
+            hosted_pkt(fc_reassoc, &[0; REASSOC_REQ_FIXED_FIELDS_LEN]),
+            management_subtype::REASSOCIATION_REQUEST,
+        );
     }
 
     #[test]
-    fn test_resolve_tx_packet_hosted_assoc_req_stages_alias_until_associated() {
-        assert_hosted_mgmt_stages_alias(assoc_req_bytes(HOSTED_BSSID, HOSTED_BSSID));
+    fn test_handle_guest_packet_hosted_assoc_req_queues_hwsim_addr() {
+        assert_hosted_mgmt_queues_hwsim_addr(
+            assoc_req_bytes(HOSTED_BSSID, HOSTED_BSSID),
+            management_subtype::ASSOCIATION_REQUEST,
+        );
     }
 
     #[test]
@@ -1505,7 +1507,8 @@ mod tests {
             GuestPacketOutcome::Done => panic!("expected PendingApFtm"),
         };
         medium.complete_ap_ftm(pending, None);
-        assert!(medium.pop_ap_frame().is_some());
+        let uplink = medium.pop_ap_frame().expect("expected fallback FTM uplink frame");
+        assert_eq!(uplink.hwsim_addr, Some(MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x01, 0x00])));
         assert!(medium.pop_ap_frame().is_none());
         assert_eq!(medium.drain_guest_packets().len(), 1);
     }

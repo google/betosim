@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use actor_framework::{ActorLifecycle, DynContext};
-use ap::ApId;
+use ap::{ApId, ApUplinkFrame};
 use tracing::{info, warn};
 
 use crate::{
@@ -26,8 +26,13 @@ impl ActorLifecycle for ApActor {
         info!("ApActor started");
     }
 
-    async fn on_stream(&mut self, stream_id: ApId, msg: bytes::Bytes, ctx: &mut DynContext<Self>) {
-        if stream_id.0 != WIFI_STREAM_ID {
+    async fn on_typed_stream(
+        &mut self,
+        stream_id: usize,
+        msg: ApUplinkFrame,
+        ctx: &mut DynContext<Self>,
+    ) {
+        if stream_id != WIFI_STREAM_ID {
             warn!(
                 code = Code::StreamUnknownId as u32,
                 "Received message on unknown stream_id: {stream_id}"
@@ -43,8 +48,8 @@ impl ActorLifecycle for ApActor {
         self.reschedule_tick(ctx);
     }
 
-    async fn on_stream_closed(&mut self, stream_id: ApId, ctx: &mut DynContext<Self>) {
-        if stream_id.0 == WIFI_STREAM_ID {
+    async fn on_typed_stream_closed(&mut self, stream_id: usize, ctx: &mut DynContext<Self>) {
+        if stream_id == WIFI_STREAM_ID {
             info!("WIFI_STREAM_ID closed, stopping ApActor");
             ctx.shutdown();
         }

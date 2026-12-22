@@ -24,6 +24,7 @@ netsim_rust_library(
     test_deps = [
         "//src/common",
         "//src/testing",
+        "@bytes",
         "@rand",
         "@tracing-subscriber",
         "@zerocopy",
@@ -33,7 +34,6 @@ netsim_rust_library(
         "//src/ap",
         "//src/model",
         "//src/packets",
-        "@bytes",
         "@futures",
         "@thiserror",
         "@tokio",

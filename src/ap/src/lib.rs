@@ -47,7 +47,7 @@ pub use crate::{
         PortAuthorizedEvent, SharedKeyStore,
     },
     types::{
-        ApConfig, ApDownlinkFrame, ApId, DEFAULT_AP_BSSID, DEFAULT_WIFI_SSID,
+        ApConfig, ApDownlinkFrame, ApId, ApUplinkFrame, DEFAULT_AP_BSSID, DEFAULT_WIFI_SSID,
         EXPECTED_DEFAULT_AP_BSSID, Position, WifiMode, ZERO_BSSID, channel_to_freq,
         expected_default_ap_bssid,
     },

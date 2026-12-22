@@ -78,10 +78,6 @@ impl KeyStore for SharedKeyStoreAdapter {
         self.0.set_station_bssid(sta_addr, bssid);
     }
 
-    fn stage_hwsim_alias(&self, hwsim_addr: MacAddress, sta_addr: MacAddress, bssid: MacAddress) {
-        self.0.stage_hwsim_alias(hwsim_addr, sta_addr, bssid);
-    }
-
     fn set_hwsim_alias_if_same_bssid(
         &self,
         hwsim_addr: MacAddress,

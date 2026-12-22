@@ -15,20 +15,19 @@
 use std::{sync::Arc, time::Duration};
 
 use actor_framework::{DynContext, TimerKey};
-use ap::{ApDownlinkFrame, ApEngine, SharedKeyStore, TxFrameKind};
-use bytes::Bytes;
+use ap::{ApDownlinkFrame, ApEngine, ApUplinkFrame, SharedKeyStore, TxFrameKind};
 use netsim_packets::MacAddr;
 use tokio::time::Instant;
 use tracing::{error, warn};
 
 use crate::err::Code;
 
-/// Shared Stream ID for the singleton packet stream (matching `SLIRP_ID` convention).
-pub const WIFI_STREAM_ID: u32 = u32::MAX - 1;
+/// Stream ID for the uplink Wi-Fi frame stream in the typed stream map.
+pub const WIFI_STREAM_ID: usize = 0;
 
 pub enum ApReq {
     Register {
-        stream: std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Bytes> + Sync + Send>>,
+        stream: std::pin::Pin<Box<dyn tokio_stream::Stream<Item = ApUplinkFrame> + Sync + Send>>,
         sink: tokio::sync::mpsc::UnboundedSender<ApDownlinkFrame>,
         shared_keys: Arc<SharedKeyStore>,
         beacon_interval: Duration,

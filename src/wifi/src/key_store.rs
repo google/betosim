@@ -51,7 +51,6 @@ pub trait KeyStore: Send + Sync + std::fmt::Debug {
     fn has_gtk(&self, bssid: &MacAddress) -> bool;
     fn get_station_bssid(&self, addr: &MacAddress) -> Option<MacAddress>;
     fn set_station_bssid(&self, sta_addr: MacAddress, bssid: MacAddress);
-    fn stage_hwsim_alias(&self, hwsim_addr: MacAddress, sta_addr: MacAddress, bssid: MacAddress);
     fn set_hwsim_alias_if_same_bssid(
         &self,
         hwsim_addr: MacAddress,
@@ -77,7 +76,6 @@ pub mod testing {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum KeyStoreCall {
         SetStationBssid { sta_addr: MacAddress, bssid: MacAddress },
-        StageHwsimAlias { hwsim_addr: MacAddress, sta_addr: MacAddress, bssid: MacAddress },
         SetHwsimAliasIfSameBssid { hwsim_addr: MacAddress, sta_addr: MacAddress, bssid: MacAddress },
     }
 
@@ -187,19 +185,6 @@ pub mod testing {
             let mut state = self.0.write().unwrap();
             state.calls.push(KeyStoreCall::SetStationBssid { sta_addr, bssid });
             state.stations.insert(sta_addr, bssid);
-        }
-
-        fn stage_hwsim_alias(
-            &self,
-            hwsim_addr: MacAddress,
-            sta_addr: MacAddress,
-            bssid: MacAddress,
-        ) {
-            self.0.write().unwrap().calls.push(KeyStoreCall::StageHwsimAlias {
-                hwsim_addr,
-                sta_addr,
-                bssid,
-            });
         }
 
         fn set_hwsim_alias_if_same_bssid(

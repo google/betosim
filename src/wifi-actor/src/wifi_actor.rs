@@ -15,7 +15,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use actor_framework::DynContext;
-use ap_actor::{ApClient, SharedKeyStore};
+use ap_actor::{ApClient, ApUplinkFrame, SharedKeyStore};
 use netsim_model::{Chip, ChipError, ChipId, NetsimRadioStats};
 use netsim_packets::MacAddress;
 use netsim_proto::stats::WifiIpcStats as ProtoWifiIpcStats;
@@ -96,7 +96,7 @@ pub struct WifiActor {
     pub(crate) shared_keys: Arc<SharedKeyStore>,
     pub(crate) device_client: device_actor::DeviceClient,
     // Channel to send frames TO the AP Actor (registered via ApClient)
-    pub(crate) to_ap: Option<tokio::sync::mpsc::UnboundedSender<bytes::Bytes>>,
+    pub(crate) to_ap: Option<tokio::sync::mpsc::UnboundedSender<ApUplinkFrame>>,
     // Gateway for Infra packets (Tap or Slirp)
     pub(crate) gateway: Box<dyn GatewayTrait>,
     pub(crate) forward_host_mdns: bool,
@@ -213,12 +213,12 @@ impl WifiActor {
     }
 
     pub(super) async fn flush_medium_queues(&mut self) {
-        while let Some(frame) = self.medium.pop_ap_frame() {
+        while let Some(uplink) = self.medium.pop_ap_frame() {
             if let Some(to_ap) = &self.to_ap {
                 crate::stats::log_outcome(
                     &mut self.medium.wifi_stats,
                     to_ap
-                        .send(frame)
+                        .send(ApUplinkFrame { frame: uplink.frame, hwsim_addr: uplink.hwsim_addr })
                         .map_err(|e| WifiError::hostapd(format!("Failed to send to AP: {e}"))),
                     |stats, ()| stats.incr_hostapd_frames_tx(),
                 );

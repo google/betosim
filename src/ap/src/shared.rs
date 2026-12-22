@@ -447,7 +447,7 @@ impl SharedKeyStore {
     }
 
     /// Stages a pending `hwsim_addr -> sta_addr` alias until association completes.
-    pub fn stage_hwsim_alias(
+    pub(crate) fn stage_hwsim_alias(
         &self,
         hwsim_addr: MacAddress,
         sta_addr: MacAddress,

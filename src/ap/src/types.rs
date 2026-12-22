@@ -58,6 +58,20 @@ impl ApDownlinkFrame {
     }
 }
 
+/// IEEE 802.11 uplink frame paired with its originating `mac80211_hwsim`
+/// transmitter address, when present.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApUplinkFrame {
+    pub frame: Bytes,
+    pub hwsim_addr: Option<MacAddr>,
+}
+
+impl ApUplinkFrame {
+    pub const fn new(frame: Bytes, hwsim_addr: Option<MacAddr>) -> Self {
+        Self { frame, hwsim_addr }
+    }
+}
+
 pub const DEFAULT_WIFI_SSID: &str = "AndroidWifi";
 
 /// Base MAC address for simulated Wi-Fi Access Points (`02:15:b2:00:00:00`).

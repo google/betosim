@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use actor_framework::ResourceClient;
-use ap::{ApConfig, ApDownlinkFrame, ApId, ApPatch, ApState, SharedKeyStore};
+use ap::{ApConfig, ApDownlinkFrame, ApId, ApPatch, ApState, ApUplinkFrame, SharedKeyStore};
 use futures::TryFutureExt;
 use netsim_model::{ClientError, Position};
 
@@ -69,7 +69,7 @@ impl ApClient {
     /// Registers the AP Actor with the packet stream and sink.
     pub async fn register(
         &self,
-        stream: std::pin::Pin<Box<dyn tokio_stream::Stream<Item = bytes::Bytes> + Sync + Send>>,
+        stream: std::pin::Pin<Box<dyn tokio_stream::Stream<Item = ApUplinkFrame> + Sync + Send>>,
         sink: tokio::sync::mpsc::UnboundedSender<ApDownlinkFrame>,
         shared_keys: std::sync::Arc<SharedKeyStore>,
         beacon_interval: std::time::Duration,
