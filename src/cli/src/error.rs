@@ -42,6 +42,7 @@ pub enum Error {
     Io(io::Error),
     Hex(hex::FromHexError),
     Json(serde_json::Error),
+    BrokenPipe,
     Message(String),
 }
 
@@ -95,7 +96,7 @@ impl Error {
             Self::Io(err) if is_timeout_io_error(err) => {
                 (HTTP_GATEWAY_TIMEOUT, RpcStatus::DeadlineExceeded, self.to_string())
             }
-            Self::Io(_) | Self::Hex(_) | Self::Json(_) | Self::Message(_) => {
+            Self::Io(_) | Self::Hex(_) | Self::Json(_) | Self::BrokenPipe | Self::Message(_) => {
                 (HTTP_INTERNAL_SERVER_ERROR, RpcStatus::Internal, self.to_string())
             }
         };
@@ -197,6 +198,7 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "IO error: {e}"),
             Error::Hex(e) => write!(f, "Hex parsing error: {e}"),
             Error::Json(e) => write!(f, "{e}"),
+            Error::BrokenPipe => write!(f, "Broken pipe"),
         }
     }
 }
@@ -209,7 +211,10 @@ impl std::error::Error for Error {
             Error::Io(e) => Some(e),
             Error::Hex(e) => Some(e),
             Error::Json(e) => Some(e),
-            Error::Status { .. } | Error::HttpStatus { .. } | Error::Message(_) => None,
+            Error::Status { .. }
+            | Error::HttpStatus { .. }
+            | Error::BrokenPipe
+            | Error::Message(_) => None,
         }
     }
 }

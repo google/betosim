@@ -29,13 +29,18 @@ use std::{
 };
 
 use clap::{CommandFactory, Parser};
-use netsim_model::Device;
-use netsim_rest_api::{ErrorResponse, ListDeviceResponse, RestError, RpcStatus};
+use netsim_model::{Chip, ChipId, ChipKind, Device, DeviceInfo};
+use netsim_proto::nfc_service::GetStatusResponse;
+use netsim_rest_api::{
+    CaptureInfo, ErrorResponse, ListCaptureResponse, ListDeviceResponse, RestError, RpcStatus,
+    VersionResponse,
+};
 
 use crate::{
     CliEnv,
     args::{Command, NetsimArgs},
     error::Error,
+    nfc::display::write_status as write_nfc_status,
     run_cli,
 };
 
@@ -63,6 +68,99 @@ impl Drop for TempDirGuard {
     }
 }
 
+#[derive(Default)]
+struct FlushRecordingWriter {
+    buf: Vec<u8>,
+    flushed_chunks: Vec<Vec<u8>>,
+}
+
+impl Write for FlushRecordingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flushed_chunks.push(std::mem::take(&mut self.buf));
+        Ok(())
+    }
+}
+
+struct BrokenPipeWriter {
+    lines_before_pipe_close: usize,
+    written: Vec<u8>,
+}
+
+impl Write for BrokenPipeWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.lines_before_pipe_close == 0 {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        }
+        let mut accepted = 0;
+        for &byte in buf {
+            self.written.push(byte);
+            accepted += 1;
+            if byte == b'\n' {
+                self.lines_before_pipe_close -= 1;
+                if self.lines_before_pipe_close == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(accepted)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct FailingWriter(io::ErrorKind);
+
+impl Write for FailingWriter {
+    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+        Err(io::Error::from(self.0))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn sample_device() -> Device {
+    Device {
+        id: 11,
+        name: "Pixel_9".to_string(),
+        device_info: Some(DeviceInfo {
+            adb_serial: "emulator-5554".to_string(),
+            ..Default::default()
+        }),
+        chips: vec![Chip {
+            id: 101,
+            kind: ChipKind::BLUETOOTH,
+            name: "bt-chip".to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+fn sample_capture() -> CaptureInfo {
+    CaptureInfo {
+        chip_id: ChipId(1001),
+        chip_kind: ChipKind::BLUETOOTH,
+        device_name: "Pixel_9".to_string(),
+        adb_serial: "emulator-5554".to_string(),
+        enabled: true,
+        valid: true,
+        records_written: 42,
+        bytes_written: 4096,
+        seconds: 1_700_000_000,
+        nanos: 123_000,
+        filepath: None,
+    }
+}
+
 struct CliOutput {
     exit_code: ExitCode,
     stdout: String,
@@ -73,19 +171,27 @@ fn os_args(args: &[&str]) -> Vec<OsString> {
     args.iter().map(OsString::from).collect()
 }
 
+fn run_with_lookups_and_writer(
+    args: &[&str],
+    http_server: &dyn Fn(u16) -> Option<String>,
+    grpc_server: &dyn Fn(u16) -> Option<String>,
+    out: &mut impl Write,
+) -> (ExitCode, String) {
+    let cli_env = CliEnv { http_server, grpc_server, poll_interval: Duration::ZERO };
+    let mut stderr = Vec::new();
+    let exit_code = run_cli(os_args(args), out, &mut stderr, &cli_env);
+    (exit_code, String::from_utf8(stderr).unwrap())
+}
+
 fn run_with_lookups(
     args: &[&str],
     http_server: &dyn Fn(u16) -> Option<String>,
     grpc_server: &dyn Fn(u16) -> Option<String>,
 ) -> CliOutput {
-    let cli_env = CliEnv { http_server, grpc_server };
-    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    let exit_code = run_cli(os_args(args), &mut stdout, &mut stderr, &cli_env);
-    CliOutput {
-        exit_code,
-        stdout: String::from_utf8(stdout).unwrap(),
-        stderr: String::from_utf8(stderr).unwrap(),
-    }
+    let mut stdout = Vec::new();
+    let (exit_code, stderr) =
+        run_with_lookups_and_writer(args, http_server, grpc_server, &mut stdout);
+    CliOutput { exit_code, stdout: String::from_utf8(stdout).unwrap(), stderr }
 }
 
 fn run_with_http_addr(args: &[&str], http_addr: Option<&str>) -> CliOutput {
@@ -93,6 +199,17 @@ fn run_with_http_addr(args: &[&str], http_addr: Option<&str>) -> CliOutput {
     let http_lookup = |_: u16| addr.clone();
     let grpc_lookup = |_: u16| -> Option<String> { None };
     run_with_lookups(args, &http_lookup, &grpc_lookup)
+}
+
+fn run_with_writer(
+    args: &[&str],
+    http_addr: Option<&str>,
+    out: &mut impl Write,
+) -> (ExitCode, String) {
+    let addr = http_addr.map(str::to_string);
+    let http_lookup = |_: u16| addr.clone();
+    let grpc_lookup = |_: u16| -> Option<String> { None };
+    run_with_lookups_and_writer(args, &http_lookup, &grpc_lookup, out)
 }
 
 fn parse_single_line_error(stderr: &str) -> ErrorResponse {
@@ -122,7 +239,8 @@ fn assert_early_rejections(cases: &[(&[&str], &str)], code: i64, status: RpcStat
     let forbidden = |_: u16| -> Option<String> {
         panic!("discovery must not run for early {code} rejections");
     };
-    let cli_env = CliEnv { http_server: &forbidden, grpc_server: &forbidden };
+    let cli_env =
+        CliEnv { http_server: &forbidden, grpc_server: &forbidden, poll_interval: Duration::ZERO };
     for &(argv, expected) in cases {
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let exit_code = run_cli(os_args(argv), &mut stdout, &mut stderr, &cli_env);
@@ -174,12 +292,250 @@ fn test_duplicate_json_flags_removed() {
     assert!(NetsimArgs::try_parse_from(["netsim", "nfc", "list", "--json"]).unwrap().json);
 }
 
-#[test]
-fn test_global_json_flag_accepted_before_and_after_subcommand() {
-    for argv in [&["netsim", "--json", "devices"][..], &["netsim", "devices", "--json"][..]] {
-        let res = run_with_http_addr(argv, None);
-        assert_json_error(&res, ExitCode::FAILURE, 503, RpcStatus::Unavailable, None);
+fn run_with_single_ok(argv: &[&str], body: &str) -> CliOutput {
+    let server = StubHttpServer::start_one("200 OK", body);
+    let res = run_with_http_addr(argv, Some(server.addr()));
+    if res.exit_code == ExitCode::SUCCESS {
+        server.join();
     }
+    res
+}
+
+fn assert_continuous_flush_and_poll3_error(argv: &[&str], ok_body: &str) {
+    let err_body =
+        r#"{"error":{"code":503,"message":"daemon shutting down","status":"UNAVAILABLE"}}"#;
+    let server = StubHttpServer::start(&[
+        ("200 OK", ok_body),
+        ("200 OK", ok_body),
+        ("503 Service Unavailable", err_body),
+    ]);
+    let mut out = FlushRecordingWriter::default();
+    let (code, stderr) = run_with_writer(argv, Some(server.addr()), &mut out);
+    assert_eq!(code, ExitCode::FAILURE);
+    server.join();
+    assert!(out.buf.is_empty(), "expected no unflushed bytes, got: {:?}", out.buf);
+    let chunks: Vec<String> =
+        out.flushed_chunks.into_iter().map(|chunk| String::from_utf8(chunk).unwrap()).collect();
+    let expected_line = format!("{ok_body}\n");
+    assert_eq!(chunks, [expected_line.as_str(), expected_line.as_str()]);
+    let err = parse_single_line_error(&stderr);
+    assert_eq!(err.error.code, 503);
+    assert_eq!(err.error.status, RpcStatus::Unavailable);
+}
+
+fn assert_continuous_broken_pipe_exits_zero(
+    argv: &[&str],
+    ok_body: &str,
+    lines_before_close: usize,
+    expected_written: &str,
+) {
+    let server = StubHttpServer::start(&[("200 OK", ok_body), ("200 OK", ok_body)]);
+    let mut out = BrokenPipeWriter { lines_before_pipe_close: lines_before_close, written: vec![] };
+    let (code, stderr) = run_with_writer(argv, Some(server.addr()), &mut out);
+    assert_eq!(code, ExitCode::SUCCESS);
+    server.join();
+    assert_eq!(String::from_utf8(out.written).unwrap(), expected_written);
+    assert_eq!(stderr, "");
+}
+
+#[test]
+fn test_global_json_flag_before_subcommand() {
+    let body = serde_json::to_string(&VersionResponse { version: "0.3.92".to_string() }).unwrap();
+    let res = run_with_single_ok(&["netsim", "--json", "version"], &body);
+    assert_eq!(res.exit_code, ExitCode::SUCCESS);
+    assert_eq!(res.stdout, "{\"version\":\"0.3.92\"}\n");
+    assert_eq!(res.stderr, "");
+}
+
+#[test]
+fn test_global_json_flag_after_subcommand() {
+    let body = serde_json::to_string(&VersionResponse { version: "0.3.92".to_string() }).unwrap();
+    let res = run_with_single_ok(&["netsim", "version", "--json"], &body);
+    assert_eq!(res.exit_code, ExitCode::SUCCESS);
+    assert_eq!(res.stdout, "{\"version\":\"0.3.92\"}\n");
+    assert_eq!(res.stderr, "");
+}
+
+#[test]
+fn test_devices_json_byte_compatible() {
+    let body =
+        serde_json::to_string(&ListDeviceResponse { devices: vec![sample_device()] }).unwrap();
+    let res = run_with_single_ok(&["netsim", "devices", "--json"], &body);
+    assert_eq!(res.exit_code, ExitCode::SUCCESS);
+    assert_eq!(res.stdout, format!("{body}\n"));
+    assert_eq!(res.stderr, "");
+}
+
+#[test]
+fn test_nfc_list_json_compact_single_line_array() {
+    let mut chip = netsim_proto::model::Chip::new();
+    chip.id = 7;
+    chip.name = "nfc-chip".to_string();
+    let mut nfc = netsim_proto::model::chip::Radio::new();
+    nfc.state = Some(true);
+    chip.set_nfc(nfc);
+    let mut resp = GetStatusResponse::new();
+    resp.chips.push(chip);
+
+    let mut out = Vec::new();
+    write_nfc_status(&mut out, &resp, true).unwrap();
+    let stdout = String::from_utf8(out).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "expected 1 compact line, got: {stdout:?}");
+    let arr: Vec<serde_json::Value> = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["chip_id"], 7);
+    assert_eq!(arr[0]["name"], "nfc-chip");
+    assert_eq!(arr[0]["power"], "ON");
+}
+
+#[test]
+fn test_capture_list_json_emits_ten_fields_with_separate_serial() {
+    let body =
+        serde_json::to_string(&ListCaptureResponse { captures: vec![sample_capture()] }).unwrap();
+    let res = run_with_single_ok(&["netsim", "capture", "list", "--json"], &body);
+    assert_eq!(res.exit_code, ExitCode::SUCCESS);
+    assert_eq!(res.stderr, "");
+    let parsed: serde_json::Value = serde_json::from_str(res.stdout.trim()).unwrap();
+    let cap = &parsed["captures"][0];
+    assert_eq!(cap.as_object().unwrap().len(), 10);
+    assert_eq!(cap["chip_id"], 1001);
+    assert_eq!(cap["chip_kind"], "BLUETOOTH");
+    assert_eq!(cap["device_name"], "Pixel_9");
+    assert_eq!(cap["adb_serial"], "emulator-5554");
+    assert_eq!(cap["enabled"], true);
+    assert_eq!(cap["valid"], true);
+    assert_eq!(cap["records_written"], 42);
+    assert_eq!(cap["bytes_written"], 4096);
+    assert_eq!(cap["seconds"], 1_700_000_000);
+    assert_eq!(cap["nanos"], 123_000);
+}
+
+#[test]
+fn test_capture_list_json_empty_match() {
+    let body =
+        serde_json::to_string(&ListCaptureResponse { captures: vec![sample_capture()] }).unwrap();
+    let res = run_with_single_ok(&["netsim", "capture", "list", "none", "--json"], &body);
+    assert_eq!(res.exit_code, ExitCode::SUCCESS);
+    assert_eq!(res.stdout, "{\"captures\":[]}\n");
+    assert_eq!(res.stderr, "");
+}
+
+#[test]
+fn test_devices_continuous_json_flushes_and_fails_on_poll_three() {
+    let body =
+        serde_json::to_string(&ListDeviceResponse { devices: vec![sample_device()] }).unwrap();
+    assert_continuous_flush_and_poll3_error(&["netsim", "devices", "-c", "--json"], &body);
+}
+
+#[test]
+fn test_devices_continuous_json_broken_pipe_exits_zero() {
+    let body =
+        serde_json::to_string(&ListDeviceResponse { devices: vec![sample_device()] }).unwrap();
+    assert_continuous_broken_pipe_exits_zero(
+        &["netsim", "devices", "-c", "--json"],
+        &body,
+        1,
+        &format!("{body}\n"),
+    );
+}
+
+#[test]
+fn test_devices_continuous_text_broken_pipe_exits_zero() {
+    let body =
+        serde_json::to_string(&ListDeviceResponse { devices: vec![sample_device()] }).unwrap();
+    assert_continuous_broken_pipe_exits_zero(
+        &["netsim", "devices", "-c"],
+        &body,
+        1,
+        "Pixel_9 (emulator-5554) \n",
+    );
+}
+
+#[test]
+fn test_capture_list_continuous_json_flushes_and_fails_on_poll_three() {
+    let body =
+        serde_json::to_string(&ListCaptureResponse { captures: vec![sample_capture()] }).unwrap();
+    assert_continuous_flush_and_poll3_error(&["netsim", "capture", "list", "-c", "--json"], &body);
+}
+
+#[test]
+fn test_capture_list_continuous_json_broken_pipe_exits_zero() {
+    let body =
+        serde_json::to_string(&ListCaptureResponse { captures: vec![sample_capture()] }).unwrap();
+    assert_continuous_broken_pipe_exits_zero(
+        &["netsim", "capture", "list", "-c", "--json"],
+        &body,
+        1,
+        &format!("{body}\n"),
+    );
+}
+
+#[test]
+fn test_capture_list_continuous_text_broken_pipe_exits_zero() {
+    let body =
+        serde_json::to_string(&ListCaptureResponse { captures: vec![sample_capture()] }).unwrap();
+    let expected = concat!(
+        "List of Captures:\n",
+        "Device Name             | Chip Kind   | State    | Records |\n",
+        "Pixel_9 (emulator-5554) | BLUETOOTH   | on       |      42 |\n",
+    );
+    assert_continuous_broken_pipe_exits_zero(
+        &["netsim", "capture", "list", "-c"],
+        &body,
+        3,
+        expected,
+    );
+}
+
+#[test]
+fn test_stdout_non_broken_pipe_io_error_returns_500_json() {
+    let body = serde_json::to_string(&VersionResponse { version: "0.3.92".to_string() }).unwrap();
+    let server = StubHttpServer::start_one("200 OK", &body);
+    let mut out = FailingWriter(io::ErrorKind::PermissionDenied);
+    let (code, stderr) =
+        run_with_writer(&["netsim", "--json", "version"], Some(server.addr()), &mut out);
+    assert_eq!(code, ExitCode::FAILURE);
+    server.join();
+    let err = parse_single_line_error(&stderr);
+    assert_eq!(err.error.code, 500);
+    assert_eq!(err.error.status, RpcStatus::Internal);
+}
+
+#[test]
+fn test_version_text_default_unchanged() {
+    let body = serde_json::to_string(&VersionResponse { version: "0.3.92".to_string() }).unwrap();
+    let res = run_with_single_ok(&["netsim", "version"], &body);
+    assert_eq!(res.exit_code, ExitCode::SUCCESS);
+    assert_eq!(res.stdout, "Netsim version: 0.3.92\n");
+    assert_eq!(res.stderr, "");
+}
+
+#[test]
+fn test_devices_text_default_unchanged() {
+    let body =
+        serde_json::to_string(&ListDeviceResponse { devices: vec![sample_device()] }).unwrap();
+    let res = run_with_single_ok(&["netsim", "devices"], &body);
+    assert_eq!(res.exit_code, ExitCode::SUCCESS);
+    assert_eq!(res.stdout, "Pixel_9 (emulator-5554) \n");
+    assert_eq!(res.stderr, "");
+}
+
+#[test]
+fn test_capture_list_text_default_unchanged() {
+    let body =
+        serde_json::to_string(&ListCaptureResponse { captures: vec![sample_capture()] }).unwrap();
+    let res = run_with_single_ok(&["netsim", "capture", "list"], &body);
+    assert_eq!(res.exit_code, ExitCode::SUCCESS);
+    assert_eq!(
+        res.stdout,
+        concat!(
+            "List of Captures:\n",
+            "Device Name             | Chip Kind   | State    | Records |\n",
+            "Pixel_9 (emulator-5554) | BLUETOOTH   | on       |      42 |\n",
+        )
+    );
+    assert_eq!(res.stderr, "");
 }
 
 #[test]
@@ -212,9 +568,7 @@ fn test_early_legacy_grpc_commands_return_501_without_discovery() {
 
 #[test]
 fn test_interim_unmigrated_rest_commands_return_501_without_discovery() {
-    let cases: [(&[&str], &str); 14] = [
-        (&["netsim", "--json", "version"], "b/597801994"),
-        (&["netsim", "--json", "capture", "list"], "b/597801994"),
+    let cases: [(&[&str], &str); 12] = [
         (&["netsim", "--json", "radio", "wifi", "up", "dev"], "b/597802031"),
         (&["netsim", "--json", "move", "dev", "1", "2"], "b/597802031"),
         (&["netsim", "--json", "reset"], "b/597802031"),
@@ -259,7 +613,7 @@ fn test_early_binary_and_launcher_commands_return_400_without_side_effects() {
 
 #[test]
 fn test_missing_daemon_config_mutes_logs_and_returns_503() {
-    if maybe_run_child("missing_ini", &["netsim", "--json", "devices"]) {
+    if maybe_run_child("missing_ini", &["netsim", "--json", "capture", "list"]) {
         return;
     }
     let empty_dir = TempDirGuard::new("netsim_missing_ini_test");
@@ -276,7 +630,7 @@ fn test_missing_daemon_config_mutes_logs_and_returns_503() {
 
 #[test]
 fn test_unreachable_netsim_ini_probe_returns_503() {
-    if maybe_run_child("unreachable_ini", &["netsim", "--json", "devices"]) {
+    if maybe_run_child("unreachable_ini", &["netsim", "--json", "version"]) {
         return;
     }
     // Bind without listen() so discovery's 100ms probe deterministically fails.
@@ -319,7 +673,7 @@ fn test_http_read_timeout_returns_504() {
         let _ = done_rx.recv();
     });
 
-    let res = run_with_http_addr(&["netsim", "--json", "devices"], Some(&addr));
+    let res = run_with_http_addr(&["netsim", "--json", "version"], Some(&addr));
     let _ = done_tx.send(());
     server.join().unwrap();
 

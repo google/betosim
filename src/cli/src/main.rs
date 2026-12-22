@@ -30,6 +30,7 @@ mod gsm;
 #[cfg(test)]
 mod json_tests;
 mod nfc;
+mod output;
 mod requests;
 mod response;
 mod sms;
@@ -40,6 +41,7 @@ use std::{
     io::{self, Write},
     path::PathBuf,
     process::ExitCode,
+    time::Duration,
 };
 
 use args::NetsimArgs;
@@ -54,7 +56,9 @@ use netsim_proto::{
     cell_grpc::CellServiceClient, frontend_grpc::FrontendServiceClient,
     nfc_service_grpc::NfcServiceClient,
 };
-use netsim_rest_api::{CaptureInfo, CaptureUpdate, ListDeviceResponse, NetsimRestClient};
+use netsim_rest_api::{
+    CaptureInfo, CaptureUpdate, ListCaptureResponse, ListDeviceResponse, NetsimRestClient,
+};
 use tracing::error;
 
 use crate::{
@@ -62,6 +66,8 @@ use crate::{
     error::{Error, Result},
     grpc_client::{GrpcRequest, GrpcResponse},
 };
+
+const CONTINUOUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// helper function to send the Grpc request(s) and handle the response(s) per
 /// the given command
@@ -221,13 +227,17 @@ fn run_rest(
     resolve_http: impl FnOnce() -> Result<String>,
     verbose: bool,
     json: bool,
+    poll_interval: Duration,
     out: &mut impl Write,
 ) -> Option<Result<()>> {
     match command {
         args::Command::Version => with_rest(resolve_http, |rest| {
             let resp = rest.get_version().send_blocking()?;
-            println!("Netsim version: {}", resp.version);
-            Ok(())
+            if json {
+                output::write_json_line(out, &resp)
+            } else {
+                output::write_line(out, &format!("Netsim version: {}", resp.version))
+            }
         }),
         args::Command::Radio(cmd) => with_rest(resolve_http, |rest| {
             patch_device_by_name(rest, &cmd.name, &requests::radio_to_device_update(cmd)).map(
@@ -261,17 +271,13 @@ fn run_rest(
             with_rest(resolve_http, |rest| run_beacon_remove(cmd, rest, verbose))
         }
         args::Command::Devices(cmd) => with_rest(resolve_http, |rest| {
-            repeat(cmd.continuous, || {
+            output::repeat_with_interval(cmd.continuous, poll_interval, || {
                 let resp = rest.get_devices().send_blocking()?;
                 if json {
-                    let json = serde_json::to_string(&resp)
-                        .map_err(|e| Error::from(format!("JSON mapping error: {e}")))?;
-                    writeln!(out, "{json}")?;
+                    output::write_json_line(out, &resp)
                 } else {
-                    writeln!(out, "{}", resp.display(verbose))?;
+                    output::write_line(out, &resp.display(verbose).to_string())
                 }
-                out.flush()?;
-                Ok(())
             })
         }),
         args::Command::Reset => with_rest(resolve_http, |rest| {
@@ -298,10 +304,13 @@ fn run_rest(
             Ok(())
         }),
         args::Command::Capture(args::Capture::List(cmd)) => with_rest(resolve_http, |rest| {
-            repeat(cmd.continuous, || {
+            output::repeat_with_interval(cmd.continuous, poll_interval, || {
                 let captures = filtered_captures(rest, &cmd.patterns)?;
-                response::print_capture_list(&captures, &cmd.patterns, verbose);
-                Ok(())
+                if json {
+                    output::write_json_line(out, &ListCaptureResponse { captures })
+                } else {
+                    response::write_capture_list(out, &captures, &cmd.patterns, verbose)
+                }
             })
         }),
         args::Command::Capture(args::Capture::Patch(cmd)) => {
@@ -388,11 +397,16 @@ fn for_each_capture(
 struct CliEnv<'a> {
     http_server: &'a dyn Fn(u16) -> Option<String>,
     grpc_server: &'a dyn Fn(u16) -> Option<String>,
+    poll_interval: Duration,
 }
 
 impl Default for CliEnv<'static> {
     fn default() -> Self {
-        Self { http_server: &get_http_server_address, grpc_server: &get_server_address }
+        Self {
+            http_server: &get_http_server_address,
+            grpc_server: &get_server_address,
+            poll_interval: CONTINUOUS_POLL_INTERVAL,
+        }
     }
 }
 
@@ -434,7 +448,7 @@ fn run_cli(
     }
 
     match run_with_env(args, out, cli_env) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) | Err(Error::BrokenPipe) => ExitCode::SUCCESS,
         Err(error) => {
             if json {
                 error.write_json(err_out);
@@ -517,6 +531,7 @@ fn run_with_env(args: NetsimArgs, out: &mut impl Write, cli_env: &CliEnv<'_>) ->
         || resolve_server_addr(cli_env.http_server, instance_num, json, "HTTP"),
         verbose,
         json,
+        cli_env.poll_interval,
         out,
     ) {
         return result;
@@ -537,21 +552,15 @@ fn run_with_env(args: NetsimArgs, out: &mut impl Write, cli_env: &CliEnv<'_>) ->
             crate::sms::client::execute(cmd, &CellServiceClient::new(channel), verbose)
         }
         args::Command::Nfc(cmd) => {
-            crate::nfc::client::execute(&cmd, &NfcServiceClient::new(channel), verbose, json)
+            crate::nfc::client::execute(&cmd, &NfcServiceClient::new(channel), verbose, json, out)
         }
         command => perform_command(&command, FrontendServiceClient::new(channel), verbose),
     }
 }
 
 /// Runs `f` once, or once a second until it fails when `continuous` is set.
-fn repeat(continuous: bool, mut f: impl FnMut() -> Result<()>) -> Result<()> {
-    loop {
-        f()?;
-        if !continuous {
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_secs(1));
-    }
+fn repeat(continuous: bool, f: impl FnMut() -> Result<()>) -> Result<()> {
+    output::repeat_with_interval(continuous, CONTINUOUS_POLL_INTERVAL, f)
 }
 
 #[cfg(test)]

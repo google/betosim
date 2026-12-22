@@ -138,9 +138,6 @@ impl Command {
             Self::Beacon(Beacon::Create(BeaconCreate::Uwb(_))) => Err(Error::unimplemented(
                 "--json is not supported for legacy gRPC command 'beacon create uwb' (tracked in b/574092867)",
             )),
-            Self::Version | Self::Capture(Capture::List(_)) => Err(Error::unimplemented(
-                "--json is not yet implemented for this command (tracked in b/597801994)",
-            )),
             Self::Radio(_)
             | Self::Move(_)
             | Self::Reset
@@ -155,7 +152,10 @@ impl Command {
             ) => Err(Error::unimplemented(
                 "--json is not yet implemented for this command (tracked in b/597802031)",
             )),
-            Self::Devices(_) | Self::Nfc(NfcCommand::List { .. }) => Ok(()),
+            Self::Version
+            | Self::Devices(_)
+            | Self::Capture(Capture::List(_))
+            | Self::Nfc(NfcCommand::List { .. }) => Ok(()),
         }
     }
 }

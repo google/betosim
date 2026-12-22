@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::cmp::max;
+use std::{cmp::max, io::Write};
 
 use common::util::time_display::TimeDisplay;
 use netsim_model::ChipId;
@@ -185,17 +185,25 @@ fn format_capture_state(capture: &CaptureInfo) -> &'static str {
     }
 }
 
-pub fn print_capture_list(captures: &[CaptureInfo], patterns: &[String], verbose: bool) {
+pub fn write_capture_list(
+    out: &mut impl Write,
+    captures: &[CaptureInfo],
+    patterns: &[String],
+    verbose: bool,
+) -> crate::error::Result<()> {
     if captures.is_empty() {
         if verbose {
-            println!("No available Capture found.");
+            crate::output::write_line(out, "No available Capture found.")?;
         }
-        return;
+        return Ok(());
     }
     if patterns.is_empty() {
-        println!("List of Captures:");
+        crate::output::write_line(out, "List of Captures:")?;
     } else {
-        println!("List of Captures matching pattern(s) `{patterns:?}`:");
+        crate::output::write_line(
+            out,
+            &format!("List of Captures matching pattern(s) `{patterns:?}`:"),
+        )?;
     }
     // Create the header row and determine column widths
     let id_hdr = "ID";
@@ -217,44 +225,41 @@ pub fn print_capture_list(captures: &[CaptureInfo], patterns: &[String], verbose
     let records_width = column_width(records_hdr, |c| c.records_written.to_string().len());
     let size_width = column_width(size_hdr, |c| c.bytes_written.to_string().len());
     // Print header for capture list
-    println!(
-        "{}",
-        if verbose {
-            format!(
-                "{id_hdr:id_width$} | {name_hdr:name_width$} | {chipkind_hdr:chipkind_width$} | {state_hdr:state_width$} | {time_hdr:time_width$} | {records_hdr:records_width$} | {size_hdr:size_width$} |",
-            )
-        } else {
-            format!(
-                "{name_hdr:name_width$} | {chipkind_hdr:chipkind_width$} | {state_hdr:state_width$} | {records_hdr:records_width$} |"
-            )
-        }
-    );
+    let header = if verbose {
+        format!(
+            "{id_hdr:id_width$} | {name_hdr:name_width$} | {chipkind_hdr:chipkind_width$} | {state_hdr:state_width$} | {time_hdr:time_width$} | {records_hdr:records_width$} | {size_hdr:size_width$} |",
+        )
+    } else {
+        format!(
+            "{name_hdr:name_width$} | {chipkind_hdr:chipkind_width$} | {state_hdr:state_width$} | {records_hdr:records_width$} |"
+        )
+    };
+    crate::output::write_line(out, &header)?;
     // Print information of each Capture
     for capture in captures {
         let device_label = format_device_label(&capture.device_name, &capture.adb_serial);
         let chip_kind_str = capture.chip_kind.as_str();
         let state_str = format_capture_state(capture);
-        println!(
-            "{}",
-            if verbose {
-                format!(
-                    "{:id_width$} | {:name_width$} | {:chipkind_width$} | {:state_width$} | {:time_width$} | {:records_width$} | {:size_width$} |",
-                    capture.chip_id.0.to_string(),
-                    device_label,
-                    chip_kind_str,
-                    state_str,
-                    TimeDisplay::new(capture.seconds, capture.nanos as u32).utc_display_hms(),
-                    capture.records_written,
-                    capture.bytes_written,
-                )
-            } else {
-                format!(
-                    "{:name_width$} | {:chipkind_width$} | {:state_width$} | {:records_width$} |",
-                    device_label, chip_kind_str, state_str, capture.records_written,
-                )
-            }
-        );
+        let row = if verbose {
+            format!(
+                "{:id_width$} | {:name_width$} | {:chipkind_width$} | {:state_width$} | {:time_width$} | {:records_width$} | {:size_width$} |",
+                capture.chip_id.0.to_string(),
+                device_label,
+                chip_kind_str,
+                state_str,
+                TimeDisplay::new(capture.seconds, capture.nanos as u32).utc_display_hms(),
+                capture.records_written,
+                capture.bytes_written,
+            )
+        } else {
+            format!(
+                "{:name_width$} | {:chipkind_width$} | {:state_width$} | {:records_width$} |",
+                device_label, chip_kind_str, state_str, capture.records_written,
+            )
+        };
+        crate::output::write_line(out, &row)?;
     }
+    Ok(())
 }
 
 pub fn filter_captures(captures: &mut Vec<CaptureInfo>, keys: &[String]) {

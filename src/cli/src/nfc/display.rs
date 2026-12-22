@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::io::Write;
+
 use netsim_proto::nfc_service::{
     GetStatusResponse, PollResponse, SendApduResponse, SetPowerResponse,
 };
 
-use crate::error::Result;
+use crate::{error::Result, output};
 
 fn get_power_status(chip: &netsim_proto::model::Chip) -> &'static str {
     if let Some(netsim_proto::model::chip::Chip::Nfc(nfc)) = chip.chip.as_ref() {
@@ -26,7 +28,7 @@ fn get_power_status(chip: &netsim_proto::model::Chip) -> &'static str {
     }
 }
 
-pub fn print_status(resp: &GetStatusResponse, json: bool) -> Result<()> {
+pub fn write_status(out: &mut impl Write, resp: &GetStatusResponse, json: bool) -> Result<()> {
     if json {
         let mut chips_json = Vec::new();
         for chip in &resp.chips {
@@ -36,12 +38,15 @@ pub fn print_status(resp: &GetStatusResponse, json: bool) -> Result<()> {
                 "power": get_power_status(chip)
             }));
         }
-        println!("{}", serde_json::to_string_pretty(&chips_json)?);
+        output::write_json_line(out, &chips_json)?;
     } else {
-        println!("{:<10} {:<20} {:<10}", "CHIP_ID", "NAME", "POWER");
-        println!("{}", "-".repeat(42));
+        output::write_line(out, &format!("{:<10} {:<20} {:<10}", "CHIP_ID", "NAME", "POWER"))?;
+        output::write_line(out, &"-".repeat(42))?;
         for chip in &resp.chips {
-            println!("{:<10} {:<20} {:<10}", chip.id, chip.name, get_power_status(chip));
+            output::write_line(
+                out,
+                &format!("{:<10} {:<20} {:<10}", chip.id, chip.name, get_power_status(chip)),
+            )?;
         }
     }
     Ok(())

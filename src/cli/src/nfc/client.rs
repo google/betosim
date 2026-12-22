@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::io::Write;
+
 use futures_util::StreamExt;
 use netsim_proto::{
     nfc_service::{GetStatusRequest, PollRequest, SendApduRequest, SetPowerRequest},
@@ -26,6 +28,7 @@ pub fn execute(
     client: &NfcServiceClient,
     _verbose: bool,
     json: bool,
+    out: &mut impl Write,
 ) -> Result<()> {
     match cmd {
         NfcCommand::List { chip_id } => {
@@ -34,7 +37,7 @@ pub fn execute(
                 req.chip_id = *id;
             }
             let resp = client.get_status(&req)?;
-            display::print_status(&resp, json)?;
+            display::write_status(out, &resp, json)?;
         }
         NfcCommand::Poll { chip_id } => {
             let mut req = PollRequest::new();
