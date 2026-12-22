@@ -27,7 +27,7 @@ actor-framework = { path = "../actor-framework" }
 anyhow = "1"
 async-trait = "0.1"
 bytes = "1"
-casimir = { git = "https://github.com/google/casimir.git", rev = "742d8da7a88065e9d39cd7b750996bcf2dbb2467" }
+casimir = { package = "casimir-nfc", git = "https://github.com/google/casimir.git", rev = "742d8da7a88065e9d39cd7b750996bcf2dbb2467" }
 device-actor = { path = "../device-actor" }
 device-api = { path = "../device-api" }
 futures = "0.3"
