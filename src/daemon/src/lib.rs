@@ -49,3 +49,5 @@ pub use casimir_rf::testing as casimir_rf_testing;
 use common::util::netsim_logger::isolated_error_stats;
 pub use ini_file::{IniFile, IniFileAccess, IniFileInitialized};
 pub use netsimd::{NetsimDaemon, RunResult, StartUpMode, run};
+#[cfg(feature = "testing")]
+pub use version::get_version;

@@ -72,6 +72,7 @@ const SUBPROCESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const CHILD_TEST_PASS_MARKER: &str = "1 passed; 0 failed";
 const REDACTED_WIFI_PASSWORD_FIELD: &str = r#"wifi_password: "<redacted>""#;
 const ARTIFACTS_PATH_LOG_MARKER: &str = "netsim artifacts path:";
+const VERSION_LOG_MARKER: &str = "Netsim Version: ";
 const SCRUBBED_ENV_VARS: &[&str] = &[
     "RUST_LOG",
     "NETSIM_INSTANCE",
@@ -190,12 +191,13 @@ impl IsolatedChildOutput {
     }
 
     /// Then `netsimd_temp_dir()` exists without log files, piped stdout passed,
-    /// and child stderr logs startup with `secret` redacted.
+    /// and child stderr logs startup and one full version line with `secret` redacted.
     pub fn then_logtostderr_writes_redacted_stderr_without_log_files(&self, secret: &str) {
         self.then_netsimd_temp_dir_exists();
         self.then_no_log_files_created();
         self.then_stdout_contains(CHILD_TEST_PASS_MARKER);
         self.then_stderr_logs_info("netsim startup");
+        assert_single_version_log(&self.stderr, "child stderr");
         assert_redacts_secret(&self.stderr, secret, "child stderr");
     }
 
@@ -215,8 +217,9 @@ impl IsolatedChildOutput {
     }
 
     /// Then `stdout_filename` captures the pass marker while piped stdout does not,
-    /// and `stderr_filename` logs the artifacts path with `secret` redacted while
-    /// piped stderr leaks neither the artifacts path nor `secret`.
+    /// and `stderr_filename` logs the artifacts path, one full version line, and
+    /// redacted `secret` while piped stderr keeps one pre-redirection version line
+    /// and leaks neither the artifacts path nor `secret`.
     pub fn then_redirected_logs_written(
         &self,
         stdout_filename: &str,
@@ -263,7 +266,9 @@ impl IsolatedChildOutput {
             ARTIFACTS_PATH_LOG_MARKER,
             &stderr_log_source,
         );
+        assert_single_version_log(&stderr_log, &stderr_log_source);
         assert_redacts_secret(&stderr_log, secret, &stderr_log_source);
+        assert_single_version_log(&self.stderr, "child stderr");
         assert!(
             !self.stderr.contains(ARTIFACTS_PATH_LOG_MARKER),
             "Expected stderr to redirect to {stderr_log_source} instead of child stderr pipe, got:\n{}",
@@ -378,6 +383,29 @@ fn assert_has_log_line(log_text: &str, level_prefix: &str, expected_message: &st
             .lines()
             .any(|line| line.starts_with(level_prefix) && line.contains(expected_message)),
         "Expected {source} line starting with {level_prefix:?} containing {expected_message:?}, got:\n{log_text}",
+    );
+}
+
+fn assert_single_version_log(log_text: &str, source: &str) {
+    let expected = format!(
+        "{VERSION_LOG_MARKER}{}, OS: {}, Arch: {}",
+        daemon::get_version(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    );
+    let version_lines: Vec<&str> = log_text
+        .lines()
+        .filter(|line| line.starts_with("netsim I ") && line.contains(VERSION_LOG_MARKER))
+        .collect();
+    let [version_line] = version_lines.as_slice() else {
+        panic!(
+            "Expected exactly one {VERSION_LOG_MARKER:?} INFO line in {source}, got {}:\n{log_text}",
+            version_lines.len(),
+        );
+    };
+    assert!(
+        version_line.ends_with(&expected),
+        "Expected {source} version line to end with {expected:?}, got {version_line:?}",
     );
 }
 

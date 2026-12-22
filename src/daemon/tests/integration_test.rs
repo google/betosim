@@ -269,7 +269,7 @@ fn test_long_verbose_flag_enables_debug_logs() {
 ///   Given netsimd invoked with --no-shutdown --wifi-password secret-pass-probe and no -l flag
 ///   When NetsimDaemon starts as the default instance
 ///   Then netsim_stdout.log captures the pass marker while piped stdout does not
-///   And netsim_stderr.log captures the artifacts path with the wifi password redacted
+///   And netsim_stderr.log captures the artifacts path, full version, and redacted wifi password
 #[test]
 fn test_default_log_redirection_writes_stdout_and_stderr_logs() {
     // Given default log redirection (logtostderr unset) with --wifi-password
@@ -283,7 +283,7 @@ fn test_default_log_redirection_writes_stdout_and_stderr_logs() {
         return;
     };
 
-    // Then netsim_stdout.log and netsim_stderr.log receive redirected output with redacted args
+    // Then netsim_stdout.log and netsim_stderr.log receive redirected output with version and redacted args
     output.then_redirected_logs_written(
         "netsim_stdout.log",
         "netsim_stderr.log",

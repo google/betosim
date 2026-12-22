@@ -638,12 +638,7 @@ impl NetsimDaemon {
 
         platform::preflight_check(&args)?;
 
-        info!(
-            "Netsim Version: {}, OS: {}, Arch: {}",
-            get_version(),
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        );
+        Self::log_version();
 
         let mut attempts = 0;
         let mut stale_eviction_attempted = false;
@@ -709,6 +704,15 @@ impl NetsimDaemon {
         }
     }
 
+    fn log_version() {
+        info!(
+            "Netsim Version: {}, OS: {}, Arch: {}",
+            get_version(),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+    }
+
     pub(crate) fn redirect_daemon_logs(args: &Args, connector_instance: Option<u16>) {
         if !args.logtostderr {
             if let Err(error) =
@@ -717,10 +721,11 @@ impl NetsimDaemon {
                 error!(code = err::Code::StdStreamRedirectFailed as u32, ?error);
             }
 
-            // Duplicating the previous two logs to be included in
-            // netsim_stderr.log
+            // Emit startup metadata after redirecting so netsim_stderr.log (or
+            // the instance/connector stderr log) includes it.
             info!("netsim artifacts path: {:?}", netsimd_temp_dir());
             info!("{}", args.format_for_log());
+            Self::log_version();
         }
     }
 
