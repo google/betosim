@@ -13,13 +13,13 @@
 // limitations under the License.
 
 use actor_framework::ResourceClient;
+use ap::{ApConfig, ApDownlinkFrame, ApId, ApPatch, ApState, SharedKeyStore};
 use futures::TryFutureExt;
 use netsim_model::{ClientError, Position};
 
 use crate::{
-    ap_actor::{ApActor, ApActorUpdate, ApReq, ApState, ApUpdate},
+    ap_actor::{ApActor, ApReq},
     model_adapter::to_ap_position,
-    types::{ApConfig, ApDownlinkFrame, ApId},
 };
 
 #[cfg(feature = "testing")]
@@ -71,7 +71,7 @@ impl ApClient {
         &self,
         stream: std::pin::Pin<Box<dyn tokio_stream::Stream<Item = bytes::Bytes> + Sync + Send>>,
         sink: tokio::sync::mpsc::UnboundedSender<ApDownlinkFrame>,
-        shared_keys: std::sync::Arc<super::shared::SharedKeyStore>,
+        shared_keys: std::sync::Arc<SharedKeyStore>,
         beacon_interval: std::time::Duration,
     ) -> Result<(), ClientError> {
         #[cfg(feature = "testing")]
@@ -125,15 +125,7 @@ impl ApClient {
         ssid: Option<String>,
         position: Option<Position>,
     ) -> Result<ApState, ClientError> {
-        let patch = ApActorUpdate {
-            position: position.map(to_ap_position),
-            enabled: None,
-            ap_update: Some(ApUpdate {
-                ssid: ssid.clone(),
-                channel: None,
-                force_disconnect: Vec::new(),
-            }),
-        };
+        let patch = ApPatch { position: position.map(to_ap_position), ssid, ..ApPatch::default() };
         self.client.update(ApId(id), patch).err_into::<ClientError>().await
     }
 
@@ -146,16 +138,12 @@ impl ApClient {
         force_disconnect: Option<Vec<String>>,
         enabled: Option<bool>,
     ) -> Result<ApState, ClientError> {
-        let force_disconnect_macs = force_disconnect.unwrap_or_default();
-
-        let patch = ApActorUpdate {
+        let patch = ApPatch {
             position: None,
             enabled,
-            ap_update: Some(ApUpdate {
-                ssid: ssid.clone(),
-                channel,
-                force_disconnect: force_disconnect_macs,
-            }),
+            ssid,
+            channel,
+            force_disconnect: force_disconnect.unwrap_or_default(),
         };
         self.client.update(ApId(id), patch).err_into::<ClientError>().await
     }

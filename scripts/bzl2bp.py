@@ -56,8 +56,8 @@ EXACT_DEP_MAPPING = {
     "//:netsim_link_layer_packets_rust_gen": (
         "rootcanal_link_layer_packets_rust_gen"
     ),
-    ":ap_actor_cxx": "libnetsim_next_ap_actor_cxx",
-    ":hostap_crypto_shim": "libnetsim_next_ap_actor_cxx",
+    ":ap_cxx": "libnetsim_next_ap_cxx",
+    ":hostap_crypto_shim": "libnetsim_next_ap_cxx",
     "@boringssl//:crypto": "libcrypto",
 }
 
@@ -247,7 +247,7 @@ def redirect_dep_to_testing(d):
   return d
 
 
-STATIC_LIB_OVERRIDES = {"libnetsim_next_ap_actor_cxx"}
+STATIC_LIB_OVERRIDES = {"libnetsim_next_ap_cxx"}
 SHARED_LIB_OVERRIDES = {"lib_rootcanal_ffi", "libcrypto"}
 PLATFORM_RUSTLIBS = {
     "netsimd": ["libcommand_fds"],
@@ -294,6 +294,7 @@ ALLOWED_TESTING_TARGETS = {
     "uwb-actor",
     "wifi",
     "wifi-actor",
+    "ap",
     "ap-actor",
     "slirp",
     "slirp-actor",
@@ -393,10 +394,7 @@ def rust_test(*args, **kwargs):
     ):
       return
 
-  if (
-      "libnetsim_next_ap_actor_cxx" in static_libs
-      and "libcrypto" not in shared_libs
-  ):
+  if "libnetsim_next_ap_cxx" in static_libs and "libcrypto" not in shared_libs:
     shared_libs.append("libcrypto")
 
   tgt_dict = {
@@ -520,10 +518,7 @@ def netsim_rust_library(
     features.extend(crate_features)
   features = sorted(list(set(features)))
 
-  if (
-      "libnetsim_next_ap_actor_cxx" in static_libs
-      and "libcrypto" not in shared_libs
-  ):
+  if "libnetsim_next_ap_cxx" in static_libs and "libcrypto" not in shared_libs:
     shared_libs.append("libcrypto")
 
   # 1. Main Library Target
@@ -561,7 +556,7 @@ def netsim_rust_library(
       testing_rustlibs.append(lib)
 
   if (
-      "libnetsim_next_ap_actor_cxx" in testing_static_libs
+      "libnetsim_next_ap_cxx" in testing_static_libs
       and "libcrypto" not in testing_shared_libs
   ):
     testing_shared_libs.append("libcrypto")
@@ -633,7 +628,7 @@ def netsim_rust_library(
     )
 
     if (
-        "libnetsim_next_ap_actor_cxx" in inline_test_static_libs
+        "libnetsim_next_ap_cxx" in inline_test_static_libs
         and "libcrypto" not in inline_test_shared_libs
     ):
       inline_test_shared_libs.append("libcrypto")
@@ -724,7 +719,7 @@ def netsim_rust_library(
       )
 
       if (
-          "libnetsim_next_ap_actor_cxx" in integration_test_static_libs
+          "libnetsim_next_ap_cxx" in integration_test_static_libs
           and "libcrypto" not in integration_test_shared_libs
       ):
         integration_test_shared_libs.append("libcrypto")
@@ -932,7 +927,7 @@ def rust_cxx_bridge(name, src=None, deps=None, **kwargs):
 def cc_library_static(name, srcs=None, hdrs=None, deps=None, **kwargs):
   package_name = CURRENT_REL_PATH.strip("/")
   module_name = package_name.replace("-", "_")
-  if name.startswith(module_name) or name == "ap_actor_cxx":
+  if name.startswith(module_name):
     target_name = f"libnetsim_next_{name.replace('-', '_')}"
   else:
     target_name = f"libnetsim_next_{module_name}_{name.replace('-', '_')}"
@@ -950,11 +945,11 @@ def cc_library_static(name, srcs=None, hdrs=None, deps=None, **kwargs):
       else:
         srcs_content.append(s)
 
-  if package_name == "ap-actor":
-    target_name = "libnetsim_next_ap_actor_cxx"
+  if package_name == "ap":
+    target_name = "libnetsim_next_ap_cxx"
     srcs_content = [
         "src/crypto_ffi.cc",
-        ":libnetsim_next_ap_actor_bridge_code",
+        ":libnetsim_next_ap_bridge_code",
     ]
 
   for existing in soong_targets:

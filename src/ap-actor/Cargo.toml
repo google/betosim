@@ -23,36 +23,29 @@ name = "integration_test"
 path = "tests/mod.rs"
 
 [dependencies]
-cxx = "1.0"
-netsim-packets = { path = "../packets" }
-parking_lot = "0.12"
-thiserror = "1.0"
-tracing = "0.1"
-
 actor-framework = { path = "../actor-framework" }
-aes = "0.8.4"
-async-trait = "0.1"
+ap = { path = "../ap" }
 bytes = "1"
-ccm = "0.5.0"
 futures = "0.3"
 netsim-model = { path = "../model" }
+netsim-packets = { path = "../packets" }
+thiserror = "1.0"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
-zerocopy = { version = "0.8", features = ["derive"] }
-
-[build-dependencies]
-boringssl-src = "0.6"
-cxx-build = "1.0"
+tracing = "0.1"
 
 [dev-dependencies]
 ap-actor = { path = ".", features = ["testing"] }
-common = { package = "netsim-common", path = "../common" }
+common = { package = "netsim-common", path = "../common", features = [
+  "testing",
+] }
 netsim-testing = { path = "../testing", features = ["testing"] }
 rand = "0.9"
 tracing-subscriber = "0.3"
+zerocopy = { version = "0.8", features = ["derive"] }
 
 [features]
-testing = ["actor-framework/testing"]
+testing = ["actor-framework/testing", "ap/testing"]
 
 [lints]
 workspace = true

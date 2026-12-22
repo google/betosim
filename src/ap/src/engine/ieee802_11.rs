@@ -24,10 +24,10 @@ use netsim_packets::{
 use tracing::{debug, error, info, warn};
 use zerocopy::{FromBytes, IntoBytes, U16};
 
+use super::state::ApState;
 use crate::{
-    ApState,
-    core_error::ApError,
     eap_auth::{EapAuthenticator, EapOutput},
+    error::ApError,
     sae::SaeStateMachine,
     shared::SharedKeyStore,
     types::WifiMode,
@@ -264,7 +264,7 @@ impl Ieee80211Manager {
             Ok(f) => f,
             Err(error) => {
                 warn!(
-                    code = crate::core_err::Code::FrameDecodeFailed as u32,
+                    code = crate::err::Code::FrameDecodeFailed as u32,
                     %error,
                     "ApActor: Failed to decode 802.11 frame"
                 );
@@ -343,8 +343,12 @@ impl Ieee80211Manager {
             "ApActor: Received unintercepted FTM Request from {src}; falling back to 0 ps \
              responder"
         );
-        let frames =
-            crate::ftm::FtmResponder::handle_ftm_request(ap, src, FALLBACK_INITIAL_DIALOG_TOKEN);
+        let frames = crate::ftm::FtmResponder::handle_ftm_request(
+            ap.config.bssid,
+            src,
+            FALLBACK_INITIAL_DIALOG_TOKEN,
+            ap.next_seq_control(),
+        );
         Some(frames.iter().map(|frame| bytes::Bytes::copy_from_slice(frame)).collect())
     }
 
@@ -377,7 +381,7 @@ impl Ieee80211Manager {
         // Mgmt Header is usually 24 bytes (FC+Duration+3Addr+SC)
         let Some(body) = raw_frame.get(24..) else {
             warn!(
-                code = crate::core_err::Code::AuthFrameTooShort as u32,
+                code = crate::err::Code::AuthFrameTooShort as u32,
                 "ApActor: Auth frame too short"
             );
             return Ok(vec![]);
@@ -385,7 +389,7 @@ impl Ieee80211Manager {
 
         let Ok((fixed, _)) = AuthenticationFixedFields::read_from_prefix(body) else {
             warn!(
-                code = crate::core_err::Code::AuthFixedFieldsInvalid as u32,
+                code = crate::err::Code::AuthFixedFieldsInvalid as u32,
                 "ApActor: Auth frame fixed fields invalid"
             );
             return Ok(vec![]);
@@ -409,7 +413,7 @@ impl Ieee80211Manager {
         if alg == 3 {
             if !ap.config.sae {
                 warn!(
-                    code = crate::core_err::Code::AuthSaeNotEnabled as u32,
+                    code = crate::err::Code::AuthSaeNotEnabled as u32,
                     "ApActor: SAE requested but not enabled"
                 );
                 // Should return Auth reject? (Status 13 - not supported alg?)
@@ -433,7 +437,7 @@ impl Ieee80211Manager {
 
             let Some(sae_payload) = body.get(6..) else {
                 warn!(
-                    code = crate::core_err::Code::AuthSaePayloadMissing as u32,
+                    code = crate::err::Code::AuthSaePayloadMissing as u32,
                     "ApActor: Auth frame missing SAE payload"
                 );
                 return Ok(vec![]);
@@ -828,7 +832,7 @@ impl Ieee80211Manager {
         if eapol_type == EAPOL_TYPE_START {
             if !ap.config.enterprise_enabled {
                 warn!(
-                    code = crate::core_err::Code::EapolStartEnterpriseDisabled as u32,
+                    code = crate::err::Code::EapolStartEnterpriseDisabled as u32,
                     "ApActor: Received EAPOL-Start but enterprise not enabled"
                 );
                 return Ok(vec![]);
@@ -848,7 +852,7 @@ impl Ieee80211Manager {
                 }
                 Err(error) => {
                     error!(
-                        code = crate::core_err::Code::EapStartFailed as u32,
+                        code = crate::err::Code::EapStartFailed as u32,
                         ?error,
                         "ApActor: Failed to start EAP"
                     );
@@ -896,11 +900,7 @@ impl Ieee80211Manager {
                     return Ok(frames);
                 }
                 Err(error) => {
-                    warn!(
-                        code = crate::core_err::Code::EapHandleFailed as u32,
-                        ?error,
-                        "EAP Error"
-                    );
+                    warn!(code = crate::err::Code::EapHandleFailed as u32, ?error, "EAP Error");
                     return Ok(vec![]);
                 }
             }
@@ -915,7 +915,7 @@ impl Ieee80211Manager {
 
             let Ok(outputs) = wpa.handle_eapol(payload) else {
                 warn!(
-                    code = crate::core_err::Code::WpaHandleEapolFailed as u32,
+                    code = crate::err::Code::WpaHandleEapolFailed as u32,
                     "ApActor: WPA handle_eapol failed"
                 );
                 return Ok(vec![]);
@@ -1171,7 +1171,7 @@ mod tests {
         use common::util::netsim_logger::{ErrorStatsLayer, ErrorStatsTable};
         use tracing_subscriber::layer::SubscriberExt;
 
-        use crate::core_err::Code;
+        use crate::err::Code;
 
         let table = Arc::new(ErrorStatsTable::new());
         let subscriber =
@@ -1209,7 +1209,7 @@ mod tests {
                 _ctx: tracing_subscriber::layer::Context<'_, S>,
             ) {
                 let meta = event.metadata();
-                if meta.target().starts_with("ap_actor") && *meta.level() <= tracing::Level::WARN {
+                if meta.target().starts_with("ap") && *meta.level() <= tracing::Level::WARN {
                     self.0.fetch_add(1, Ordering::Relaxed);
                 }
             }

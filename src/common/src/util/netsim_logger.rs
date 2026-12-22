@@ -209,7 +209,7 @@ pub fn default_error_code_for_target(target: &str) -> u32 {
             BLUETOOTH
         }
         "wifi" | "wifi_actor" => WIFI,
-        "ap_actor" | "hostapd_rs" => AP,
+        "ap" | "ap_actor" | "hostapd_rs" => AP,
         "nfc_actor" => NFC,
         "casimir" => NFC_CASIMIR,
         "uwb_actor" => UWB,
@@ -969,6 +969,7 @@ mod tests {
         assert_eq!(default_error_code_for_target("hci_server"), 50000);
         assert_eq!(default_error_code_for_target("wifi::medium"), 60000);
         assert_eq!(default_error_code_for_target("wifi_actor::stats"), 60000);
+        assert_eq!(default_error_code_for_target("ap::engine"), 70000);
         assert_eq!(default_error_code_for_target("ap_actor::hostapd"), 70000);
         assert_eq!(default_error_code_for_target("nfc_actor::actor"), 80000);
         assert_eq!(default_error_code_for_target("casimir::controller"), 88000);

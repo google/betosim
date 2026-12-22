@@ -12,13 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use ap::{ApConfig, ApState, DEFAULT_AP_BSSID, Position, WifiMode, ZERO_BSSID};
 use netsim_model::{Ap, ApCreate};
 use netsim_packets::MacAddr;
-
-use crate::{
-    ap_actor::ApState,
-    types::{ApConfig, DEFAULT_AP_BSSID, Position, WifiMode, ZERO_BSSID},
-};
 
 pub fn to_ap_position(pos: netsim_model::Position) -> Position {
     Position { x: pos.x, y: pos.y, z: pos.z }
@@ -129,8 +125,9 @@ pub fn ap_state_to_model(state: ApState) -> Ap {
 mod tests {
     use std::time::Duration;
 
+    use ap::{ApId, DEFAULT_WIFI_SSID};
+
     use super::*;
-    use crate::types::{ApId, DEFAULT_WIFI_SSID};
 
     #[test]
     fn test_default_ssid_matches_model() {

@@ -16,6 +16,7 @@
 resolver = "3"
 members = [
   "actor-framework",
+  "ap",
   "ap-actor",
   "bluetooth-actor",
   "capture-actor",
@@ -53,6 +54,7 @@ members = [
 ]
 default-members = [
   "actor-framework",
+  "ap",
   "ap-actor",
   "bluetooth-actor",
   "capture-actor",

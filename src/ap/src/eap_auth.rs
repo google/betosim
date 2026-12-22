@@ -18,7 +18,7 @@ use netsim_packets::{
 };
 use zerocopy::{FromBytes, IntoBytes};
 
-use crate::core_error::ApError;
+use crate::error::ApError;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum EapState {

@@ -28,7 +28,7 @@ use zerocopy::IntoBytes;
 
 use crate::{
     ffi::{AesCcmDecrypt, AesCcmEncrypt},
-    types::{ApId, Position},
+    types::{ApConfig, ApId, Position},
 };
 
 const CCMP_HDR_LEN: usize = 8;
@@ -92,6 +92,12 @@ pub struct ApStationInfo {
     pub bssid: MacAddress,
     pub position: Position,
     pub channel: u8,
+}
+
+impl ApStationInfo {
+    pub const fn from_config(id: ApId, config: &ApConfig) -> Self {
+        Self { id, bssid: config.bssid, position: config.position, channel: config.channel }
+    }
 }
 
 #[derive(Clone)]
@@ -970,7 +976,7 @@ impl SharedKeyStore {
         let mut out_plain = Vec::with_capacity(data.len() - CCMP_MIC_LEN);
         if !AesCcmDecrypt(&tk, &nonce, &aad, data, &mut out_plain, CCMP_MIC_LEN) {
             error!(
-                code = crate::core_err::Code::CcmpDecryptFailed as u32,
+                code = crate::err::Code::CcmpDecryptFailed as u32,
                 "CCMP DECRYPT FAILED! hdr_len: {}, msg_len: {}, aad_len: {}",
                 hdr_len,
                 data.len(),
@@ -1217,7 +1223,7 @@ mod tests {
 
     #[test]
     fn test_try_decrypt_corrupted_ciphertext_records_error_stats() {
-        use crate::core_err::Code;
+        use crate::err::Code;
 
         // Given
         let store = SharedKeyStore::new();
@@ -1713,7 +1719,7 @@ mod tests {
 
     #[test]
     fn test_session_for_rejects_mismatched_bssid_on_encrypt_and_decrypt() {
-        use crate::core_err::Code;
+        use crate::err::Code;
 
         // Given
         let store = associated_store();

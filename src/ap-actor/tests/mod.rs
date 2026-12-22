@@ -17,7 +17,6 @@ mod ap_control_test;
 mod association_test;
 mod beacon_test;
 mod creation_test;
-mod crypto_test;
 mod deauth_test;
 mod eap_auth_test;
 mod error_stats_test;

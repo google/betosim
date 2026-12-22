@@ -71,7 +71,7 @@ pub const DEFAULT_AP_ID: ApId = ApId(0);
 /// Precomputed BSSID for the built-in default AP (ID 0).
 pub const EXPECTED_DEFAULT_AP_BSSID: MacAddr = DEFAULT_AP_ID.bssid();
 
-const DEFAULT_BEACON_INTERVAL_TUS: u16 = 200;
+pub const DEFAULT_BEACON_INTERVAL_TUS: u16 = 200;
 const DEFAULT_DTIM_PERIOD: u8 = 2;
 
 /// 3D coordinates in meters for an Access Point.
@@ -166,6 +166,12 @@ pub struct ApConfig {
     pub mac_acl_list: Vec<MacAddr>,
     pub ftm_responder_enabled: bool,
     pub position: Position,
+}
+
+impl ApConfig {
+    pub const fn is_secure(&self) -> bool {
+        self.wpa_passphrase.is_some()
+    }
 }
 
 impl Default for ApConfig {

@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use ap_actor::{Position, WifiMode};
+use std::time::Duration;
+
+use ap_actor::{ApConfig, Position, WifiMode};
 use netsim_packets::MacAddr;
 
 use crate::world::ApWorld;
@@ -342,4 +344,49 @@ async fn test_delete_duplicate_bssid_restores_surviving_ap_state() {
     world.client.destroy_ap(2).await.unwrap();
     assert_eq!(world.shared_keys.get_bssid_freq(&bssid), Some(2412));
     assert!(!world.shared_keys.requires_controlled_port(&bssid));
+}
+
+/// Scenario: Resetting the AP service after a default AP channel change preserves the
+/// frequency tagged on an already-queued deauth frame while restoring the shared table.
+#[tokio::test]
+async fn test_reset_after_default_ap_channel_update_preserves_queued_deauth_freq() {
+    // Given: A registered default AP on channel 1 with an associated station.
+    let mut world = ApWorld::new().await;
+    let bssid = ap_actor::expected_default_ap_bssid();
+    world.create_default_ap(ApConfig { bssid, channel: 1, ..ApConfig::default() }).await;
+    let sta_mac = "02:00:00:00:00:44";
+    world.given_station_is_associated(sta_mac).await;
+
+    // When: The default AP switches to channel 36, disconnects the station, and resets.
+    world.client.update_ap_config(0, None, Some(36), None, None).await.unwrap();
+    world.when_disconnect_is_requested_for(sta_mac).await;
+    world.when_ap_service_is_reset().await;
+
+    // Then: SharedKeyStore returns to 2412 MHz while the queued deauth still carries 5180 MHz.
+    assert_eq!(world.shared_keys.get_bssid_freq(&bssid), Some(2412));
+    world.then_single_queued_deauth_has_freq(5180);
+}
+
+/// Scenario: Associating a WPA2 station schedules delayed EAPOL M1 before a slow beacon tick.
+#[tokio::test]
+async fn test_wpa2_eapol_m1_scheduled_before_slow_beacon_interval() {
+    // Given: A WPA2 AP with a 1 s beacon interval whose initial beacon has been consumed.
+    let mut world = ApWorld::new().await;
+    world
+        .given_a_registered_ap_with_wpa_and_interval(
+            "SlowBeaconWpa",
+            "CorrectPassword",
+            Duration::from_secs(1),
+        )
+        .await;
+    world.then_beacon_is_received("SlowBeaconWpa").await;
+
+    // When: A station associates with the AP.
+    let sta_mac_str = "02:00:00:00:00:55";
+    let sta_mac: MacAddr = sta_mac_str.parse().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+    world.given_station_is_associated(sta_mac_str).await;
+
+    // Then: EAPOL M1 arrives at its 150 ms deadline well before the next 1 s beacon.
+    world.then_station_receives_eapol_before(sta_mac, deadline).await;
 }

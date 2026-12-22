@@ -29,13 +29,13 @@ pub enum ApError {
     Internal(Box<dyn std::error::Error + Send + Sync>),
 }
 
-impl From<crate::core_error::ApError> for ApError {
-    fn from(err: crate::core_error::ApError) -> Self {
+impl From<ap::ApError> for ApError {
+    fn from(err: ap::ApError) -> Self {
         match err {
-            crate::core_error::ApError::ApNotFound(id) => Self::ApNotFound(id.into()),
-            crate::core_error::ApError::ApAlreadyExists(id) => Self::ApAlreadyExists(id.into()),
-            crate::core_error::ApError::InvalidFrame => Self::InvalidFrame,
-            crate::core_error::ApError::Internal(inner) => Self::Internal(inner),
+            ap::ApError::ApNotFound(id) => Self::ApNotFound(id.into()),
+            ap::ApError::ApAlreadyExists(id) => Self::ApAlreadyExists(id.into()),
+            ap::ApError::InvalidFrame => Self::InvalidFrame,
+            ap::ApError::Internal(inner) => Self::Internal(inner),
         }
     }
 }
@@ -44,8 +44,9 @@ impl From<crate::core_error::ApError> for ApError {
 mod tests {
     use std::io;
 
+    use ap::{ApError as CoreApError, ApId};
+
     use super::*;
-    use crate::{core_error::ApError as CoreApError, types::ApId};
 
     #[test]
     fn test_from_core_ap_error_preserves_all_variants() {

@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use ap_actor::{core_err::Code as CoreCode, err::Code};
+use ap::err::Code as CoreCode;
+use ap_actor::err::Code;
 
 use crate::world::ApWorld;
 

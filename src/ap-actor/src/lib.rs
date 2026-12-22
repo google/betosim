@@ -12,45 +12,34 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![deny(unsafe_code)]
+
 mod ap_actor;
 mod ap_client;
-pub mod core_err;
-mod core_error;
-mod eap_auth;
 pub mod err;
 mod error;
-#[doc(hidden)]
-pub mod ffi;
-mod ftm;
-mod ieee802_11;
 mod lifecycle;
 mod model_adapter;
-mod rsn;
-mod sae;
 mod service;
-mod shared;
-mod types;
-mod wpa_auth;
 
 use actor_framework::ResourceActor;
+#[doc(hidden)]
+pub use ap::ffi;
+pub use ap::{
+    ApConfig, ApDownlinkFrame, ApId, ApState, ApStationInfo, DEFAULT_AP_BSSID, DownlinkPortAction,
+    EXPECTED_DEFAULT_AP_BSSID, HostedRxPolicy, MAX_BUFFERED_FRAMES_PER_STATION,
+    PortAuthorizedEvent, Position, SaeStateMachine, SharedKeyStore, WifiMode, channel_to_freq,
+    expected_default_ap_bssid,
+};
 
 pub use crate::{
-    ap_actor::{ApActor, ApState},
+    ap_actor::ApActor,
     ap_client::ApClient,
     error::ApError,
     model_adapter::{ap_config_from_create, ap_state_to_model, to_ap_position},
-    sae::SaeStateMachine,
-    shared::{
-        ApStationInfo, DownlinkPortAction, HostedRxPolicy, MAX_BUFFERED_FRAMES_PER_STATION,
-        PortAuthorizedEvent, SharedKeyStore,
-    },
-    types::{
-        ApConfig, ApDownlinkFrame, ApId, DEFAULT_AP_BSSID, EXPECTED_DEFAULT_AP_BSSID, Position,
-        WifiMode, channel_to_freq, expected_default_ap_bssid,
-    },
 };
 
-/// Creates a new ApActor and returns the runner and a client.
+/// Creates a new `ApActor` and returns the runner and a client.
 ///
 /// The runner must be spawned on a runtime.
 pub fn new() -> (ResourceActor<ApActor>, ApClient) {

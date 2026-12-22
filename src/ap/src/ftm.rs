@@ -14,11 +14,9 @@
 
 use netsim_packets::{
     FRAME_CONTROL_ACTION, FTM_ACTION_FRAME_LEN, FrameControl, MacAddr, MacHeader3Addr,
-    build_ftm_response_frames,
+    SequenceControl, build_ftm_response_frames,
 };
 use zerocopy::U16;
-
-use crate::ap_actor::ApState;
 
 /// Flight time in picoseconds reported by the direct `ApActor` fallback when
 /// `wifi-actor` medium position state is unavailable.
@@ -45,17 +43,18 @@ impl FtmResponder {
     /// `FtmResponder` is the 0 ps fallback for direct `ApActor` frames when
     /// `wifi-actor` medium position state is unavailable.
     pub fn handle_ftm_request(
-        ap: &mut ApState,
+        bssid: MacAddr,
         src: MacAddr,
         dialog_token: u8,
+        sequence_control: SequenceControl,
     ) -> [[u8; FTM_ACTION_FRAME_LEN]; 2] {
         let header = MacHeader3Addr {
             frame_control: FrameControl::new(FRAME_CONTROL_ACTION),
             duration_id: U16::new(0),
             addr1: src,
-            addr2: ap.config.bssid,
-            addr3: ap.config.bssid,
-            sequence_control: ap.next_seq_control(),
+            addr2: bssid,
+            addr3: bssid,
+            sequence_control,
         };
 
         build_ftm_response_frames(&header, dialog_token, FALLBACK_FLIGHT_TIME_PS)
@@ -64,8 +63,6 @@ impl FtmResponder {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use netsim_packets::{
         ActionHeader, FineTimingMeasurement, SIFS_DURATION_PICOSECONDS, category,
         decode_timestamp_48bit, public_action,
@@ -73,17 +70,18 @@ mod tests {
     use zerocopy::FromBytes;
 
     use super::*;
-    use crate::types::{ApConfig, ApId};
 
     fn parse_ftm_frame(
         frame: &[u8],
         expected_da: MacAddr,
         expected_bssid: MacAddr,
+        expected_sc: SequenceControl,
     ) -> FineTimingMeasurement {
         let (mac, payload) = MacHeader3Addr::ref_from_prefix(frame).expect("valid MacHeader3Addr");
         assert_eq!(mac.addr1, expected_da);
         assert_eq!(mac.addr2, expected_bssid);
         assert_eq!(mac.addr3, expected_bssid);
+        assert_eq!(mac.sequence_control.field, expected_sc.field);
         let (action, rest) = ActionHeader::ref_from_prefix(payload).expect("valid ActionHeader");
         assert_eq!(action.category, category::PUBLIC);
         assert_eq!(action.action, public_action::FINE_TIMING_MEASUREMENT);
@@ -95,19 +93,21 @@ mod tests {
 
     #[test]
     fn test_handle_ftm_request() {
-        let mut ap = ApState::new(ApId(1), ApConfig::default(), Duration::ZERO, 0);
+        let bssid = MacAddr::new([0x02, 0x15, 0xb2, 0x00, 0x00, 0x01]);
         let src = MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
         const DIALOG_TOKEN: u8 = 42;
+        let expected_sc = SequenceControl::new(7 << 4);
 
-        let [frame_1, frame_2] = FtmResponder::handle_ftm_request(&mut ap, src, DIALOG_TOKEN);
+        let [frame_1, frame_2] =
+            FtmResponder::handle_ftm_request(bssid, src, DIALOG_TOKEN, expected_sc);
 
-        let ftm_1 = parse_ftm_frame(&frame_1, src, ap.config.bssid);
+        let ftm_1 = parse_ftm_frame(&frame_1, src, bssid, expected_sc);
         assert_eq!(ftm_1.dialog_token, DIALOG_TOKEN);
         assert_eq!(ftm_1.follow_up_dialog_token, 0);
         assert_eq!(decode_timestamp_48bit(&ftm_1.tod), 0);
         assert_eq!(decode_timestamp_48bit(&ftm_1.toa), 0);
 
-        let ftm_2 = parse_ftm_frame(&frame_2, src, ap.config.bssid);
+        let ftm_2 = parse_ftm_frame(&frame_2, src, bssid, expected_sc);
         assert_eq!(ftm_2.dialog_token, 0);
         assert_eq!(ftm_2.follow_up_dialog_token, DIALOG_TOKEN);
         let tod = decode_timestamp_48bit(&ftm_2.tod);

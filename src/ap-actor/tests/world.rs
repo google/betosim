@@ -148,6 +148,15 @@ impl ApWorld {
     }
 
     async fn register_ap_channels(&mut self, id: u32, bssid: MacAddr) {
+        self.register_ap_channels_with_interval(id, bssid, Duration::from_millis(100)).await;
+    }
+
+    async fn register_ap_channels_with_interval(
+        &mut self,
+        id: u32,
+        bssid: MacAddr,
+        beacon_interval: Duration,
+    ) {
         self.ap_bssid = bssid;
         self.ap_id = Some(id);
 
@@ -157,7 +166,7 @@ impl ApWorld {
 
             let stream = Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(rx_for_ap));
             self.client
-                .register(stream, tx_from_ap, self.shared_keys.clone(), Duration::from_millis(100))
+                .register(stream, tx_from_ap, self.shared_keys.clone(), beacon_interval)
                 .await
                 .expect("Failed to register");
             self.tx_to_ap = Some(tx_to_ap);
@@ -187,6 +196,20 @@ impl ApWorld {
     }
 
     pub async fn given_a_registered_ap_with_wpa(&mut self, ssid: &str, passphrase: &str) {
+        self.given_a_registered_ap_with_wpa_and_interval(
+            ssid,
+            passphrase,
+            Duration::from_millis(100),
+        )
+        .await;
+    }
+
+    pub async fn given_a_registered_ap_with_wpa_and_interval(
+        &mut self,
+        ssid: &str,
+        passphrase: &str,
+        beacon_interval: Duration,
+    ) {
         info!("Given a registered AP '{}' with WPA", ssid);
         let wpa_passphrase =
             if passphrase.is_empty() { None } else { Some(passphrase.to_string()) };
@@ -196,7 +219,42 @@ impl ApWorld {
             wpa_passphrase,
             ..Self::base_config(ssid, "02:00:00:00:00:01")
         };
-        self.given_a_registered_ap_with_config(config).await;
+        let bssid = config.bssid;
+        let id = self.given_extra_ap(config).await;
+        self.register_ap_channels_with_interval(id.0, bssid, beacon_interval).await;
+    }
+
+    pub async fn then_station_receives_eapol_before(
+        &mut self,
+        sta_mac: MacAddr,
+        deadline: tokio::time::Instant,
+    ) {
+        let rx = self.rx_from_ap.as_mut().expect("AP registered");
+        loop {
+            let downlink = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("expected EAPOL frame before deadline")
+                .expect("downlink channel closed");
+            if Ieee80211::decode(&downlink.frame).is_ok_and(|f| {
+                f.is_data() && f.get_addr1() == sta_mac && f.is_eapol().unwrap_or(false)
+            }) {
+                break;
+            }
+        }
+    }
+
+    pub fn then_single_queued_deauth_has_freq(&mut self, expected_freq_mhz: u32) {
+        let rx = self.rx_from_ap.as_mut().expect("AP registered");
+        let mut deauths = Vec::new();
+        while let Ok(downlink) = rx.try_recv() {
+            if Ieee80211::decode(&downlink.frame)
+                .is_ok_and(|f| f.is_mgmt() && f.stype() == management_subtype::DEAUTHENTICATION)
+            {
+                deauths.push(downlink);
+            }
+        }
+        let [deauth] = deauths.try_into().expect("expected 1 queued deauth frame");
+        assert_eq!(deauth.freq_mhz, Some(expected_freq_mhz));
     }
 
     pub async fn given_a_wifi6_ap(&mut self, ssid: &str) {

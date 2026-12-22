@@ -49,9 +49,8 @@ mod tests {
     ];
 
     #[test]
-    fn test_codes_disjoint_from_core_and_in_band() {
-        let core_codes: HashSet<u32> =
-            crate::core_err::ALL_CODES.iter().map(|&c| c as u32).collect();
+    fn test_codes_disjoint_from_ap_and_in_band() {
+        let ap_codes: HashSet<u32> = ap::err::ALL_CODES.iter().map(|&c| c as u32).collect();
         for &code in ALL_CODES {
             match code {
                 Code::DelayedFrameSinkClosed
@@ -63,7 +62,7 @@ mod tests {
             let val = code as u32;
             assert!((70_001..=79_999).contains(&val), "{code:?} ({val}) out of AP band");
             assert!((val % 1000) < 500, "{code:?} ({val}) out of ap-actor sub-band (+000..=+499)");
-            assert!(!core_codes.contains(&val), "{code:?} ({val}) collides with core_err::Code");
+            assert!(!ap_codes.contains(&val), "{code:?} ({val}) collides with ap::err::Code");
         }
     }
 }

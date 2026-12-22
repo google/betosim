@@ -103,8 +103,18 @@ class RunLsanTestsTest(unittest.TestCase):
       self.assertEqual(rc, 0)
       cmd = mock_run.call_args.args[0]
       self.assertEqual(
-          cmd[-7:],
-          ["--offline", "-p", "rootcanal", "-p", "ap-actor", "-p", "daemon"],
+          cmd[-9:],
+          [
+              "--offline",
+              "-p",
+              "rootcanal",
+              "-p",
+              "ap",
+              "-p",
+              "ap-actor",
+              "-p",
+              "daemon",
+          ],
       )
 
   def test_runner_command_propagates_env_to_subprocess(self):

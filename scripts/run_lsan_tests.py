@@ -27,7 +27,7 @@ import subprocess
 import sys
 
 _HOST_ARCH = platform.machine()
-DEFAULT_CRATES = ("rootcanal", "ap-actor", "daemon")
+DEFAULT_CRATES = ("rootcanal", "ap", "ap-actor", "daemon")
 DEFAULT_LSAN_LIB = f"/usr/lib/{_HOST_ARCH}-linux-gnu/liblsan.so.0"
 DEFAULT_LSAN_OPTIONS = "print_suppressions=0"
 RUNNER_ENV_VAR = f"CARGO_TARGET_{_HOST_ARCH.upper()}_UNKNOWN_LINUX_GNU_RUNNER"
