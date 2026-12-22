@@ -73,7 +73,6 @@ NETSIM_CLIPPY_LINTS = {
     "default_trait_access": "allow",
     "doc_markdown": "allow",
     "enum_glob_use": "allow",
-    "implicit_hasher": "allow",
     "ip_constant": "allow",
     "items_after_statements": "allow",
     "manual_assert": "allow",

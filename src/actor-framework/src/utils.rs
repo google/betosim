@@ -17,15 +17,19 @@
 //! This module provides helper functions to reduce boilerplate in
 //! `ActorService` implementations.
 
-use std::{collections::HashMap, hash::Hash};
+use std::{
+    collections::HashMap,
+    hash::{BuildHasher, Hash},
+};
 
 /// Default implementation for `handle_get`.
 ///
 /// Returns a clone of the entity if it exists in the map.
-pub fn handle_get_default<K, V>(map: &HashMap<K, V>, id: &K) -> Option<V>
+pub fn handle_get_default<K, V, S>(map: &HashMap<K, V, S>, id: &K) -> Option<V>
 where
     K: Hash + Eq,
     V: Clone,
+    S: BuildHasher,
 {
     map.get(id).cloned()
 }
@@ -33,7 +37,7 @@ where
 /// Default implementation for `handle_list`.
 ///
 /// Returns a vector of all entities in the map.
-pub fn handle_list_default<K, V>(map: &HashMap<K, V>) -> Vec<V>
+pub fn handle_list_default<K, V, S>(map: &HashMap<K, V, S>) -> Vec<V>
 where
     V: Clone,
 {
@@ -43,7 +47,7 @@ where
 /// Default implementation for `handle_list` with mapping.
 ///
 /// Returns a vector of mapped entities.
-pub fn handle_list_map<K, V, R, F>(map: &HashMap<K, V>, f: F) -> Vec<R>
+pub fn handle_list_map<K, V, S, R, F>(map: &HashMap<K, V, S>, f: F) -> Vec<R>
 where
     F: Fn(&V) -> R,
 {
