@@ -66,6 +66,12 @@ NETSIM_CLIPPY_LINTS = {
     "unreachable": "deny",
     "unwrap_in_result": "deny",
     "unwrap_used": "deny",
+    # Permanent team-policy clippy::pedantic exemptions (b/596354232)
+    "missing_errors_doc": "allow",
+    "must_use_candidate": "allow",
+    "similar_names": "allow",
+    "too_many_lines": "allow",
+    "wildcard_imports": "allow",
     # Temporary clippy::pedantic exemptions (b/596354232)
     "cast_possible_truncation": "allow",
     "cast_precision_loss": "allow",
@@ -77,20 +83,15 @@ NETSIM_CLIPPY_LINTS = {
     "items_after_statements": "allow",
     "manual_assert": "allow",
     "many_single_char_names": "allow",
-    "missing_errors_doc": "allow",
     "missing_panics_doc": "allow",
-    "must_use_candidate": "allow",
     "needless_pass_by_value": "allow",
     "return_self_not_must_use": "allow",
-    "similar_names": "allow",
     "struct_excessive_bools": "allow",
     "struct_field_names": "allow",
-    "too_many_lines": "allow",
     "trivially_copy_pass_by_ref": "allow",
     "unnecessary_wraps": "allow",
     "unreadable_literal": "allow",
     "unused_self": "allow",
-    "wildcard_imports": "allow",
 }
 
 # buildifier: disable=unsorted-dict-items
