@@ -290,7 +290,7 @@ impl Rootcanal {
     #[cfg(test)]
     fn get_controller_ids(&self) -> Vec<ControllerId> {
         let mut keys: Vec<ControllerId> = self.controllers.lock().keys().copied().collect();
-        keys.sort();
+        keys.sort_unstable();
         keys
     }
 
