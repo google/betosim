@@ -539,6 +539,80 @@ class UtilsStandaloneTest(unittest.TestCase):
     self.assertIn("--config=standalone", configs)
     self.assertNotIn("--config=hermetic", configs)
 
+  def test_get_bazel_path_respects_explicit_aosp_override(self):
+    other_aosp = self.tmp_root / "other_aosp"
+    _create_in_tree_marker(other_aosp)
+    os_name = platform.system().lower()
+    bazel_name = "bazel.exe" if os_name == "windows" else "bazel"
+    prebuilt = (
+        other_aosp / "prebuilts" / "bazel" / f"{os_name}-x86_64" / bazel_name
+    )
+    prebuilt.parent.mkdir(parents=True)
+    prebuilt.write_text("", encoding="utf-8")
+    with mock.patch.object(utils, "AOSP_ROOT", self.tmp_root / "standalone"):
+      self.assertEqual(utils.get_bazel_path(other_aosp), prebuilt)
+
+  def test_get_bazel_build_configs_respects_explicit_standalone_aosp(self):
+    standalone_root = self.tmp_root / "other_standalone"
+    standalone_root.mkdir()
+    with self._patched_config_env(
+        system="Linux", machine="aarch64", in_tree=True
+    ):
+      configs = utils.get_bazel_build_configs(
+          _make_args(target="linux-aarch64"), {}, aosp=standalone_root
+      )
+    self.assertIn("--config=standalone", configs)
+
+  def test_get_bazel_path_standalone_aosp_falls_back_to_path(self):
+    in_tree_root = self.tmp_root / "in_tree_default"
+    _create_in_tree_marker(in_tree_root)
+    standalone_root = self.tmp_root / "standalone_override"
+    standalone_root.mkdir()
+    stub = _create_executable_stub(self.tmp_root / "bin", "bazel")
+    with (
+        mock.patch.object(utils, "AOSP_ROOT", in_tree_root),
+        mock.patch.dict(os.environ, {"PATH": str(stub.parent)}, clear=False),
+    ):
+      self.assertEqual(utils.get_bazel_path(standalone_root), stub.absolute())
+
+  def test_get_bazel_path_in_tree_aosp_missing_prebuilt_raises(self):
+    in_tree_root = self.tmp_root / "in_tree_override"
+    _create_in_tree_marker(in_tree_root)
+    stub = _create_executable_stub(self.tmp_root / "bin", "bazel")
+    with (
+        mock.patch.object(utils, "AOSP_ROOT", self.tmp_root / "standalone"),
+        mock.patch.dict(os.environ, {"PATH": str(stub.parent)}, clear=False),
+        self.assertRaisesRegex(FileNotFoundError, "In-tree Bazel binary"),
+    ):
+      utils.get_bazel_path(in_tree_root)
+
+  def test_get_bazel_build_configs_uses_sdk_from_explicit_aosp(self):
+    other_aosp = self.tmp_root / "sdk_aosp"
+    _create_in_tree_marker(other_aosp)
+    sdk = (
+        other_aosp
+        / "prebuilts"
+        / "android-emulator-build"
+        / "system-images"
+        / "android-sdk"
+        / "linux"
+    )
+    (sdk / "platforms").mkdir(parents=True)
+    (sdk / "build-tools").mkdir(parents=True)
+    env: Dict[str, str] = {}
+    with (
+        mock.patch.object(utils, "AOSP_ROOT", self.tmp_root / "empty"),
+        mock.patch.object(
+            utils.platform, "system", autospec=True, return_value="Linux"
+        ),
+        mock.patch.dict(os.environ, {}, clear=False),
+    ):
+      os.environ.pop("ANDROID_HOME", None)
+      utils.get_bazel_build_configs(
+          _make_args(target=None), env, aosp=other_aosp
+      )
+    self.assertEqual(env.get("ANDROID_HOME"), str(sdk))
+
 
 class EnvironmentStandaloneTest(unittest.TestCase):
 

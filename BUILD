@@ -297,6 +297,8 @@ py_test(
 py_test(
     name = "wifi_rx_bench_test",
     srcs = [
+        "scripts/time_formatter.py",
+        "scripts/utils.py",
         "scripts/wifi_rx_bench.py",
         "scripts/wifi_rx_bench_test.py",
     ],

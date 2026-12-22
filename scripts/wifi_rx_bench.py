@@ -21,23 +21,39 @@ import argparse
 from collections.abc import Iterator, Sequence
 import contextlib
 import fractions
-import json
 import math
 import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import statistics
 import subprocess
 import sys
 import tempfile
 from typing import NamedTuple
 
+import utils
+
+BAZEL_SHUTDOWN_TIMEOUT_S = 60
+BAZEL_TEST_TARGET = "//src/wifi-actor:integration-test"
 BENCH_TEST_NAME = "run_rx_packet_path_benchmarks"
-CARGO_TEST_TARGET = "integration_test"
+# rules_rust places rust_test binaries under a hashed test-<id>/ directory, so
+# query DefaultInfo instead of hardcoding a bazel-bin path.
+CQUERY_EXECUTABLE_EXPR = (
+    "providers(target)['DefaultInfo'].files_to_run.executable.path"
+)
 HIGHER_IS_BETTER_UNITS = frozenset({"kops"})
 METRIC_PREFIX = "METRIC\t"
 TSV_HEADER = "round\tarm\tmetric\tunit\tvalue\n"
+
+
+class BazelConfig(NamedTuple):
+  binary: Path
+  startup_opts: tuple[str, ...]
+  build_configs: tuple[str, ...]
+  env: dict[str, str]
+  jobs: int | None = None
 
 
 class MetricRow(NamedTuple):
@@ -257,25 +273,102 @@ def format_summary(
   return "\n".join(lines)
 
 
-def extract_test_executable(
-    cargo_json_stdout: str, target_name: str = CARGO_TEST_TARGET
-) -> Path:
-  """Extracts the compiled Rust test executable path from Cargo JSON output."""
-  exe: Path | None = None
-  for line in cargo_json_stdout.splitlines():
-    if not line.startswith("{"):
-      continue
-    art = json.loads(line)
-    if art.get("reason") == "compiler-artifact" and art.get("executable"):
-      if art.get("target", {}).get("name") == target_name:
-        exe = Path(art["executable"])
-  if exe is None:
-    raise RuntimeError(f"Cargo emitted no executable for {target_name!r}")
-  return exe
+def extract_test_executable(cquery_stdout: str, exec_root: Path) -> Path:
+  """Resolves the single executable path printed by `bazel cquery`."""
+  lines = [line.strip() for line in cquery_stdout.splitlines() if line.strip()]
+  if len(lines) != 1:
+    raise RuntimeError(
+        f"Expected 1 executable for {BAZEL_TEST_TARGET}, got {lines!r}"
+    )
+  return exec_root / lines[0]
+
+
+def _aosp_lookup_root(repo_dir: Path) -> Path:
+  """Returns the candidate Android tree root two levels above repo_dir."""
+  # Avoid returning None so utils helpers never fall back to this script's tree.
+  return repo_dir.parents[1] if len(repo_dir.parents) >= 2 else repo_dir
+
+
+def _bazel_startup_options(output_base: Path) -> tuple[str, ...]:
+  """Uses a dedicated output_base while keeping any shared install_base."""
+  opts = [f"--output_base={output_base}"]
+  for opt in utils.get_bazel_startup_options():
+    if not opt.startswith("--output_base="):
+      opts.append(opt)
+  return tuple(opts)
+
+
+def _is_junction(path: Path) -> bool:
+  """Returns True for Windows NTFS directory junctions (Python 3.10+)."""
+  isjunction = getattr(os.path, "isjunction", None)
+  if isjunction is not None:
+    return bool(isjunction(path))
+  tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
+  if tag is None:
+    return False
+  try:
+    return getattr(os.lstat(path), "st_reparse_tag", 0) == tag
+  except OSError:
+    return False
+
+
+def _add_owner_mode(path: Path, bits: int) -> None:
+  try:
+    if _is_junction(path):
+      return
+    st = os.lstat(path)
+    if not stat.S_ISLNK(st.st_mode) and (st.st_mode & bits) != bits:
+      os.chmod(path, st.st_mode | bits)
+  except OSError:
+    pass
+
+
+def _rmtree_readonly(path: Path) -> None:
+  """Removes a tree of read-only files without traversing links or junctions."""
+  if path.is_symlink():
+    path.unlink(missing_ok=True)
+    return
+  if _is_junction(path):
+    with contextlib.suppress(OSError):
+      path.rmdir()
+    if _is_junction(path):
+      print(f"Warning: failed to remove {path}", file=sys.stderr)
+    return
+  if not path.exists():
+    return
+  _add_owner_mode(path, stat.S_IRWXU)
+  for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+    # Bazel creates NTFS junctions for directory links on Windows; os.walk
+    # followlinks=False only skips symlinks, so prune and unlink junctions here.
+    kept: list[str] = []
+    for name in dirnames:
+      child = Path(dirpath, name)
+      if _is_junction(child):
+        with contextlib.suppress(OSError):
+          child.rmdir()
+      else:
+        _add_owner_mode(child, stat.S_IRWXU)
+        kept.append(name)
+    dirnames[:] = kept
+    if os.name == "nt":
+      # POSIX unlink only checks the parent directory; skipping files avoids
+      # mutating mode bits on hardlinked files.
+      for name in filenames:
+        _add_owner_mode(Path(dirpath, name), stat.S_IWUSR)
+  shutil.rmtree(path, ignore_errors=True)
+  if path.exists():
+    print(f"Warning: failed to remove {path}", file=sys.stderr)
 
 
 def _run(cmd: Sequence[str], **kwargs) -> subprocess.CompletedProcess[str]:
-  return subprocess.run(cmd, capture_output=True, text=True, **kwargs)
+  return subprocess.run(
+      cmd,
+      capture_output=True,
+      text=True,
+      encoding="utf-8",
+      errors="replace",
+      **kwargs,
+  )
 
 
 def _git(repo: Path, *args: str, check: bool = True):
@@ -290,17 +383,65 @@ def _resolve_commit(repo: Path, rev: str) -> str:
 
 
 @contextlib.contextmanager
-def _detached_worktree(repo: Path, work_dir: Path, rev: str) -> Iterator[Path]:
+def _detached_worktree(
+    repo: Path, work_dir: Path, rev: str, *, in_tree: bool = False
+) -> Iterator[Path]:
   """Creates a detached Git worktree and always removes it on exit."""
-  wt_dir = work_dir / "wt"
-  _git(repo, "worktree", "add", "--detach", str(wt_dir), rev)
+  if in_tree:
+    # In-tree Bazel configs resolve the Android tree root via ../../.
+    wt_dir = Path(
+        tempfile.mkdtemp(prefix=".netsim_wifi_rx_bench_", dir=repo.parent)
+    )
+  else:
+    wt_dir = work_dir / "wt"
+  try:
+    _git(repo, "worktree", "add", "--detach", str(wt_dir), rev)
+  except BaseException:
+    _rmtree_readonly(wt_dir)
+    with contextlib.suppress(OSError):
+      _git(repo, "worktree", "prune", check=False)
+    raise
   try:
     yield wt_dir
   finally:
     proc = _git(repo, "worktree", "remove", "--force", str(wt_dir), check=False)
-    if proc.returncode != 0 and wt_dir.exists():
-      shutil.rmtree(wt_dir, ignore_errors=True)
+    if proc.returncode != 0 or wt_dir.exists():
+      _rmtree_readonly(wt_dir)
       _git(repo, "worktree", "prune", check=False)
+
+
+def _run_bazel(
+    bazel: BazelConfig,
+    wt_dir: Path,
+    subcmd: str,
+    *extra_args: str,
+    label: str,
+) -> str:
+  cmd = [str(bazel.binary), *bazel.startup_opts, subcmd, *extra_args]
+  proc = _run(cmd, env=bazel.env, cwd=wt_dir)
+  if proc.returncode != 0:
+    detail = proc.stderr.strip() or proc.stdout.strip()
+    raise RuntimeError(f"bazel {subcmd} ({label}):\n{detail}")
+  return proc.stdout
+
+
+def _shutdown_bazel(
+    bazel: BazelConfig, wt_dir: Path, output_base: Path
+) -> None:
+  """Stops the temporary Bazel server without masking an earlier error."""
+  if not output_base.exists():
+    return
+  cmd = [str(bazel.binary), *bazel.startup_opts, "shutdown"]
+  try:
+    proc = _run(
+        cmd, env=bazel.env, cwd=wt_dir, timeout=BAZEL_SHUTDOWN_TIMEOUT_S
+    )
+  except (OSError, subprocess.TimeoutExpired) as err:
+    print(f"Warning: bazel shutdown failed: {err}", file=sys.stderr)
+    return
+  if proc.returncode != 0:
+    detail = proc.stderr.strip() or proc.stdout.strip()
+    print(f"Warning: bazel shutdown failed: {detail}", file=sys.stderr)
 
 
 def build_benchmark_binary(
@@ -308,57 +449,65 @@ def build_benchmark_binary(
     commit: str,
     label: str,
     work_dir: Path,
-    args: argparse.Namespace,
-) -> tuple[Path, Path]:
+    bazel: BazelConfig,
+) -> Path:
   """Builds the release wifi-actor integration test binary for one revision."""
   print(f">>> Building {label} ({commit[:12]})...", flush=True)
   _git(wt_dir, "checkout", "--force", "--detach", commit)
-  tag = commit[:16]
-  target_dir, bins_dir = work_dir / "target", work_dir / "bins"
-  libs_dir = work_dir / f"libs_{tag}"
+  build_args = [
+      "--experimental_convenience_symlinks=ignore",
+      *bazel.build_configs,
+  ]
+  if bazel.jobs is not None:
+    build_args.append(f"--jobs={bazel.jobs}")
+  _run_bazel(
+      bazel, wt_dir, "build", *build_args, BAZEL_TEST_TARGET, label=label
+  )
+  cquery_out = _run_bazel(
+      bazel,
+      wt_dir,
+      "cquery",
+      "--output=starlark",
+      f"--starlark:expr={CQUERY_EXECUTABLE_EXPR}",
+      *bazel.build_configs,
+      BAZEL_TEST_TARGET,
+      label=label,
+  )
+  info_out = _run_bazel(
+      bazel,
+      wt_dir,
+      "info",
+      *bazel.build_configs,
+      "execution_root",
+      label=label,
+  )
+  exec_root_str = info_out.strip()
+  if not exec_root_str:
+    raise RuntimeError(f"bazel info execution_root ({label}) returned empty")
+  src_exe = extract_test_executable(cquery_out, Path(exec_root_str))
+  if not src_exe.is_file():
+    raise FileNotFoundError(f"Built benchmark binary not found: {src_exe}")
+  bins_dir = work_dir / "bins"
   bins_dir.mkdir(parents=True, exist_ok=True)
-  env = {**os.environ, "CARGO_TARGET_DIR": str(target_dir)}
-  if args.cargo_lockfile is not None:
-    shutil.copy2(
-        Path(args.cargo_lockfile).resolve(), wt_dir / "src" / "Cargo.lock"
-    )
-  cmd = ["cargo", "test", "--release", "-j", str(args.cargo_jobs)]
-  cmd += ["--manifest-path", str(wt_dir / "src" / "Cargo.toml")]
-  cmd += ["-p", "wifi-actor", "--test", CARGO_TEST_TARGET, "--no-run"]
-  cmd.append("--message-format=json")
-  if args.cargo_offline:
-    cmd.insert(2, "--offline")
-  proc = _run(cmd, env=env, cwd=wt_dir / "src")
-  if proc.returncode != 0:
-    raise RuntimeError(f"cargo build ({label}):\n{proc.stderr.strip()}")
-  src_exe = extract_test_executable(proc.stdout)
-  dest_exe = bins_dir / f"bench_{tag}{src_exe.suffix}"
+  dest_exe = bins_dir / f"bench_{commit[:16]}{src_exe.suffix}"
   shutil.copy2(src_exe, dest_exe)
-  deps_dir = target_dir / "release" / "deps"
-  for e in deps_dir.iterdir() if deps_dir.is_dir() else ():
-    if e.name.endswith((".so", ".dylib")) or ".so." in e.name:
-      libs_dir.mkdir(parents=True, exist_ok=True)
-      shutil.copy2(e, libs_dir / e.name, follow_symlinks=False)
-  return dest_exe, libs_dir
+  # Bazel outputs are read-only (0555); allow owner write for tempdir cleanup.
+  dest_exe.chmod(dest_exe.stat().st_mode | stat.S_IWUSR | stat.S_IXUSR)
+  return dest_exe
 
 
 def run_benchmark_arm(
-    arm_paths: tuple[Path, Path],
+    binary: Path,
     round_num: int,
     arm_lbl: str,
     args: argparse.Namespace,
 ) -> list[MetricRow]:
   """Executes one benchmark arm and returns its parsed METRIC rows."""
-  binary, libs_dir = arm_paths
   cmd = [str(binary), BENCH_TEST_NAME, "--ignored", "--nocapture"]
   cmd.append("--test-threads=1")
   if args.pin_cpus:
     cmd = ["taskset", "-c", args.pin_cpus, *cmd]
   env = {**os.environ, "BENCH_ITERS": str(args.iters)}
-  if libs_dir.is_dir():
-    var = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
-    prev = env.get(var)
-    env[var] = f"{libs_dir}{os.pathsep}{prev}" if prev else str(libs_dir)
   proc = _run(cmd, env=env)
   if proc.returncode != 0:
     msg = f"{proc.stderr.strip()}\n{proc.stdout.strip()}"
@@ -371,8 +520,10 @@ def run_benchmark_arm(
 
 def run_comparison(args: argparse.Namespace) -> str:
   """Builds and runs interleaved AB/BA benchmark rounds and returns report."""
-  if min(args.rounds, args.iters, args.cargo_jobs) < 1 or args.rounds % 2:
-    raise ValueError("--iters, --cargo-jobs >= 1; --rounds must be even >= 2")
+  if args.iters < 1 or args.rounds < 2 or args.rounds % 2:
+    raise ValueError("--iters must be >= 1; --rounds must be even >= 2")
+  if args.bazel_jobs is not None and args.bazel_jobs < 1:
+    raise ValueError("--bazel-jobs must be >= 1")
   if not 0.0 < args.alpha < 1.0:
     raise ValueError(f"--alpha must be in (0, 1), got {args.alpha}")
   if args.pin_cpus and shutil.which("taskset") is None:
@@ -383,24 +534,50 @@ def run_comparison(args: argparse.Namespace) -> str:
   cand_lbl = args.candidate_label or "candidate"
   if base_lbl == cand_lbl:
     raise ValueError(f"Arm labels must differ (both {base_lbl!r})")
+  aosp_root = _aosp_lookup_root(repo_dir)
+  in_tree = len(repo_dir.parents) >= 2 and utils.is_in_tree(aosp_root)
+  if args.buildbot and not in_tree:
+    raise ValueError("--buildbot requires an in-tree Android checkout")
   base_rev = _resolve_commit(repo_dir, args.base_rev)
   cand_rev = _resolve_commit(repo_dir, args.cand_rev or args.base_rev)
-  if args.cargo_lockfile and not Path(args.cargo_lockfile).is_file():
-    raise FileNotFoundError(f"Cargo lockfile not found: {args.cargo_lockfile}")
+  bazel_bin = utils.get_bazel_path(aosp_root)
+  build_env = dict(os.environ)
+  build_configs = tuple(
+      utils.get_bazel_build_configs(args, build_env, aosp=aosp_root)
+  )
 
-  with tempfile.TemporaryDirectory(prefix="netsim_wifi_rx_bench_") as tmp_str:
+  with tempfile.TemporaryDirectory(
+      prefix="netsim_wifi_rx_bench_", ignore_cleanup_errors=True
+  ) as tmp_str:
     work_dir = Path(tmp_str)
-    arms: dict[str, tuple[Path, Path]] = {}
-    with _detached_worktree(repo_dir, work_dir, base_rev) as wt_dir:
-
-      def _build(rev: str, lbl: str) -> tuple[Path, Path]:
-        return build_benchmark_binary(wt_dir, rev, lbl, work_dir, args)
-
-      arms[base_lbl] = _build(base_rev, base_lbl)
-      arms[cand_lbl] = (
-          arms[base_lbl] if cand_rev == base_rev else _build(cand_rev, cand_lbl)
-      )
-    shutil.rmtree(work_dir / "target", ignore_errors=True)
+    output_base = work_dir / "bazel_output"
+    bazel = BazelConfig(
+        binary=bazel_bin,
+        startup_opts=_bazel_startup_options(output_base),
+        build_configs=build_configs,
+        env=build_env,
+        jobs=args.bazel_jobs,
+    )
+    arms: dict[str, Path] = {}
+    try:
+      with _detached_worktree(
+          repo_dir, work_dir, base_rev, in_tree=in_tree
+      ) as wt_dir:
+        try:
+          arms[base_lbl] = build_benchmark_binary(
+              wt_dir, base_rev, base_lbl, work_dir, bazel
+          )
+          arms[cand_lbl] = (
+              arms[base_lbl]
+              if cand_rev == base_rev
+              else build_benchmark_binary(
+                  wt_dir, cand_rev, cand_lbl, work_dir, bazel
+              )
+          )
+        finally:
+          _shutdown_bazel(bazel, wt_dir, output_base)
+    finally:
+      _rmtree_readonly(output_base)
 
     all_rows: list[MetricRow] = []
     for r in range(1, args.rounds + 1):
@@ -429,9 +606,22 @@ def build_parser() -> argparse.ArgumentParser:
   p.add_argument("--pin-cpus", default="", help="Optional taskset CPU list.")
   p.add_argument("--out-tsv", type=Path, default=None, help="Output TSV path.")
   p.add_argument("--alpha", type=float, default=0.05, help="Holm alpha.")
-  p.add_argument("--cargo-offline", action="store_true", help="Pass --offline.")
-  p.add_argument("--cargo-jobs", type=int, default=2, help="Cargo -j jobs.")
-  p.add_argument("--cargo-lockfile", type=Path, default=None, help="Lockfile.")
+  p.add_argument(
+      "--buildbot",
+      action="store_true",
+      help="Use in-tree CI Bazel config (--config=ci).",
+  )
+  p.add_argument(
+      "--hermetic",
+      action="store_true",
+      help="Use hermetic in-tree Bazel SDKs (--config=hermetic).",
+  )
+  p.add_argument(
+      "--bazel-jobs",
+      type=int,
+      default=None,
+      help="Optional Bazel --jobs limit.",
+  )
   return p
 
 
@@ -448,7 +638,7 @@ def main(argv: Sequence[str] | None = None) -> int:
       report = format_summary(str(args.stats_only), b, c, s, args.alpha)
     else:
       report = run_comparison(args)
-  except (FileNotFoundError, RuntimeError, ValueError) as err:
+  except (OSError, RuntimeError, ValueError) as err:
     print(f"Error: {err}", file=sys.stderr)
     return 1
   print(report)

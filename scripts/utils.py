@@ -88,13 +88,13 @@ def _is_arm64_host() -> bool:
   return platform.machine().lower() in ("arm64", "aarch64")
 
 
-def default_target() -> str:
+def default_target(aosp: Optional[Path] = None) -> str:
   """Returns default value for target"""
   system = platform.system()
   is_arm64 = _is_arm64_host()
   if system == "Darwin" and is_arm64:
     return "darwin-aarch64"
-  if not is_in_tree():
+  if not is_in_tree(aosp):
     if system == "Linux" and is_arm64:
       return "linux-aarch64"
     if system == "Windows" and is_arm64:
@@ -330,15 +330,16 @@ def _log_proc(proc, log_prefix):
   return q
 
 
-def get_bazel_path() -> Path:
+def get_bazel_path(aosp: Optional[Path] = None) -> Path:
   """Returns the path to the bazel binary, falling back to PATH standalone."""
+  root = AOSP_ROOT if aosp is None else aosp
   os_name = platform.system().lower()
   system = f"{os_name}-x86_64"
   bazel_binary = "bazel.exe" if os_name == "windows" else "bazel"
-  prebuilt = AOSP_ROOT / "prebuilts" / "bazel" / system / bazel_binary
+  prebuilt = root / "prebuilts" / "bazel" / system / bazel_binary
   if prebuilt.is_file():
     return prebuilt
-  if is_in_tree():
+  if is_in_tree(root):
     raise FileNotFoundError(f"In-tree Bazel binary not found at {prebuilt}.")
   for candidate in ("bazel", "bazelisk"):
     found = shutil.which(candidate)
@@ -408,20 +409,21 @@ def get_bazel_startup_options():
   return startup_options
 
 
-def configure_android_sdk():
+def configure_android_sdk(aosp: Optional[Path] = None):
   """Determines and validates the Android SDK path.
 
   Returns:
       tuple: (sdk_path, is_prebuilt) where is_prebuilt is True if using
              in-repo prebuilts, False if using ANDROID_HOME.
   """
+  root = AOSP_ROOT if aosp is None else aosp
   # Determine OS directory for prebuilt SDK
   system = platform.system().lower()
   os_map = {"darwin": "macosx", "linux": "linux", "windows": "windows"}
   os_dir = os_map.get(system, system)
 
   prebuilt_sdk_path = os.path.join(
-      AOSP_ROOT,
+      root,
       "prebuilts",
       "android-emulator-build",
       "system-images",
@@ -462,7 +464,7 @@ def configure_android_sdk():
     )
 
 
-def get_bazel_build_configs(args, env):
+def get_bazel_build_configs(args, env, aosp: Optional[Path] = None):
   """Returns the bazel build configurations."""
   raw_target = getattr(args, "target", None)
   target = raw_target.lower().replace("-", "_") if raw_target else ""
@@ -474,9 +476,9 @@ def get_bazel_build_configs(args, env):
   standalone = False
   if args.buildbot:
     configs.append("ci")
-  elif not is_in_tree():
+  elif not is_in_tree(aosp):
     standalone = True
-    host_target = TARGET_MAP.get(default_target().lower().replace("-", "_"))
+    host_target = TARGET_MAP.get(default_target(aosp).lower().replace("-", "_"))
     if target:
       requested_target = TARGET_MAP.get(target)
       if requested_target is None or requested_target != host_target:
@@ -531,7 +533,7 @@ def get_bazel_build_configs(args, env):
 
   # Configure Android SDK and update environment if available
   try:
-    sdk_path, _ = configure_android_sdk()
+    sdk_path, _ = configure_android_sdk(aosp)
     env["ANDROID_HOME"] = sdk_path
   except Exception as e:
     logging.warning("Android SDK configuration skipped: %s", e)
