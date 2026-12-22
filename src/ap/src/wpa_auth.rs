@@ -85,11 +85,10 @@ impl WpaAuthenticator {
     }
 
     pub fn initiate_handshake(&mut self) -> Result<Vec<u8>, ApError> {
+        let anonce = crate::ffi::rand_bytes::<32>("WPA ANonce")?;
         self.state = WpaState::PtKStart;
         self.replay_counter += 1;
-
-        let anonce_vec = crate::ffi::RandBytes(32);
-        self.anonce.copy_from_slice(&anonce_vec);
+        self.anonce = anonce;
 
         // Construct M1
         // Key Info bits:

@@ -73,6 +73,7 @@ rust::Vec<uint8_t> BnModSub(rust::Slice<const uint8_t> a,
                             rust::Slice<const uint8_t> b,
                             rust::Slice<const uint8_t> m);
 
+// Returns len random bytes or empty on failure
 rust::Vec<uint8_t> RandBytes(size_t len);
 
 }  // namespace hostap

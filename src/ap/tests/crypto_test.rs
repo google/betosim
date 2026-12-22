@@ -36,15 +36,27 @@ const RFC3394_CIPHER: [u8; 24] = [
     0x9d, 0x3e, 0x86, 0x23, 0x71, 0xd2, 0xcf, 0xe5,
 ];
 
-// Scenario: Generate random bytes via BoringSSL FFI
+// Scenario: Generate distinct random byte buffers of the requested length
 #[test]
 fn test_rand_bytes() {
     // Given a requested 16-byte length
     const LEN: usize = 16;
-    // When BoringSSL generates random bytes
-    let bytes = RandBytes(LEN);
-    // Then a buffer of the requested length is returned
-    assert_eq!(bytes.len(), LEN);
+    // When RandBytes is called twice
+    let first = RandBytes(LEN);
+    let second = RandBytes(LEN);
+    // Then both buffers match the requested length and differ
+    assert_eq!(first.len(), LEN);
+    assert_eq!(second.len(), LEN);
+    assert_ne!(first, second);
+}
+
+// Scenario: Request zero random bytes
+#[test]
+fn test_rand_bytes_zero_length() {
+    // When zero bytes are requested
+    let bytes = RandBytes(0);
+    // Then an empty buffer is returned
+    assert!(bytes.is_empty());
 }
 
 // Scenario: Compute HMAC-SHA1 against RFC 2202 test vector

@@ -13,6 +13,10 @@
 // limitations under the License.
 #![allow(non_snake_case)]
 
+use tracing::error;
+
+use crate::{err::Code, error::ApError};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum DigestType {
@@ -122,6 +126,22 @@ pub fn RandBytes(len: usize) -> Vec<u8> {
     self::hostap_ffi::RandBytes(len)
 }
 
+fn checked_rand_bytes<const N: usize>(bytes: Vec<u8>, purpose: &str) -> Result<[u8; N], ApError> {
+    <[u8; N]>::try_from(bytes).map_err(|got| {
+        error!(
+            code = Code::RandBytesFailed as u32,
+            got_len = got.len(),
+            expected_len = N,
+            "failed to generate {purpose}"
+        );
+        ApError::Internal(format!("failed to generate {purpose}").into())
+    })
+}
+
+pub fn rand_bytes<const N: usize>(purpose: &str) -> Result<[u8; N], ApError> {
+    checked_rand_bytes(RandBytes(N), purpose)
+}
+
 pub fn Pbkdf2HmacSha1(password: &[u8], salt: &[u8], iterations: u32, key_len: usize) -> Vec<u8> {
     self::hostap_ffi::Pbkdf2HmacSha1(password, salt, iterations, key_len)
 }
@@ -144,4 +164,36 @@ pub fn BnModAdd(a: &[u8], b: &[u8], m: &[u8]) -> Vec<u8> {
 
 pub fn BnModSub(a: &[u8], b: &[u8], m: &[u8]) -> Vec<u8> {
     self::hostap_ffi::BnModSub(a, b, m)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use common::util::netsim_logger::{ErrorStatsLayer, ErrorStatsTable};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    use super::*;
+
+    #[test]
+    fn test_checked_rand_bytes_accepts_expected_length() {
+        let input = [0xA5u8; 16];
+        let output = checked_rand_bytes::<16>(input.to_vec(), "WPA GTK").unwrap();
+        assert_eq!(output, input);
+    }
+
+    #[test]
+    fn test_checked_rand_bytes_rejects_short_buffer_and_records_error_stat() {
+        let table = Arc::new(ErrorStatsTable::new());
+        let subscriber =
+            tracing_subscriber::registry().with(ErrorStatsLayer::with_table(Arc::clone(&table)));
+
+        let _multi_dispatch_guard = tracing::Dispatch::new(tracing_subscriber::registry());
+        let result = tracing::subscriber::with_default(subscriber, || {
+            checked_rand_bytes::<32>(Vec::new(), "WPA ANonce")
+        });
+
+        assert!(matches!(result, Err(ApError::Internal(_))));
+        assert_eq!(table.snapshot(), vec![(Code::RandBytesFailed as u32, 1)]);
+    }
 }

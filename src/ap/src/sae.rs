@@ -133,12 +133,12 @@ impl SaeStateMachine {
             0xFC, 0x63, 0x25, 0x51,
         ];
 
-        let rand = ffi::RandBytes(32);
-        self.rand.clone_from(&rand);
-        let mask = ffi::RandBytes(32);
+        let rand = ffi::rand_bytes::<32>("SAE commit rand").ok()?;
+        let mask = ffi::rand_bytes::<32>("SAE commit mask").ok()?;
+        self.rand = rand.to_vec();
 
         // scalar = (rand - mask) mod q
-        self.own_commit_scalar = ffi::BnModSub(&rand, &mask, &p256_order);
+        self.own_commit_scalar = ffi::BnModSub(&self.rand, &mask, &p256_order);
 
         // element = mask * PWE
         self.own_commit_element = ffi::EcP256PointMul(&self.pwe, &mask);

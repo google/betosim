@@ -636,15 +636,14 @@ impl Ieee80211Manager {
         shared_keys.associate_station(src, ap.config.bssid);
 
         // Init WPA if configured
-        if let Some(passphrase) = &ap.config.wpa_passphrase {
-            let rsn_ie = crate::rsn::build_rsn_ie(&ap.config);
-            let global_gtk = shared_keys.get_gtk(&ap.config.bssid).unwrap_or_else(|| {
-                let mut new_gtk = [0u8; GTK_LEN];
-                new_gtk.copy_from_slice(&crate::ffi::RandBytes(GTK_LEN));
+        if let Some(passphrase) = &ap.config.wpa_passphrase
+            && let Some(global_gtk) = shared_keys.get_gtk(&ap.config.bssid).or_else(|| {
+                let new_gtk = crate::ffi::rand_bytes::<GTK_LEN>("WPA GTK").ok()?;
                 shared_keys.set_gtk(ap.config.bssid, new_gtk);
-                new_gtk
-            });
-
+                Some(new_gtk)
+            })
+        {
+            let rsn_ie = crate::rsn::build_rsn_ie(&ap.config);
             let mut authenticator = WpaAuthenticator::new(
                 ap.config.bssid,
                 src,

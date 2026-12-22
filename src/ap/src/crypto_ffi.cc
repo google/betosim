@@ -26,7 +26,6 @@
 
 #include <cstring>
 #include <iostream>
-#include <random>
 #include <vector>
 
 namespace netsim {
@@ -221,14 +220,18 @@ bool AesCcmDecrypt(rust::Slice<const uint8_t> key,
 
 Vec<uint8_t> RandBytes(size_t len) {
   Vec<uint8_t> out;
-  out.reserve(len);
-  // TODO: Switch back to RAND_bytes when linking is fixed.
-  std::random_device rd;
-  std::mt19937 gen(rd());
-  std::uniform_int_distribution<> dis(0, 255);
-  for (size_t i = 0; i < len; ++i) {
-    out.push_back(static_cast<uint8_t>(dis(gen)));
+  if (len == 0) {
+    return out;
   }
+  std::vector<uint8_t> buf(len);
+  // BoringSSL's RAND_bytes currently aborts on entropy failure, but check the
+  // return value to uphold the shim's empty-vector failure contract.
+  if (RAND_bytes(buf.data(), buf.size()) != 1) {
+    std::cerr << "RandBytes: RAND_bytes failed for len " << len << std::endl;
+    return out;
+  }
+  out.reserve(len);
+  for (uint8_t b : buf) out.push_back(b);
   return out;
 }
 
