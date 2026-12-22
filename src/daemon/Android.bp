@@ -13,6 +13,7 @@ rust_library_host {
     srcs: [
         "src/args.rs",
         "src/avd_config.rs",
+        "src/casimir_rf.rs",
         "src/cuttlefish.rs",
         "src/err.rs",
         "src/ini_file.rs",
@@ -72,6 +73,7 @@ rust_library_host {
     srcs: [
         "src/args.rs",
         "src/avd_config.rs",
+        "src/casimir_rf.rs",
         "src/cuttlefish.rs",
         "src/err.rs",
         "src/ini_file.rs",
@@ -136,6 +138,7 @@ rust_test_host {
     srcs: [
         "src/args.rs",
         "src/avd_config.rs",
+        "src/casimir_rf.rs",
         "src/cuttlefish.rs",
         "src/err.rs",
         "src/ini_file.rs",

@@ -54,6 +54,8 @@ use tokio::{
 };
 use tracing::{debug, error, info, warn};
 
+#[cfg(unix)]
+use crate::casimir_rf::{CasimirRfListener, CasimirRfServer, paths_refer_to_same_socket};
 use crate::{
     args::Args,
     err,
@@ -526,6 +528,10 @@ pub struct NetsimDaemon {
     /// The WebSocket listener task, aborted when the daemon is dropped so the
     /// WebSocket port does not outlive it.
     ws_task: Option<tokio::task::JoinHandle<()>>,
+    /// Temporary compatibility Casimir RF socket server, aborted and unlinked
+    /// when the daemon stops or is dropped.
+    #[cfg(unix)]
+    casimir_rf_server: Option<CasimirRfServer>,
     /// Platform-specific tasks, aborted when the daemon is dropped.
     platform_tasks: platform::PlatformTasks,
     /// The DeviceActor task handle.
@@ -561,6 +567,8 @@ impl Drop for NetsimDaemon {
         if let Some(task) = &self.ws_task {
             task.abort();
         }
+        #[cfg(unix)]
+        drop(self.casimir_rf_server.take());
         self.platform_tasks.abort();
         self.device_task.abort();
         self.bt_task.abort();
@@ -817,6 +825,25 @@ impl NetsimDaemon {
         let mut nfc_actor_state =
             nfc_actor::NfcActor::new(device_client.clone(), nfc_client.stats.clone());
         nfc_actor_state.start_casimir();
+
+        // Check `--grpc-uds-path` before binding (so an existing shared socket
+        // is not unlinked), bind before `setup_grpc_listener`, and re-check so
+        // case-insensitive filesystems and bind mounts match by inode.
+        #[cfg(unix)]
+        let casimir_rf_listener = if let Some(path) = args.casimir_rf_path.as_deref() {
+            let reject_match = || match args.grpc_uds_path.as_deref() {
+                Some(g) if paths_refer_to_same_socket(g, path) => Err(init_error(format!(
+                    "Casimir RF socket path {path} must not match --grpc-uds-path"
+                ))),
+                _ => Ok(()),
+            };
+            reject_match()?;
+            let listener = CasimirRfListener::try_new(PathBuf::from(path)).map_err(init_error)?;
+            reject_match()?;
+            Some(listener)
+        } else {
+            None
+        };
 
         // gRPC port is determined after the listener starts.
         let resolved_grpc_port =
@@ -1098,6 +1125,8 @@ impl NetsimDaemon {
         let ws_task = ws_listener.map(|listener| {
             tokio::spawn(websocket_server::server::run(listener, device_client.clone()))
         });
+        #[cfg(unix)]
+        let casimir_rf_server = casimir_rf_listener.map(|listener| listener.spawn(nfc_client));
 
         Ok(StartUpMode::Owner(NetsimDaemon {
             device_client,
@@ -1114,6 +1143,8 @@ impl NetsimDaemon {
             hci_task,
             ws_port: actual_ws_port,
             ws_task,
+            #[cfg(unix)]
+            casimir_rf_server,
             platform_tasks,
             device_task,
             bt_task,
@@ -1358,6 +1389,8 @@ impl NetsimDaemon {
         });
 
         self.ini_guard.unlink_discovery_file_once();
+        #[cfg(unix)]
+        drop(self.casimir_rf_server.take());
         let grpc_shutdown = self.grpc_server.as_mut().map(grpcio::Server::shutdown);
         let deadline = tokio::time::Instant::now() + ACTOR_TEARDOWN_TIMEOUT;
         // Shut down DeviceActor sequentially before secondary actors so it can
@@ -1907,6 +1940,8 @@ mod tests {
             hci_task: None,
             ws_port: None,
             ws_task: None,
+            #[cfg(unix)]
+            casimir_rf_server: None,
             platform_tasks,
             device_task,
             bt_task: tokio::spawn(std::future::pending()),

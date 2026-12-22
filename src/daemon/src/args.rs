@@ -107,6 +107,15 @@ pub struct Args {
     #[arg(long, alias = "grpc_uds_path")]
     pub grpc_uds_path: Option<String>,
 
+    /// Temporary compatibility Unix Domain Socket path for legacy
+    /// `casimir_rf.sock` test usage (same-UID peers only; must be unique per
+    /// instance and not shared with standalone Casimir).
+    // TODO(b/589934476): Remove once legacy `casimir_rf.sock` callers migrate
+    // off raw RF framing.
+    #[cfg(unix)]
+    #[arg(long, alias = "casimir_rf_path")]
+    pub casimir_rf_path: Option<String>,
+
     /// HTTP port serving the /v1 API. Overrides env var NETSIM_HTTP_PORT
     #[arg(long, alias = "http_port")]
     pub http_port: Option<u16>,
@@ -610,5 +619,14 @@ mod tests {
         for (cli_mode, expected) in cases {
             assert_eq!(ApWifiMode::from(cli_mode), expected);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_casimir_rf_path_flag_parsing() {
+        let parse = |a: &[&str]| Args::parse_from(a).casimir_rf_path;
+        assert_eq!(parse(&["netsimd"]), None);
+        assert_eq!(parse(&["netsimd", "--casimir-rf-path", "/a.sock"]).as_deref(), Some("/a.sock"));
+        assert_eq!(parse(&["netsimd", "--casimir_rf_path", "/b.sock"]).as_deref(), Some("/b.sock"));
     }
 }

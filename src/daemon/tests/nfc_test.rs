@@ -129,3 +129,90 @@ fn test_multi_instance_cuttlefish_fd_startup_str_nfc_isolation() {
         );
     }
 }
+
+#[cfg(unix)]
+fn short_rf_socket_dir() -> tempfile::TempDir {
+    // Headroom below macOS (104-byte) and Linux (108-byte) `sun_path` limits.
+    let make = |p| tempfile::Builder::new().prefix("nsr_").tempdir_in(p);
+    make(std::env::temp_dir().as_path())
+        .ok()
+        .filter(|d| d.path().join(".rffff000/s").as_os_str().len() < 100)
+        .unwrap_or_else(|| make(std::path::Path::new("/tmp")).expect("short /tmp rf dir"))
+}
+
+// Scenario: Daemon --casimir-rf-path omits the socket from netsim.ini,
+// forwards framed RF packets between peers, and removes the socket on shutdown
+#[cfg(unix)]
+#[tokio::test]
+async fn test_daemon_casimir_rf_path_serves_rf_and_cleans_up_on_shutdown() {
+    use daemon::casimir_rf_testing::{BROADCAST_RECEIVER, RfFrame, RfPeer};
+
+    const SPOOFED_SENDER: u16 = 0x1234;
+    const SHUTDOWN_DEADLINE_MS: u64 = 5000;
+
+    // Given a short UDS path declared before World so the daemon drops before the directory
+    let socket_dir = short_rf_socket_dir();
+    let socket_path = socket_dir.path().join("rf.sock");
+    let socket_path_str = socket_path.to_str().expect("socket_path must be valid UTF-8");
+
+    // When netsimd starts with --casimir-rf-path and holds a keepalive lease
+    let mut world = World::new_with_cli_args(&["--casimir-rf-path", socket_path_str]).await;
+    world.when_spawn_daemon().await;
+    world.when_open_keepalive().await;
+
+    // Then the compatibility socket is not advertised in netsim.ini
+    let ini_path = world.get_temp_dir().join(common::util::ini_file::get_ini_filename(1));
+    let ini = std::fs::read_to_string(&ini_path).expect("read netsim.ini");
+    assert!(!ini.contains("casimir") && !ini.contains(socket_path_str), "unexpected in {ini}");
+
+    // When two RF peers connect and peer 1 sends a broadcast Data RfPacket
+    let mut peer1 = RfPeer::connect(&socket_path).await;
+    let mut peer2 = RfPeer::connect(&socket_path).await;
+    let peer1_id = peer1.wait_until_attached(&mut peer2).await;
+    peer1.send(&RfFrame::data(SPOOFED_SENDER, BROADCAST_RECEIVER, b"ping".to_vec())).await;
+    let received = peer2.recv_non_sync().await;
+
+    // Then peer 2 receives the frame with the sender field rewritten and payload preserved
+    assert_ne!(received.sender, SPOOFED_SENDER);
+    assert_eq!((received.sender, received.payload.as_slice()), (peer1_id, b"ping".as_slice()));
+
+    // When the keepalive lease closes so the daemon shuts down cleanly
+    world.when_close_keepalive();
+    world.then_daemon_shutdown(SHUTDOWN_DEADLINE_MS).await;
+
+    // Then the compatibility socket path is removed
+    let kind = std::fs::symlink_metadata(&socket_path).expect_err("socket removed").kind();
+    assert_eq!(kind, std::io::ErrorKind::NotFound);
+}
+
+// Scenario: Daemon rejects --casimir-rf-path on an existing regular file without deleting it
+#[cfg(unix)]
+#[tokio::test]
+async fn test_daemon_casimir_rf_path_rejects_regular_file() {
+    // Given an existing regular file at the requested socket path
+    let target_dir = short_rf_socket_dir();
+    let target_file = target_dir.path().join("existing");
+    std::fs::write(&target_file, b"keep").expect("write sentinel file");
+
+    // When netsimd starts with --casimir-rf-path pointing to that regular file
+    // Then startup fails mentioning the non-socket path, leaves no .ini file, and keeps the file
+    World::then_casimir_rf_start_fails(&target_file, None, "non-socket").await;
+    assert_eq!(std::fs::read(&target_file).expect("read sentinel file"), b"keep");
+}
+
+// Scenario: Daemon rejects --casimir-rf-path when it aliases --grpc-uds-path
+#[cfg(unix)]
+#[tokio::test]
+async fn test_daemon_casimir_rf_path_rejects_matching_grpc_uds_path() {
+    // Given a non-lexical `..` path alias for both socket flags
+    let socket_dir = short_rf_socket_dir();
+    std::fs::create_dir(socket_dir.path().join("sub")).expect("create subdir");
+    let shared_path = socket_dir.path().join("rf.sock");
+    let alias_path = socket_dir.path().join("sub").join("..").join("rf.sock");
+
+    // When netsimd starts with both flags resolving to the same socket
+    // Then startup fails without creating the socket or netsim.ini
+    World::then_casimir_rf_start_fails(&alias_path, Some(&shared_path), "--grpc-uds-path").await;
+    let kind = std::fs::symlink_metadata(&shared_path).expect_err("socket absent").kind();
+    assert_eq!(kind, std::io::ErrorKind::NotFound);
+}

@@ -35,6 +35,7 @@ package(default_visibility = ["//visibility:public"])
 DAEMON_SRCS = [
     "src/args.rs",
     "src/avd_config.rs",
+    "src/casimir_rf.rs",
     "src/cuttlefish.rs",
     "src/err.rs",
     "src/ini_file.rs",

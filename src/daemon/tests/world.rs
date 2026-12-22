@@ -652,6 +652,31 @@ impl World {
         assert_no_ini_files(dir);
     }
 
+    /// Asserts netsimd fails initialization with `detail` and `casimir_rf_path`, leaving no `.ini`.
+    #[cfg(unix)]
+    pub async fn then_casimir_rf_start_fails(
+        casimir_rf_path: &Path,
+        grpc_uds_path: Option<&Path>,
+        detail: &str,
+    ) {
+        Self::init_test_logging();
+        let dir = tempfile::tempdir().expect("Failed to create temp discovery_dir");
+        let args = Self::with_isolated_owner_ports(daemon::Args {
+            logtostderr: true,
+            no_shutdown: true,
+            casimir_rf_path: Some(casimir_rf_path.to_string_lossy().into_owned()),
+            grpc_uds_path: grpc_uds_path.map(|p| p.to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        let res = NetsimDaemon::new_with_dirs(dir.path().to_path_buf(), args).await;
+        let Err(daemon::RunResult::InitializationError(msg)) = res else {
+            panic!("Expected InitializationError for {}, got {res:?}", casimir_rf_path.display());
+        };
+        let path = casimir_rf_path.to_string_lossy();
+        assert!(msg.contains(detail) && msg.contains(path.as_ref()), "Unexpected error: {msg}");
+        assert_no_ini_files(dir.path());
+    }
+
     /// Then every loopback TCP port in `ports` can be rebound immediately.
     pub fn then_loopback_ports_are_rebindable(ports: &[u16]) {
         for &port in ports {

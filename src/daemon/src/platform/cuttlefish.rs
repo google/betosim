@@ -171,6 +171,10 @@ pub async fn run_connector_mode_if_requested(args: &Args) -> Option<RunResult> {
     let connector_instance = args.connector_instance?;
     crate::netsimd::NetsimDaemon::redirect_daemon_logs(args, Some(connector_instance));
     info!("netsim startup (Connector mode)");
+    #[cfg(unix)]
+    if let Some(path) = args.casimir_rf_path.as_deref() {
+        warn!(path, "Ignoring --casimir-rf-path in connector mode (--connector_instance)");
+    }
     Some(match run_netsimd_connector(args, connector_instance).await {
         Ok(()) => RunResult::ExitedNormally,
         Err(err) => RunResult::InitializationError(err),

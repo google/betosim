@@ -28,6 +28,8 @@
 
 mod args;
 mod avd_config;
+#[cfg(unix)]
+mod casimir_rf;
 mod cuttlefish;
 mod err;
 mod ini_file;
@@ -41,6 +43,8 @@ pub use args::{Args, ClapWifiMode};
 pub use avd_config::{
     is_valid_mac_address, resolve_bluetooth_mac, resolve_bluetooth_mac_for_device,
 };
+#[cfg(all(unix, any(test, feature = "testing")))]
+pub use casimir_rf::testing as casimir_rf_testing;
 #[cfg(test)]
 use common::util::netsim_logger::isolated_error_stats;
 pub use ini_file::{IniFile, IniFileAccess, IniFileInitialized};
