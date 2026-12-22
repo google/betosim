@@ -38,4 +38,7 @@ rust_library(
     proc_macro_deps = [
         "@zerocopy-derive",
     ],
+    rustc_flags = [
+        "--cfg=no_zerocopy_allocator_api_1_100_0",
+    ],
 )
