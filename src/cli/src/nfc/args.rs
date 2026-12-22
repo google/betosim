@@ -22,9 +22,6 @@ pub enum NfcCommand {
         /// Optional chip ID to inspect
         #[arg(short, long)]
         chip_id: Option<u32>,
-        /// Output in JSON format
-        #[arg(long, default_value_t = false)]
-        json: bool,
     },
     /// Execute NFC polling sequence against simulation scene
     Poll {

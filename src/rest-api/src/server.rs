@@ -168,6 +168,14 @@ impl From<StatusCode> for crate::RpcStatus {
     }
 }
 
+/// Maps a raw HTTP status code to its canonical AIP-193 (`google.rpc.Code`)
+/// [`RpcStatus`](crate::RpcStatus), defaulting invalid codes to `Internal`.
+impl From<u16> for crate::RpcStatus {
+    fn from(code: u16) -> Self {
+        StatusCode::from_u16(code).map_or(Self::Internal, Self::from)
+    }
+}
+
 /// Builds an HTTP JSON [`ErrorResponse`](crate::ErrorResponse) following
 /// AIP-193 (`{"error":{"code":...,"message":...,"status":...}}`) with the given
 /// `status` and `message`.
@@ -722,5 +730,20 @@ mod tests {
 
         let bad_addr = ClientError::Chip(ChipError::InvalidAddress("malformed".into()));
         assert_eq!(client_error_status(&bad_addr), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn test_rpc_status_from_u16_maps_valid_and_invalid_codes() {
+        for (code, expected) in [
+            (0_u16, crate::RpcStatus::Internal),
+            (99_u16, crate::RpcStatus::Internal),
+            (400_u16, crate::RpcStatus::InvalidArgument),
+            (413_u16, crate::RpcStatus::OutOfRange),
+            (418_u16, crate::RpcStatus::FailedPrecondition),
+            (503_u16, crate::RpcStatus::Unavailable),
+            (1000_u16, crate::RpcStatus::Internal),
+        ] {
+            assert_eq!(crate::RpcStatus::from(code), expected, "code={code}");
+        }
     }
 }

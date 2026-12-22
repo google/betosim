@@ -27,12 +27,20 @@ mod display;
 mod error;
 mod grpc_client;
 mod gsm;
+#[cfg(test)]
+mod json_tests;
 mod nfc;
 mod requests;
 mod response;
 mod sms;
 
-use std::{env, path::PathBuf, process::ExitCode};
+use std::{
+    env,
+    ffi::OsString,
+    io::{self, Write},
+    path::PathBuf,
+    process::ExitCode,
+};
 
 use args::NetsimArgs;
 use clap::Parser;
@@ -88,15 +96,14 @@ fn find_device<'a>(
 ) -> Result<&'a netsim_model::Device> {
     match netsim_model::select_device_by_name_or_serial(&response.devices, device_name) {
         Ok(device) => Ok(device),
-        Err(netsim_model::DeviceMatchError::AmbiguousName) => Err(format!(
-            "Multiple devices match name '{device_name}'; specify the ADB serial instead"
-        )
-        .into()),
-        Err(netsim_model::DeviceMatchError::AmbiguousAdbSerial) => {
-            Err(format!("Multiple devices match ADB serial '{device_name}'").into())
-        }
+        Err(netsim_model::DeviceMatchError::AmbiguousName) => Err(Error::invalid_argument(
+            format!("Multiple devices match name '{device_name}'; specify the ADB serial instead"),
+        )),
+        Err(netsim_model::DeviceMatchError::AmbiguousAdbSerial) => Err(Error::invalid_argument(
+            format!("Multiple devices match ADB serial '{device_name}'"),
+        )),
         Err(netsim_model::DeviceMatchError::NotFound) => {
-            Err(format!("Device not found: {device_name}").into())
+            Err(Error::not_found(format!("Device not found: {device_name}")))
         }
     }
 }
@@ -115,7 +122,7 @@ fn find_device_and_chip_id<'a>(
         .chips
         .iter()
         .find(|chip| chip.name == chip_name)
-        .ok_or_else(|| format!("Chip not found: {chip_name}"))?;
+        .ok_or_else(|| Error::not_found(format!("Chip not found: {chip_name}")))?;
     Ok((device.id, chip.id, device.name.as_str()))
 }
 
@@ -192,116 +199,128 @@ fn process_result(
         Err(e) => Err(format!("Grpc call error: {e}").into()),
     }
 }
+
+fn with_http(
+    resolve_http: impl FnOnce() -> Result<String>,
+    run: impl FnOnce(&str) -> Result<()>,
+) -> Option<Result<()>> {
+    Some(resolve_http().and_then(|addr| run(&addr)))
+}
+
+fn with_rest(
+    resolve_http: impl FnOnce() -> Result<String>,
+    run: impl FnOnce(&NetsimRestClient) -> Result<()>,
+) -> Option<Result<()>> {
+    Some(resolve_http().and_then(|addr| run(&NetsimRestClient::from_addr(addr))))
+}
+
 /// Runs `command` if it is served over the REST/HTTP API; returns `None`
-/// otherwise.
+/// without invoking `resolve_http` otherwise.
 fn run_rest(
     command: &args::Command,
-    rest: &NetsimRestClient,
-    http_server: &str,
+    resolve_http: impl FnOnce() -> Result<String>,
     verbose: bool,
+    json: bool,
+    out: &mut impl Write,
 ) -> Option<Result<()>> {
-    let result = match command {
-        args::Command::Version => rest
-            .get_version()
-            .send_blocking()
-            .map(|resp| println!("Netsim version: {}", resp.version)),
-        args::Command::Radio(cmd) => {
-            return Some(
-                patch_device_by_name(rest, &cmd.name, &requests::radio_to_device_update(cmd)).map(
-                    |()| {
-                        if verbose {
-                            println!("Radio {} is {} for {}", cmd.radio_type, cmd.status, cmd.name);
-                        }
-                    },
-                ),
-            );
-        }
-        args::Command::Move(cmd) => {
-            return Some(
-                patch_device_by_name(rest, &cmd.name, &requests::move_to_device_update(cmd)).map(
-                    |()| {
-                        if verbose {
-                            println!(
-                                "Moved device:{} to x: {:.2}, y: {:.2}, z: {:.2}",
-                                cmd.name,
-                                cmd.x,
-                                cmd.y,
-                                cmd.z.unwrap_or_default()
-                            );
-                        }
-                    },
-                ),
-            );
-        }
+    match command {
+        args::Command::Version => with_rest(resolve_http, |rest| {
+            let resp = rest.get_version().send_blocking()?;
+            println!("Netsim version: {}", resp.version);
+            Ok(())
+        }),
+        args::Command::Radio(cmd) => with_rest(resolve_http, |rest| {
+            patch_device_by_name(rest, &cmd.name, &requests::radio_to_device_update(cmd)).map(
+                |()| {
+                    if verbose {
+                        println!("Radio {} is {} for {}", cmd.radio_type, cmd.status, cmd.name);
+                    }
+                },
+            )
+        }),
+        args::Command::Move(cmd) => with_rest(resolve_http, |rest| {
+            patch_device_by_name(rest, &cmd.name, &requests::move_to_device_update(cmd)).map(|()| {
+                if verbose {
+                    println!(
+                        "Moved device:{} to x: {:.2}, y: {:.2}, z: {:.2}",
+                        cmd.name,
+                        cmd.x,
+                        cmd.y,
+                        cmd.z.unwrap_or_default()
+                    );
+                }
+            })
+        }),
         args::Command::Beacon(args::Beacon::Create(args::BeaconCreate::Ble(cmd))) => {
-            return Some(run_beacon_create_ble(cmd, rest, verbose));
+            with_rest(resolve_http, |rest| run_beacon_create_ble(cmd, rest, verbose))
         }
         args::Command::Beacon(args::Beacon::Patch(args::BeaconPatch::Ble(cmd))) => {
-            return Some(run_beacon_patch_ble(cmd, rest, verbose));
+            with_rest(resolve_http, |rest| run_beacon_patch_ble(cmd, rest, verbose))
         }
         args::Command::Beacon(args::Beacon::Remove(cmd)) => {
-            return Some(run_beacon_remove(cmd, rest, verbose));
+            with_rest(resolve_http, |rest| run_beacon_remove(cmd, rest, verbose))
         }
-        args::Command::Devices(cmd) => {
-            return Some(repeat(cmd.continuous, || {
+        args::Command::Devices(cmd) => with_rest(resolve_http, |rest| {
+            repeat(cmd.continuous, || {
                 let resp = rest.get_devices().send_blocking()?;
-                if cmd.json {
+                if json {
                     let json = serde_json::to_string(&resp)
                         .map_err(|e| Error::from(format!("JSON mapping error: {e}")))?;
-                    println!("{json}");
+                    writeln!(out, "{json}")?;
                 } else {
-                    println!("{}", resp.display(verbose));
+                    writeln!(out, "{}", resp.display(verbose))?;
                 }
+                out.flush()?;
                 Ok(())
-            }));
-        }
-        args::Command::Reset => rest.reset().send_blocking().map(|()| {
+            })
+        }),
+        args::Command::Reset => with_rest(resolve_http, |rest| {
+            rest.reset().send_blocking()?;
             if verbose {
                 println!("All devices have been reset.");
             }
+            Ok(())
         }),
-        args::Command::Link(args::Link::List) => {
-            rest.get_links().send_blocking().and_then(|links| {
-                let devices = if links.links.is_empty() {
-                    ListDeviceResponse { devices: Vec::new() }
-                } else {
-                    rest.get_devices().send_blocking()?
-                };
-                println!(
-                    "{}",
-                    display::Displayer::new(
-                        display::LinkTable { links: &links, devices: &devices },
-                        verbose,
-                    )
-                );
-                Ok(())
-            })
-        }
-        args::Command::Capture(args::Capture::List(cmd)) => {
-            return Some(repeat(cmd.continuous, || {
+        args::Command::Link(args::Link::List) => with_rest(resolve_http, |rest| {
+            let links = rest.get_links().send_blocking()?;
+            let devices = if links.links.is_empty() {
+                ListDeviceResponse { devices: Vec::new() }
+            } else {
+                rest.get_devices().send_blocking()?
+            };
+            println!(
+                "{}",
+                display::Displayer::new(
+                    display::LinkTable { links: &links, devices: &devices },
+                    verbose,
+                )
+            );
+            Ok(())
+        }),
+        args::Command::Capture(args::Capture::List(cmd)) => with_rest(resolve_http, |rest| {
+            repeat(cmd.continuous, || {
                 let captures = filtered_captures(rest, &cmd.patterns)?;
                 response::print_capture_list(&captures, &cmd.patterns, verbose);
                 Ok(())
-            }));
-        }
+            })
+        }),
         args::Command::Capture(args::Capture::Patch(cmd)) => {
-            return Some(patch_captures(rest, cmd, verbose));
+            with_rest(resolve_http, |rest| patch_captures(rest, cmd, verbose))
         }
         args::Command::Capture(args::Capture::Get(cmd)) => {
-            return Some(download_captures(rest, cmd, verbose));
+            with_rest(resolve_http, |rest| download_captures(rest, cmd, verbose))
         }
         args::Command::Capture(args::Capture::Stream(cmd)) => {
-            return Some(capture_stream::stream_capture(http_server, cmd));
+            with_http(resolve_http, |http_server| capture_stream::stream_capture(http_server, cmd))
         }
         args::Command::Ap(cmd) => {
-            return Some(crate::ap::client::execute(cmd, rest, verbose));
+            with_rest(resolve_http, |rest| crate::ap::client::execute(cmd, rest, verbose))
         }
-        args::Command::Ble(cmd) => {
-            return Some(crate::ble::client::execute(cmd, http_server, verbose));
-        }
-        _ => return None,
-    };
-    Some(result.map_err(Error::from))
+        args::Command::Ble(cmd) => with_http(resolve_http, |http_server| {
+            crate::ble::client::execute(cmd, http_server, verbose)
+        }),
+        _ => None,
+    }
 }
 
 fn patch_captures(rest: &NetsimRestClient, cmd: &args::PatchCapture, verbose: bool) -> Result<()> {
@@ -366,17 +385,70 @@ fn for_each_capture(
     Ok(())
 }
 
-/// Standard Netsim CLI entry point
-fn main() -> ExitCode {
-    let args = NetsimArgs::parse();
-    netsim_logger::init("netsim", args.verbose);
-    match run(args) {
+struct CliEnv<'a> {
+    http_server: &'a dyn Fn(u16) -> Option<String>,
+    grpc_server: &'a dyn Fn(u16) -> Option<String>,
+}
+
+impl Default for CliEnv<'static> {
+    fn default() -> Self {
+        Self { http_server: &get_http_server_address, grpc_server: &get_server_address }
+    }
+}
+
+fn has_json_flag_before_double_dash(argv: &[OsString]) -> bool {
+    argv.iter().skip(1).take_while(|arg| *arg != "--").any(|arg| *arg == "--json")
+}
+
+fn run_cli(
+    argv: impl IntoIterator<Item = OsString>,
+    out: &mut impl Write,
+    err_out: &mut impl Write,
+    cli_env: &CliEnv<'_>,
+) -> ExitCode {
+    let argv: Vec<OsString> = argv.into_iter().collect();
+    let args = match NetsimArgs::try_parse_from(&argv) {
+        Ok(args) => args,
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                let _ = write!(out, "{err}");
+                let _ = out.flush();
+                return ExitCode::SUCCESS;
+            }
+            if has_json_flag_before_double_dash(&argv) {
+                Error::invalid_argument(err.to_string().trim()).write_json(err_out);
+            } else {
+                let _ = write!(err_out, "{err}");
+                let _ = err_out.flush();
+            }
+            return ExitCode::from(u8::try_from(err.exit_code()).unwrap_or(1));
+        }
+    };
+
+    let json = args.json;
+    if !json {
+        netsim_logger::init("netsim", args.verbose);
+    }
+
+    match run_with_env(args, out, cli_env) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            error!(%error);
+            if json {
+                error.write_json(err_out);
+            } else {
+                error!(%error);
+            }
             ExitCode::FAILURE
         }
     }
+}
+
+/// Standard Netsim CLI entry point
+fn main() -> ExitCode {
+    run_cli(env::args_os(), &mut io::stdout(), &mut io::stderr(), &CliEnv::default())
 }
 
 fn validate_beacon_rest_args(args: &NetsimArgs) -> Result<()> {
@@ -394,18 +466,36 @@ fn validate_beacon_rest_args(args: &NetsimArgs) -> Result<()> {
         _ => None,
     };
     if let Some(cmd) = subcommand {
-        return Err(format!(
+        return Err(Error::invalid_argument(format!(
             "--vsock and --port are not supported for '{cmd}'; it uses the REST API"
-        )
-        .into());
+        )));
     }
     Ok(())
 }
 
+fn resolve_server_addr(
+    lookup: &dyn Fn(u16) -> Option<String>,
+    instance_num: u16,
+    json: bool,
+    protocol: &str,
+) -> Result<String> {
+    match lookup(instance_num) {
+        Some(addr) => Ok(addr),
+        None if json => Err(Error::unavailable(format!(
+            "Unable to find reachable netsim {protocol} server for instance {instance_num}"
+        ))),
+        None => Ok(String::new()),
+    }
+}
+
 /// Dispatches `args.command` to the browser, the REST API, or gRPC.
-fn run(args: NetsimArgs) -> Result<()> {
+fn run_with_env(args: NetsimArgs, out: &mut impl Write, cli_env: &CliEnv<'_>) -> Result<()> {
     validate_beacon_rest_args(&args)?;
+    if args.json {
+        args.command.validate_json_support()?;
+    }
     let verbose = args.verbose;
+    let json = args.json;
     match &args.command {
         args::Command::Artifact => {
             let artifact_dir = common::system::netsimd_temp_dir();
@@ -422,16 +512,20 @@ fn run(args: NetsimArgs) -> Result<()> {
     }
 
     let instance_num = get_instance(args.instance);
-    let http_server = get_http_server_address(instance_num).unwrap_or_default();
-    let rest_client = NetsimRestClient::from_addr(http_server.clone());
-    if let Some(result) = run_rest(&args.command, &rest_client, &http_server, verbose) {
+    if let Some(result) = run_rest(
+        &args.command,
+        || resolve_server_addr(cli_env.http_server, instance_num, json, "HTTP"),
+        verbose,
+        json,
+        out,
+    ) {
         return result;
     }
 
     let server = match (args.vsock, args.port) {
         (Some(vsock), _) => format!("vsock:{vsock}"),
         (_, Some(port)) => format!("localhost:{port}"),
-        _ => get_server_address(instance_num).unwrap_or_default(),
+        _ => resolve_server_addr(cli_env.grpc_server, instance_num, json, "gRPC")?,
     };
     let channel =
         ChannelBuilder::new(std::sync::Arc::new(EnvBuilder::new().build())).connect(&server);
@@ -443,7 +537,7 @@ fn run(args: NetsimArgs) -> Result<()> {
             crate::sms::client::execute(cmd, &CellServiceClient::new(channel), verbose)
         }
         args::Command::Nfc(cmd) => {
-            crate::nfc::client::execute(&cmd, &NfcServiceClient::new(channel), verbose)
+            crate::nfc::client::execute(&cmd, &NfcServiceClient::new(channel), verbose, json)
         }
         command => perform_command(&command, FrontendServiceClient::new(channel), verbose),
     }
@@ -473,10 +567,11 @@ mod tests {
     use netsim_rest_api::{ListDeviceResponse, NetsimRestClient};
 
     use crate::{
+        CliEnv,
         args::{NetsimArgs, OnOffState, PatchCapture},
         capture_stream::tests::listen,
         filtered_captures, find_device, find_device_and_chip_id, find_device_id, patch_captures,
-        run, validate_beacon_rest_args,
+        run_with_env, validate_beacon_rest_args,
     };
 
     #[test]
@@ -722,7 +817,7 @@ mod tests {
             (vec!["netsim-cli", "--vsock", "3:8554", "beacon", "remove", "dev"], "beacon remove"),
         ] {
             let args = NetsimArgs::parse_from(argv);
-            let err = run(args).unwrap_err();
+            let err = run_with_env(args, &mut std::io::sink(), &CliEnv::default()).unwrap_err();
             let expected = format!(
                 "--vsock and --port are not supported for '{expected_subcmd}'; it uses the REST API"
             );

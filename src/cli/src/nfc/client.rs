@@ -21,15 +21,20 @@ use netsim_proto::{
 use super::{args::NfcCommand, display};
 use crate::error::Result;
 
-pub fn execute(cmd: &NfcCommand, client: &NfcServiceClient, _verbose: bool) -> Result<()> {
+pub fn execute(
+    cmd: &NfcCommand,
+    client: &NfcServiceClient,
+    _verbose: bool,
+    json: bool,
+) -> Result<()> {
     match cmd {
-        NfcCommand::List { chip_id, json } => {
+        NfcCommand::List { chip_id } => {
             let mut req = GetStatusRequest::new();
             if let Some(id) = chip_id {
                 req.chip_id = *id;
             }
             let resp = client.get_status(&req)?;
-            display::print_status(&resp, *json)?;
+            display::print_status(&resp, json)?;
         }
         NfcCommand::Poll { chip_id } => {
             let mut req = PollRequest::new();

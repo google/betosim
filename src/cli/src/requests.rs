@@ -836,9 +836,10 @@ mod tests {
 
     #[test]
     fn test_devices_json_parsing() {
-        let cmd = NetsimArgs::parse_from("netsim-cli devices --json".split_whitespace()).command;
-        assert_eq!(cmd, Command::Devices(Devices { continuous: false, json: true }));
-        assert!(cmd.get_request().is_err());
+        let args = NetsimArgs::parse_from("netsim-cli devices --json".split_whitespace());
+        assert!(args.json);
+        assert_eq!(args.command, Command::Devices(Devices { continuous: false }));
+        assert!(args.command.get_request().is_err());
     }
 
     #[test]

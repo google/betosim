@@ -36,6 +36,9 @@ pub struct NetsimArgs {
     /// Set vsock cid:port pair
     #[arg(long)]
     pub vsock: Option<String>,
+    /// Print output in JSON format
+    #[arg(long, global = true)]
+    pub json: bool,
 }
 
 #[derive(Debug, Subcommand, PartialEq)]
@@ -80,6 +83,81 @@ pub enum Command {
     /// Manage Near-Field Communication (NFC) properties
     #[command(subcommand)]
     Nfc(crate::nfc::args::NfcCommand),
+}
+
+impl Command {
+    /// Rejects commands that cannot produce JSON output before daemon discovery
+    /// or local side effects (browser launches, file creation, or banners).
+    pub fn validate_json_support(&self) -> crate::error::Result<()> {
+        use crate::{ble::args::BleCommand, error::Error, nfc::args::NfcCommand};
+
+        match self {
+            Self::Artifact => Err(Error::invalid_argument(
+                "--json is not supported for 'artifact' because it is a desktop launcher; omit --json",
+            )),
+            Self::Bumble => Err(Error::invalid_argument(
+                "--json is not supported for 'bumble' because it is a desktop launcher; omit --json",
+            )),
+            Self::Capture(Capture::Stream(cmd)) if cmd.output.is_some() => {
+                Err(Error::invalid_argument(
+                    "--json is not supported for 'capture stream -o' because it runs a continuous binary PCAP file stream; omit --json",
+                ))
+            }
+            Self::Capture(Capture::Stream(_)) => Err(Error::invalid_argument(
+                "--json is not supported for 'capture stream' because it writes a binary PCAP stream to stdout; omit --json",
+            )),
+            Self::Ble(BleCommand::Scan(cmd)) if cmd.pcap => Err(Error::invalid_argument(
+                "--json is not supported for 'ble scan --pcap' because it writes a binary PCAP stream to stdout; omit --pcap or omit --json",
+            )),
+            Self::Ble(BleCommand::Sniff(cmd)) if cmd.pcap.as_deref() == Some("-") => {
+                Err(Error::invalid_argument(
+                    "--json is not supported for 'ble sniff --pcap -' because it writes a binary PCAP stream to stdout; omit --pcap or omit --json",
+                ))
+            }
+            Self::Ble(BleCommand::Sniff(cmd)) if cmd.pcap.is_some() => {
+                Err(Error::invalid_argument(
+                    "--json is not supported for 'ble sniff --pcap' because it runs a continuous binary PCAP file stream; omit --pcap or omit --json",
+                ))
+            }
+            Self::Gsm(_) => Err(Error::unimplemented(
+                "--json is not supported for legacy gRPC command 'gsm' (tracked in b/566532616)",
+            )),
+            Self::Sms(_) => Err(Error::unimplemented(
+                "--json is not supported for legacy gRPC command 'sms' (tracked in b/566532616)",
+            )),
+            Self::Nfc(
+                NfcCommand::Poll { .. } | NfcCommand::Apdu { .. } | NfcCommand::Radio { .. },
+            ) => Err(Error::unimplemented(
+                "--json is not supported for legacy gRPC NFC command (tracked in b/566532615)",
+            )),
+            Self::Link(Link::Create(_) | Link::Patch(_) | Link::Delete(_)) => {
+                Err(Error::unimplemented(
+                    "--json is not supported for legacy gRPC link write command (tracked in b/574092867)",
+                ))
+            }
+            Self::Beacon(Beacon::Create(BeaconCreate::Uwb(_))) => Err(Error::unimplemented(
+                "--json is not supported for legacy gRPC command 'beacon create uwb' (tracked in b/574092867)",
+            )),
+            Self::Version | Self::Capture(Capture::List(_)) => Err(Error::unimplemented(
+                "--json is not yet implemented for this command (tracked in b/597801994)",
+            )),
+            Self::Radio(_)
+            | Self::Move(_)
+            | Self::Reset
+            | Self::Link(Link::List)
+            | Self::Capture(Capture::Patch(_) | Capture::Get(_))
+            | Self::Ap(_)
+            | Self::Ble(_)
+            | Self::Beacon(
+                Beacon::Create(BeaconCreate::Ble(_))
+                | Beacon::Patch(BeaconPatch::Ble(_))
+                | Beacon::Remove(_),
+            ) => Err(Error::unimplemented(
+                "--json is not yet implemented for this command (tracked in b/597802031)",
+            )),
+            Self::Devices(_) | Self::Nfc(NfcCommand::List { .. }) => Ok(()),
+        }
+    }
 }
 
 #[derive(Debug, Args, PartialEq)]
@@ -176,9 +254,6 @@ pub struct Devices {
     /// Continuously print device(s) information every second
     #[arg(short, long)]
     pub continuous: bool,
-    /// Print device(s) information in JSON format
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum, Default)]

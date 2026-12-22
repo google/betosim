@@ -73,7 +73,9 @@ where
     F: FnMut(&mut T, &[u8]) -> io::Result<()> + Send + 'static,
 {
     if http_server.is_empty() {
-        return Err("HTTP server address is not available; is netsimd running?".into());
+        return Err(Error::unavailable(
+            "HTTP server address is not available; is netsimd running?",
+        ));
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -125,7 +127,9 @@ where
     let (stream, leftover) =
         tokio::time::timeout(HANDSHAKE_TIMEOUT, connect_and_handshake(addr, path_and_query))
             .await
-            .map_err(|e| Error::from(format!("Timed out connecting to {addr}: {e}")))??;
+            .map_err(|e| {
+                Error::deadline_exceeded(format!("Timed out connecting to {addr}: {e}"))
+            })??;
 
     // tungstenite is synchronous, so hand the socket over as a blocking std
     // stream (same approach as `src/websocket-server`).
@@ -237,7 +241,7 @@ fn write_and_flush<W: Write>(writer: &mut W, bytes: &[u8]) -> io::Result<()> {
 async fn connect_and_handshake(addr: &str, path_and_query: &str) -> Result<(TcpStream, Vec<u8>)> {
     let mut stream = TcpStream::connect(addr)
         .await
-        .map_err(|e| Error::from(format!("Failed to connect to {addr}: {e}")))?;
+        .map_err(|e| Error::unavailable(format!("Failed to connect to {addr}: {e}")))?;
 
     let req = format!(
         "GET {path_and_query} HTTP/1.1\r\n\
@@ -286,7 +290,7 @@ async fn connect_and_handshake(addr: &str, path_and_query: &str) -> Result<(TcpS
                 .map(|e| e.error.message)
                 .filter(|m| !m.is_empty())
                 .unwrap_or_else(|| String::from_utf8_lossy(&body).trim().to_string());
-            return Err(format!("HTTP Error {code}: {message}").into());
+            return Err(Error::http_status(code, message));
         }
         let is_websocket = upgrade.is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
         if !is_websocket || accept.as_deref() != Some(EXPECTED_WEBSOCKET_ACCEPT) {
