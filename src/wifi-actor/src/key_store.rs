@@ -78,6 +78,14 @@ impl KeyStore for SharedKeyStoreAdapter {
         self.0.set_station_bssid(sta_addr, bssid);
     }
 
+    fn has_station_state(&self, sta_addr: &MacAddress) -> bool {
+        self.0.has_station_state(sta_addr)
+    }
+
+    fn remove_station(&self, sta_addr: &MacAddress) {
+        self.0.remove_station(sta_addr);
+    }
+
     fn set_hwsim_alias_if_same_bssid(
         &self,
         hwsim_addr: MacAddress,
@@ -93,5 +101,34 @@ impl KeyStore for SharedKeyStoreAdapter {
 
     fn try_encrypt(&self, ieee80211: &Ieee80211) -> Option<Vec<u8>> {
         self.0.try_encrypt(ieee80211)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BSSID: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    const STA_MAC: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x11]);
+    const PEER_MAC: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x22]);
+    const HWSIM_MAC: MacAddress = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x33]);
+
+    #[test]
+    fn test_remove_station_clears_target_and_preserves_peer_alias() {
+        let store = Arc::new(SharedKeyStore::new());
+        store.add_bssid(BSSID);
+        store.set_station_bssid(STA_MAC, BSSID);
+        store.set_station_bssid(PEER_MAC, BSSID);
+        store.set_hwsim_alias(HWSIM_MAC, PEER_MAC, BSSID);
+
+        let adapter = SharedKeyStoreAdapter(Arc::clone(&store));
+        assert!(adapter.has_station_state(&STA_MAC));
+        adapter.remove_station(&STA_MAC);
+
+        assert!(!adapter.has_station_state(&STA_MAC));
+        assert!(adapter.has_station_state(&PEER_MAC));
+        assert_eq!(store.get_station_bssid(&STA_MAC), None);
+        assert_eq!(store.resolve_hwsim_alias(&HWSIM_MAC), Some(PEER_MAC));
+        assert_eq!(store.get_station_bssid(&HWSIM_MAC), Some(BSSID));
     }
 }

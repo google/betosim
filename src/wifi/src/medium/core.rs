@@ -69,6 +69,9 @@ fn canonical_target_pair(a: StationTarget, b: StationTarget) -> (StationTarget, 
 #[derive(Debug)]
 pub struct Medium<K: KeyStore> {
     pub(super) stations: HashMap<MacAddress, Station>,
+    /// Key-store-backed stations detached from `stations` by single-device `reset`
+    /// while their sessions stay live: maps `sta_addr -> (client_id, hwsim_addr)`.
+    detached_stations: HashMap<MacAddress, (u32, MacAddress)>,
     eager_stations: HashMap<(u32, MacAddress), Station>,
     ap_stations: HashMap<MacAddress, Station>,
     pub(super) clients: HashMap<u32, Client>,
@@ -94,6 +97,7 @@ impl<K: KeyStore> Medium<K> {
     pub fn new(key_store: K, wifi_stats: WifiStats, debug: Arc<DebugArgs>) -> Self {
         Self {
             stations: HashMap::new(),
+            detached_stations: HashMap::new(),
             eager_stations: HashMap::new(),
             ap_stations: HashMap::new(),
             clients: HashMap::new(),
@@ -123,6 +127,7 @@ impl<K: KeyStore> Medium<K> {
     #[cfg(any(test, feature = "testing"))]
     pub fn insert_station_for_test(&mut self, client_id: u32, mac: MacAddress) {
         self.add(client_id);
+        self.detached_stations.remove(&mac);
         self.stations.insert(mac, Station::new(client_id, mac, mac));
     }
 
@@ -147,28 +152,49 @@ impl<K: KeyStore> Medium<K> {
         seq
     }
 
-    fn prune_client_stations(&mut self, client_id: u32) {
+    fn prune_client_stations(&mut self, client_id: u32, clear_key_store: bool) {
+        // Clear key-store entries only when the client leaves; single-device reset
+        // does not notify ap-actor or the guest, so keep live sessions intact and
+        // track only key-store-backed detached MACs so remove/del still clears them.
+        if !clear_key_store {
+            self.detached_stations.retain(|addr, _| self.key_store.has_station_state(addr));
+        }
         self.stations.retain(|_, s| {
             if s.client_id == client_id {
                 self.active_p2p_groups.remove(&s.addr);
+                if clear_key_store {
+                    self.key_store.remove_station(&s.addr);
+                } else if self.key_store.has_station_state(&s.addr) {
+                    self.detached_stations.insert(s.addr, (client_id, s.hwsim_addr));
+                }
                 false
             } else {
                 true
             }
         });
+        if clear_key_store {
+            self.detached_stations.retain(|addr, &mut (cid, _)| {
+                if cid == client_id {
+                    self.key_store.remove_station(addr);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         self.eager_stations.retain(|&(cid, _), _| cid != client_id);
         self.clear_snr_overrides(|t| matches!(t, StationTarget::Guest(cid, _) if cid == client_id));
     }
 
     pub fn remove(&mut self, client_id: u32) {
-        self.prune_client_stations(client_id);
+        self.prune_client_stations(client_id, true);
         self.chip_positions.remove(&client_id);
         self.link_rssi_overrides.retain(|&(tx, rx), _| tx != client_id && rx != client_id);
         self.clients.remove(&client_id);
     }
 
     pub fn reset(&mut self, client_id: u32) {
-        self.prune_client_stations(client_id);
+        self.prune_client_stations(client_id, false);
         self.chip_positions.remove(&client_id);
         self.link_rssi_overrides.retain(|&(tx, _), _| tx != client_id);
         if let Some(client) = self.clients.get_mut(&client_id) {
@@ -234,11 +260,18 @@ impl<K: KeyStore> Medium<K> {
         {
             let removed = entry.remove();
             self.active_p2p_groups.remove(&mac);
+            self.key_store.remove_station(&mac);
             if restore_eager && !self.has_live_radio(cid, hwsim) {
                 let mut placeholder = Station::new(cid, hwsim, hwsim);
                 placeholder.inherit_radio_config(&removed);
                 self.insert_eager_placeholder(cid, hwsim, placeholder);
             }
+        } else if let std::collections::hash_map::Entry::Occupied(entry) =
+            self.detached_stations.entry(mac)
+            && *entry.get() == (cid, hwsim)
+        {
+            entry.remove();
+            self.key_store.remove_station(&mac);
         }
         if let Some(c) = self.clients.get_mut(&cid) {
             c.retire_mac(hwsim, mac);
@@ -247,7 +280,9 @@ impl<K: KeyStore> Medium<K> {
 
     pub(super) fn add_mac_addr(&mut self, client_id: u32, raw_attrs: &[u8]) -> WifiResult<()> {
         let (tx, rx) = utils::parse_mac_addr_attrs(HwsimCmd::AddMacAddr, raw_attrs, client_id)?;
-        let live_match = self.has_live_station(client_id, tx, &rx);
+        let live_match = self.has_live_station(client_id, tx, &rx)
+            || (self.detached_stations.get(&rx) == Some(&(client_id, tx))
+                && self.key_store.has_station_state(&rx));
         let client = self.require_client_mut(client_id, HwsimCmd::AddMacAddr)?;
         if let Some((ev_tx, ev_rx)) = client.add_mac_addr_for(tx, rx, live_match) {
             let tracked_tx = client.has_tracked_radio(ev_tx);
@@ -446,6 +481,7 @@ impl<K: KeyStore> Medium<K> {
         } else if let Some(&pos) = self.chip_positions.get(&client_id) {
             station.position = pos;
         }
+        self.detached_stations.remove(&addr);
         self.stations.insert(addr, station);
     }
 
@@ -1021,45 +1057,61 @@ mod tests {
         assert_eq!(p2p_create_group_count(&medium), 1);
     }
 
+    fn trigger_canceled_scan_eviction<K: KeyStore>(
+        medium: &mut Medium<K>,
+        client_id: u32,
+        scan_hwsim_bytes: [u8; 6],
+        scan_count: u8,
+        mut on_first_scan: impl FnMut(&mut Medium<K>, MacAddress, MacAddress),
+    ) -> (MacAddress, MacAddress) {
+        use super::super::types::TxActivity::{HostedAp, ScanProbe};
+
+        let station_mac = MacAddress::new(STATION_MAC);
+        let scan_hwsim = MacAddress::new(scan_hwsim_bytes);
+        medium.add_mac_addr(client_id, &mac_addr_attrs(STATION_MAC, STATION_MAC)).unwrap();
+        medium.stations.insert(station_mac, Station::new(client_id, station_mac, station_mac));
+        medium.clients.get_mut(&client_id).unwrap().record_tx(
+            station_mac,
+            HostedAp,
+            2437,
+            Duration::from_secs(1),
+        );
+
+        let first_scan = MacAddress::new([0x02, 0xAA, 0x00, 0x00, 0x00, 0x01]);
+        for i in 1..=scan_count {
+            let scan_bytes = [0x02, 0xAA, 0x00, 0x00, 0x00, i];
+            let scan_mac = MacAddress::new(scan_bytes);
+            medium.add_mac_addr(client_id, &mac_addr_attrs(scan_hwsim_bytes, scan_bytes)).unwrap();
+            medium.stations.insert(scan_mac, Station::new(client_id, scan_mac, scan_hwsim));
+            if i == 1 {
+                on_first_scan(medium, station_mac, first_scan);
+            }
+            medium.clients.get_mut(&client_id).unwrap().record_tx(
+                scan_mac,
+                ScanProbe,
+                2412,
+                Duration::from_millis(1_000 + u64::from(i)),
+            );
+        }
+        (station_mac, first_scan)
+    }
+
     #[test]
     fn test_canceled_scan_add_mac_addr_eviction_prunes_stale_scan_station() {
         const CANCELED_SCAN_COUNT: u8 = 17;
         let mut medium = new_error_stats_medium();
         medium.add(ACTIVE_GROUP_CLIENT_ID);
-        let station_mac = MacAddress::new(STATION_MAC);
-        medium
-            .add_mac_addr(ACTIVE_GROUP_CLIENT_ID, &mac_addr_attrs(STATION_MAC, STATION_MAC))
-            .unwrap();
-        medium
-            .stations
-            .insert(station_mac, Station::new(ACTIVE_GROUP_CLIENT_ID, station_mac, station_mac));
-        medium.clients.get_mut(&ACTIVE_GROUP_CLIENT_ID).unwrap().record_tx(
-            station_mac,
-            super::super::types::TxActivity::HostedAp,
-            2437,
-            Duration::from_millis(1_000),
+        let (station_mac, first_scan) = trigger_canceled_scan_eviction(
+            &mut medium,
+            ACTIVE_GROUP_CLIENT_ID,
+            STATION_MAC,
+            CANCELED_SCAN_COUNT,
+            |_, _, _| {},
         );
 
-        let first_scan = [0x02, 0xAA, 0x00, 0x00, 0x00, 0x01];
-        for i in 1..=CANCELED_SCAN_COUNT {
-            let scan_bytes = [0x02, 0xAA, 0x00, 0x00, 0x00, i];
-            let scan_mac = MacAddress::new(scan_bytes);
-            let attrs = mac_addr_attrs(STATION_MAC, scan_bytes);
-            medium.add_mac_addr(ACTIVE_GROUP_CLIENT_ID, &attrs).unwrap();
-            medium
-                .stations
-                .insert(scan_mac, Station::new(ACTIVE_GROUP_CLIENT_ID, scan_mac, station_mac));
-            medium.clients.get_mut(&ACTIVE_GROUP_CLIENT_ID).unwrap().record_tx(
-                scan_mac,
-                super::super::types::TxActivity::ScanProbe,
-                2412,
-                Duration::from_millis(1_000 + u64::from(i)),
-            );
-        }
-
         assert!(medium.contains_station(&station_mac));
-        assert!(!medium.contains_station(&MacAddress::new(first_scan)));
-        assert!(medium.resolve_station_target(MacAddress::new(first_scan)).is_err());
+        assert!(!medium.contains_station(&first_scan));
+        assert!(medium.resolve_station_target(first_scan).is_err());
     }
 
     fn add_mac(m: &mut Medium<TestKeyStore>, tx: [u8; 6], rx: [u8; 6]) {
@@ -1718,5 +1770,229 @@ mod tests {
         );
         m.del_mac_addr(1, &attrs).unwrap();
         assert!(m.resolve_station_target(MacAddress::new(vif)).is_err());
+    }
+
+    const HWSIM_MAC_1: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x33];
+    const HWSIM_MAC_2: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x44];
+    const PEER_STATION_MAC: [u8; 6] = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02];
+    const CLIENT_ONE: u32 = 1;
+    const CLIENT_TWO: u32 = 2;
+
+    fn seed_station(
+        medium: &mut Medium<TestKeyStore>,
+        client_id: u32,
+        sta_addr: MacAddress,
+        hwsim_addr: MacAddress,
+        bssid: MacAddress,
+    ) {
+        medium.key_store.set_station_bssid(sta_addr, bssid);
+        medium.key_store.set_hwsim_alias(hwsim_addr, sta_addr);
+        medium.add(client_id);
+        medium.stations.insert(sta_addr, Station::new(client_id, sta_addr, hwsim_addr));
+    }
+
+    fn seeded_single_station_medium() -> (Medium<TestKeyStore>, MacAddress, MacAddress) {
+        let mut medium = medium_with_clients(&[CLIENT_ONE]);
+        let bssid = MacAddress::new(BSSID_MAC);
+        let sta = MacAddress::new(STATION_MAC);
+        let hwsim = MacAddress::new(HWSIM_MAC_1);
+        medium.key_store.add_bssid(bssid);
+        seed_station(&mut medium, CLIENT_ONE, sta, hwsim, bssid);
+        (medium, sta, hwsim)
+    }
+
+    #[test]
+    fn test_remove_clears_key_store_station_and_alias() {
+        let (mut medium, sta, hwsim) = seeded_single_station_medium();
+
+        medium.remove(CLIENT_ONE);
+
+        assert_eq!(medium.key_store.get_station_bssid(&sta), None);
+        assert_eq!(medium.key_store.resolve_hwsim_alias(&hwsim), None);
+    }
+
+    #[test]
+    fn test_reset_preserves_key_store_station_and_alias() {
+        let (mut medium, sta, hwsim) = seeded_single_station_medium();
+
+        medium.reset(CLIENT_ONE);
+
+        assert_eq!(medium.key_store.get_station_bssid(&sta), Some(MacAddress::new(BSSID_MAC)));
+        assert_eq!(medium.key_store.resolve_hwsim_alias(&hwsim), Some(sta));
+    }
+
+    #[test]
+    fn test_reset_then_remove_clears_detached_key_store_station_and_alias() {
+        let (mut medium, sta, hwsim) = seeded_single_station_medium();
+        let peer = MacAddress::new(PEER_STATION_MAC);
+        let peer_hwsim = MacAddress::new(HWSIM_MAC_2);
+        let bssid = MacAddress::new(BSSID_MAC);
+        seed_station(&mut medium, CLIENT_TWO, peer, peer_hwsim, bssid);
+
+        medium.reset(CLIENT_ONE);
+        medium.reset(CLIENT_TWO);
+        medium.remove(CLIENT_ONE);
+
+        assert_eq!(medium.key_store.get_station_bssid(&sta), None);
+        assert_eq!(medium.key_store.resolve_hwsim_alias(&hwsim), None);
+        assert_eq!(medium.key_store.get_station_bssid(&peer), Some(bssid));
+        assert_eq!(medium.key_store.resolve_hwsim_alias(&peer_hwsim), Some(peer));
+        assert!(medium.detached_stations.contains_key(&peer));
+    }
+
+    #[test]
+    fn test_reset_then_del_mac_addr_clears_detached_key_store_station_and_alias() {
+        let (mut medium, sta, hwsim) = seeded_single_station_medium();
+        let attrs = mac_addr_attrs(HWSIM_MAC_1, STATION_MAC);
+
+        medium.reset(CLIENT_ONE);
+        medium.del_mac_addr(CLIENT_ONE, &attrs).unwrap();
+
+        assert_eq!(medium.key_store.get_station_bssid(&sta), None);
+        assert_eq!(medium.key_store.resolve_hwsim_alias(&hwsim), None);
+    }
+
+    #[test]
+    fn test_reset_then_scan_add_and_del_mac_addr_preserves_detached_station() {
+        let (mut medium, sta, hwsim) = seeded_single_station_medium();
+        let attrs = mac_addr_attrs(HWSIM_MAC_1, STATION_MAC);
+
+        medium.reset(CLIENT_ONE);
+        medium.add_mac_addr(CLIENT_ONE, &attrs).unwrap();
+        medium.del_mac_addr(CLIENT_ONE, &attrs).unwrap();
+
+        assert_eq!(medium.key_store.get_station_bssid(&sta), Some(MacAddress::new(BSSID_MAC)));
+        assert_eq!(medium.key_store.resolve_hwsim_alias(&hwsim), Some(sta));
+
+        medium.del_mac_addr(CLIENT_ONE, &attrs).unwrap();
+
+        assert_eq!(medium.key_store.get_station_bssid(&sta), None);
+        assert_eq!(medium.key_store.resolve_hwsim_alias(&hwsim), None);
+    }
+
+    #[test]
+    fn test_reset_then_scan_after_external_key_clear_retires_detached_station() {
+        let (mut medium, sta, _) = seeded_single_station_medium();
+        let attrs = mac_addr_attrs(HWSIM_MAC_1, STATION_MAC);
+
+        medium.reset(CLIENT_ONE);
+        medium.key_store.remove_station(&sta);
+        medium.add_mac_addr(CLIENT_ONE, &attrs).unwrap();
+        medium.del_mac_addr(CLIENT_ONE, &attrs).unwrap();
+
+        assert!(medium.detached_stations.is_empty());
+    }
+
+    #[test]
+    fn test_reset_then_mismatched_hwsim_del_mac_addr_preserves_detached_station() {
+        let (mut medium, sta, hwsim) = seeded_single_station_medium();
+        let attrs = mac_addr_attrs(HWSIM_MAC_2, STATION_MAC);
+
+        medium.reset(CLIENT_ONE);
+        medium.del_mac_addr(CLIENT_ONE, &attrs).unwrap();
+
+        assert_eq!(medium.key_store.get_station_bssid(&sta), Some(MacAddress::new(BSSID_MAC)));
+        assert_eq!(medium.key_store.resolve_hwsim_alias(&hwsim), Some(sta));
+    }
+
+    #[test]
+    fn test_reset_then_peer_takeover_prevents_old_client_remove_clearing_key_store() {
+        let (mut medium, sta, hwsim) = seeded_single_station_medium();
+        medium.add(CLIENT_TWO);
+
+        medium.reset(CLIENT_ONE);
+        medium.insert_guest_station(CLIENT_TWO, sta, MacAddress::new(HWSIM_MAC_2));
+        medium.remove(CLIENT_ONE);
+
+        assert_eq!(medium.key_store.get_station_bssid(&sta), Some(MacAddress::new(BSSID_MAC)));
+        assert_eq!(medium.key_store.resolve_hwsim_alias(&hwsim), Some(sta));
+    }
+
+    #[test]
+    fn test_repeated_resets_with_unassociated_macs_do_not_grow_detached_stations() {
+        const RESET_COUNT: u8 = 20;
+        let (mut medium, sta, hwsim) = seeded_single_station_medium();
+
+        for i in 1..=RESET_COUNT {
+            let scan_mac = MacAddress::new([0x02, 0xCC, 0x00, 0x00, 0x00, i]);
+            medium.stations.insert(scan_mac, Station::new(CLIENT_ONE, scan_mac, scan_mac));
+            medium.reset(CLIENT_ONE);
+        }
+
+        assert_eq!(medium.detached_stations.len(), 1);
+        medium.remove(CLIENT_ONE);
+        assert!(medium.detached_stations.is_empty());
+        assert_eq!(medium.key_store.get_station_bssid(&sta), None);
+        assert_eq!(medium.key_store.resolve_hwsim_alias(&hwsim), None);
+    }
+
+    #[test]
+    fn test_reset_prunes_detached_stations_cleared_from_key_store() {
+        let (mut medium, sta, _) = seeded_single_station_medium();
+
+        medium.reset(CLIENT_ONE);
+        medium.key_store.remove_station(&sta);
+        medium.reset(CLIENT_ONE);
+
+        assert!(medium.detached_stations.is_empty());
+    }
+
+    #[test]
+    fn test_del_mac_addr_clears_key_store_station_and_alias() {
+        let mut medium = medium_with_clients(&[CLIENT_ONE]);
+        let bssid = MacAddress::new(BSSID_MAC);
+        let sta = MacAddress::new(STATION_MAC);
+        let hwsim = MacAddress::new(HWSIM_MAC_1);
+        let attrs = mac_addr_attrs(HWSIM_MAC_1, STATION_MAC);
+        medium.key_store.add_bssid(bssid);
+        medium.add_mac_addr(CLIENT_ONE, &attrs).unwrap();
+        seed_station(&mut medium, CLIENT_ONE, sta, hwsim, bssid);
+
+        medium.del_mac_addr(CLIENT_ONE, &attrs).unwrap();
+
+        assert_eq!(medium.key_store.get_station_bssid(&sta), None);
+        assert_eq!(medium.key_store.resolve_hwsim_alias(&hwsim), None);
+    }
+
+    #[test]
+    fn test_remove_preserves_surviving_peer_shared_hwsim_alias() {
+        let mut medium = new_error_stats_medium();
+        let bssid = MacAddress::new(BSSID_MAC);
+        let sta = MacAddress::new(STATION_MAC);
+        let peer = MacAddress::new(PEER_STATION_MAC);
+        let hwsim = MacAddress::new(HWSIM_MAC_2);
+        medium.key_store.add_bssid(bssid);
+        seed_station(&mut medium, CLIENT_ONE, sta, hwsim, bssid);
+        seed_station(&mut medium, CLIENT_TWO, peer, hwsim, bssid);
+
+        medium.remove(CLIENT_ONE);
+
+        assert_eq!(medium.key_store.get_station_bssid(&sta), None);
+        assert_eq!(medium.key_store.resolve_hwsim_alias(&hwsim), Some(peer));
+        assert_eq!(medium.key_store.get_station_bssid(&hwsim), Some(bssid));
+    }
+
+    #[test]
+    fn test_add_mac_addr_eviction_clears_key_store_station_and_alias() {
+        let mut medium = medium_with_clients(&[CLIENT_ONE]);
+        let bssid = MacAddress::new(BSSID_MAC);
+        let scan_hwsim = MacAddress::new(HWSIM_MAC_1);
+        medium.key_store.add_bssid(bssid);
+        let last_scan = u8::try_from(MAX_TRACKED_MAC_REFS).unwrap();
+        let (station_mac, first_scan) = trigger_canceled_scan_eviction(
+            &mut medium,
+            CLIENT_ONE,
+            HWSIM_MAC_1,
+            last_scan,
+            |m, sta, scan| {
+                m.key_store.set_station_bssid(sta, bssid);
+                m.key_store.set_station_bssid(scan, bssid);
+                m.key_store.set_hwsim_alias(scan_hwsim, scan);
+            },
+        );
+
+        assert_eq!(medium.key_store.get_station_bssid(&first_scan), None);
+        assert_eq!(medium.key_store.resolve_hwsim_alias(&scan_hwsim), None);
+        assert_eq!(medium.key_store.get_station_bssid(&station_mac), Some(bssid));
     }
 }

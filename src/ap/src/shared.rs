@@ -829,6 +829,21 @@ impl SharedKeyStore {
         self.state.write().gtks.insert(bssid, gtk);
     }
 
+    /// Returns whether the key store holds station state or a pending `hwsim` alias for `sta_addr`.
+    pub fn has_station_state(&self, sta_addr: &MacAddress) -> bool {
+        let state = self.state.read();
+        state.stations.contains_key(sta_addr) || state.pending_hwsim_aliases.contains_key(sta_addr)
+    }
+
+    /// Removes `sta_addr`'s station state, pending `hwsim` aliases, and any active `hwsim`
+    /// aliases targeting it, regardless of BSSID.
+    pub fn remove_station(&self, sta_addr: &MacAddress) {
+        let mut state = self.state.write();
+        state.stations.remove(sta_addr);
+        state.hwsim_aliases.retain(|_, target_sta| target_sta != sta_addr);
+        state.pending_hwsim_aliases.remove(sta_addr);
+    }
+
     pub(crate) fn remove_station_for_bssid(&self, sta_addr: &MacAddress, bssid: &MacAddress) {
         let mut state = self.state.write();
         if state.pending_hwsim_aliases.get(sta_addr).is_some_and(|pending| pending.bssid == *bssid)
@@ -1669,6 +1684,18 @@ mod tests {
     }
 
     #[test]
+    fn test_stage_hwsim_alias_cleared_by_remove_station() {
+        let store = staged_store();
+        store.stage_hwsim_alias(TEST_HWSIM_MAC_2, TEST_STA_MAC_2, TEST_BSSID_1);
+        assert!(store.has_station_state(&TEST_STA_MAC));
+        store.remove_station(&TEST_STA_MAC);
+        assert!(!store.has_station_state(&TEST_STA_MAC));
+        assert_eq!(assoc_alias(&store, TEST_STA_MAC, TEST_BSSID_1), None);
+        store.associate_station(TEST_STA_MAC_2, TEST_BSSID_1);
+        assert_eq!(store.resolve_hwsim_alias(&TEST_HWSIM_MAC_2), Some(TEST_STA_MAC_2));
+    }
+
+    #[test]
     fn test_remove_station_for_bssid_preserves_cross_bssid_pending_alias() {
         let store = bssid_store();
         store.associate_station(TEST_STA_MAC, TEST_BSSID_1);
@@ -2045,6 +2072,14 @@ mod tests {
     }
 
     #[test]
+    fn test_remove_station_clears_eap_flush_state() {
+        let store = associated_store();
+        store.authorize_eap_station(TEST_STA_MAC, TEST_BSSID_1, 10);
+        store.remove_station(&TEST_STA_MAC);
+        assert!(store.take_eap_success_epoch(&TEST_STA_MAC, &TEST_BSSID_1, 10).is_none());
+    }
+
+    #[test]
     fn test_reassociation_clears_stale_eap_seq_ctrl() {
         let store = associated_store();
         store.authorize_eap_station(TEST_STA_MAC, TEST_BSSID_1, 10);
@@ -2356,5 +2391,42 @@ mod tests {
         store.remove_ap_station(ApId(0));
         let (_, st) = store.ap_stations_if_changed(v1).unwrap();
         assert_eq!((st.len(), st[0].id.0), (1, 1));
+    }
+
+    #[test]
+    fn test_remove_station_clears_station_and_hwsim_aliases() {
+        let store = aliased_store();
+        store.set_station_bssid(TEST_STA_MAC_2, TEST_BSSID_2);
+        store.set_hwsim_alias(TEST_HWSIM_MAC_2, TEST_STA_MAC_2, TEST_BSSID_2);
+        assert!(store.has_station_state(&TEST_STA_MAC));
+        store.remove_station(&TEST_STA_MAC);
+        assert!(!store.has_station(&TEST_STA_MAC));
+        assert!(!store.has_station_state(&TEST_STA_MAC));
+        assert!(store.has_station(&TEST_STA_MAC_2));
+        assert!(store.has_station_state(&TEST_STA_MAC_2));
+        assert_eq!(store.resolve_hwsim_alias(&TEST_HWSIM_MAC), None);
+        assert_eq!(store.resolve_hwsim_alias(&TEST_HWSIM_MAC_2), Some(TEST_STA_MAC_2));
+    }
+
+    #[test]
+    fn test_remove_station_preserves_surviving_peer_shared_hwsim_alias() {
+        let store = aliased_store();
+        store.associate_station(TEST_STA_MAC_2, TEST_BSSID_1);
+        store.set_hwsim_alias(TEST_HWSIM_MAC, TEST_STA_MAC_2, TEST_BSSID_1);
+        store.set_station_bssid(TEST_HWSIM_MAC, TEST_BSSID_2);
+        store.remove_station(&TEST_STA_MAC);
+        store.remove_station(&TEST_HWSIM_MAC);
+        assert!(!store.has_station(&TEST_STA_MAC));
+        assert!(!store.has_station(&TEST_HWSIM_MAC));
+        assert!(store.has_station(&TEST_STA_MAC_2));
+        assert_eq!(store.resolve_hwsim_alias(&TEST_HWSIM_MAC), Some(TEST_STA_MAC_2));
+    }
+
+    #[test]
+    fn test_remove_station_clears_buffered_downlink_frames() {
+        let store = associated_store();
+        gate_and_expect_buffered(&store, TEST_BSSID_1, 1, b"queued");
+        store.remove_station(&TEST_STA_MAC);
+        assert_eq!(store.buffered_frame_count(&TEST_STA_MAC), 0);
     }
 }

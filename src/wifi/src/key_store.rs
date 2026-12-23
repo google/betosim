@@ -51,6 +51,8 @@ pub trait KeyStore: Send + Sync + std::fmt::Debug {
     fn has_gtk(&self, bssid: &MacAddress) -> bool;
     fn get_station_bssid(&self, addr: &MacAddress) -> Option<MacAddress>;
     fn set_station_bssid(&self, sta_addr: MacAddress, bssid: MacAddress);
+    fn has_station_state(&self, sta_addr: &MacAddress) -> bool;
+    fn remove_station(&self, sta_addr: &MacAddress);
     fn set_hwsim_alias_if_same_bssid(
         &self,
         hwsim_addr: MacAddress,
@@ -88,6 +90,7 @@ pub mod testing {
         bssid_policies: HashMap<MacAddress, HostedRxPolicy>,
         decrypted_frame: Option<Vec<u8>>,
         stations: HashMap<MacAddress, MacAddress>,
+        hwsim_aliases: HashMap<MacAddress, MacAddress>,
         calls: Vec<KeyStoreCall>,
     }
 
@@ -134,6 +137,19 @@ pub mod testing {
             self.0.write().unwrap().decrypted_frame = Some(bytes);
         }
 
+        pub fn set_hwsim_alias(&self, hwsim_addr: MacAddress, sta_addr: MacAddress) {
+            let mut state = self.0.write().unwrap();
+            if hwsim_addr == sta_addr {
+                state.hwsim_aliases.remove(&hwsim_addr);
+            } else {
+                state.hwsim_aliases.insert(hwsim_addr, sta_addr);
+            }
+        }
+
+        pub fn resolve_hwsim_alias(&self, hwsim_addr: &MacAddress) -> Option<MacAddress> {
+            self.0.read().unwrap().hwsim_aliases.get(hwsim_addr).copied()
+        }
+
         pub fn take_calls(&self) -> Vec<KeyStoreCall> {
             std::mem::take(&mut self.0.write().unwrap().calls)
         }
@@ -178,13 +194,29 @@ pub mod testing {
         }
 
         fn get_station_bssid(&self, addr: &MacAddress) -> Option<MacAddress> {
-            self.0.read().unwrap().stations.get(addr).copied()
+            let state = self.0.read().unwrap();
+            state
+                .hwsim_aliases
+                .get(addr)
+                .and_then(|target| state.stations.get(target))
+                .or_else(|| state.stations.get(addr))
+                .copied()
         }
 
         fn set_station_bssid(&self, sta_addr: MacAddress, bssid: MacAddress) {
             let mut state = self.0.write().unwrap();
             state.calls.push(KeyStoreCall::SetStationBssid { sta_addr, bssid });
             state.stations.insert(sta_addr, bssid);
+        }
+
+        fn has_station_state(&self, sta_addr: &MacAddress) -> bool {
+            self.0.read().unwrap().stations.contains_key(sta_addr)
+        }
+
+        fn remove_station(&self, sta_addr: &MacAddress) {
+            let mut state = self.0.write().unwrap();
+            state.stations.remove(sta_addr);
+            state.hwsim_aliases.retain(|_, target_sta| target_sta != sta_addr);
         }
 
         fn set_hwsim_alias_if_same_bssid(
