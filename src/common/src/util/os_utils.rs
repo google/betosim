@@ -60,14 +60,15 @@ where
     F: Fn(&str) -> Result<String, env::VarError>,
 {
     // $TMPDIR is the temp directory on buildbots
-    if let Ok(test_env_p) = get_env("TMPDIR") {
+    if let Some(test_env_p) = get_env("TMPDIR").ok().filter(|p| !p.is_empty()) {
         return (PathBuf::from(test_env_p), false);
     }
-    let (mut path, missing) = if let Ok(env_p) = get_env(DISCOVERY.root_env) {
-        (PathBuf::from(env_p), false)
-    } else {
-        (PathBuf::from("/tmp"), true)
-    };
+    let (mut path, missing) =
+        if let Some(env_p) = get_env(DISCOVERY.root_env).ok().filter(|p| !p.is_empty()) {
+            (PathBuf::from(env_p), false)
+        } else {
+            (PathBuf::from("/tmp"), true)
+        };
     path.push(DISCOVERY.subdir);
     (path, missing)
 }
@@ -252,6 +253,33 @@ mod tests {
             if key == "TMPDIR" { Ok("/tmpdir".to_string()) } else { Err(env::VarError::NotPresent) }
         };
         assert_eq!(get_discovery_directory_with_env(mock_env_tmpdir), PathBuf::from("/tmpdir"));
+    }
+
+    #[test]
+    fn test_get_discovery_directory_empty_tmpdir_falls_back() {
+        let mock_env = |key: &str| match key {
+            "TMPDIR" => Ok(String::new()),
+            k if k == DISCOVERY.root_env => Ok("/netsim-test".to_string()),
+            _ => Err(env::VarError::NotPresent),
+        };
+        assert_eq!(
+            get_discovery_directory_with_env(mock_env),
+            PathBuf::from("/netsim-test").join(DISCOVERY.subdir)
+        );
+    }
+
+    #[test]
+    fn test_get_discovery_directory_empty_root_env_falls_back() {
+        let mock_env = |key: &str| {
+            if key == DISCOVERY.root_env {
+                Ok(String::new())
+            } else {
+                Err(env::VarError::NotPresent)
+            }
+        };
+        let (actual, missing) = discovery_directory_path_with_env(mock_env);
+        assert_eq!(actual, PathBuf::from("/tmp").join(DISCOVERY.subdir));
+        assert!(missing);
     }
 
     #[test]
