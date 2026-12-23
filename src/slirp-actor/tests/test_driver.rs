@@ -18,13 +18,23 @@
 //! cases are written purely against a clean packet I/O interface (`send_packet`
 //! / `recv_packet`).
 
-use std::time::Duration;
+use std::{
+    net::{Ipv4Addr, Ipv6Addr},
+    time::Duration,
+};
 
 use actor_framework::{ActorLifecycle, ActorService, BoxStream, BoxTypedStream, Context};
 use futures::future::BoxFuture;
 use slirp_actor::{SlirpActor, SlirpBackend, SlirpReq};
 use tokio::sync::mpsc;
 use tokio_stream::{StreamExt, StreamMap};
+
+pub const GUEST_MAC: [u8; 6] = [0x02, 0x15, 0xb2, 0x00, 0x00, 0x00];
+pub const GUEST_IPV4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
+pub const GATEWAY_IPV4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
+pub const GUEST_IPV6: Ipv6Addr = Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 1);
+pub const GATEWAY_IPV6: Ipv6Addr = Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 2);
+pub const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Non-routable upstream DNS server (RFC 5737 TEST-NET-2) for non-discovery
 /// tests so `Native` startup skips host DNS discovery instead of racing `IO_TIMEOUT`.
@@ -190,11 +200,7 @@ impl SlirpTestDriver {
         guest_mac: [u8; 6],
         guest_ip: std::net::Ipv4Addr,
     ) -> [u8; 6] {
-        let arp_req = netsim_packets::build_arp_frame(
-            guest_mac,
-            guest_ip,
-            std::net::Ipv4Addr::new(10, 0, 2, 2),
-        );
+        let arp_req = netsim_packets::build_arp_frame(guest_mac, guest_ip, GATEWAY_IPV4);
         self.send_packet(arp_req).await.expect("Failed to send ARP request");
         let is_arp_reply = |p: &bytes::Bytes| {
             netsim_packets::EthernetFrame::parse(p)
@@ -202,18 +208,49 @@ impl SlirpTestDriver {
                 .and_then(|(_, payload)| netsim_packets::ArpPacket::parse(payload))
                 .is_some_and(|arp| arp.opcode.get() == netsim_packets::arp_op::REPLY)
         };
-        let reply = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            self.recv_matching(is_arp_reply),
-        )
-        .await
-        .expect("Timeout waiting for ARP reply")
-        .expect("Stream closed");
+        let reply = tokio::time::timeout(IO_TIMEOUT, self.recv_matching(is_arp_reply))
+            .await
+            .expect("Timeout waiting for ARP reply")
+            .expect("Stream closed");
         let (_, eth_payload) =
             netsim_packets::EthernetFrame::parse(&reply).expect("Failed to parse Ethernet frame");
         let arp =
             netsim_packets::ArpPacket::parse(eth_payload).expect("Failed to parse ARP packet");
         arp.sender_hardware_addr.bytes
+    }
+
+    /// Primes SLiRP's IPv6 neighbor cache by sending an NDP Neighbor
+    /// Solicitation and waiting for the gateway's Neighbor Advertisement.
+    pub async fn prime_ipv6_ndp(
+        &mut self,
+        guest_mac: [u8; 6],
+        gw_mac: [u8; 6],
+        guest_ipv6: Ipv6Addr,
+        gateway_ipv6: Ipv6Addr,
+    ) -> Result<(), String> {
+        let ns = netsim_packets::build_icmpv6_ns_frame(
+            guest_mac,
+            gw_mac,
+            guest_ipv6,
+            gateway_ipv6,
+            gateway_ipv6,
+        );
+        self.send_packet(ns).await.map_err(|()| "send NDP NS failed".to_string())?;
+        let is_na = |frame: &bytes::Bytes| {
+            netsim_packets::EthernetFrame::parse(frame)
+                .filter(|(eth, _)| eth.ethertype.get() == netsim_packets::ether_type::IPV6)
+                .and_then(|(_, payload)| netsim_packets::Ipv6Packet::parse(payload))
+                .filter(|pkt| pkt.header.next_header == netsim_packets::IP_P_ICMPV6)
+                .and_then(|pkt| netsim_packets::Icmpv6Header::parse(pkt.payload))
+                .is_some_and(|(icmp, _)| {
+                    icmp.msg_type() == Some(netsim_packets::Icmpv6Type::NeighborAdvertisement)
+                })
+        };
+        let _ = tokio::time::timeout(IO_TIMEOUT, self.recv_matching(is_na))
+            .await
+            .map_err(|_elapsed| "timeout waiting for NDP NA".to_string())?
+            .ok_or_else(|| "driver closed waiting for NDP NA".to_string())?;
+        Ok(())
     }
 
     /// Sends a packet into the Slirp stack.
@@ -311,8 +348,8 @@ fn harness_emits_consistent_lengths() {
     const IPV4: usize = 20;
     const UDP: usize = 8;
 
-    let src = std::net::Ipv4Addr::new(10, 0, 2, 15);
-    let dst = std::net::Ipv4Addr::new(10, 0, 2, 2);
+    let src = GUEST_IPV4;
+    let dst = GATEWAY_IPV4;
     let payload = b"hello world";
 
     let frame = create_udp_packet(src, dst, 1111, 53, payload);

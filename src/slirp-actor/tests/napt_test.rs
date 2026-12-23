@@ -29,10 +29,8 @@ use tokio::{
 
 use super::{
     packet_helpers::build_udp_packet_with_dst_mac,
-    tcp_test_helpers::{
-        GATEWAY_IPV4, GUEST_IPV4, GUEST_MAC, IO_TIMEOUT, IpVersion, TcpTestSession,
-    },
-    test_driver::SlirpTestDriver,
+    tcp_test_helpers::{IpVersion, TcpTestSession},
+    test_driver::{GATEWAY_IPV4, GUEST_IPV4, GUEST_MAC, IO_TIMEOUT, SlirpTestDriver},
 };
 
 fn parse_gateway_udp(frame: &[u8], host_port: u16) -> Option<(u16, Vec<u8>)> {

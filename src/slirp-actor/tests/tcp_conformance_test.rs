@@ -26,9 +26,10 @@ use tokio::{
 };
 
 use super::{
-    tcp_test_helpers::{GUEST_IPV4, GUEST_MAC, IO_TIMEOUT, IpVersion, TcpFlow, TcpTestSession},
+    tcp_test_helpers::{IpVersion, TcpFlow, TcpTestSession},
     test_driver::{
-        SlirpTestDriver, TEST_DNS_SERVER, available_backends, run_backends_xfail_legacy_native,
+        GUEST_IPV4, GUEST_MAC, IO_TIMEOUT, SlirpTestDriver, TEST_DNS_SERVER, available_backends,
+        run_backends_xfail_legacy_native,
     },
 };
 

@@ -17,18 +17,21 @@
 
 use std::{
     collections::HashMap,
+    fmt::Display,
+    future::Future,
     io::ErrorKind,
     mem::size_of,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
+    str::FromStr,
     time::Duration,
 };
 
 use bytes::Bytes;
 use netsim_packets::{
-    EthernetFrame, IP_P_TCP, Ipv4Builder, Ipv4Header, Ipv6Builder, Ipv6Header, MacAddr,
-    PacketBuilder, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN,
-    TcpBuilder, TcpHeader, TcpOptionMss, TcpOptionWindowScale, build_icmpv6_ns_frame, ether_type,
-    option_kind,
+    DEFAULT_IP_HOP_LIMIT, EthernetFrame, IP_P_TCP, Ipv4Builder, Ipv4Header, Ipv6Builder,
+    Ipv6Header, MacAddr, PacketBuilder, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST,
+    TCP_FLAG_SYN, TcpBuilder, TcpHeader, TcpOptionMss, TcpOptionWindowScale, build_icmpv6_ns_frame,
+    ether_type, option_kind,
 };
 use netsim_testing::ReservedClosedPort;
 use slirp_actor::SlirpBackend;
@@ -43,16 +46,12 @@ use tokio::{
 };
 use zerocopy::{FromBytes, IntoBytes};
 
-use super::test_driver::SlirpTestDriver;
+use super::test_driver::{
+    GATEWAY_IPV4, GATEWAY_IPV6, GUEST_IPV4, GUEST_IPV6, GUEST_MAC, IO_TIMEOUT, SlirpTestDriver,
+};
 
-const GUEST_MAC: [u8; 6] = [0x02, 0x15, 0xb2, 0x00, 0x00, 0x00];
-const GUEST_IPV4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
-const GATEWAY_IPV4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
-const GUEST_IPV6: Ipv6Addr = Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 1);
-const GATEWAY_IPV6: Ipv6Addr = Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 2);
 const GUEST_ISN: u32 = 1000;
 const DEFAULT_TCP_WINDOW: u16 = 65535;
-const DEFAULT_TTL: u8 = 64;
 const TCP_MIN_DATA_OFFSET: u8 = 5;
 const TCP_OPTION_ALIGN: usize = 4;
 const DEFAULT_MSS_V4: usize = 1460;
@@ -67,7 +66,6 @@ const STALLED_LISTEN_BACKLOG: u32 = 16;
 const FLOOD_BATCH_SEGMENTS: usize = 16;
 const FLOOD_ACK_POLL: Duration = Duration::from_millis(20);
 const FLOOD_FINAL_DRAIN: Duration = Duration::from_millis(200);
-const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const EXPECT_NONE_WINDOW: Duration = Duration::from_millis(80);
 // Upper bound on request headers accepted by the in-process mock HTTP proxy.
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
@@ -82,8 +80,10 @@ enum PktBackend {
     Slirp,
 }
 
-impl PktBackend {
-    fn parse(token: &str) -> Result<Self, String> {
+impl FromStr for PktBackend {
+    type Err = String;
+
+    fn from_str(token: &str) -> Result<Self, Self::Err> {
         match token.trim() {
             "tap-tun" => Ok(Self::TapTun),
             "c-slirp" => Ok(Self::CSlirp),
@@ -93,10 +93,56 @@ impl PktBackend {
     }
 }
 
+impl PktBackend {
+    fn parse_list(val: &str, line_no: usize, key: &str) -> Result<Vec<Self>, String> {
+        let items: Vec<Self> = val
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .map(|tok| tok.parse().map_err(|err| format!("line {line_no}: {err}")))
+            .collect::<Result<_, _>>()?;
+        if items.is_empty() {
+            return Err(format!("line {line_no}: empty '{key}:' header"));
+        }
+        Ok(items)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostOs {
+    Linux,
+    MacOs,
+    Windows,
+}
+
+impl FromStr for HostOs {
+    type Err = String;
+
+    fn from_str(token: &str) -> Result<Self, Self::Err> {
+        match token.trim() {
+            "linux" => Ok(Self::Linux),
+            "macos" => Ok(Self::MacOs),
+            "windows" => Ok(Self::Windows),
+            other => Err(format!("unsupported skip_os '{other}'")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IpFamily {
     V4,
     V6,
+}
+
+impl FromStr for IpFamily {
+    type Err = String;
+
+    fn from_str(token: &str) -> Result<Self, Self::Err> {
+        match token.trim() {
+            "ipv4" => Ok(Self::V4),
+            "ipv6" => Ok(Self::V6),
+            other => Err(format!("invalid family '{other}'")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,24 +203,27 @@ enum PktStep {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ScriptStep {
+struct ScriptStep<T> {
     line: usize,
-    kind: PktStep,
+    kind: T,
 }
 
 #[derive(Debug, Clone)]
-struct PktScript {
+struct PktScriptMeta {
     name: String,
     backends: Vec<PktBackend>,
     xfail: Vec<PktBackend>,
     xfail_reason: Option<String>,
-    guest_isn: u32,
-    http_proxy: bool,
-    steps: Vec<ScriptStep>,
+    skip_os: Vec<(PktBackend, HostOs)>,
+    skip_os_reason: Option<String>,
 }
 
-fn parse_backend_list(val: &str) -> Result<Vec<PktBackend>, String> {
-    val.split(',').filter(|s| !s.trim().is_empty()).map(PktBackend::parse).collect()
+#[derive(Debug, Clone)]
+struct PktScript {
+    meta: PktScriptMeta,
+    guest_isn: u32,
+    http_proxy: bool,
+    steps: Vec<ScriptStep<PktStep>>,
 }
 
 fn non_empty(val: &str, line_no: usize, key: &str) -> Result<String, String> {
@@ -203,19 +252,32 @@ fn strip_line_comment(raw: &str) -> &str {
     raw.trim()
 }
 
-impl PktScript {
-    fn parse(src: &str) -> Result<Self, String> {
-        let (mut name, mut backends, mut xfail, mut xfail_reason) =
-            (None, Vec::new(), Vec::new(), None);
-        let mut guest_isn = GUEST_ISN;
-        let mut http_proxy = false;
-        let mut steps = Vec::new();
-        let mut in_body = false;
+fn set_once<T>(slot: &mut Option<T>, val: T, line_no: usize, key: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("line {line_no}: duplicate '{key}:' header"));
+    }
+    *slot = Some(val);
+    Ok(())
+}
+
+impl PktScriptMeta {
+    fn parse_script<S, FHeader, FStep>(
+        src: &str,
+        mut on_header: FHeader,
+        mut parse_step: FStep,
+    ) -> Result<(Self, Vec<ScriptStep<S>>), String>
+    where
+        FHeader: FnMut(&str, &str, usize) -> Result<bool, String>,
+        FStep: FnMut(&str, usize) -> Result<S, String>,
+    {
+        let (mut name, mut backends, mut xfail, mut xfail_reason) = (None, None, None, None);
+        let (mut skip_os, mut skip_os_reason) = (Vec::new(), None);
+        let (mut steps, mut in_body) = (Vec::new(), false);
 
         for (line_idx, raw_line) in src.lines().enumerate() {
             let line_no = line_idx + 1;
             if !in_body && raw_line.trim().is_empty() {
-                in_body = name.is_some() || !backends.is_empty();
+                in_body = name.is_some() || backends.is_some();
                 continue;
             }
             let line = strip_line_comment(raw_line);
@@ -223,47 +285,123 @@ impl PktScript {
                 continue;
             }
             if in_body {
-                steps.push(ScriptStep { line: line_no, kind: Self::parse_step(line, line_no)? });
-            } else {
-                let (key, val) = line
-                    .split_once(':')
-                    .ok_or_else(|| format!("line {line_no}: expected 'key: value'"))?;
-                let (key, val) = (key.trim(), val.trim());
-                match key {
-                    "name" => name = Some(non_empty(val, line_no, "name")?),
-                    "bug" => {}
-                    "hostfwd" | "guestfwd" | "ipv6" => {
-                        return Err(format!(
-                            "line {line_no}: header '{key}' is not implemented yet"
-                        ));
-                    }
-                    "http_proxy" => {
-                        http_proxy = match val {
-                            "true" => true,
-                            "false" => false,
-                            other => {
-                                return Err(format!(
-                                    "line {line_no}: invalid http_proxy value '{other}'"
-                                ));
-                            }
-                        };
-                    }
-                    "backends" => backends = parse_backend_list(val)?,
-                    "xfail" => xfail = parse_backend_list(val)?,
-                    "xfail_reason" => xfail_reason = Some(non_empty(val, line_no, "xfail_reason")?),
-                    "guest_isn" => guest_isn = parse_num(val, line_no, "guest_isn")?,
-                    other => return Err(format!("line {line_no}: unknown header '{other}'")),
+                steps.push(ScriptStep { line: line_no, kind: parse_step(line, line_no)? });
+                continue;
+            }
+            let (key, val) = line
+                .split_once(':')
+                .ok_or_else(|| format!("line {line_no}: expected 'key: value'"))?;
+            let (key, val) = (key.trim(), val.trim());
+            match key {
+                "name" => set_once(&mut name, non_empty(val, line_no, "name")?, line_no, "name")?,
+                "bug" => {}
+                "backends" => set_once(
+                    &mut backends,
+                    PktBackend::parse_list(val, line_no, "backends")?,
+                    line_no,
+                    "backends",
+                )?,
+                "xfail" => set_once(
+                    &mut xfail,
+                    PktBackend::parse_list(val, line_no, "xfail")?,
+                    line_no,
+                    "xfail",
+                )?,
+                "xfail_reason" => set_once(
+                    &mut xfail_reason,
+                    non_empty(val, line_no, "xfail_reason")?,
+                    line_no,
+                    "xfail_reason",
+                )?,
+                "skip_os" => skip_os.extend(Self::parse_skip_os_list(val, line_no)?),
+                "skip_os_reason" => set_once(
+                    &mut skip_os_reason,
+                    non_empty(val, line_no, "skip_os_reason")?,
+                    line_no,
+                    "skip_os_reason",
+                )?,
+                other if on_header(other, val, line_no)? => {}
+                other @ ("hostfwd" | "guestfwd" | "ipv6") => {
+                    return Err(format!("line {line_no}: header '{other}' is not implemented yet"));
                 }
+                other => return Err(format!("line {line_no}: unknown header '{other}'")),
             }
         }
 
         let name = name.ok_or_else(|| "missing 'name:' header".to_string())?;
-        if backends.is_empty() {
-            return Err("missing 'backends:' header".to_string());
-        }
+        let backends = backends.ok_or_else(|| "missing 'backends:' header".to_string())?;
+        let xfail = xfail.unwrap_or_default();
         if !xfail.is_empty() && xfail_reason.is_none() {
             return Err("missing 'xfail_reason:' header for xfail script".to_string());
         }
+        if !skip_os.is_empty() && skip_os_reason.is_none() {
+            return Err("missing 'skip_os_reason:' header for skip_os script".to_string());
+        }
+        if let Some((backend, _)) = skip_os.iter().find(|(b, _)| !backends.contains(b)) {
+            return Err(format!("skip_os backend {backend:?} is not listed in 'backends:'"));
+        }
+        if steps.is_empty() {
+            return Err("script has no steps".to_string());
+        }
+        Ok((Self { name, backends, xfail, xfail_reason, skip_os, skip_os_reason }, steps))
+    }
+
+    fn parse_skip_os_list(val: &str, line_no: usize) -> Result<Vec<(PktBackend, HostOs)>, String> {
+        let entries: Vec<(PktBackend, HostOs)> = val
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|entry| {
+                let (b, os) = entry.split_once(':').ok_or_else(|| {
+                    format!("line {line_no}: skip_os entry '{entry}' must be 'backend:os'")
+                })?;
+                let backend: PktBackend =
+                    b.parse().map_err(|err| format!("line {line_no}: {err}"))?;
+                let os: HostOs = os.parse().map_err(|err| format!("line {line_no}: {err}"))?;
+                Ok((backend, os))
+            })
+            .collect::<Result<_, String>>()?;
+        if entries.is_empty() {
+            return Err(format!("line {line_no}: empty 'skip_os:' header"));
+        }
+        Ok(entries)
+    }
+}
+
+impl PktScript {
+    fn parse(src: &str) -> Result<Self, String> {
+        let mut guest_isn = None;
+        let mut http_proxy = None;
+        let (meta, steps) = PktScriptMeta::parse_script(
+            src,
+            |key, val, line_no| match key {
+                "guest_isn" => {
+                    set_once(
+                        &mut guest_isn,
+                        parse_num(val, line_no, "guest_isn")?,
+                        line_no,
+                        "guest_isn",
+                    )?;
+                    Ok(true)
+                }
+                "http_proxy" => {
+                    let enabled = match val {
+                        "true" => true,
+                        "false" => false,
+                        other => {
+                            return Err(format!(
+                                "line {line_no}: invalid http_proxy value '{other}'"
+                            ));
+                        }
+                    };
+                    set_once(&mut http_proxy, enabled, line_no, "http_proxy")?;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            },
+            Self::parse_step,
+        )?;
+        let http_proxy = http_proxy.unwrap_or(false);
         if !http_proxy
             && steps.iter().any(|s| {
                 matches!(s.kind, PktStep::Proxy(_) | PktStep::SwitchFlow { dst: Some(_), .. })
@@ -274,7 +412,7 @@ impl PktScript {
                     .to_string(),
             );
         }
-        Ok(Self { name, backends, xfail, xfail_reason, guest_isn, http_proxy, steps })
+        Ok(Self { meta, guest_isn: guest_isn.unwrap_or(GUEST_ISN), http_proxy, steps })
     }
 
     fn step_kinds(&self) -> Vec<PktStep> {
@@ -356,11 +494,8 @@ impl PktScript {
             };
         }
         if let Some(rest) = line.strip_prefix("flow ") {
-            let parse_family = |tok: &str| match tok {
-                "ipv4" => Ok(IpFamily::V4),
-                "ipv6" => Ok(IpFamily::V6),
-                other => Err(format!("line {line_no}: unknown flow family '{other}'")),
-            };
+            let parse_family =
+                |tok: &str| tok.parse::<IpFamily>().map_err(|err| format!("line {line_no}: {err}"));
             let parse_id = |s: &str| -> Result<u32, String> {
                 let id = parse_num(s, line_no, "flow id")?;
                 if id == 0 { Err(format!("line {line_no}: flow id must be >= 1")) } else { Ok(id) }
@@ -884,7 +1019,7 @@ impl FlowState {
                 let mut buf = vec![0u8; size_of::<Ipv4Header>() + tcp_data.len()];
                 let mut b =
                     Ipv4Builder::new(&mut buf, IP_P_TCP, GUEST_IPV4, self.dst_ipv4).unwrap();
-                b.ttl(DEFAULT_TTL);
+                b.ttl(DEFAULT_IP_HOP_LIMIT);
                 b.payload(&tcp_data).unwrap();
                 b.build().unwrap();
                 (ether_type::IPV4, buf)
@@ -892,7 +1027,7 @@ impl FlowState {
             IpFamily::V6 => {
                 let mut buf = vec![0u8; size_of::<Ipv6Header>() + tcp_data.len()];
                 let mut b = Ipv6Builder::new(&mut buf, IP_P_TCP, GUEST_IPV6, GATEWAY_IPV6).unwrap();
-                b.hop_limit(DEFAULT_TTL);
+                b.hop_limit(DEFAULT_IP_HOP_LIMIT);
                 b.payload(&tcp_data).unwrap();
                 b.build().unwrap();
                 (ether_type::IPV6, buf)
@@ -951,9 +1086,9 @@ impl FlowState {
     }
 }
 
-fn parse_num<T: std::str::FromStr>(s: &str, line_no: usize, what: &str) -> Result<T, String>
+fn parse_num<T: FromStr>(s: &str, line_no: usize, what: &str) -> Result<T, String>
 where
-    T::Err: std::fmt::Display,
+    T::Err: Display,
 {
     s.parse::<T>().map_err(|err| format!("line {line_no}: invalid {what} '{s}': {err}"))
 }
@@ -1097,8 +1232,8 @@ impl MockHttpProxy {
 
 async fn io_timeout<F, T, E>(fut: F, what: &str) -> Result<T, String>
 where
-    F: std::future::Future<Output = Result<T, E>>,
-    E: std::fmt::Display,
+    F: Future<Output = Result<T, E>>,
+    E: Display,
 {
     timeout(IO_TIMEOUT, fut)
         .await
@@ -1653,39 +1788,64 @@ async fn run_guest_expect_any(
     ))
 }
 
-async fn run_pkt(src: &str) {
-    let script = PktScript::parse(src).expect("Failed to parse .pkt script");
-    for &backend in &script.backends {
-        let slirp_backend = match backend {
-            PktBackend::TapTun => {
-                assert!(
-                    std::env::var_os(TAP_IFACE_ENV).is_none(),
-                    "{TAP_IFACE_ENV} is set, but tap-tun wiring is deferred to a follow-up CL"
+impl PktScriptMeta {
+    async fn run_backends<F, Fut>(&self, mut run_one: F)
+    where
+        F: FnMut(SlirpBackend) -> Fut,
+        Fut: Future<Output = Result<(), String>>,
+    {
+        let current_os = std::env::consts::OS.parse::<HostOs>().ok();
+        for &backend in &self.backends {
+            let slirp_backend = match backend {
+                PktBackend::TapTun => {
+                    assert!(
+                        std::env::var_os(TAP_IFACE_ENV).is_none(),
+                        "{TAP_IFACE_ENV} is set for '{}', but tap-tun wiring is deferred to a follow-up CL",
+                        self.name
+                    );
+                    continue;
+                }
+                PktBackend::CSlirp => {
+                    if cfg!(feature = "cuttlefish") {
+                        continue;
+                    }
+                    SlirpBackend::CFfi
+                }
+                PktBackend::Slirp => SlirpBackend::Native,
+            };
+
+            if current_os.is_some_and(|os| self.skip_os.contains(&(backend, os))) {
+                let reason = self.skip_os_reason.as_deref().expect("skip_os_reason validated");
+                eprintln!(
+                    "skipping '{}' on {backend:?} (skip_os matches {}: {reason})",
+                    self.name,
+                    std::env::consts::OS
                 );
                 continue;
             }
-            PktBackend::CSlirp => {
-                if cfg!(feature = "cuttlefish") {
-                    continue;
-                }
-                SlirpBackend::CFfi
-            }
-            PktBackend::Slirp => SlirpBackend::Native,
-        };
 
-        let outcome = execute_script_on_backend(&script, slirp_backend).await;
-        match (outcome, script.xfail.contains(&backend)) {
-            (Ok(()), false) => {}
-            (Ok(()), true) => {
-                panic!("XPASS: '{}' passed on {backend:?}; remove xfail", script.name)
+            let outcome = run_one(slirp_backend).await;
+            match (outcome, self.xfail.contains(&backend)) {
+                (Ok(()), false) => {}
+                (Ok(()), true) => {
+                    panic!("XPASS: '{}' passed on {backend:?}; remove xfail", self.name)
+                }
+                (Err(err), true) => {
+                    let r = self.xfail_reason.as_deref().expect("xfail_reason validated");
+                    assert!(err.contains(r), "'{}' on {backend:?}: '{err}' != '{r}'", self.name);
+                }
+                (Err(err), false) => panic!("'{}' failed on {backend:?}: {err}", self.name),
             }
-            (Err(err), true) => {
-                let r = script.xfail_reason.as_deref().expect("xfail_reason validated");
-                assert!(err.contains(r), "'{}' on {backend:?}: '{err}' != '{r}'", script.name);
-            }
-            (Err(err), false) => panic!("'{}' failed on {backend:?}: {err}", script.name),
         }
     }
+}
+
+async fn run_pkt(src: &str) {
+    let script = PktScript::parse(src).expect("Failed to parse .pkt script");
+    script
+        .meta
+        .run_backends(|slirp_backend| execute_script_on_backend(&script, slirp_backend))
+        .await;
 }
 
 #[tokio::test]
@@ -1788,10 +1948,13 @@ host expect_close
 > . 6:6(0) ack 2 | F. 5:5(0) ack 2
 ";
     let script = PktScript::parse(src).expect("valid script should parse");
-    assert_eq!(script.name, "sample_test");
-    assert_eq!(script.backends, vec![PktBackend::TapTun, PktBackend::CSlirp, PktBackend::Slirp]);
-    assert_eq!(script.xfail, vec![PktBackend::Slirp]);
-    assert_eq!(script.xfail_reason.as_deref(), Some("expected flags 0x14"));
+    assert_eq!(script.meta.name, "sample_test");
+    assert_eq!(
+        script.meta.backends,
+        vec![PktBackend::TapTun, PktBackend::CSlirp, PktBackend::Slirp]
+    );
+    assert_eq!(script.meta.xfail, vec![PktBackend::Slirp]);
+    assert_eq!(script.meta.xfail_reason.as_deref(), Some("expected flags 0x14"));
     assert_eq!(script.guest_isn, 4_294_967_200);
     let tcp = |flags, ack, window, mss| TcpExpectation {
         flags,
@@ -1889,14 +2052,41 @@ fn pkt_parser_rejects_invalid_inputs() {
     };
     expect_err("backends: slirp\n\n< S 0:0(0)\n", "missing 'name:'");
     expect_err("name:\nbackends: slirp\n\n< S 0:0(0)\n", "empty 'name:'");
+    expect_err("name: x\nname: y\nbackends: slirp\n\n< S 0:0(0)\n", "duplicate 'name:'");
+    expect_err(
+        "name: x\nbackends: slirp\nbackends: c-slirp\n\n< S 0:0(0)\n",
+        "duplicate 'backends:'",
+    );
+    expect_err("name: x\nbackends: ,\n\n< S 0:0(0)\n", "empty 'backends:'");
+    expect_err("name: x\nbackends: slirp\nxfail: ,\n\n< S 0:0(0)\n", "empty 'xfail:'");
+    expect_err("name: x\nbackends: slirp\nskip_os: ,\n\n< S 0:0(0)\n", "empty 'skip_os:'");
+    expect_err(
+        "name: x\nbackends: slirp\nskip_os: slirp:bsd\n\n< S 0:0(0)\n",
+        "unsupported skip_os",
+    );
+    expect_err("name: x\nbackends: slirp\nskip_os: slirp\n\n< S 0:0(0)\n", "must be 'backend:os'");
+    expect_err("name: x\nbackends: slirp\nskip_os: slirp:linux\n\n< S 0:0(0)\n", "skip_os_reason");
+    expect_err(
+        "name: x\nbackends: slirp\nskip_os: c-slirp:linux\nskip_os_reason: unsupported\n\n< S 0:0(0)\n",
+        "not listed in 'backends:'",
+    );
+    expect_err("name: x\nbackends: slirp\n\n# no executable steps\n", "no steps");
     expect_err("name: x\nbackends: slirp\nhostfwd: a\n\n< S 0:0(0)\n", "not implemented");
     expect_err("name: x\nbackends: slirp\nxfail: slirp\n\n< S 0:0(0)\n", "xfail_reason");
     expect_err("name: x\nbackends: slirp\nguest_isn: abc\n\n< S 0:0(0)\n", "invalid guest_isn");
     expect_err("name: x\nbackends: slirp\nhttp_proxy: maybe\n\n< S 0:0(0)\n", "invalid http_proxy");
+    expect_err(
+        "name: x\nbackends: slirp\nhttp_proxy: true\nhttp_proxy: false\n\n< S 0:0(0)\n",
+        "duplicate 'http_proxy:'",
+    );
     expect_err("name: x\nbackends: slirp\n\nproxy allow_raw\n", "require 'http_proxy: true'");
     expect_err(
         "name: x\nbackends: slirp\n\nflow 1 ipv4 198.51.100.1:443\n",
         "require 'http_proxy: true'",
+    );
+    expect_err(
+        "name: x\nbackends: slirp\nguest_isn: 1\nguest_isn: 2\n\n< S 0:0(0)\n",
+        "duplicate 'guest_isn:'",
     );
     for (step, needle) in [
         ("< P. 1:999(4096)", "does not match length"),
@@ -1990,5 +2180,84 @@ proxy expect_line \"GET http://example.test/#1 HTTP/1.1\"\n";
                 "GET http://example.test/#1 HTTP/1.1".to_string()
             )),
         ]
+    );
+}
+
+#[test]
+fn pkt_parser_accumulates_skip_os_headers() {
+    let src = "\
+name: skip_demo
+backends: c-slirp, slirp
+skip_os: c-slirp:macos, slirp:windows
+skip_os: c-slirp:linux
+skip_os_reason: host lacks UDP ICMP error reporting
+
+< S 0:0(0)
+";
+    let script = PktScript::parse(src).expect("valid script should parse");
+    assert_eq!(
+        script.meta.skip_os,
+        vec![
+            (PktBackend::CSlirp, HostOs::MacOs),
+            (PktBackend::Slirp, HostOs::Windows),
+            (PktBackend::CSlirp, HostOs::Linux),
+        ]
+    );
+    assert_eq!(script.meta.skip_os_reason.as_deref(), Some("host lacks UDP ICMP error reporting"));
+}
+
+#[test]
+fn pkt_strip_line_comment_preserves_quoted_hashes() {
+    for (raw, want) in [
+        ("< S 0:0(0) # trailing", "< S 0:0(0)"),
+        (
+            r#"< udp 40000 -> p1 "hi # not comment" # trailing"#,
+            r#"< udp 40000 -> p1 "hi # not comment""#,
+        ),
+        (
+            r#"< udp 40000 -> p1 "escaped \" # still quoted" # end"#,
+            r#"< udp 40000 -> p1 "escaped \" # still quoted""#,
+        ),
+        (r#"< udp 40000 -> p1 "slash \\" # end"#, r#"< udp 40000 -> p1 "slash \\""#),
+    ] {
+        let src = format!("name: comment_demo\nbackends: slirp\n\n{raw}\n");
+        let (_, steps) =
+            PktScriptMeta::parse_script(&src, |_, _, _| Ok(false), |line, _| Ok(line.to_string()))
+                .expect("valid script should parse");
+        let [step] = steps.as_slice() else {
+            panic!("raw={raw:?}: expected 1 step, got {steps:?}");
+        };
+        assert_eq!(step.kind, want, "raw={raw:?}");
+    }
+}
+
+#[tokio::test]
+async fn pkt_run_backends_respects_skip_os() {
+    async fn ran_backends(backends: &str, skip_os: &str) -> Vec<SlirpBackend> {
+        let src = format!(
+            "name: skip_demo\nbackends: {backends}\nskip_os: {skip_os}\nskip_os_reason: test skip\n\n< S 0:0(0)\n"
+        );
+        let script = PktScript::parse(&src).expect("valid script");
+        let mut ran = Vec::new();
+        script
+            .meta
+            .run_backends(|backend| {
+                ran.push(backend);
+                async { Ok(()) }
+            })
+            .await;
+        ran
+    }
+
+    let current = std::env::consts::OS;
+    let other = if current == "linux" { "macos" } else { "linux" };
+    assert!(
+        ran_backends("slirp", &format!("slirp:{current}")).await.is_empty(),
+        "matching OS should skip slirp"
+    );
+    assert_eq!(ran_backends("slirp", &format!("slirp:{other}")).await, vec![SlirpBackend::Native]);
+    assert_eq!(
+        ran_backends("c-slirp, slirp", &format!("c-slirp:{current}")).await,
+        vec![SlirpBackend::Native]
     );
 }

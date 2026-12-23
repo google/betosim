@@ -40,9 +40,10 @@ use zerocopy::{FromBytes, IntoBytes};
 
 use super::{
     packet_helpers::build_udp_packet_with_dst_mac,
-    tcp_test_helpers::{GATEWAY_IPV4 as GATEWAY_IP, IO_TIMEOUT, TcpEndpoints, TcpFlow},
+    tcp_test_helpers::{TcpEndpoints, TcpFlow},
     test_driver::{
-        SlirpTestDriver, TEST_DNS_SERVER, available_backends, run_backends_xfail_legacy_native,
+        GATEWAY_IPV4 as GATEWAY_IP, IO_TIMEOUT, SlirpTestDriver, TEST_DNS_SERVER,
+        available_backends, run_backends_xfail_legacy_native,
     },
 };
 

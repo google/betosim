@@ -15,15 +15,12 @@
 //! Shared wire-level loopback TCP session helper for `slirp-actor` conformance
 //! tests (b/565451967).
 
-use std::{
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    time::Duration,
-};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use bytes::Bytes;
 use netsim_packets::{
-    EthernetFrame, IP_P_ICMPV6, IP_P_TCP, Icmpv6Header, Icmpv6Type, Ipv4Header, Ipv6Header,
-    PacketBuilder, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_SYN, TcpHeader, ether_type,
+    EthernetFrame, IP_P_TCP, Ipv4Header, Ipv6Header, PacketBuilder, TCP_FLAG_ACK, TCP_FLAG_FIN,
+    TCP_FLAG_SYN, TcpHeader, ether_type,
 };
 use slirp_actor::SlirpBackend;
 use tokio::{
@@ -32,17 +29,13 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 
-use super::test_driver::{SlirpTestDriver, TEST_DNS_SERVER};
-
-pub const GUEST_MAC: [u8; 6] = [0x02, 0x15, 0xb2, 0x00, 0x00, 0x00];
-pub const GUEST_IPV4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
-pub const GATEWAY_IPV4: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
-const GUEST_IPV6: Ipv6Addr = Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 1);
-const GATEWAY_IPV6: Ipv6Addr = Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 2);
+use super::test_driver::{
+    GATEWAY_IPV4, GATEWAY_IPV6, GUEST_IPV4, GUEST_IPV6, GUEST_MAC, IO_TIMEOUT, SlirpTestDriver,
+    TEST_DNS_SERVER,
+};
 
 const GUEST_ISN: u32 = 1000;
 const DEFAULT_TCP_WINDOW: u16 = 65535;
-pub const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const READY_BANNER: &[u8] = b"ready";
 
 #[derive(Clone, Copy, Debug)]
@@ -202,28 +195,10 @@ impl TcpTestSession {
         if matches!(ip_version, IpVersion::V6) {
             // Prime SLiRP's IPv6 neighbor table before SYN because C libslirp
             // records guest IPv6-to-MAC mappings only via ndp_input.
-            let ndp_ns = netsim_packets::build_icmpv6_ns_frame(
-                GUEST_MAC,
-                gw_mac,
-                GUEST_IPV6,
-                GATEWAY_IPV6,
-                GATEWAY_IPV6,
-            );
-            driver.send_packet(ndp_ns).await.expect("Failed to send NDP Neighbor Solicitation");
-            let is_na = |frame: &bytes::Bytes| {
-                EthernetFrame::parse(frame)
-                    .filter(|(eth, _)| eth.ethertype.get() == ether_type::IPV6)
-                    .and_then(|(_, payload)| Ipv6Header::parse(payload))
-                    .filter(|(ip, _)| ip.next_header == IP_P_ICMPV6)
-                    .and_then(|(_, payload)| Icmpv6Header::parse(payload))
-                    .is_some_and(|(icmp, _)| {
-                        icmp.icmpv6_type == Icmpv6Type::NeighborAdvertisement as u8
-                    })
-            };
-            let _ = timeout(IO_TIMEOUT, driver.recv_matching(is_na))
+            driver
+                .prime_ipv6_ndp(GUEST_MAC, gw_mac, GUEST_IPV6, GATEWAY_IPV6)
                 .await
-                .unwrap_or_else(|_| panic!("Timeout waiting for NDP NA on {backend:?}"))
-                .expect("Driver downlink closed");
+                .unwrap_or_else(|err| panic!("NDP priming failed on {backend:?}: {err}"));
         }
 
         let syn = flow.build_frame(GUEST_ISN, 0, TCP_FLAG_SYN, DEFAULT_TCP_WINDOW, &[]);
