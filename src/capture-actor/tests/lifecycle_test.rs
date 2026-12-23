@@ -14,7 +14,7 @@
 
 use std::{sync::atomic::Ordering, time::Duration};
 
-use capture_api::{CaptureAction, CaptureSender};
+use capture_api::CaptureSender;
 use netsim_model::{ChipId, ChipKind};
 use netsim_packets::{PcapHeader, PcapRecordHeader};
 
@@ -351,11 +351,7 @@ async fn test_detach_capture_rejects_missing_or_unknown_chip() {
 
     // When: detaching an unregistered chip ID and detaching with no chip ID
     let missing_res = world.when_detach_capture(ChipId(999)).await;
-    let no_id_res = world
-        .client
-        .perform_action(None, CaptureAction::Detach)
-        .await
-        .map_err(netsim_model::ClientError::from);
+    let no_id_res = world.when_detach_without_chip_id().await;
 
     // Then: ChipNotFound and InvalidArguments are returned respectively
     world.then_capture_error_is_chip_not_found(missing_res, 999).await;

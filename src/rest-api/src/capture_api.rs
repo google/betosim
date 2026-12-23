@@ -151,8 +151,14 @@ mod tests {
 
         run_with_error_stats(async {
             tokio::spawn(async move {
-                if let Some(ResourceRequest::Get { id, respond_to }) = capture_rx.recv().await {
-                    let _ = respond_to.send(Ok(Some(CaptureInfo {
+                if let Some(ResourceRequest::Action {
+                    id: Some(id),
+                    action: capture_actor::CaptureActorAction::GetWhenReady,
+                    respond_to,
+                }) = capture_rx.recv().await
+                {
+                    use capture_actor::CaptureActorActionResult::GetReady;
+                    let _ = respond_to.send(Ok(GetReady(Some(CaptureInfo {
                         chip_id: id,
                         chip_kind: ChipKind::BLUETOOTH,
                         device_name: "test-dev".to_string(),
@@ -164,7 +170,7 @@ mod tests {
                         seconds: 0,
                         nanos: 0,
                         filepath: Some(filepath),
-                    })));
+                    }))));
                 }
             });
             server.get_capture(&[("id", "1")]).await.unwrap_err()

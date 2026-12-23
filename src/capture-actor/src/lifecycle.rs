@@ -16,9 +16,9 @@ use std::time::Duration;
 
 use actor_framework::{ActorLifecycle, DynContext};
 use netsim_model::ChipId;
-use tracing::{debug, error};
+use tracing::debug;
 
-use crate::capture_actor::{self, CaptureActor};
+use crate::{capture_actor::CaptureActor, file_writer::log_write_error_once};
 
 /// Periodically flush writers, ensuring packet captures are _roughly live_
 /// and any truncation from a crash is minimal.
@@ -30,7 +30,7 @@ impl ActorLifecycle for CaptureActor {
     }
 
     async fn on_tick(&mut self, _ctx: &mut DynContext<Self>) {
-        capture_actor::flush_writers(self).await;
+        self.tick_writers();
     }
 
     async fn on_typed_stream(
@@ -45,21 +45,14 @@ impl ActorLifecycle for CaptureActor {
             return;
         };
 
-        let writers = self
-            .file_writers
-            .get_mut(&chip_id)
-            .into_iter()
-            .chain(self.stream_writers.get_mut(&chip_id).into_iter().flatten());
+        if let Some(writer) = self.file_writers.get_mut(&chip_id) {
+            writer.try_send_packet(timestamp, direction, bytes.clone());
+        }
+        let writers = self.stream_writers.get_mut(&chip_id).into_iter().flatten();
 
         for writer in writers {
-            if let Err(error) = writer.write_packet(timestamp, direction, &bytes).await
-                && !entity.has_warned_on_write
-            {
-                entity.has_warned_on_write = true;
-                error!(
-                    %error,
-                    "Packet capture write failed for chip {chip_id}. Further errors for this chip will be suppressed."
-                );
+            if let Err(error) = writer.write_packet(timestamp, direction, &bytes).await {
+                log_write_error_once(chip_id, &entity.has_warned_on_write, &error);
             }
         }
     }
@@ -69,6 +62,6 @@ impl ActorLifecycle for CaptureActor {
     }
 
     async fn on_shutdown(&mut self) {
-        capture_actor::shutdown_writers(self).await;
+        self.shutdown_writers().await;
     }
 }

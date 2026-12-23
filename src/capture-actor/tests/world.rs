@@ -21,9 +21,10 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use actor_framework::ResourceClient;
 use bytes::Bytes;
-use capture_actor::{CaptureActor, CaptureClient, DataLinkType};
-use capture_api::{CaptureCreate, CaptureInfo, CaptureSender, Direction};
+use capture_actor::{CaptureActor, CaptureActorAction, CaptureClient, DataLinkType};
+use capture_api::{CaptureAction, CaptureCreate, CaptureInfo, CaptureSender, Direction};
 use netsim_model::{ChipError, ChipId, ChipKind, ClientError};
 use netsim_packets::{PcapHeader, PcapRecordHeader};
 use tokio::sync::mpsc;
@@ -36,6 +37,7 @@ const PCAP_MAGIC_NUMBER: u32 = 0xa1b2c3d4;
 /// The BDD World for Capture Actor tests.
 pub struct World {
     pub client: CaptureClient,
+    raw_client: ResourceClient<CaptureActor>,
     pub temp_dir: PathBuf,
     pub keep_temp_dir: bool,
     actor_task: Option<tokio::task::JoinHandle<()>>,
@@ -63,11 +65,12 @@ impl World {
             std::env::temp_dir().join(format!("netsim_capture_test_{}_{}", std::process::id(), id));
         std::fs::create_dir_all(&temp_dir).unwrap();
 
-        let (runner, client) = capture_actor::new();
+        let (runner, raw_client) = actor_framework::ResourceActor::new(32);
+        let client = CaptureClient::new(raw_client.clone());
         let actor = CaptureActor::new(default_capture_enabled, Some(temp_dir.clone()));
         let actor_task = Some(tokio::spawn(runner.run(actor)));
 
-        World { client, temp_dir, keep_temp_dir: false, actor_task }
+        World { client, raw_client, temp_dir, keep_temp_dir: false, actor_task }
     }
 
     pub async fn when_create_capture(
@@ -414,7 +417,12 @@ impl World {
         enabled: bool,
     ) -> Result<ChipId, ClientError> {
         let params = Self::build_capture_create(kind, device_name, "", enabled);
-        self.client.create(params).await.map_err(ClientError::from)
+        self.raw_client.create(params).await.map_err(ClientError::from)
+    }
+
+    pub async fn when_detach_without_chip_id(&self) -> Result<(), ClientError> {
+        let action = CaptureActorAction::Api(CaptureAction::Detach);
+        self.raw_client.perform_action(None, action).await.map(|_| ()).map_err(ClientError::from)
     }
 
     async fn open_stream_and_read_header(&self, chip_id: u32) -> (mpsc::Receiver<Bytes>, Bytes) {

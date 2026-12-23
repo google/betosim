@@ -14,17 +14,20 @@
 
 //! Capture Client
 
-use std::{ops::Deref, path::PathBuf};
+use std::path::PathBuf;
 
-use actor_framework::ResourceClient;
+use actor_framework::{FrameworkError, ResourceClient};
 use bytes::Bytes;
 use capture_api::{
     CaptureAction, CaptureActionResult, CaptureCreate, CaptureInfo, CaptureSender, Direction,
 };
 use futures::TryFutureExt;
-use netsim_model::{ChipId, ClientError};
+use netsim_model::{ChipError, ChipId, ClientError};
 
-use crate::CaptureActor;
+use crate::{
+    CaptureActor, CaptureActorAction, CaptureActorActionResult, CaptureError,
+    file_writer::OpenResult, service::InternalCaptureInfo,
+};
 
 /// A client for interacting with the Capture Actor.
 ///
@@ -53,12 +56,12 @@ impl CaptureSender for CaptureClient {
     > {
         let result = self
             .inner
-            .perform_action(Some(chip_id), CaptureAction::GetPacketSender)
+            .perform_action(Some(chip_id), CaptureActorAction::Api(CaptureAction::GetPacketSender))
             .err_into::<ClientError>()
             .await?;
 
         match result {
-            CaptureActionResult::PacketSender(sender) => Ok(sender),
+            CaptureActorActionResult::Api(CaptureActionResult::PacketSender(sender)) => Ok(sender),
             _ => Err(ClientError::Recv("Unexpected result from GetPacketSender".into())),
         }
     }
@@ -69,15 +72,15 @@ impl CaptureSender for CaptureClient {
 
     async fn detach_capture(&self, chip_id: ChipId) -> Result<(), ClientError> {
         self.inner
-            .perform_action(Some(chip_id), CaptureAction::Detach)
+            .perform_action(Some(chip_id), CaptureActorAction::Api(CaptureAction::Detach))
             .err_into::<ClientError>()
-            .await
-            .map(|_| ())
+            .await?;
+        self.wait_for_close_handle(chip_id).await
     }
 
     async fn prune_detached_captures(&self) -> Result<(), ClientError> {
         self.inner
-            .perform_action(None, CaptureAction::PruneDetached)
+            .perform_action(None, CaptureActorAction::Api(CaptureAction::PruneDetached))
             .err_into::<ClientError>()
             .await
             .map(|_| ())
@@ -89,32 +92,115 @@ impl CaptureClient {
         Self { inner }
     }
 
+    async fn wait_for_close_handle(&self, chip_id: ChipId) -> Result<(), ClientError> {
+        let fut = self.inner.perform_action(Some(chip_id), CaptureActorAction::FileCloseHandle);
+        match fut.err_into::<ClientError>().await? {
+            CaptureActorActionResult::WaitClose(Some(mut rx)) => {
+                let _ = rx.wait_for(|&done| done).await;
+                Ok(())
+            }
+            CaptureActorActionResult::WaitClose(None) => Ok(()),
+            res => Err(ClientError::Recv(format!("Unexpected FileCloseHandle: {res:?}"))),
+        }
+    }
+
     /// Sets the default capture output directory.
     pub async fn set_capture_directory(&self, path: PathBuf) -> Result<(), ClientError> {
         self.inner
-            .perform_action(None, CaptureAction::SetCaptureDirectory { path })
+            .perform_action(
+                None,
+                CaptureActorAction::Api(CaptureAction::SetCaptureDirectory { path }),
+            )
             .err_into::<ClientError>()
             .await
             .map(|_| ())
     }
 
-    /// Updates the capture state (enable/disable) for a chip.
+    /// Updates the capture state (enable/disable) for a chip, waiting off-loop for open or close.
     pub async fn update_capture(
         &self,
         chip_id: ChipId,
         enabled: bool,
     ) -> Result<CaptureInfo, ClientError> {
-        self.inner.update(chip_id, enabled).err_into::<ClientError>().await
+        let action = CaptureActorAction::UpdateAndWatch(enabled);
+        let res =
+            self.inner.perform_action(Some(chip_id), action).err_into::<ClientError>().await?;
+        match res {
+            CaptureActorActionResult::UpdatedEnabling {
+                mut info,
+                mut wait_open,
+                prior_confirmed_timestamp,
+                mut prior_pending_opens,
+            } => match wait_open.wait().await {
+                OpenResult::Opened => Ok(info),
+                OpenResult::Failed(kind, msg) => {
+                    let err = CaptureError::Io(std::io::Error::new(kind, msg));
+                    Err(FrameworkError::ServiceError(err).into())
+                }
+                OpenResult::Cancelled | OpenResult::Pending => {
+                    let Some(cur) = self.inner.get(chip_id).err_into::<ClientError>().await? else {
+                        let err = CaptureError::Chip(ChipError::ChipNotFound(chip_id));
+                        return Err(FrameworkError::ServiceError(err).into());
+                    };
+                    for (_, w) in prior_pending_opens.iter_mut().rev() {
+                        if w.wait().await == OpenResult::Opened {
+                            break;
+                        }
+                    }
+                    info.enabled = false;
+                    info.valid = cur.valid;
+                    (info.seconds, info.nanos) = InternalCaptureInfo::resolve_timestamp(
+                        prior_confirmed_timestamp,
+                        prior_pending_opens.iter(),
+                    );
+                    Ok(info)
+                }
+            },
+            CaptureActorActionResult::UpdatedDisabling {
+                mut info,
+                wait_close,
+                confirmed_timestamp,
+                pending_opens,
+                detached_stats,
+            } => {
+                if let Some(mut close) = wait_close {
+                    let _ = close.wait_for(|&done| done).await;
+                }
+                info.enabled = false;
+                (info.seconds, info.nanos) = InternalCaptureInfo::resolve_timestamp(
+                    confirmed_timestamp,
+                    pending_opens.iter(),
+                );
+                if let Some(stats) = detached_stats {
+                    (info.records_written, info.bytes_written) = stats.get();
+                }
+                Ok(info)
+            }
+            other => Err(ClientError::Recv(format!("Unexpected UpdateAndWatch: {other:?}"))),
+        }
     }
 
-    /// Gets the capture info for a chip.
+    /// Gets capture info for a chip after pending file open or close work settles.
     pub async fn get_capture(&self, chip_id: ChipId) -> Result<Option<CaptureInfo>, ClientError> {
-        self.inner.get(chip_id).err_into::<ClientError>().await
+        loop {
+            let fut = self.inner.perform_action(Some(chip_id), CaptureActorAction::GetWhenReady);
+            match fut.err_into::<ClientError>().await? {
+                CaptureActorActionResult::GetReady(info) => return Ok(info),
+                CaptureActorActionResult::WaitOpen(mut open) => {
+                    let _ = open.wait().await;
+                }
+                CaptureActorActionResult::WaitClose(Some(mut rx)) => {
+                    let _ = rx.wait_for(|&done| done).await;
+                }
+                res => return Err(ClientError::Recv(format!("Unexpected GetWhenReady: {res:?}"))),
+            }
+        }
     }
 
     /// Deletes a capture session.
     pub async fn delete_capture(&self, chip_id: ChipId) -> Result<(), ClientError> {
-        self.inner.delete(chip_id).err_into::<ClientError>().await
+        self.inner.delete(chip_id).err_into::<ClientError>().await?;
+        self.wait_for_close_handle(chip_id).await
     }
 
     /// Lists all active captures.
@@ -133,20 +219,16 @@ impl CaptureClient {
     ) -> Result<tokio::sync::mpsc::Receiver<Bytes>, ClientError> {
         match self
             .inner
-            .perform_action(Some(chip_id), CaptureAction::Subscribe)
+            .perform_action(Some(chip_id), CaptureActorAction::Api(CaptureAction::Subscribe))
             .err_into::<ClientError>()
             .await?
         {
-            CaptureActionResult::Stream(receiver) => Ok(receiver),
+            CaptureActorActionResult::Api(CaptureActionResult::Stream(receiver)) => Ok(receiver),
             res => Err(ClientError::Recv(format!("Unexpected result from Subscribe: {res:?}"))),
         }
     }
-}
 
-impl Deref for CaptureClient {
-    type Target = ResourceClient<CaptureActor>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
+    pub async fn shutdown(&self) -> Result<(), ClientError> {
+        self.inner.shutdown().err_into().await
     }
 }

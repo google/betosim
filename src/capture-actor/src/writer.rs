@@ -80,6 +80,8 @@ const DEFAULT_SNAPLEN: u32 = u16::MAX as u32;
 /// Maximum number of records buffered per stream subscriber. A subscriber that
 /// falls further behind loses records rather than stalling the capture actor.
 const STREAM_SUBSCRIBER_CAPACITY: usize = 256;
+/// 64 KiB file write buffer to amortize write syscalls under burst traffic (b/595216490).
+const FILE_BUFFER_CAPACITY_BYTES: usize = 64 * 1024;
 
 /// Optional packet encoder function applied before writing to PCAP.
 /// Returning `None` skips writing without incrementing stats or erroring.
@@ -110,7 +112,7 @@ impl PcapWriter {
     /// Creates a new file-backed PCAP writer.
     pub async fn new<P: AsRef<Path>>(path: P, network: DataLinkType) -> io::Result<Self> {
         let file = File::create(path).await?;
-        let mut writer = BufWriter::new(file);
+        let mut writer = BufWriter::with_capacity(FILE_BUFFER_CAPACITY_BYTES, file);
         writer.write_all(Self::header(network).as_bytes()).await?;
         writer.flush().await?;
         Ok(Self::new_internal(PcapSink::File(writer)))

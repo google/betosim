@@ -24,6 +24,7 @@ mod bt_pcap;
 mod capture_actor;
 mod error;
 mod ethernet_pcap;
+mod file_writer;
 mod lifecycle;
 mod modem_pcap;
 mod nci_pcap;
@@ -36,6 +37,10 @@ use actor_framework::ResourceActor;
 pub use capture_actor::CaptureActor;
 pub use capture_api::{CaptureCreate, CaptureInfo};
 pub use error::CaptureError;
+#[doc(hidden)]
+pub use file_writer::{OpenWatch, WriterStats};
+#[doc(hidden)]
+pub use service::{CaptureActorAction, CaptureActorActionResult};
 pub use writer::DataLinkType;
 
 mod client;
