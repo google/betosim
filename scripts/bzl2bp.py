@@ -48,6 +48,7 @@ EXACT_DEP_MAPPING = {
     "@rootcanal//:rootcanal_rs": "librootcanal_rs",
     "@cxx.rs//:cxx": "libcxx",
     "@casimir//:casimir_lib": "libcasimir",
+    "@casimir//:casimir_tag_lib": "libcasimir_tag",
     "//src/testing": "libnetsim_next_netsim_testing_testing",
     "//src/daemon": "netsim_next_daemon",
     "//src/daemon:testing": "libnetsim_next_daemon_lib_testing",

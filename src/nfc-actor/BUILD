@@ -30,6 +30,7 @@ DEPS = [
     "@tokio",
     "@tokio-util",
     "@casimir//:casimir_lib",
+    "@casimir//:casimir_tag_lib",
     "@parking_lot",
     "@pdl-runtime",
 ]

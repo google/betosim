@@ -304,7 +304,9 @@ pub enum NfcTagError {
     InvalidHex { field: &'static str, reason: String },
     #[error("invalid ISO 14443-3A UID length: got {len_bytes} bytes, expected 4, 7, or 10 bytes")]
     InvalidUidLength { len_bytes: usize },
-    #[error("invalid ISO 14443-3A UID: first byte (UID0) cannot be cascade tag 0x88")]
+    #[error(
+        "invalid ISO 14443-3A UID: cascade tag 0x88 is forbidden in UID[0] (4-byte) or UID[3] (7-byte)"
+    )]
     InvalidUidCascadeByte,
     #[error("NDEF message length ({len_bytes} bytes) exceeds maximum capacity ({max_bytes} bytes)")]
     NdefTooLarge { len_bytes: usize, max_bytes: usize },
@@ -635,20 +637,21 @@ fn parse_hex_bytes(s: &str, field: &'static str) -> Result<Vec<u8>, NfcTagError>
 /// # Errors
 ///
 /// Returns [`NfcTagError::InvalidHex`] if `uid` contains invalid hex or an odd
-/// number of digits. Returns [`NfcTagError::InvalidUidCascadeByte`] if the
-/// first byte is cascade tag `0x88`. Returns [`NfcTagError::InvalidUidLength`]
-/// if the decoded length is not 4, 7, or 10 bytes.
+/// number of digits. Returns [`NfcTagError::InvalidUidCascadeByte`] if a 4-byte
+/// UID has cascade tag `0x88` at `UID[0]` or a 7-byte UID has `0x88` at
+/// `UID[3]`. Returns [`NfcTagError::InvalidUidLength`] if the decoded length is
+/// not 4, 7, or 10 bytes.
 pub fn normalize_uid_hex(uid: &str) -> Result<String, NfcTagError> {
+    const UID_CASCADE_TAG: u8 = 0x88;
+
     let bytes = parse_hex_bytes(uid, "uid")?;
-    match bytes.len() {
-        4 | 7 | 10 => {
-            if bytes.first() == Some(&0x88) {
-                Err(NfcTagError::InvalidUidCascadeByte)
-            } else {
-                Ok(encode_hex_lower(&bytes))
-            }
+    match bytes.as_slice() {
+        [b0, _, _, _] if *b0 == UID_CASCADE_TAG => Err(NfcTagError::InvalidUidCascadeByte),
+        [_, _, _, b3, _, _, _] if *b3 == UID_CASCADE_TAG => Err(NfcTagError::InvalidUidCascadeByte),
+        [_, _, _, _] | [_, _, _, _, _, _, _] | [_, _, _, _, _, _, _, _, _, _] => {
+            Ok(encode_hex_lower(&bytes))
         }
-        len_bytes => Err(NfcTagError::InvalidUidLength { len_bytes }),
+        _ => Err(NfcTagError::InvalidUidLength { len_bytes: bytes.len() }),
     }
 }
 
@@ -950,20 +953,26 @@ mod tests {
             normalize_uid_hex("04010203040506070809").expect("10-byte UID"),
             "04010203040506070809"
         );
+        // 7- and 10-byte UIDs may carry 0x88 in UID[0] (and 10-byte in UID[3]) per ISO/IEC 14443-3A
+        assert_eq!(
+            normalize_uid_hex("88010203040506").expect("7-byte UID with 0x88 at UID[0]"),
+            "88010203040506"
+        );
+        assert_eq!(
+            normalize_uid_hex("88010203040506070809").expect("10-byte UID with 0x88 at UID[0]"),
+            "88010203040506070809"
+        );
+        assert_eq!(
+            normalize_uid_hex("04010288040506070809").expect("10-byte UID with 0x88 at UID[3]"),
+            "04010288040506070809"
+        );
     }
 
     #[test]
     fn normalize_uid_hex_invalid() {
-        // 4-byte starting with cascade tag 0x88 (rejected per ISO 14443-3
-        // Section 6.5.4)
+        // 4-byte UID[0] == 0x88 and 7-byte UID[3] == 0x88 collide with the ISO 14443-3A cascade tag
         assert_eq!(normalize_uid_hex("88010203"), Err(NfcTagError::InvalidUidCascadeByte));
-        // 7-byte starting with cascade tag 0x88
-        assert_eq!(normalize_uid_hex("88010203040506"), Err(NfcTagError::InvalidUidCascadeByte));
-        // 10-byte starting with cascade tag 0x88
-        assert_eq!(
-            normalize_uid_hex("88010203040506070809"),
-            Err(NfcTagError::InvalidUidCascadeByte)
-        );
+        assert_eq!(normalize_uid_hex("04010288040506"), Err(NfcTagError::InvalidUidCascadeByte));
         // Invalid lengths (3, 5 bytes)
         assert_eq!(
             normalize_uid_hex("010203"),

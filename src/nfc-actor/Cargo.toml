@@ -28,6 +28,7 @@ anyhow = "1"
 async-trait = "0.1"
 bytes = "1"
 casimir = { package = "casimir-nfc", git = "https://github.com/google/casimir.git", rev = "99f58b7e19bbc2acf0c288de91820a6faeed3f5d" }
+casimir-tag = { git = "https://github.com/google/casimir.git", rev = "99f58b7e19bbc2acf0c288de91820a6faeed3f5d" }
 device-actor = { path = "../device-actor" }
 device-api = { path = "../device-api" }
 futures = "0.3"
