@@ -12,9 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::time::Instant;
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use netsim_proto::stats::NetsimStats as ProtoNetsimStats;
+use netsim_proto::{protobuf::MessageField, stats::NetsimStats as ProtoNetsimStats};
 use protobuf_json_mapping::{PrintOptions, print_to_string_with_options};
 use tracing::{error, warn};
 
@@ -28,7 +33,10 @@ const STATS_PRINT_OPTIONS: PrintOptions = PrintOptions {
 };
 
 const DEFAULT_STATS_FILENAME: &str = "netsim_session_stats.json";
+const RENAME_MAX_RETRIES: usize = 5;
+const RENAME_RETRY_DELAY: Duration = Duration::from_millis(10);
 
+#[derive(Default)]
 pub struct CombinedStatsInputs {
     pub active_stats: Vec<netsim_proto::stats::NetsimRadioStats>,
     pub wifi_stats: Option<netsim_proto::stats::WifiStats>,
@@ -48,26 +56,22 @@ pub struct Stats {
     // For typical usage (< 10,000 devices/session), memory overhead is negligible (~1MB).
     // For long-running stress tests, this may need a cap or disk-offload.
     archived_radio_stats: Vec<netsim_proto::stats::NetsimRadioStats>,
-    pub stats_path: std::path::PathBuf,
-    frontend_stats: std::sync::Arc<netsim_model::FrontendStats>,
-    error_stats_table: Option<std::sync::Arc<common::util::netsim_logger::ErrorStatsTable>>,
+    pub stats_path: PathBuf,
+    frontend_stats: Arc<netsim_model::FrontendStats>,
+    error_stats_table: Option<Arc<common::util::netsim_logger::ErrorStatsTable>>,
 }
 
 impl Default for Stats {
     fn default() -> Self {
-        Self::new(
-            "0.0.0".to_string(),
-            None,
-            std::sync::Arc::new(netsim_model::FrontendStats::default()),
-        )
+        Self::new("0.0.0".to_string(), None, Arc::new(netsim_model::FrontendStats::default()))
     }
 }
 
 impl Stats {
     pub fn new(
         version: String,
-        path: Option<std::path::PathBuf>,
-        frontend_stats: std::sync::Arc<netsim_model::FrontendStats>,
+        path: Option<PathBuf>,
+        frontend_stats: Arc<netsim_model::FrontendStats>,
     ) -> Self {
         let mut proto = ProtoNetsimStats::default();
         proto.set_version(version);
@@ -91,10 +95,7 @@ impl Stats {
     }
 
     #[cfg(test)]
-    fn set_error_stats_table(
-        &mut self,
-        table: std::sync::Arc<common::util::netsim_logger::ErrorStatsTable>,
-    ) {
+    fn set_error_stats_table(&mut self, table: Arc<common::util::netsim_logger::ErrorStatsTable>) {
         self.error_stats_table = Some(table);
     }
 
@@ -123,10 +124,7 @@ impl Stats {
         self.clone().into_combined_stats(inputs).0
     }
 
-    pub fn into_combined_stats(
-        self,
-        inputs: CombinedStatsInputs,
-    ) -> (ProtoNetsimStats, std::path::PathBuf) {
+    pub fn into_combined_stats(self, inputs: CombinedStatsInputs) -> (ProtoNetsimStats, PathBuf) {
         let CombinedStatsInputs {
             mut active_stats,
             wifi_stats,
@@ -145,71 +143,26 @@ impl Stats {
         if wifi_api.is_some() || uwb_api.is_some() || nfc_api.is_some() {
             let mut api_stats = combined.api_stats.take().unwrap_or_default();
             if let Some(wa) = wifi_api {
-                api_stats.wifi = netsim_proto::protobuf::MessageField::some(wa);
+                api_stats.wifi = MessageField::some(wa);
             }
             if let Some(ua) = uwb_api {
-                api_stats.uwb = netsim_proto::protobuf::MessageField::some(ua);
+                api_stats.uwb = MessageField::some(ua);
             }
             if let Some(na) = nfc_api {
-                let mut total_calls = 0;
-                if na.nfc_adapter.is_some() || na.tag.is_some() || na.card_emulation.is_some() {
-                    if let Some(adapter) = na.nfc_adapter.as_ref() {
-                        total_calls += [
-                            adapter.enable,
-                            adapter.disable,
-                            adapter.enable_reader_mode,
-                            adapter.disable_reader_mode,
-                            adapter.set_listen_mode_routing,
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .sum::<i32>();
-                    }
-                    if let Some(tag) = na.tag.as_ref() {
-                        total_calls += [tag.connect, tag.close, tag.transceive]
-                            .into_iter()
-                            .flatten()
-                            .sum::<i32>();
-                    }
-                    if let Some(ce) = na.card_emulation.as_ref() {
-                        total_calls += [ce.process_command_apdu, ce.send_response_apdu]
-                            .into_iter()
-                            .flatten()
-                            .sum::<i32>();
-                    }
-                } else {
-                    if let Some(core) = na.nci_core.as_ref() {
-                        total_calls += [core.reset, core.init].into_iter().flatten().sum::<i32>();
-                    }
-                    if let Some(rf) = na.nci_rf.as_ref() {
-                        total_calls += [
-                            rf.discover,
-                            rf.discover_select,
-                            rf.deactivate,
-                            rf.rf_set_listen_mode_routing,
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .sum::<i32>();
-                    }
-                    if let Some(data) = na.nci_data.as_ref() {
-                        total_calls += [data.send, data.receive].into_iter().flatten().sum::<i32>();
-                    }
-                }
-                api_stats.nfc_total_calls = Some(total_calls);
-                api_stats.nfc = netsim_proto::protobuf::MessageField::some(na);
+                api_stats.nfc_total_calls = Some(count_nfc_api_calls(&na));
+                api_stats.nfc = MessageField::some(na);
             }
-            combined.api_stats = netsim_proto::protobuf::MessageField::some(api_stats);
+            combined.api_stats = MessageField::some(api_stats);
         }
 
         if let Some(ws) = wifi_stats {
-            combined.wifi_stats = Some(ws).into();
+            combined.wifi_stats = MessageField::some(ws);
         }
         if let Some(ns) = nfc_stats {
-            combined.nfc_stats = Some(ns).into();
+            combined.nfc_stats = MessageField::some(ns);
         }
         if let Some(nss) = nfc_service_stats {
-            combined.nfc_service_stats = Some(nss).into();
+            combined.nfc_service_stats = MessageField::some(nss);
         }
 
         let frontend_snap = self.frontend_stats.snapshot();
@@ -225,7 +178,7 @@ impl Stats {
         frontend_proto.set_list_capture(frontend_snap.list_capture);
         frontend_proto.set_get_capture(frontend_snap.get_capture);
         frontend_proto.set_delete_device(frontend_snap.delete_device);
-        combined.frontend_stats = netsim_proto::protobuf::MessageField::some(frontend_proto);
+        combined.frontend_stats = MessageField::some(frontend_proto);
 
         let error_records = match &self.error_stats_table {
             Some(table) => table.snapshot(),
@@ -242,10 +195,7 @@ impl Stats {
         (combined, self.stats_path)
     }
 
-    fn write_temp_file(
-        proto: &ProtoNetsimStats,
-        path: &std::path::Path,
-    ) -> std::io::Result<std::path::PathBuf> {
+    fn write_temp_file(proto: &ProtoNetsimStats, path: &Path) -> std::io::Result<PathBuf> {
         let mut tmp_path = path.to_path_buf();
         let Some(filename) = tmp_path.file_name() else {
             return Err(std::io::Error::new(
@@ -269,7 +219,7 @@ impl Stats {
         Ok(tmp_path)
     }
 
-    fn write_to_disk(proto: &ProtoNetsimStats, path: &std::path::Path) -> std::io::Result<()> {
+    fn write_to_disk(proto: &ProtoNetsimStats, path: &Path) -> std::io::Result<()> {
         let tmp_path = Self::write_temp_file(proto, path).inspect_err(|error| {
             error!(
                 code = err::Code::StatsWriteFailed as u32,
@@ -278,21 +228,7 @@ impl Stats {
             );
         })?;
 
-        let mut rename_res = std::fs::rename(&tmp_path, path);
-        if rename_res.is_err() {
-            // On Windows, renaming to an existing file can fail if the destination file
-            // handle is momentarily held or locked. Retry after removing destination.
-            for _ in 0..5 {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                let _ = std::fs::remove_file(path);
-                rename_res = std::fs::rename(&tmp_path, path);
-                if rename_res.is_ok() {
-                    break;
-                }
-            }
-        }
-
-        if let Err(error) = rename_res {
+        if let Err(error) = rename_with_retry(&tmp_path, path) {
             warn!(
                 code = err::Code::StatsFileReplaceFailed as u32,
                 %error,
@@ -306,28 +242,83 @@ impl Stats {
         Ok(())
     }
 
-    fn write_json_to_file(proto: &ProtoNetsimStats, path: &std::path::Path) -> std::io::Result<()> {
+    fn write_json_to_file(proto: &ProtoNetsimStats, path: &Path) -> std::io::Result<()> {
         let mut file = std::fs::File::create(path)?;
-
         let json = print_to_string_with_options(proto, &STATS_PRINT_OPTIONS)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        use std::io::Write;
         file.write_all(json.as_bytes())?;
         file.flush()?;
         Ok(())
     }
 }
 
-pub fn write_combined_stats(
-    stats_proto: ProtoNetsimStats,
-    path: std::path::PathBuf,
-) -> Result<(), std::io::Error> {
+fn sum_present(counts: impl IntoIterator<Item = Option<i32>>) -> i32 {
+    counts.into_iter().flatten().sum()
+}
+
+/// Counts NFC API calls, ignoring legacy NCI counters if any framework field is set.
+fn count_nfc_api_calls(api: &netsim_proto::stats::NfcApiStats) -> i32 {
+    let mut total = 0;
+    if api.nfc_adapter.is_some() || api.tag.is_some() || api.card_emulation.is_some() {
+        if let Some(adapter) = api.nfc_adapter.as_ref() {
+            total += sum_present([
+                adapter.enable,
+                adapter.disable,
+                adapter.enable_reader_mode,
+                adapter.disable_reader_mode,
+                adapter.set_listen_mode_routing,
+            ]);
+        }
+        if let Some(tag) = api.tag.as_ref() {
+            total += sum_present([tag.connect, tag.close, tag.transceive]);
+        }
+        if let Some(ce) = api.card_emulation.as_ref() {
+            total += sum_present([ce.process_command_apdu, ce.send_response_apdu]);
+        }
+    } else {
+        if let Some(core) = api.nci_core.as_ref() {
+            total += sum_present([core.reset, core.init]);
+        }
+        if let Some(rf) = api.nci_rf.as_ref() {
+            total += sum_present([
+                rf.discover,
+                rf.discover_select,
+                rf.deactivate,
+                rf.rf_set_listen_mode_routing,
+            ]);
+        }
+        if let Some(data) = api.nci_data.as_ref() {
+            total += sum_present([data.send, data.receive]);
+        }
+    }
+    total
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut res = std::fs::rename(from, to);
+    if res.is_ok() {
+        return res;
+    }
+    // On Windows, renaming to an existing file can fail if the destination
+    // handle is momentarily held or locked. Retry after removing destination.
+    for _ in 0..RENAME_MAX_RETRIES {
+        std::thread::sleep(RENAME_RETRY_DELAY);
+        let _ = std::fs::remove_file(to);
+        res = std::fs::rename(from, to);
+        if res.is_ok() {
+            break;
+        }
+    }
+    res
+}
+
+pub fn write_combined_stats(stats_proto: ProtoNetsimStats, path: PathBuf) -> std::io::Result<()> {
     Stats::write_to_disk(&stats_proto, &path)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, atomic::Ordering};
+    use std::sync::atomic::Ordering;
 
     use common::util::netsim_logger::isolated_error_stats;
     use netsim_model::FrontendStats;
@@ -352,15 +343,7 @@ mod tests {
         frontend_stats.delete_device.store(11, Ordering::SeqCst);
 
         let stats = Stats::new("1.0.0".to_string(), None, frontend_stats);
-        let proto = stats.get_combined_stats(CombinedStatsInputs {
-            active_stats: vec![],
-            wifi_stats: None,
-            wifi_api: None,
-            uwb_api: None,
-            nfc_api: None,
-            nfc_stats: None,
-            nfc_service_stats: None,
-        });
+        let proto = stats.get_combined_stats(CombinedStatsInputs::default());
 
         let frontend_proto = proto.frontend_stats.as_ref().expect("Frontend stats missing");
         assert_eq!(frontend_proto.get_version(), 1);
@@ -387,27 +370,22 @@ mod tests {
         adapter.enable_reader_mode = Some(3);
         adapter.disable_reader_mode = Some(4);
         adapter.set_listen_mode_routing = Some(5);
-        nfc_api.nfc_adapter = netsim_proto::protobuf::MessageField::some(adapter);
+        nfc_api.nfc_adapter = MessageField::some(adapter);
 
         let mut tag = netsim_proto::stats::TagStats::new();
         tag.connect = Some(6);
         tag.close = Some(7);
         tag.transceive = Some(8);
-        nfc_api.tag = netsim_proto::protobuf::MessageField::some(tag);
+        nfc_api.tag = MessageField::some(tag);
 
         let mut ce = netsim_proto::stats::CardEmulationStats::new();
         ce.process_command_apdu = Some(9);
         ce.send_response_apdu = Some(10);
-        nfc_api.card_emulation = netsim_proto::protobuf::MessageField::some(ce);
+        nfc_api.card_emulation = MessageField::some(ce);
 
         let proto = stats.get_combined_stats(CombinedStatsInputs {
-            active_stats: vec![],
-            wifi_stats: None,
-            wifi_api: None,
-            uwb_api: None,
             nfc_api: Some(nfc_api),
-            nfc_stats: None,
-            nfc_service_stats: None,
+            ..Default::default()
         });
 
         let api_stats = proto.api_stats.as_ref().expect("Api stats missing");
@@ -422,32 +400,47 @@ mod tests {
         let mut core = netsim_proto::stats::NciCoreStats::new();
         core.reset = Some(1);
         core.init = Some(2);
-        nfc_api.nci_core = netsim_proto::protobuf::MessageField::some(core);
+        nfc_api.nci_core = MessageField::some(core);
 
         let mut rf = netsim_proto::stats::NciRfStats::new();
         rf.discover = Some(3);
         rf.discover_select = Some(4);
         rf.deactivate = Some(5);
         rf.rf_set_listen_mode_routing = Some(6);
-        nfc_api.nci_rf = netsim_proto::protobuf::MessageField::some(rf);
+        nfc_api.nci_rf = MessageField::some(rf);
 
         let mut data = netsim_proto::stats::NciDataStats::new();
         data.send = Some(7);
         data.receive = Some(8);
-        nfc_api.nci_data = netsim_proto::protobuf::MessageField::some(data);
+        nfc_api.nci_data = MessageField::some(data);
 
         let proto = stats.get_combined_stats(CombinedStatsInputs {
-            active_stats: vec![],
-            wifi_stats: None,
-            wifi_api: None,
-            uwb_api: None,
             nfc_api: Some(nfc_api),
-            nfc_stats: None,
-            nfc_service_stats: None,
+            ..Default::default()
         });
 
         let api_stats = proto.api_stats.as_ref().expect("Api stats missing");
         assert_eq!(api_stats.nfc_total_calls(), 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8);
+    }
+
+    #[test]
+    fn test_nfc_stats_prefers_framework_over_legacy() {
+        let stats = Stats::new("1.0.0".to_string(), None, Arc::new(FrontendStats::default()));
+
+        let mut nfc_api = netsim_proto::stats::NfcApiStats::new();
+        let mut tag = netsim_proto::stats::TagStats::new();
+        tag.connect = Some(3);
+        nfc_api.tag = MessageField::some(tag);
+        let mut core = netsim_proto::stats::NciCoreStats::new();
+        core.reset = Some(40);
+        nfc_api.nci_core = MessageField::some(core);
+
+        let proto = stats.get_combined_stats(CombinedStatsInputs {
+            nfc_api: Some(nfc_api),
+            ..Default::default()
+        });
+
+        assert_eq!(proto.api_stats.as_ref().unwrap().nfc_total_calls(), 3);
     }
 
     #[test]
@@ -458,16 +451,11 @@ mod tests {
         let mut nfc_api = netsim_proto::stats::NfcApiStats::new();
         let mut tag = netsim_proto::stats::TagStats::new();
         tag.connect = Some(3);
-        nfc_api.tag = netsim_proto::protobuf::MessageField::some(tag);
+        nfc_api.tag = MessageField::some(tag);
 
         let proto = stats.get_combined_stats(CombinedStatsInputs {
-            active_stats: vec![],
-            wifi_stats: None,
-            wifi_api: None,
-            uwb_api: None,
             nfc_api: Some(nfc_api),
-            nfc_stats: None,
-            nfc_service_stats: None,
+            ..Default::default()
         });
         assert_eq!(proto.api_stats.as_ref().unwrap().nfc_total_calls(), 3);
 
@@ -475,16 +463,11 @@ mod tests {
         let mut nfc_api2 = netsim_proto::stats::NfcApiStats::new();
         let mut ce = netsim_proto::stats::CardEmulationStats::new();
         ce.process_command_apdu = Some(4);
-        nfc_api2.card_emulation = netsim_proto::protobuf::MessageField::some(ce);
+        nfc_api2.card_emulation = MessageField::some(ce);
 
         let proto2 = stats.get_combined_stats(CombinedStatsInputs {
-            active_stats: vec![],
-            wifi_stats: None,
-            wifi_api: None,
-            uwb_api: None,
             nfc_api: Some(nfc_api2),
-            nfc_stats: None,
-            nfc_service_stats: None,
+            ..Default::default()
         });
         assert_eq!(proto2.api_stats.as_ref().unwrap().nfc_total_calls(), 4);
     }
@@ -497,29 +480,19 @@ mod tests {
         let mut nfc_api = netsim_proto::stats::NfcApiStats::new();
         let mut core = netsim_proto::stats::NciCoreStats::new();
         core.init = Some(5);
-        nfc_api.nci_core = netsim_proto::protobuf::MessageField::some(core);
+        nfc_api.nci_core = MessageField::some(core);
 
         let proto = stats.get_combined_stats(CombinedStatsInputs {
-            active_stats: vec![],
-            wifi_stats: None,
-            wifi_api: None,
-            uwb_api: None,
             nfc_api: Some(nfc_api),
-            nfc_stats: None,
-            nfc_service_stats: None,
+            ..Default::default()
         });
         assert_eq!(proto.api_stats.as_ref().unwrap().nfc_total_calls(), 5);
 
         // Test with empty legacy stats (all None)
         let nfc_api_empty = netsim_proto::stats::NfcApiStats::new();
         let proto_empty = stats.get_combined_stats(CombinedStatsInputs {
-            active_stats: vec![],
-            wifi_stats: None,
-            wifi_api: None,
-            uwb_api: None,
             nfc_api: Some(nfc_api_empty),
-            nfc_stats: None,
-            nfc_service_stats: None,
+            ..Default::default()
         });
         assert_eq!(proto_empty.api_stats.as_ref().unwrap().nfc_total_calls(), 0);
     }
@@ -534,24 +507,13 @@ mod tests {
         let mut stats = Stats::new("1.0.0".to_string(), None, Arc::new(FrontendStats::default()));
         stats.set_error_stats_table(Arc::clone(&table));
 
-        let temp_dir = std::env::temp_dir().join(format!(
-            "netsim_error_stats_checkpoint_{}_{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let checkpoint_path = temp_dir.join("netsim_session_stats_checkpoint.json");
-        let shutdown_path = temp_dir.join("netsim_session_stats_shutdown.json");
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let stats_dir = temp_dir.path().join("stats");
+        let checkpoint_path = stats_dir.join("netsim_session_stats_checkpoint.json");
+        let shutdown_path = stats_dir.join("netsim_session_stats_shutdown.json");
 
         // 1. Periodic 10s checkpoint snapshot (non-destructive).
-        let proto_checkpoint = stats.get_combined_stats(CombinedStatsInputs {
-            active_stats: vec![],
-            wifi_stats: None,
-            wifi_api: None,
-            uwb_api: None,
-            nfc_api: None,
-            nfc_stats: None,
-            nfc_service_stats: None,
-        });
+        let proto_checkpoint = stats.get_combined_stats(CombinedStatsInputs::default());
         let wire_bytes =
             netsim_proto::protobuf::Message::write_to_bytes(&proto_checkpoint).unwrap();
         let wire_parsed: ProtoNetsimStats =
@@ -585,15 +547,7 @@ mod tests {
 
         // 2. Subsequent error events before shutdown must accumulate on top of checkpoint counts.
         table.record(66001);
-        let proto_shutdown = stats.get_combined_stats(CombinedStatsInputs {
-            active_stats: vec![],
-            wifi_stats: None,
-            wifi_api: None,
-            uwb_api: None,
-            nfc_api: None,
-            nfc_stats: None,
-            nfc_service_stats: None,
-        });
+        let proto_shutdown = stats.get_combined_stats(CombinedStatsInputs::default());
         write_combined_stats(proto_shutdown, shutdown_path.clone()).unwrap();
 
         let json_shutdown = std::fs::read_to_string(&shutdown_path).unwrap();
@@ -605,7 +559,6 @@ mod tests {
         assert_eq!(err_shutdown[0].count(), 3);
         assert_eq!(err_shutdown[1].error_code(), 84002);
         assert_eq!(err_shutdown[1].count(), 1);
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -618,21 +571,9 @@ mod tests {
         let mut stats = Stats::new("1.0.0".to_string(), None, Arc::new(FrontendStats::default()));
         stats.set_error_stats_table(Arc::clone(&table));
 
-        let temp_dir = std::env::temp_dir().join(format!(
-            "netsim_error_stats_full_{}_{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let full_path = temp_dir.join("netsim_session_stats_full.json");
-        let proto = stats.get_combined_stats(CombinedStatsInputs {
-            active_stats: vec![],
-            wifi_stats: None,
-            wifi_api: None,
-            uwb_api: None,
-            nfc_api: None,
-            nfc_stats: None,
-            nfc_service_stats: None,
-        });
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let full_path = temp_dir.path().join("netsim_session_stats_full.json");
+        let proto = stats.get_combined_stats(CombinedStatsInputs::default());
         write_combined_stats(proto.clone(), full_path.clone()).unwrap();
 
         let full_json = std::fs::read_to_string(&full_path).unwrap();
@@ -644,7 +585,6 @@ mod tests {
             "Expected serialized 256-bucket NetsimStats JSON <= 10240 bytes, got {} bytes",
             full_json.len()
         );
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
