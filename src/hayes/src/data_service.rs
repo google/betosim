@@ -69,6 +69,17 @@ pub enum QosType {
     RequestedGprs,
 }
 
+impl QosType {
+    const fn command_prefix(self) -> &'static str {
+        match self {
+            Self::Minimum => "+CGEQMIN",
+            Self::Requested => "+CGEQREQ",
+            Self::MinimumGprs => "+CGQMIN",
+            Self::RequestedGprs => "+CGQREQ",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Qos {
     pub precedence: u8,
@@ -81,6 +92,16 @@ pub struct Qos {
 impl Qos {
     pub const fn new(precedence: u8, delay: u8, reliability: u8, peak: u8, mean: u8) -> Self {
         Self { precedence, delay, reliability, peak, mean }
+    }
+}
+
+impl std::fmt::Display for Qos {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{},{},{},{},{}",
+            self.precedence, self.delay, self.reliability, self.peak, self.mean
+        )
     }
 }
 
@@ -112,6 +133,18 @@ pub struct PdpContext {
 }
 
 impl PdpContext {
+    fn new(pdp_type: PdpType, apn: String, active: bool) -> Self {
+        Self {
+            pdp_type,
+            apn,
+            active,
+            qos: Qos::default(),
+            req_qos: Qos::default(),
+            gprs_qos: Qos::default(),
+            gprs_req_qos: Qos::default(),
+        }
+    }
+
     fn qos_mut(&mut self, qos_type: QosType) -> &mut Qos {
         match qos_type {
             QosType::Minimum => &mut self.qos,
@@ -129,15 +162,22 @@ impl PdpContext {
             QosType::RequestedGprs => &self.gprs_req_qos,
         }
     }
+
+    fn effective_pdp_type(&self) -> PdpType {
+        // TODO(b/542980136): Support true dual-stack (IPV4V6) by returning
+        // both IPv4 and IPv6 parameters. Currently, we only enable IPv6 if it
+        // is purely IPV6 to avoid breaking IPv4 compatibility on IPV4V6.
+        if self.pdp_type == PdpType::Ipv6 { PdpType::Ipv6 } else { PdpType::Ip }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DataResponse {
     PdpContexts(Vec<(u8, PdpContext)>),
-    QosMinimum(Vec<(u8, Qos)>),
-    QosRequested(Vec<(u8, Qos)>),
-    QosMinimumGprs(Vec<(u8, Qos)>),
-    QosRequestedGprs(Vec<(u8, Qos)>),
+    Qos {
+        qos_type: QosType,
+        entries: Vec<(u8, Qos)>,
+    },
     PsAttach(bool),
     PdpContextActivate(Vec<(u8, bool)>),
     Connect,
@@ -156,21 +196,6 @@ pub enum DataResponse {
     },
 }
 
-fn write_qos_list(
-    f: &mut std::fmt::Formatter<'_>,
-    command: &str,
-    qos_list: &[(u8, Qos)],
-) -> std::fmt::Result {
-    for (cid, qos) in qos_list {
-        write!(
-            f,
-            "{command}: {cid},{},{},{},{},{}\r\n",
-            qos.precedence, qos.delay, qos.reliability, qos.peak, qos.mean
-        )?;
-    }
-    Ok(())
-}
-
 impl std::fmt::Display for DataResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -184,10 +209,13 @@ impl std::fmt::Display for DataResponse {
                 }
                 Ok(())
             }
-            DataResponse::QosMinimum(qos_list) => write_qos_list(f, "+CGEQMIN", qos_list),
-            DataResponse::QosRequested(qos_list) => write_qos_list(f, "+CGEQREQ", qos_list),
-            DataResponse::QosMinimumGprs(qos_list) => write_qos_list(f, "+CGQMIN", qos_list),
-            DataResponse::QosRequestedGprs(qos_list) => write_qos_list(f, "+CGQREQ", qos_list),
+            DataResponse::Qos { qos_type, entries } => {
+                let prefix = qos_type.command_prefix();
+                for (cid, qos) in entries {
+                    write!(f, "{prefix}: {cid},{qos}\r\n")?;
+                }
+                Ok(())
+            }
             DataResponse::PsAttach(attached) => {
                 let state = i32::from(*attached);
                 write!(f, "+CGATT: {state}\r\n")
@@ -245,17 +273,14 @@ impl DataService {
     ///
     /// Preference-ordered: `IPV4V6` selects the first matching entry.
     pub fn find_network_config(&self, pdp_type: &PdpType) -> Option<&CellNetworkConfig> {
+        let find_ipv4 = || self.network_configs.iter().find(|cfg| cfg.ip_address.is_ipv4());
         match pdp_type {
-            PdpType::Ip => self.network_configs.iter().find(|cfg| cfg.ip_address.is_ipv4()),
-            PdpType::Ipv6 => {
-                self.network_configs.iter().find(|cfg| cfg.ip_address.is_ipv6()).or_else(|| {
-                    if self.quirks.allow_ipv4_for_ipv6 {
-                        self.network_configs.iter().find(|cfg| cfg.ip_address.is_ipv4())
-                    } else {
-                        None
-                    }
-                })
-            }
+            PdpType::Ip => find_ipv4(),
+            PdpType::Ipv6 => self
+                .network_configs
+                .iter()
+                .find(|cfg| cfg.ip_address.is_ipv6())
+                .or_else(|| self.quirks.allow_ipv4_for_ipv6.then(find_ipv4).flatten()),
             PdpType::Ipv4v6 => {
                 // TODO(b/542980136): Radio HAL only accepts a single IP in
                 // +CGCONTRDP; return the first config to
@@ -307,61 +332,34 @@ impl DataService {
         apn: QuotedString,
         radio: &impl RadioAdmission,
     ) -> DataResult {
-        self.pdp_contexts.insert(
-            cid,
-            PdpContext {
-                pdp_type,
-                apn: apn.as_str().to_string(),
-                // Goldfish RIL omits AT+CGACT=1,<cid> and queries AT+CGCONTRDP
-                // directly, so auto-activate only when data admission allows.
-                active: self.check_data_admission(radio).is_ok(),
-                qos: Qos::default(),
-                req_qos: Qos::default(),
-                gprs_qos: Qos::default(),
-                gprs_req_qos: Qos::default(),
-            },
-        );
+        // Goldfish RIL omits AT+CGACT=1,<cid> and queries AT+CGCONTRDP
+        // directly, so auto-activate only when data admission allows.
+        let active = self.check_data_admission(radio).is_ok();
+        self.pdp_contexts.insert(cid, PdpContext::new(pdp_type, apn.as_str().to_string(), active));
         Ok(None)
     }
 
     pub fn handle_query_pdp_context(&self) -> DataResult {
         if self.pdp_contexts.is_empty() {
-            Ok(None)
-        } else {
-            let mut contexts = Vec::new();
-            for (cid, context) in &self.pdp_contexts {
-                contexts.push((*cid, context.clone()));
-            }
-            Ok(Some(DataResponse::PdpContexts(contexts)))
+            return Ok(None);
         }
+        let contexts = self.pdp_contexts.iter().map(|(&cid, ctx)| (cid, ctx.clone())).collect();
+        Ok(Some(DataResponse::PdpContexts(contexts)))
     }
 
     pub fn handle_set_qos(&mut self, qos_type: QosType, cid: u8, qos: Qos) -> DataResult {
-        if let Some(context) = self.pdp_contexts.get_mut(&cid) {
-            *context.qos_mut(qos_type) = qos;
-            Ok(None)
-        } else {
-            Err(ExecutionResult::error())
-        }
+        let context = self.pdp_contexts.get_mut(&cid).ok_or_else(ExecutionResult::error)?;
+        *context.qos_mut(qos_type) = qos;
+        Ok(None)
     }
 
     pub fn handle_query_qos(&self, qos_type: QosType) -> DataResult {
         if self.pdp_contexts.is_empty() {
-            Ok(None)
-        } else {
-            let qos_list = self
-                .pdp_contexts
-                .iter()
-                .map(|(cid, context)| (*cid, *context.qos(qos_type)))
-                .collect();
-            let response = match qos_type {
-                QosType::Minimum => DataResponse::QosMinimum(qos_list),
-                QosType::Requested => DataResponse::QosRequested(qos_list),
-                QosType::MinimumGprs => DataResponse::QosMinimumGprs(qos_list),
-                QosType::RequestedGprs => DataResponse::QosRequestedGprs(qos_list),
-            };
-            Ok(Some(response))
+            return Ok(None);
         }
+        let entries =
+            self.pdp_contexts.iter().map(|(&cid, ctx)| (cid, *ctx.qos(qos_type))).collect();
+        Ok(Some(DataResponse::Qos { qos_type, entries }))
     }
 
     fn check_data_admission(&self, radio: &impl RadioAdmission) -> Result<(), CmeError> {
@@ -381,12 +379,9 @@ impl DataService {
         if state {
             self.check_data_admission(radio)?;
         }
-        if let Some(context) = self.pdp_contexts.get_mut(&cid) {
-            context.active = state;
-            Ok(None)
-        } else {
-            Err(ExecutionResult::error())
-        }
+        let context = self.pdp_contexts.get_mut(&cid).ok_or_else(ExecutionResult::error)?;
+        context.active = state;
+        Ok(None)
     }
 
     pub fn deactivate_all(&mut self) {
@@ -409,14 +404,10 @@ impl DataService {
 
     pub fn handle_query_pdp_context_activate(&self) -> DataResult {
         if self.pdp_contexts.is_empty() {
-            Ok(None)
-        } else {
-            let mut active_list = Vec::new();
-            for (cid, context) in &self.pdp_contexts {
-                active_list.push((*cid, context.active));
-            }
-            Ok(Some(DataResponse::PdpContextActivate(active_list)))
+            return Ok(None);
         }
+        let active_list = self.pdp_contexts.iter().map(|(&cid, ctx)| (cid, ctx.active)).collect();
+        Ok(Some(DataResponse::PdpContextActivate(active_list)))
     }
 
     pub fn handle_set_pdp_context_modify(&self, cid: u8) -> DataResult {
@@ -454,63 +445,44 @@ impl DataService {
         self.find_network_config(pdp_type).map(|cfg| cfg.ip_address)
     }
 
+    fn active_context(&self, cid: u8) -> Result<&PdpContext, ExecutionResult> {
+        self.pdp_contexts
+            .get(&cid)
+            .filter(|ctx| ctx.active)
+            .ok_or_else(|| ExecutionResult::cme_error(CmeError::InvalidIndex))
+    }
+
     pub fn handle_show_pdp_address(&self, cid: u8) -> DataResult {
-        if let Some(context) = self.pdp_contexts.get(&cid) {
-            if context.active {
-                let requested_type =
-                    if context.pdp_type == PdpType::Ipv6 { PdpType::Ipv6 } else { PdpType::Ip };
-                let ip_address = self
-                    .get_ip_address(&requested_type)
-                    .ok_or_else(|| ExecutionResult::cme_error(CmeError::NoNetworkService))?;
-                Ok(Some(DataResponse::PdpAddress { cid, ip_address }))
-            } else {
-                Err(ExecutionResult::cme_error(CmeError::InvalidIndex))
-            }
-        } else {
-            Err(ExecutionResult::cme_error(CmeError::InvalidIndex))
-        }
+        let context = self.active_context(cid)?;
+        let ip_address = self
+            .get_ip_address(&context.effective_pdp_type())
+            .ok_or_else(|| ExecutionResult::cme_error(CmeError::NoNetworkService))?;
+        Ok(Some(DataResponse::PdpAddress { cid, ip_address }))
     }
 
     pub fn handle_read_dynamic_param(&self, cid: u8) -> DataResult {
-        if let Some(context) = self.pdp_contexts.get(&cid) {
-            if context.active {
-                let apn = context.apn.clone();
-                // TODO(b/542980136): Support true dual-stack (IPV4V6) by
-                // returning both IPv4 and IPv6 parameters.
-                // Currently, we only enable IPv6 if it is
-                // purely IPV6 to avoid breaking IPv4 compatibility on IPV4V6.
-                let is_ipv6 = context.pdp_type == PdpType::Ipv6;
-                let requested_type = if is_ipv6 { PdpType::Ipv6 } else { PdpType::Ip };
-
-                let cfg = self
-                    .find_network_config(&requested_type)
-                    .ok_or_else(|| ExecutionResult::cme_error(CmeError::NoNetworkService))?;
-                Ok(Some(DataResponse::DynamicParam {
-                    cid,
-                    apn,
-                    ip_address: cfg.ip_address,
-                    prefix: cfg.prefixlen,
-                    gateway: cfg.gateway,
-                    dns: cfg.dns,
-                    goldfish_compat: self.quirks.goldfish_ril_37_or_earlier,
-                }))
-            } else {
-                Err(ExecutionResult::cme_error(CmeError::InvalidIndex))
-            }
-        } else {
-            Err(ExecutionResult::cme_error(CmeError::InvalidIndex))
-        }
+        let context = self.active_context(cid)?;
+        let cfg = self
+            .find_network_config(&context.effective_pdp_type())
+            .ok_or_else(|| ExecutionResult::cme_error(CmeError::NoNetworkService))?;
+        Ok(Some(DataResponse::DynamicParam {
+            cid,
+            apn: context.apn.clone(),
+            ip_address: cfg.ip_address,
+            prefix: cfg.prefixlen,
+            gateway: cfg.gateway,
+            dns: cfg.dns,
+            goldfish_compat: self.quirks.goldfish_ril_37_or_earlier,
+        }))
     }
 
     pub fn handle_gprs_dial(&mut self, number: &str, radio: &impl RadioAdmission) -> DataResult {
         self.check_data_admission(radio)?;
-        if let Some(context) =
-            parse_cid_from_gprs_dial(number).and_then(|cid| self.pdp_contexts.get_mut(&cid))
-        {
-            context.active = true;
-            return Ok(Some(DataResponse::Connect));
-        }
-        Err(ExecutionResult::error())
+        let context = parse_cid_from_gprs_dial(number)
+            .and_then(|cid| self.pdp_contexts.get_mut(&cid))
+            .ok_or_else(ExecutionResult::error)?;
+        context.active = true;
+        Ok(Some(DataResponse::Connect))
     }
 
     pub fn execute(
@@ -564,20 +536,19 @@ impl DataService {
 }
 
 fn parse_cid_from_gprs_dial(number: &str) -> Option<u8> {
-    let trimmed = number.strip_suffix('#')?;
-    let parts: Vec<&str> = trimmed.split('*').collect();
+    // GPRS dial format: *99# (defaults to CID 1), or *99*<cid># up to
+    // *99***<cid># (at most 3 `*`-separated fields after `*99*`).
+    const MAX_DIAL_FIELDS: usize = 3;
 
-    // Expecting a format like *99, *99*<cid>, or *99***<cid> (at most 5
-    // segments)
-    if parts.len() > 5 {
+    let rest = number.strip_suffix('#')?.strip_prefix("*99")?;
+    if rest.is_empty() {
+        return Some(1);
+    }
+    let fields = rest.strip_prefix('*')?;
+    if fields.split('*').count() > MAX_DIAL_FIELDS {
         return None;
     }
-
-    match parts.as_slice() {
-        ["", "99"] => Some(1),
-        ["", "99", .., last_part] if !last_part.is_empty() => last_part.parse::<u8>().ok(),
-        _ => None,
-    }
+    fields.rsplit('*').next()?.parse().ok()
 }
 
 #[cfg(test)]
@@ -787,18 +758,9 @@ mod tests {
                 dns: IpAddr::V6(Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 3)),
             }],
         );
-        service_v6.pdp_contexts.insert(
-            1,
-            PdpContext {
-                pdp_type: PdpType::Ipv6,
-                apn: "test.apn".to_string(),
-                active: true,
-                qos: Qos::default(),
-                req_qos: Qos::default(),
-                gprs_qos: Qos::default(),
-                gprs_req_qos: Qos::default(),
-            },
-        );
+        service_v6
+            .pdp_contexts
+            .insert(1, PdpContext::new(PdpType::Ipv6, "test.apn".to_string(), true));
 
         let res = service_v6.handle_read_dynamic_param(1).unwrap();
         match res {
@@ -818,22 +780,69 @@ mod tests {
                 dns: IpAddr::V6(Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 3)),
             }],
         );
-        service_zero.pdp_contexts.insert(
-            1,
-            PdpContext {
-                pdp_type: PdpType::Ipv6,
-                apn: "test.apn".to_string(),
-                active: true,
-                qos: Qos::default(),
-                req_qos: Qos::default(),
-                gprs_qos: Qos::default(),
-                gprs_req_qos: Qos::default(),
-            },
-        );
+        service_zero
+            .pdp_contexts
+            .insert(1, PdpContext::new(PdpType::Ipv6, "test.apn".to_string(), true));
         match service_zero.handle_read_dynamic_param(1).unwrap() {
             Some(DataResponse::DynamicParam { prefix, .. }) => assert_eq!(prefix, 0),
             _ => panic!("Expected DynamicParam response"),
         }
+    }
+
+    #[test]
+    fn test_parse_cid_from_gprs_dial_formats() {
+        let cases = [
+            ("*99#", Some(1)),
+            ("*99*1#", Some(1)),
+            ("*99**2#", Some(2)),
+            ("*99***3#", Some(3)),
+            ("*99*1*2#", Some(2)),
+            ("*99***255#", Some(255)),
+            ("*99****1#", None),
+            ("*999#", None),
+            ("*99*#", None),
+            ("*99**#", None),
+            ("*99*abc#", None),
+            ("*99*256#", None),
+            ("*99*1", None),
+            ("99#", None),
+        ];
+        for (dial, expected) in cases {
+            assert_eq!(parse_cid_from_gprs_dial(dial), expected, "dial={dial}");
+        }
+    }
+
+    #[test]
+    fn test_qos_response_display_all_variants() {
+        let entries = vec![(1, Qos::new(1, 2, 3, 4, 5)), (2, Qos::new(2, 3, 4, 5, 6))];
+        let cases = [
+            (QosType::Minimum, "+CGEQMIN"),
+            (QosType::Requested, "+CGEQREQ"),
+            (QosType::MinimumGprs, "+CGQMIN"),
+            (QosType::RequestedGprs, "+CGQREQ"),
+        ];
+        for (qos_type, prefix) in cases {
+            let response = DataResponse::Qos { qos_type, entries: entries.clone() };
+            assert_eq!(
+                response.to_string(),
+                format!("{prefix}: 1,1,2,3,4,5\r\n{prefix}: 2,2,3,4,5,6\r\n")
+            );
+        }
+    }
+
+    #[test]
+    fn test_inactive_context_returns_invalid_index_without_network_config() {
+        let mut service = DataService::default();
+        service.pdp_contexts.insert(1, PdpContext::new(PdpType::Ip, "test.apn".to_string(), false));
+
+        assert_eq!(
+            service.handle_show_pdp_address(1),
+            Err(ExecutionResult::cme_error(CmeError::InvalidIndex))
+        );
+        assert_eq!(
+            service.handle_read_dynamic_param(1),
+            Err(ExecutionResult::cme_error(CmeError::InvalidIndex))
+        );
     }
 
     #[test]
