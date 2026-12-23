@@ -48,6 +48,26 @@ pub struct CellCreate {
 pub struct Quirks {
     /// Flag for compatibility with Goldfish RIL in SDK 37 and earlier.
     pub goldfish_ril_37_or_earlier: bool,
+    /// Flag indicating whether `AT+CGDCONT?` should populate field 4
+    /// (`<PDP_addr>`) with the allocated `<ip>/<prefixlen>`.
+    ///
+    /// Required by `libgoldfish-rild` on Android Emulator API 31-35, which
+    /// configures `eth0`'s IP address from `AT+CGDCONT?` field 4 (only reading
+    /// DNS and gateway from `AT+CGCONTRDP`) and leaves `eth0` down when field 4
+    /// is empty.
+    #[serde(default)]
+    pub cgdcont_include_ip: bool,
+    /// Flag indicating whether `AT+COPS?` should emit unquoted operator fields
+    /// (`+COPS: <mode>,<format>,<oper>` instead of `"<oper>"`).
+    ///
+    /// Required by shipped Android 16 and early Android 17 (API 36-37)
+    /// `android.hardware.radio-service.ranchu`, whose `AtResponse::COPS::parse`
+    /// predates quote stripping and preserves literal quotes in
+    /// `gsm.operator.alpha` and `gsm.operator.numeric`, causing
+    /// `CellIdentityLte` to drop MCC and MNC to `null`. Newer API 37+ builds
+    /// with `stripQuotes` also accept unquoted operator strings cleanly.
+    #[serde(default)]
+    pub cops_unquoted_operator: bool,
     /// Flag indicating if the guest device is Cuttlefish.
     pub is_cuttlefish: bool,
     /// Flag indicating whether CTZV (NITZ time zone reporting) should be
@@ -75,6 +95,8 @@ impl Quirks {
             sdk_version.split('.').next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
         Self {
             goldfish_ril_37_or_earlier: is_emulator && sdk_major < 38,
+            cgdcont_include_ip: is_emulator && (31..=35).contains(&sdk_major),
+            cops_unquoted_operator: is_emulator && (36..=37).contains(&sdk_major),
             is_cuttlefish,
             auto_ctzv: is_cuttlefish || is_emulator,
             ctzv_tz_name: is_cuttlefish || is_emulator,
@@ -327,6 +349,8 @@ mod tests {
         assert!(cuttlefish_quirks.ctzv_tz_name);
         assert!(cuttlefish_quirks.allow_ipv4_for_ipv6);
         assert!(!cuttlefish_quirks.goldfish_ril_37_or_earlier);
+        assert!(!cuttlefish_quirks.cgdcont_include_ip);
+        assert!(!cuttlefish_quirks.cops_unquoted_operator);
         assert!(!cuttlefish_quirks.dynamic_slirp_lease);
 
         // Regression coverage for < 38 emulator SDK versions; the behavioral
@@ -338,10 +362,45 @@ mod tests {
         };
         let emu_37_quirks = Quirks::from_device_info(Some(&emu_37_info));
         assert!(emu_37_quirks.goldfish_ril_37_or_earlier);
+        assert!(!emu_37_quirks.cgdcont_include_ip);
+        assert!(emu_37_quirks.cops_unquoted_operator);
         assert!(emu_37_quirks.auto_ctzv);
         assert!(emu_37_quirks.ctzv_tz_name);
         assert!(emu_37_quirks.allow_ipv4_for_ipv6);
         assert!(emu_37_quirks.dynamic_slirp_lease);
+
+        let emu_30_info = crate::device::DeviceInfo {
+            kind: "EMULATOR".to_string(),
+            sdk_version: "30".to_string(),
+            ..Default::default()
+        };
+        let emu_30_quirks = Quirks::from_device_info(Some(&emu_30_info));
+        assert!(!emu_30_quirks.cgdcont_include_ip);
+        assert!(!emu_30_quirks.cops_unquoted_operator);
+
+        for sdk in ["31", "35"] {
+            let info = crate::device::DeviceInfo {
+                kind: "EMULATOR".to_string(),
+                sdk_version: sdk.to_string(),
+                ..Default::default()
+            };
+            let quirks = Quirks::from_device_info(Some(&info));
+            assert!(quirks.cgdcont_include_ip, "sdk={sdk}");
+            assert!(!quirks.cops_unquoted_operator, "sdk={sdk}");
+            assert!(quirks.goldfish_ril_37_or_earlier, "sdk={sdk}");
+        }
+
+        for sdk in ["36", "36.1"] {
+            let info = crate::device::DeviceInfo {
+                kind: "EMULATOR".to_string(),
+                sdk_version: sdk.to_string(),
+                ..Default::default()
+            };
+            let quirks = Quirks::from_device_info(Some(&info));
+            assert!(!quirks.cgdcont_include_ip, "sdk={sdk}");
+            assert!(quirks.cops_unquoted_operator, "sdk={sdk}");
+            assert!(quirks.goldfish_ril_37_or_earlier, "sdk={sdk}");
+        }
 
         let emu_38_info = crate::device::DeviceInfo {
             kind: "emulator".to_string(),
@@ -350,6 +409,8 @@ mod tests {
         };
         let emu_38_quirks = Quirks::from_device_info(Some(&emu_38_info));
         assert!(!emu_38_quirks.goldfish_ril_37_or_earlier);
+        assert!(!emu_38_quirks.cgdcont_include_ip);
+        assert!(!emu_38_quirks.cops_unquoted_operator);
         assert!(emu_38_quirks.auto_ctzv);
         assert!(emu_38_quirks.ctzv_tz_name);
         assert!(emu_38_quirks.allow_ipv4_for_ipv6);

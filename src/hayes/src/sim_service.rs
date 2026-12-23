@@ -22,7 +22,10 @@ use tracing::{debug, info};
 
 use crate::{
     CardState, SmsStore, apdu,
-    config::{FileSystem, OverwritePolicy, ProfileMetadata, SimFile, SimProfile},
+    config::{
+        ApplicationDedicatedFile, ElementaryFile, FileSystem, OverwritePolicy, ProfileMetadata,
+        SimFile, SimProfile,
+    },
     constants::*,
     types::{
         AdnRecord, ApduData, ApplicationId, CdmaRoamingPreference, CdmaSubscriptionSource,
@@ -621,6 +624,109 @@ fn default_channels() -> [LogicalChannel; 4] {
     ]
 }
 
+/// Card generation and UICC-only state (ISO 7816 / TS 51.011 vs. ETSI TS 102 221).
+#[derive(Debug, Default)]
+enum IccCard {
+    #[default]
+    GsmSim,
+    Uicc {
+        adfs: Vec<ApplicationDedicatedFile>,
+        eid: Option<String>,
+    },
+}
+
+impl IccCard {
+    fn from_profile(profile: &SimProfile) -> Self {
+        let is_uicc = !profile.adfs.is_empty()
+            || profile.eid.is_some()
+            || profile.sim_io.file_system.find_df(UiccFileId::AdfDefault).is_some();
+        if is_uicc {
+            Self::Uicc { adfs: profile.adfs.clone(), eid: profile.eid.clone() }
+        } else {
+            Self::GsmSim
+        }
+    }
+
+    fn adfs(&self) -> &[ApplicationDedicatedFile] {
+        match self {
+            Self::GsmSim => &[],
+            Self::Uicc { adfs, .. } => adfs,
+        }
+    }
+
+    fn eid(&self) -> Option<&str> {
+        match self {
+            Self::GsmSim => None,
+            Self::Uicc { eid, .. } => eid.as_deref(),
+        }
+    }
+
+    fn encode_get_response(&self, fs: &FileSystem, file_id: u16, p3: u8) -> Option<Vec<u8>> {
+        match self {
+            Self::Uicc { .. } => {
+                // UICC cards return full ETSI TS 102 221 FCP TLVs without
+                // truncating to legacy 2G p3=15 requests from Android's
+                // IccFileHandler.
+                if let Some(ef) = fs.find_ef(file_id) {
+                    return Some(Self::encode_ef_fcp(ef));
+                }
+                fs.find_df(file_id).map(|df| generate_df_fcp_bytes(df.file_id, None))
+            }
+            Self::GsmSim => {
+                let header = if let Some(ef) = fs.find_ef(file_id) {
+                    SimResponseHeader::Elementary(ElementaryFileResponseHeader::new(
+                        ef.file_id,
+                        ef.size(),
+                        ef.record_len(),
+                    ))
+                } else if let Some(df) = fs.find_df(file_id) {
+                    let df_count =
+                        df.files.iter().filter(|f| matches!(f, SimFile::DedicatedFile(_))).count();
+                    let ef_count =
+                        df.files.iter().filter(|f| matches!(f, SimFile::ElementaryFile(_))).count();
+                    let is_mf = df.file_id == UiccFileId::MasterFile.as_u16();
+                    SimResponseHeader::Dedicated(DedicatedFileResponseHeader::new(
+                        df.file_id, is_mf, df_count, ef_count,
+                    ))
+                } else {
+                    return None;
+                };
+                let header_bytes = header.to_bytes();
+                let end = if p3 == 0 { header_bytes.len() } else { p3 as usize };
+                Some(header_bytes.get(..end).unwrap_or(header_bytes.as_slice()).to_vec())
+            }
+        }
+    }
+
+    /// Encodes an ETSI TS 102 221 §11.1.1.3 FCP template for a UICC Elementary
+    /// File, placing `TAG_FILE_DESCRIPTOR` at offset 2 as required by Android
+    /// RIL's `convertUsimToSim`.
+    fn encode_ef_fcp(ef: &ElementaryFile) -> Vec<u8> {
+        let [fid_hi, fid_lo] = ef.file_id.to_be_bytes();
+        let [size_hi, size_lo] = u16::try_from(ef.size()).unwrap_or(u16::MAX).to_be_bytes();
+        let linear_descriptor = ef.record_len().map(|rec_len| {
+            let [rec_hi, rec_lo] = u16::try_from(rec_len).unwrap_or(u16::MAX).to_be_bytes();
+            let rec_count = u8::try_from(ef.record_count()).unwrap_or(u8::MAX);
+            [TAG_FILE_DESCRIPTOR, 0x05, FDB_LINEAR_FIXED_EF, DCB_DEFAULT, rec_hi, rec_lo, rec_count]
+        });
+        let descriptor: &[u8] = match &linear_descriptor {
+            Some(desc) => desc,
+            None => &[TAG_FILE_DESCRIPTOR, 0x02, FDB_TRANSPARENT_EF, DCB_DEFAULT],
+        };
+        let tlvs: [&[u8]; 4] = [
+            descriptor,
+            &[TAG_FILE_ID, 0x02, fid_hi, fid_lo],
+            &[TAG_LIFE_CYCLE_STATUS, 0x01, LCS_OPERATIONAL_ACTIVATED],
+            &[TAG_FILE_SIZE, 0x02, size_hi, size_lo],
+        ];
+        let body_len: usize = tlvs.iter().map(|tlv| tlv.len()).sum();
+        [TAG_FCP_TEMPLATE, body_len as u8]
+            .into_iter()
+            .chain(tlvs.into_iter().flatten().copied())
+            .collect()
+    }
+}
+
 // Holds all state related to the SIM card.
 pub struct SimService {
     provisioned: bool,
@@ -636,8 +742,7 @@ pub struct SimService {
     channels: [LogicalChannel; 4],
     cdma_subscription_source: CdmaSubscriptionSource,
     cdma_roaming_preference: CdmaRoamingPreference,
-    adfs: Vec<crate::config::ApplicationDedicatedFile>,
-    eid: Option<String>,
+    card: IccCard,
     atr: Option<String>,
 }
 
@@ -663,8 +768,7 @@ impl Default for SimService {
             channels: default_channels(),
             cdma_subscription_source: CdmaSubscriptionSource::default(),
             cdma_roaming_preference: CdmaRoamingPreference::default(),
-            adfs: Vec::new(),
-            eid: None,
+            card: IccCard::default(),
             atr: None,
         }
     }
@@ -745,8 +849,7 @@ impl SimService {
         self.sms_messages.clear();
         self.fs = profile.sim_io.file_system.clone();
         self.channels = default_channels();
-        self.adfs.clone_from(&profile.adfs);
-        self.eid.clone_from(&profile.eid);
+        self.card = IccCard::from_profile(profile);
         self.atr.clone_from(&profile.atr);
 
         let iccid = if profile.iccid.is_empty() { DEFAULT_FALLBACK_ICCID } else { &profile.iccid };
@@ -850,7 +953,7 @@ impl SimService {
             imsi: self.get_imsi().unwrap_or_default(),
             msisdn: self.get_msisdn(),
             home_plmn: self.home_plmn(),
-            eid: self.eid.clone(),
+            eid: self.card.eid().map(str::to_string),
         })
     }
 
@@ -865,7 +968,7 @@ impl SimService {
         let aid =
             if is_select_aid { hex::encode_upper(apdu.data()) } else { active_aid.to_string() };
 
-        let adf = self.adfs.iter().find(|am| am.aid == aid)?;
+        let adf = self.card.adfs().iter().find(|am| am.aid == aid)?;
 
         if !is_select_aid
             && let Some(fid) = file_id
@@ -891,7 +994,7 @@ impl SimService {
     }
 
     fn lookup_csim(&self, apdu: &apdu::ParsedApdu<'_>) -> Option<String> {
-        let adf = self.adfs.iter().find(|am| am.aid == "CSIM")?;
+        let adf = self.card.adfs().iter().find(|am| am.aid == "CSIM")?;
         adf.csim.iter().find(|m| m.cmd.matches(apdu)).map(|m| m.response.clone())
     }
 
@@ -952,7 +1055,7 @@ impl SimService {
                     return Err(SW_FILE_NOT_FOUND);
                 }
                 let aid_upper = hex::encode_upper(apdu.data());
-                if self.adfs.iter().any(|am| am.aid == aid_upper) {
+                if self.card.adfs().iter().any(|am| am.aid == aid_upper) {
                     channel.selected_aid = Some(aid_upper);
                     channel.selected_file = None;
                     Ok(())
@@ -967,7 +1070,7 @@ impl SimService {
                 let fid = u16::from_be_bytes(chunk);
                 let is_file_in_active_adf = if let Some(active_aid) =
                     channel.selected_aid.as_deref()
-                    && let Some(adf) = self.adfs.iter().find(|a| a.aid == active_aid)
+                    && let Some(adf) = self.card.adfs().iter().find(|a| a.aid == active_aid)
                 {
                     let in_overrides = adf.files.iter().any(|f| f.id == fid);
                     let in_fs_subtree =
@@ -1283,45 +1386,26 @@ impl SimService {
                 sw: SW_SUCCESS,
                 data: Some(STATUS_FCP_HEX.to_string()),
             }));
-        } else if command == apdu::Instruction::GetResponse {
-            let header_opt = if let Some(ef) = self.fs.find_ef(file_id) {
-                Some(SimResponseHeader::Elementary(ElementaryFileResponseHeader::new(
-                    ef.file_id,
-                    ef.size(),
-                    ef.record_len(),
-                )))
-            } else if let Some(df) = self.fs.find_df(file_id) {
-                let df_count =
-                    df.files.iter().filter(|f| matches!(f, SimFile::DedicatedFile(_))).count();
-                let ef_count =
-                    df.files.iter().filter(|f| matches!(f, SimFile::ElementaryFile(_))).count();
-                let is_mf = df.file_id == UiccFileId::MasterFile.as_u16();
-                Some(SimResponseHeader::Dedicated(DedicatedFileResponseHeader::new(
-                    df.file_id, is_mf, df_count, ef_count,
-                )))
-            } else {
-                None
-            };
-
-            if let Some(header) = header_opt {
-                let header_bytes = header.to_bytes();
-                let end = if p3 == 0 { header_bytes.len() } else { p3 as usize };
-                let resp_data = header_bytes.get(..end).unwrap_or(header_bytes.as_slice());
-                return Ok(Some(SimResponse::RestrictedSimAccess {
-                    sw: SW_SUCCESS,
-                    data: Some(hex::encode_upper(resp_data)),
-                }));
-            }
+        } else if command == apdu::Instruction::GetResponse
+            && let Some(resp_data) = self.card.encode_get_response(&self.fs, file_id, p3)
+        {
+            return Ok(Some(SimResponse::RestrictedSimAccess {
+                sw: SW_SUCCESS,
+                data: Some(hex::encode_upper(resp_data)),
+            }));
         }
 
         Ok(Some(RESP_FILE_NOT_FOUND))
     }
 
     fn handle_open_logical_channel(&mut self, aid: ApplicationId) -> SimResult {
+        let IccCard::Uicc { adfs, .. } = &self.card else {
+            return Err(ExecutionResult::cme_error(CmeError::OperationNotSupported));
+        };
         let aid_clean = aid.as_str().to_ascii_uppercase();
 
         if !aid_clean.is_empty() {
-            let aid_exists = self.adfs.iter().any(|am| am.aid == aid_clean);
+            let aid_exists = adfs.iter().any(|am| am.aid == aid_clean);
             if !aid_exists {
                 info!("[SimService] Rejecting logical channel for unknown AID: {}", aid_clean);
                 return Err(ExecutionResult::cme_error(CmeError::NotFound));
@@ -1995,7 +2079,9 @@ impl SimService {
             SimCommand::SimAuthentication(data) | SimCommand::SimAuthenticationVendor(data) => {
                 self.handle_sim_authentication(*data)
             }
-            SimCommand::GetEid => Self::get_optional_field(self.eid.clone(), SimResponse::Eid),
+            SimCommand::GetEid => {
+                Self::get_optional_field(self.card.eid().map(str::to_string), SimResponse::Eid)
+            }
             SimCommand::GetAtr => Self::get_optional_field(self.atr.clone(), SimResponse::Atr),
         };
 
@@ -2100,7 +2186,7 @@ impl SmsStore for SimService {
     }
 }
 
-fn generate_df_fcp(df_id: u16, active_aid: Option<&str>) -> String {
+fn generate_df_fcp_bytes(df_id: u16, active_aid: Option<&str>) -> Vec<u8> {
     let mut fcp_arr = STATUS_FCP_BYTES;
     let [_, _, _, _, _, _, _, _, fid0, fid1, ..] = &mut fcp_arr;
     [*fid0, *fid1] = df_id.to_be_bytes();
@@ -2120,7 +2206,11 @@ fn generate_df_fcp(df_id: u16, active_aid: Option<&str>) -> String {
             *len_byte = fcp_len;
         }
     }
-    hex::encode_upper(fcp_bytes)
+    fcp_bytes
+}
+
+fn generate_df_fcp(df_id: u16, active_aid: Option<&str>) -> String {
+    hex::encode_upper(generate_df_fcp_bytes(df_id, active_aid))
 }
 
 fn decode_imsi(bytes: &[u8]) -> Option<String> {
@@ -2785,5 +2875,39 @@ mod tests {
 
         assert!(!service.is_present());
         assert_eq!(service.pin1.pin_retries, DEFAULT_PIN_RETRIES);
+    }
+
+    #[test]
+    fn test_encode_ef_fcp_zero_record_len_encodes_zero_count() {
+        let ef = ElementaryFile { file_id: 0x6F40, record_len: Some(0), data: vec![0xFF; 28] };
+        assert_eq!(
+            hex::encode_upper(IccCard::encode_ef_fcp(&ef)),
+            "62128205422100000083026F408A01058002001C"
+        );
+    }
+
+    #[test]
+    fn test_2g_sim_card_rejects_logical_channel() {
+        let mut service = SimService::from_profile(&SimProfile::default());
+        assert_eq!(
+            service.handle_open_logical_channel(ApplicationId("")),
+            Err(ExecutionResult::cme_error(CmeError::OperationNotSupported))
+        );
+    }
+
+    #[test]
+    fn test_eid_profile_returns_uicc_fcp() {
+        let profile = SimProfile {
+            eid: Some("89049032000001000000000254806852".to_string()),
+            ..Default::default()
+        };
+        let mut service = SimService::from_profile(&profile);
+        assert_eq!(
+            service.handle_sim_io(apdu::Instruction::GetResponse, 0x2FE2, 0, 0, 15, None).unwrap(),
+            Some(SimResponse::RestrictedSimAccess {
+                sw: SW_SUCCESS,
+                data: Some("620F8202412183022FE28A01058002000A".to_string()),
+            })
+        );
     }
 }

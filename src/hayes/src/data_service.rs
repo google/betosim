@@ -45,9 +45,9 @@ at_commands! {
         QueryQualityOfServiceMinimum => "AT+CGEQMIN?",
         SetQualityOfServiceRequested(u8, Qos) => "AT+CGEQREQ=",
         QueryQualityOfServiceRequested => "AT+CGEQREQ?",
-        SetQualityOfServiceMinimumGprs(u8, Qos) => "AT+CGQMIN=",
+        SetQualityOfServiceMinimumGprs(u8, Option<Qos>) => "AT+CGQMIN=",
         QueryQualityOfServiceMinimumGprs => "AT+CGQMIN?",
-        SetQualityOfServiceRequestedGprs(u8, Qos) => "AT+CGQREQ=",
+        SetQualityOfServiceRequestedGprs(u8, Option<Qos>) => "AT+CGQREQ=",
         QueryQualityOfServiceRequestedGprs => "AT+CGQREQ?",
         SetPdpContextActivate(PdpContextActivateArgs) => "AT+CGACT=",
         QueryPdpContextActivate => "AT+CGACT?",
@@ -163,17 +163,30 @@ impl PdpContext {
         }
     }
 
+    // TODO(b/542980136): Support true dual-stack (IPV4V6) by returning both
+    // IPv4 and IPv6 parameters; currently IPV4V6 falls back to IP while other
+    // types (including non-IP/PPP) are preserved verbatim.
     fn effective_pdp_type(&self) -> PdpType {
-        // TODO(b/542980136): Support true dual-stack (IPV4V6) by returning
-        // both IPv4 and IPv6 parameters. Currently, we only enable IPv6 if it
-        // is purely IPV6 to avoid breaking IPv4 compatibility on IPV4V6.
-        if self.pdp_type == PdpType::Ipv6 { PdpType::Ipv6 } else { PdpType::Ip }
+        if self.pdp_type == PdpType::Ipv4v6 { PdpType::Ip } else { self.pdp_type }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PdpAddress {
+    pub ip_address: IpAddr,
+    pub prefix: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdpContextEntry {
+    pub cid: u8,
+    pub context: PdpContext,
+    pub address: Option<PdpAddress>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DataResponse {
-    PdpContexts(Vec<(u8, PdpContext)>),
+    PdpContexts(Vec<PdpContextEntry>),
     Qos {
         qos_type: QosType,
         entries: Vec<(u8, Qos)>,
@@ -200,11 +213,15 @@ impl std::fmt::Display for DataResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DataResponse::PdpContexts(contexts) => {
-                for (cid, context) in contexts {
+                for entry in contexts {
+                    let addr_field = entry
+                        .address
+                        .map(|a| format!("\"{}/{}\"", a.ip_address, a.prefix))
+                        .unwrap_or_default();
                     write!(
                         f,
-                        "+CGDCONT: {cid},\"{}\",\"{}\",,0,0\r\n",
-                        context.pdp_type, context.apn
+                        "+CGDCONT: {},\"{}\",\"{}\",{addr_field},0,0\r\n",
+                        entry.cid, entry.context.pdp_type, entry.context.apn
                     )?;
                 }
                 Ok(())
@@ -343,7 +360,19 @@ impl DataService {
         if self.pdp_contexts.is_empty() {
             return Ok(None);
         }
-        let contexts = self.pdp_contexts.iter().map(|(&cid, ctx)| (cid, ctx.clone())).collect();
+        let contexts = self
+            .pdp_contexts
+            .iter()
+            .map(|(&cid, context)| {
+                let address = if self.quirks.cgdcont_include_ip && context.active {
+                    self.find_network_config(&context.effective_pdp_type())
+                        .map(|cfg| PdpAddress { ip_address: cfg.ip_address, prefix: cfg.prefixlen })
+                } else {
+                    None
+                };
+                PdpContextEntry { cid, context: context.clone(), address }
+            })
+            .collect();
         Ok(Some(DataResponse::PdpContexts(contexts)))
     }
 
@@ -506,13 +535,13 @@ impl DataService {
                 self.handle_query_qos(QosType::Requested)
             }
             DataCommand::SetQualityOfServiceMinimumGprs(cid, qos) => {
-                self.handle_set_qos(QosType::MinimumGprs, *cid, *qos)
+                self.handle_set_qos(QosType::MinimumGprs, *cid, qos.unwrap_or_default())
             }
             DataCommand::QueryQualityOfServiceMinimumGprs => {
                 self.handle_query_qos(QosType::MinimumGprs)
             }
             DataCommand::SetQualityOfServiceRequestedGprs(cid, qos) => {
-                self.handle_set_qos(QosType::RequestedGprs, *cid, *qos)
+                self.handle_set_qos(QosType::RequestedGprs, *cid, qos.unwrap_or_default())
             }
             DataCommand::QueryQualityOfServiceRequestedGprs => {
                 self.handle_query_qos(QosType::RequestedGprs)
@@ -873,6 +902,149 @@ mod tests {
         assert_eq!(
             resp_unquoted.to_string(),
             "+CGCONTRDP: 1,5,\"epc.tmobile.com\",10.0.2.15/24,10.0.2.2,10.0.2.3\r\n"
+        );
+    }
+
+    #[test]
+    fn test_cgdcont_include_ip_quirk_enabled() {
+        // Order IPv6 before IPv4 to confirm IPV4V6 selects IPv4 like AT+CGCONTRDP.
+        let cfgs = vec![
+            CellNetworkConfig {
+                ip_address: IpAddr::V6(Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0x20)),
+                prefixlen: 64,
+                gateway: IpAddr::V6(Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 2)),
+                dns: IpAddr::V6(Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 3)),
+            },
+            CellNetworkConfig {
+                ip_address: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 32)),
+                prefixlen: 24,
+                gateway: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)),
+                dns: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 3)),
+            },
+        ];
+        let radio = MockRadioAdmission::default();
+        let mut service =
+            DataService::new(Quirks { cgdcont_include_ip: true, ..Default::default() }, cfgs);
+        service
+            .handle_define_pdp_context(1, PdpType::Ip, QuotedString("epc.tmobile.com"), &radio)
+            .unwrap();
+        service
+            .handle_define_pdp_context(2, PdpType::Ipv6, QuotedString("fast.t-mobile.com"), &radio)
+            .unwrap();
+        service.handle_define_pdp_context(3, PdpType::Ipv4v6, QuotedString("ims"), &radio).unwrap();
+        let resp = service.handle_query_pdp_context().unwrap().unwrap();
+        assert_eq!(
+            resp.to_string(),
+            "+CGDCONT: 1,\"IP\",\"epc.tmobile.com\",\"10.0.2.32/24\",0,0\r\n\
+             +CGDCONT: 2,\"IPV6\",\"fast.t-mobile.com\",\"fec0::20/64\",0,0\r\n\
+             +CGDCONT: 3,\"IPV4V6\",\"ims\",\"10.0.2.32/24\",0,0\r\n"
+        );
+    }
+
+    #[test]
+    fn test_non_ip_pdp_type_omits_ip_config() {
+        let radio = MockRadioAdmission::default();
+        let mut service = DataService::new(
+            Quirks { cgdcont_include_ip: true, ..Default::default() },
+            vec![CellNetworkConfig {
+                ip_address: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 32)),
+                prefixlen: 24,
+                gateway: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)),
+                dns: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 3)),
+            }],
+        );
+        service.handle_define_pdp_context(1, PdpType::Ppp, QuotedString("ppp"), &radio).unwrap();
+        assert_eq!(
+            service.handle_query_pdp_context().unwrap().unwrap().to_string(),
+            "+CGDCONT: 1,\"PPP\",\"ppp\",,0,0\r\n"
+        );
+        assert_eq!(
+            service.handle_show_pdp_address(1),
+            Err(ExecutionResult::cme_error(CmeError::NoNetworkService))
+        );
+        assert_eq!(
+            service.handle_read_dynamic_param(1),
+            Err(ExecutionResult::cme_error(CmeError::NoNetworkService))
+        );
+    }
+
+    #[test]
+    fn test_cgdcont_include_ip_omits_inactive_context() {
+        let radio = MockRadioAdmission::default();
+        let mut service = DataService::new(
+            Quirks { cgdcont_include_ip: true, ..Default::default() },
+            vec![CellNetworkConfig {
+                ip_address: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 32)),
+                prefixlen: 24,
+                gateway: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)),
+                dns: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 3)),
+            }],
+        );
+        service
+            .handle_define_pdp_context(1, PdpType::Ip, QuotedString("epc.tmobile.com"), &radio)
+            .unwrap();
+        service.deactivate_all();
+        let resp = service.handle_query_pdp_context().unwrap().unwrap();
+        assert_eq!(resp.to_string(), "+CGDCONT: 1,\"IP\",\"epc.tmobile.com\",,0,0\r\n");
+    }
+
+    #[test]
+    fn test_cgdcont_omits_ip_by_default() {
+        let radio = MockRadioAdmission::default();
+        let mut service = DataService::new(
+            Quirks::default(),
+            vec![CellNetworkConfig {
+                ip_address: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 32)),
+                prefixlen: 24,
+                gateway: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)),
+                dns: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 3)),
+            }],
+        );
+        service
+            .handle_define_pdp_context(1, PdpType::Ip, QuotedString("epc.tmobile.com"), &radio)
+            .unwrap();
+        let resp = service.handle_query_pdp_context().unwrap().unwrap();
+        assert_eq!(resp.to_string(), "+CGDCONT: 1,\"IP\",\"epc.tmobile.com\",,0,0\r\n");
+    }
+
+    #[test]
+    fn test_gprs_qos_single_arg_resets_to_default() {
+        let radio = MockRadioAdmission::default();
+        let mut service = DataService::default();
+        service
+            .handle_define_pdp_context(1, PdpType::Ip, QuotedString("epc.tmobile.com"), &radio)
+            .unwrap();
+        let custom = Qos::new(1, 2, 3, 4, 5);
+        assert!(matches!(
+            service
+                .execute(&DataCommand::SetQualityOfServiceRequestedGprs(1, Some(custom)), &radio),
+            ExecutionResult::Success(_)
+        ));
+        assert!(matches!(
+            service.execute(&DataCommand::SetQualityOfServiceMinimumGprs(1, Some(custom)), &radio),
+            ExecutionResult::Success(_)
+        ));
+        assert!(matches!(
+            service.execute(&DataCommand::SetQualityOfServiceRequestedGprs(1, None), &radio),
+            ExecutionResult::Success(_)
+        ));
+        assert!(matches!(
+            service.execute(&DataCommand::SetQualityOfServiceMinimumGprs(1, None), &radio),
+            ExecutionResult::Success(_)
+        ));
+        assert_eq!(
+            service.handle_query_qos(QosType::RequestedGprs).unwrap().unwrap(),
+            DataResponse::Qos {
+                qos_type: QosType::RequestedGprs,
+                entries: vec![(1, Qos::default())]
+            }
+        );
+        assert_eq!(
+            service.handle_query_qos(QosType::MinimumGprs).unwrap().unwrap(),
+            DataResponse::Qos {
+                qos_type: QosType::MinimumGprs,
+                entries: vec![(1, Qos::default())]
+            }
         );
     }
 }

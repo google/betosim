@@ -171,8 +171,14 @@ mod tests {
         assert!(rem.is_empty());
         assert_eq!(
             cmd,
-            Command::Data(DataCommand::SetQualityOfServiceMinimumGprs(1, Qos::new(2, 3, 4, 5, 6)))
+            Command::Data(DataCommand::SetQualityOfServiceMinimumGprs(
+                1,
+                Some(Qos::new(2, 3, 4, 5, 6))
+            ))
         );
+        let (rem, reset_cmd) = Command::parse(b"AT+CGQMIN=1").unwrap();
+        assert!(rem.is_empty());
+        assert_eq!(reset_cmd, Command::Data(DataCommand::SetQualityOfServiceMinimumGprs(1, None)));
     }
 
     #[test]
@@ -183,8 +189,14 @@ mod tests {
             cmd,
             Command::Data(DataCommand::SetQualityOfServiceRequestedGprs(
                 1,
-                Qos::new(2, 3, 4, 5, 6)
+                Some(Qos::new(2, 3, 4, 5, 6))
             ))
+        );
+        let (rem, reset_cmd) = Command::parse(b"AT+CGQREQ=1").unwrap();
+        assert!(rem.is_empty());
+        assert_eq!(
+            reset_cmd,
+            Command::Data(DataCommand::SetQualityOfServiceRequestedGprs(1, None))
         );
     }
 

@@ -183,14 +183,23 @@ impl std::fmt::Display for NetworkResponse {
         match self {
             NetworkResponse::OperatorQuery { is_registered, mode, format, plmn, quirks } => {
                 if *is_registered && *mode != CopsMode::Deregister {
+                    let quote = if quirks.cops_unquoted_operator { "" } else { "\"" };
                     match format {
                         CopsFormat::LongAlphanumeric => {
-                            write!(f, "+COPS: {mode},0,\"{DEFAULT_OPERATOR_NAME_LONG}\"\r\n")
+                            write!(
+                                f,
+                                "+COPS: {mode},0,{quote}{DEFAULT_OPERATOR_NAME_LONG}{quote}\r\n"
+                            )
                         }
                         CopsFormat::ShortAlphanumeric => {
-                            write!(f, "+COPS: {mode},1,\"{DEFAULT_OPERATOR_NAME_SHORT}\"\r\n")
+                            write!(
+                                f,
+                                "+COPS: {mode},1,{quote}{DEFAULT_OPERATOR_NAME_SHORT}{quote}\r\n"
+                            )
                         }
-                        CopsFormat::Numeric => write!(f, "+COPS: {mode},2,\"{plmn}\"\r\n"),
+                        CopsFormat::Numeric => {
+                            write!(f, "+COPS: {mode},2,{quote}{plmn}{quote}\r\n")
+                        }
                     }
                 } else if quirks.goldfish_ril_37_or_earlier {
                     // Legacy Goldfish RIL (SDK <= 37) standalone getNetworkSelectionMode expects

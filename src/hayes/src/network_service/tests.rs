@@ -752,3 +752,26 @@ fn test_network_service_reset_after_host_disable() {
     assert_eq!(service.signal_quality(), SignalQuality::default());
     assert!(urcs.is_empty(), "expected no duplicate detach URCs on reset after disable");
 }
+
+#[test]
+fn test_cops_unquoted_operator_quirk() {
+    let cases = [
+        (true, CopsFormat::LongAlphanumeric, "+COPS: 0,0,Android Virtual Operator\r\n"),
+        (true, CopsFormat::ShortAlphanumeric, "+COPS: 0,1,Android\r\n"),
+        (true, CopsFormat::Numeric, "+COPS: 0,2,310260\r\n"),
+        (false, CopsFormat::Numeric, "+COPS: 0,2,\"310260\"\r\n"),
+    ];
+    for (unquoted, fmt, expected) in cases {
+        let mut service = NetworkService::new(
+            Quirks { cops_unquoted_operator: unquoted, ..Default::default() },
+            Plmn::parse("310260").ok(),
+        );
+        service.set_registration(RegistrationType::Voice, RegistrationStatus::RegisteredHome);
+        service.cops_format = fmt;
+        assert_eq!(
+            format!("{}", service.handle_query_operator().unwrap().unwrap()),
+            expected,
+            "unquoted={unquoted} fmt={fmt:?}"
+        );
+    }
+}

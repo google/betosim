@@ -200,7 +200,18 @@ pub const DEFAULT_MBDN_RECORD_COUNT: usize = 4;
 /// Default number of linear-fixed records provisioned for EF_FDN (Fixed
 /// Dialling Numbers).
 pub const DEFAULT_FDN_RECORD_COUNT: usize = 10;
+
+// ETSI TS 102 221 §11.1.1.3 FCP template tags and descriptor values
+pub const TAG_FCP_TEMPLATE: u8 = 0x62;
+pub const TAG_FILE_SIZE: u8 = 0x80;
+pub const TAG_FILE_DESCRIPTOR: u8 = 0x82;
+pub const TAG_FILE_ID: u8 = 0x83;
 pub const TAG_DF_NAME: u8 = 0x84;
+pub const TAG_LIFE_CYCLE_STATUS: u8 = 0x8A;
+pub const FDB_TRANSPARENT_EF: u8 = 0x41;
+pub const FDB_LINEAR_FIXED_EF: u8 = 0x42;
+pub const DCB_DEFAULT: u8 = 0x21;
+pub const LCS_OPERATIONAL_ACTIVATED: u8 = 0x05;
 
 // ISO 7816-4 APDU Status Words (SW)
 pub const SW_SUCCESS: u16 = 0x9000;

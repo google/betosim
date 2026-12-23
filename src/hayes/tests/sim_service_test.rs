@@ -1874,16 +1874,32 @@ fn test_crsm_get_response_p3_larger_than_header() {
 #[test]
 fn test_crsm_get_response_transparent_ef_p3_15() {
     let mut world = World::new();
-    world.given_modem("A");
+    given_modem_with_2g_sim_profile(&mut world, "A");
 
-    // GET_RESPONSE for EF_FPLMN (6F7B / 28539) with P3 = 15 returns 14-byte
-    // header Byte 13 is 01 (length of following data), Byte 14 is 00
-    // (transparent)
+    // 2G SIM GET_RESPONSE for EF_FPLMN (6F7B / 28539) with P3 = 15 returns
+    // 14-byte TS 51.011 header (Byte 13 = 01 following len, Byte 14 = 00 transparent).
     world.send_and_expect(
         "A",
         "AT+CRSM=192,28539,0,0,15",
-        &["+CRSM: 144,0,0000001E6F7B0400000000000100", "OK"],
+        &["+CRSM: 144,0,0000000C6F7B0400000000000100", "OK"],
     );
+}
+
+#[test]
+fn test_crsm_get_response_uicc_fcp() {
+    let mut world = World::new();
+    world.given_modem("A");
+
+    for (cmd, expected) in [
+        ("AT+CRSM=192,28539,0,0,15", "+CRSM: 144,0,620F8202412183026F7B8A01058002001E"),
+        ("AT+CRSM=192,28480,0,0,15", "+CRSM: 144,0,621282054221001C0183026F408A01058002001C"),
+        (
+            "AT+CRSM=192,32528,0,0,15",
+            "+CRSM: 144,0,62338202782183027F10A50C80016187010183040007DBF08A01058B062F0601020002C60C90016083010183010A83010D8102FFFF",
+        ),
+    ] {
+        world.send_and_expect("A", cmd, &[expected, "OK"]);
+    }
 }
 
 #[test]
