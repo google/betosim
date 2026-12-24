@@ -15,12 +15,13 @@
 //! Rewrites origin-form HTTP/1.x requests to absolute-form for port-80 proxies
 //! using `httparse` instead of ad-hoc line splitting.
 
-use std::{io, net::SocketAddr};
+use std::{io, net::SocketAddr, time::Duration};
 
 use http::{header::HOST, uri::Authority};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    task::JoinHandle,
 };
 use tracing::warn;
 use url::Host;
@@ -176,15 +177,42 @@ async fn rewrite_request_head<R: AsyncRead + Unpin>(
     Ok(Some((out, trailing)))
 }
 
-pub async fn connect_with_header_rewrite(
-    proxy_addr: SocketAddr,
+/// Aborts the port-80 header-rewriting bridge task when dropped so closing a
+/// proxied flow cannot leave the bridge pinned open by a silent proxy.
+#[must_use]
+#[derive(Debug)]
+pub struct ProxyBridgeGuard(Option<JoinHandle<()>>);
+
+impl ProxyBridgeGuard {
+    pub(super) fn detach(mut self) {
+        let _ = self.0.take();
+    }
+
+    /// Waits up to `max_wait` for the bridge task to finish draining; dropping
+    /// the guard aborts the task if the deadline expires or this future is
+    /// canceled.
+    pub async fn finish_or_abort(mut self, max_wait: Duration) {
+        let Some(handle) = self.0.as_mut() else {
+            return;
+        };
+        let _ = tokio::time::timeout(max_wait, handle).await;
+    }
+}
+
+impl Drop for ProxyBridgeGuard {
+    fn drop(&mut self) {
+        let handle = self.0.take();
+        if let Some(handle) = handle {
+            handle.abort();
+        }
+    }
+}
+
+fn spawn_rewrite_bridge(
+    mut destination_stream: TcpStream,
+    listener: TcpListener,
     auth_header: Option<String>,
-) -> Result<TcpStream> {
-    let mut destination_stream = TcpStream::connect(proxy_addr).await?;
-
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let pipe_addr = listener.local_addr()?;
-
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let task_logic = async {
             let (mut pipe_server_stream, _client_addr) = listener.accept().await?;
@@ -204,10 +232,31 @@ pub async fn connect_with_header_rewrite(
         if let Err(error) = task_logic.await {
             warn!(%error, "Proxy bridge task failed");
         }
-    });
+    })
+}
 
+pub async fn connect_with_header_rewrite_guarded(
+    proxy_addr: SocketAddr,
+    auth_header: Option<String>,
+) -> Result<(TcpStream, ProxyBridgeGuard)> {
+    let destination_stream = TcpStream::connect(proxy_addr).await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let pipe_addr = listener.local_addr()?;
+
+    let guard =
+        ProxyBridgeGuard(Some(spawn_rewrite_bridge(destination_stream, listener, auth_header)));
     let pipe_client_stream = TcpStream::connect(pipe_addr).await?;
-    Ok(pipe_client_stream)
+    Ok((pipe_client_stream, guard))
+}
+
+#[cfg(test)]
+async fn connect_with_header_rewrite(
+    proxy_addr: SocketAddr,
+    auth_header: Option<String>,
+) -> Result<TcpStream> {
+    let (stream, guard) = connect_with_header_rewrite_guarded(proxy_addr, auth_header).await?;
+    guard.detach();
+    Ok(stream)
 }
 
 #[cfg(test)]
@@ -513,6 +562,85 @@ mod tests {
         let received =
             timeout(Duration::from_secs(2), server_task).await.expect("timeout").expect("join");
         assert!(received.is_empty());
+    }
+
+    struct SilentProxyFixture {
+        guard: ProxyBridgeGuard,
+        abort_handle: tokio::task::AbortHandle,
+        release_tx: oneshot::Sender<()>,
+        proxy_task: JoinHandle<Vec<u8>>,
+    }
+
+    async fn spawn_silent_proxy_bridge(host: &str) -> SilentProxyFixture {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let proxy_addr = listener.local_addr().expect("addr");
+        let (eof_tx, eof_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let proxy_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut req = Vec::new();
+            socket.read_to_end(&mut req).await.expect("read until client FIN");
+            let _ = eof_tx.send(());
+            let _ = release_rx.await;
+            req
+        });
+        let (mut client, guard) =
+            connect_with_header_rewrite_guarded(proxy_addr, None).await.expect("conn");
+        let abort_handle = guard.0.as_ref().expect("handle").abort_handle();
+        let req = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        client.write_all(req.as_bytes()).await.expect("write");
+        drop(client);
+        timeout(Duration::from_secs(2), eof_rx).await.expect("proxy eof").expect("sent");
+        SilentProxyFixture { guard, abort_handle, release_tx, proxy_task }
+    }
+
+    #[tokio::test]
+    async fn test_dropping_bridge_guard_aborts_bridge_on_silent_proxy() {
+        let fixture = spawn_silent_proxy_bridge("silent.example").await;
+        assert!(
+            !fixture.abort_handle.is_finished(),
+            "bridge remains open while proxy holds write side"
+        );
+
+        drop(fixture.guard);
+        timeout(Duration::from_secs(2), async {
+            while !fixture.abort_handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("bridge task aborted on guard drop");
+
+        drop(fixture.release_tx);
+        let req = timeout(Duration::from_secs(2), fixture.proxy_task)
+            .await
+            .expect("proxy")
+            .expect("join");
+        assert!(req.starts_with(b"GET http://silent.example/ HTTP/1.1\r\n"));
+    }
+
+    #[tokio::test]
+    async fn test_finish_or_abort_cancels_silent_proxy_after_deadline() {
+        let fixture = spawn_silent_proxy_bridge("stalled.example").await;
+
+        let mut finish = std::pin::pin!(fixture.guard.finish_or_abort(Duration::from_millis(50)));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(finish.as_mut(), &mut cx).is_pending());
+        assert!(
+            !fixture.abort_handle.is_finished(),
+            "bridge aborted before drain deadline elapsed"
+        );
+
+        timeout(Duration::from_secs(2), finish).await.expect("finish_or_abort returned");
+        timeout(Duration::from_secs(2), async {
+            while !fixture.abort_handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("bridge aborted after deadline");
+        drop(fixture.release_tx);
+        timeout(Duration::from_secs(2), fixture.proxy_task).await.expect("proxy").expect("join");
     }
 
     #[tokio::test]

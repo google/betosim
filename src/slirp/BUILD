@@ -28,6 +28,7 @@ netsim_rust_library(
         "//src/packets",
         "//src/secret",
         "@bytes",
+        "@ipnet",
         "@log",
         "@rand",
         "@serde",

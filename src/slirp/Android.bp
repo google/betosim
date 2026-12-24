@@ -17,6 +17,7 @@ rust_library_host {
     lints: "none",
     rustlibs: [
         "libbytes",
+        "libipnet",
         "liblog_rust",
         "libnetsim_next_packets",
         "libnetsim_next_secret",
@@ -43,6 +44,7 @@ rust_library_host {
     lints: "none",
     rustlibs: [
         "libbytes",
+        "libipnet",
         "liblog_rust",
         "libnetsim_next_packets_testing",
         "libnetsim_next_secret_testing",
@@ -71,6 +73,7 @@ rust_test_host {
     lints: "none",
     rustlibs: [
         "libbytes",
+        "libipnet",
         "liblog_rust",
         "libnetsim_next_packets_testing",
         "libnetsim_next_secret_testing",

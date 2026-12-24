@@ -50,6 +50,7 @@ rust_library(
         "ioctl",
         "memoffset",
         "mman",
+        "net",
         "socket",
         "uio",
         "user",

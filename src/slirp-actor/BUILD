@@ -32,6 +32,13 @@ netsim_rust_library(
             "//src/libslirp-rs",
         ],
     }) + select({
+        "@platforms//os:linux": [
+            "@libc",
+            "@nix",
+        ],
+        "@platforms//os:macos": [
+            "@parking_lot",
+        ],
         "@bazel_tools//src/conditions:windows": [
             "@windows-sys",
         ],
@@ -43,6 +50,13 @@ netsim_rust_library(
             "//src/libslirp-rs:testing",
         ],
     }) + select({
+        "@platforms//os:linux": [
+            "@libc",
+            "@nix",
+        ],
+        "@platforms//os:macos": [
+            "@parking_lot",
+        ],
         "@bazel_tools//src/conditions:windows": [
             "@windows-sys",
         ],
@@ -62,6 +76,7 @@ netsim_rust_library(
         "//src/slirp/host:slirp-host",
         "@bytes",
         "@futures",
+        "@socket2",
         "@thiserror",
         "@tokio",
         "@tokio-stream",

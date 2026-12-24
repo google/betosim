@@ -18,6 +18,8 @@ mod error;
 mod host_dns;
 mod lifecycle;
 mod native;
+#[allow(dead_code, unused_imports, reason = "staged async wrapper; wired in cutover CL")]
+mod native_slirp;
 mod service;
 mod slirp_actor;
 

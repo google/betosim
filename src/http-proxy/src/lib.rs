@@ -64,3 +64,4 @@ pub use dns_manager::DnsManager;
 pub use error::{Error, Result};
 pub use manager::Manager;
 pub use proxy::{ProxyConnect, ProxyManager};
+pub use rewriter::ProxyBridgeGuard;

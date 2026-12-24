@@ -20,7 +20,7 @@ use tokio::{
     net::TcpStream,
 };
 
-use crate::{Error, Result, rewriter};
+use crate::{Error, ProxyBridgeGuard, Result, rewriter};
 
 const HTTP_PORT: u16 = 80;
 const HTTP_VERSION: &str = "1.1";
@@ -103,10 +103,29 @@ impl Connector {
     /// If the address is on port 80, it will be rewritten to an absolute-form
     /// request. Otherwise, it will connect directly.
     pub async fn connect(&self, addr: SocketAddr) -> Result<TcpStream> {
+        let (stream, guard) = self.connect_guarded(addr).await?;
+        if let Some(guard) = guard {
+            guard.detach();
+        }
+        Ok(stream)
+    }
+
+    /// Establishes a TCP connection to the given address, returning a
+    /// [`ProxyBridgeGuard`] that aborts the port-80 header-rewriting bridge task
+    /// when dropped.
+    pub async fn connect_guarded(
+        &self,
+        addr: SocketAddr,
+    ) -> Result<(TcpStream, Option<ProxyBridgeGuard>)> {
         if addr.port() == HTTP_PORT {
-            rewriter::connect_with_header_rewrite(self.proxy_addr(), self.auth_header()).await
+            let (stream, guard) = rewriter::connect_with_header_rewrite_guarded(
+                self.proxy_addr(),
+                self.auth_header(),
+            )
+            .await?;
+            Ok((stream, Some(guard)))
         } else {
-            self.connect_with_tunnel(addr).await
+            Ok((self.connect_with_tunnel(addr).await?, None))
         }
     }
 

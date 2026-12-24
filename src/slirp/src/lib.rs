@@ -29,12 +29,37 @@ mod logging;
 mod udp;
 mod utils;
 
+#[cfg(test)]
+mod tests;
+
+mod actions;
+mod config;
+mod core;
+mod ip;
+mod link;
+mod services;
+mod stats;
+mod table;
+mod transport;
+
+pub use core::SlirpCore;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
 
+pub use actions::{
+    ConnectRoute, DnsAction, DnsEvent, DnsQueryId, HostAction, HostEvent, IcmpAction, IcmpEvent,
+    IcmpFlowKey, IpFamily, IpPair, QuotedPacket, SocketPair, TcpAction, TcpConnectResult, TcpEvent,
+    TcpFlowKey, UdpAction, UdpEvent, UdpFlowKey,
+};
 use bytes::Bytes;
+pub use config::{
+    Config as CoreConfig, DEFAULT_GATEWAY_MAC, DHCP_POOL_SIZE, DhcpConfig, Ipv4Config, Ipv6Config,
+    MAX_TCP_SESSIONS, MAX_UDP_FLOWS,
+};
+pub use ip::icmp::{HostIcmpReply, MAX_ICMP_FLOWS};
+pub use ipnet::{Ipv4Net, Ipv6Net};
 use log::{info, trace, warn};
 use logging::slirp_debug;
 use netsim_packets::{
@@ -43,6 +68,9 @@ use netsim_packets::{
     Ipv6Header, MacAddr, TcpHeader, UdpBuilder, ether_type,
 };
 use serde::{Deserialize, Serialize};
+pub use services::dns::{DNS_QUERY_TIMEOUT, MAX_DNS_UDP_BYTES, MAX_PENDING_DNS};
+pub use stats::{DropReason, SlirpStats};
+pub use transport::tcp::{TCP_CHUNK_SIZE, TCP_MAX_IN_FLIGHT_BYTES, TCP_MAX_STALLED_BYTES};
 use utils::{clock, timers};
 use zerocopy::FromBytes;
 

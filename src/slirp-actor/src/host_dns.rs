@@ -12,9 +12,91 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
 
+use netsim_packets::{DnsFlags, DnsHeader};
+use slirp::MAX_DNS_UDP_BYTES;
+use tokio::{
+    net::UdpSocket,
+    time::{Instant, timeout},
+};
 use tracing::info;
+
+/// Fallback upstream DNS server (Google Public DNS) when host DNS discovery returns none.
+pub const DEFAULT_DNS_SERVER: IpAddr = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+// Stays below glibc/Android Bionic's 5 s stub timeout so a dead primary can
+// fail over to a secondary server before the guest stub retries.
+pub const UPSTREAM_DNS_TIMEOUT: Duration = Duration::from_secs(3);
+const DNS_FLAG_RESPONSE_HI: u8 = DnsFlags::RESPONSE.to_be_bytes()[0];
+
+fn is_matching_dns_reply(buf: &[u8], expected_id: [u8; 2]) -> bool {
+    let Some(&[id0, id1, flags_hi]) = buf.first_chunk::<3>() else {
+        return false;
+    };
+    [id0, id1] == expected_id && (flags_hi & DNS_FLAG_RESPONSE_HI) != 0
+}
+
+async fn recv_matching_dns_reply(socket: &UdpSocket, expected_id: [u8; 2]) -> Option<Vec<u8>> {
+    // Read MAX_DNS_UDP_BYTES + 1 so oversized POSIX datagrams are dropped
+    // instead of forwarded silently truncated.
+    let mut buf = vec![0u8; MAX_DNS_UDP_BYTES + 1];
+    let deadline = Instant::now() + UPSTREAM_DNS_TIMEOUT;
+    while let Some(remaining) =
+        deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+    {
+        match timeout(remaining, socket.recv(&mut buf)).await {
+            Ok(Ok(n)) => {
+                let matching = n >= DnsHeader::LEN
+                    && buf.get(..n).is_some_and(|raw| is_matching_dns_reply(raw, expected_id));
+                if !matching {
+                    continue;
+                }
+                if n <= MAX_DNS_UDP_BYTES {
+                    buf.truncate(n);
+                    return Some(buf);
+                }
+                return None;
+            }
+            Ok(Err(ref err)) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+async fn query_single_dns_server(
+    server: SocketAddr,
+    query: &[u8],
+    expected_id: [u8; 2],
+) -> Option<Vec<u8>> {
+    let bind_addr = match server {
+        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    };
+    let socket = UdpSocket::bind(bind_addr).await.ok()?;
+    socket.connect(server).await.ok()?;
+    socket.send(query).await.ok()?;
+    recv_matching_dns_reply(&socket, expected_id).await
+}
+
+/// Forwards a raw UDP DNS query sequentially across `servers` in host
+/// preference order (respecting primary/split-horizon resolvers per
+/// `resolv.conf(5)`), failing over on send/receive errors or timeout.
+pub async fn forward_udp_dns(servers: &[SocketAddr], query: &[u8]) -> Option<Vec<u8>> {
+    if query.len() < DnsHeader::LEN {
+        return None;
+    }
+    let &expected_id = query.first_chunk::<2>()?;
+    for &server in servers {
+        if let Some(reply) = query_single_dns_server(server, query, expected_id).await {
+            return Some(reply);
+        }
+    }
+    None
+}
 
 #[cfg(unix)]
 pub async fn discover_host_dns_servers() -> Vec<IpAddr> {
@@ -433,5 +515,55 @@ nameserver 1.1.1.1
         let servers = discover_host_dns_servers().await;
         assert!(!servers.is_empty());
         assert!(servers.iter().all(|s| !s.is_unspecified()));
+    }
+
+    #[tokio::test]
+    async fn forward_udp_dns_skips_mismatched_and_query_packets_until_matching_reply() {
+        let server =
+            UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await.expect("bind");
+        let addr = server.local_addr().expect("addr");
+        let matching_reply = vec![0xab, 0xcd, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
+        let expected = matching_reply.clone();
+        let responder = tokio::spawn(async move {
+            let mut req = [0u8; 64];
+            let (_, peer) = server.recv_from(&mut req).await.expect("recv");
+            let wrong_id_reply = [0x11, 0x22, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
+            let query_bit_clear = [0xab, 0xcd, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+            server.send_to(&wrong_id_reply, peer).await.expect("send wrong id");
+            server.send_to(&query_bit_clear, peer).await.expect("send qr=0");
+            server.send_to(&matching_reply, peer).await.expect("send matching");
+        });
+
+        let query = [0xab, 0xcd, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        assert_eq!(forward_udp_dns(&[addr], &query).await, Some(expected));
+        responder.await.expect("responder");
+    }
+
+    #[tokio::test]
+    async fn forward_udp_dns_fails_over_from_oversized_primary_to_secondary() {
+        let primary = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await.expect("p");
+        let secondary =
+            UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await.expect("s");
+        let primary_addr = primary.local_addr().expect("p addr");
+        let secondary_addr = secondary.local_addr().expect("s addr");
+        let ok_reply = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
+        let expected = ok_reply.clone();
+        let p_task = tokio::spawn(async move {
+            let mut req = [0u8; 64];
+            let (_, peer) = primary.recv_from(&mut req).await.expect("p recv");
+            let mut big = vec![0u8; MAX_DNS_UDP_BYTES + 64];
+            big[..3].copy_from_slice(&[0x12, 0x34, 0x81]);
+            primary.send_to(&big, peer).await.expect("p send");
+        });
+        let s_task = tokio::spawn(async move {
+            let mut req = [0u8; 64];
+            let (_, peer) = secondary.recv_from(&mut req).await.expect("s recv");
+            secondary.send_to(&ok_reply, peer).await.expect("s send");
+        });
+
+        let query = [0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        assert_eq!(forward_udp_dns(&[primary_addr, secondary_addr], &query).await, Some(expected));
+        p_task.await.expect("primary");
+        s_task.await.expect("secondary");
     }
 }

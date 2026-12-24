@@ -19,6 +19,7 @@ edition = "2024"
 
 [dependencies]
 bytes = "1"
+ipnet = "2.12"
 log = "0.4"
 netsim-packets = { path = "../packets" }
 netsim-secret = { path = "../secret" }
