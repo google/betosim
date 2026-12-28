@@ -27,7 +27,7 @@ rust_library(
     ],
     crate_name = "icu_provider",
     crate_root = "src/lib.rs",
-    edition = "2021",
+    edition = "2024",
     proc_macro_deps = [
         "@displaydoc",
     ],
