@@ -37,7 +37,7 @@ const HCI_RESET_COMMAND: [u8; 3] = [0x03, 0x0c, 0x00]; // OpCode, Length
 //   And the client sends an HCI Reset command
 //   Then the client receives an HCI Command Complete event
 #[tokio::test]
-#[ignore]
+#[ignore = "disabled with UDS listener (b/478260414); left ignored after TCP switch (b/487382310)"]
 async fn test_bluetooth_hci_reset() {
     // Given a running Netsim Daemon
     let mut world = World::new().await;

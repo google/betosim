@@ -170,5 +170,4 @@ unused_self = "allow"
 # lint table across prod and test targets, while Bazel restricts these to tests)
 float_cmp = "allow"
 fn_params_excessive_bools = "allow"
-ignore_without_reason = "allow"
 unchecked_time_subtraction = "allow"

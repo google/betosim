@@ -233,7 +233,7 @@ async fn test_mdns_discovery_infrastructure_flow() {
 // When the Slirp Actor sends an Ethernet frame addressed to the Receiver
 // Then the Receiver should receive an 802.11 Data Frame (FromDS=1)
 #[tokio::test]
-#[ignore]
+#[ignore = "unimplemented stub; body is commented out"]
 async fn test_downlink_data_flow_stub() {
     // let mut world = World::new().await;
     // let receiver = world.given_a_chip(1).await;

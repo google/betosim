@@ -113,7 +113,6 @@ NETSIM_TEST_CLIPPY_ALLOWS = {
     # Temporary clippy::pedantic test exemptions (b/596354232)
     "float_cmp": "allow",
     "fn_params_excessive_bools": "allow",
-    "ignore_without_reason": "allow",
     "unchecked_time_subtraction": "allow",
 }
 

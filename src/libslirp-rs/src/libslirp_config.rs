@@ -462,7 +462,7 @@ mod tests {
 
     /// Tests the `lookup_host_dns` function with different inputs.
     #[test]
-    #[ignore]
+    #[ignore = "requires live external DNS resolution (example.com)"]
     fn test_lookup_host_dns() -> io::Result<()> {
         let rt = Runtime::new()?;
         let results = rt.block_on(lookup_host_dns(""))?;
