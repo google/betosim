@@ -220,6 +220,79 @@ fn test_invalid_simio_response_fails() {
 }
 
 #[test]
+fn test_invalid_simio_b0_odd_hex_fails() {
+    let xml = r#"<IccProfile>
+        <MF>
+            <EF id="2FE2">
+                <SIMIO cmd="B0" p1="0" p2="0" p3="2">144,0,ABC</SIMIO>
+            </EF>
+        </MF>
+    </IccProfile>"#;
+    assert_eq!(
+        parse_xml_profile(xml),
+        Err(XmlProfileError::InvalidValue {
+            file_id: UiccFileId::Iccid.as_u16(),
+            field: "SIMIO B0 response length".to_string(),
+            value: "3".to_string(),
+            expected: "even number of hex characters".to_string(),
+        })
+    );
+}
+
+#[test]
+fn test_invalid_simio_b2_non_hex_fails() {
+    let xml = r#"<IccProfile>
+        <MF>
+            <EF id="6FC7" structure="linear fixed">
+                <SIMIO cmd="B2" p1="01" p2="04" p3="02">90,00,zz01</SIMIO>
+            </EF>
+        </MF>
+    </IccProfile>"#;
+    let err = parse_xml_profile(xml).unwrap_err();
+    let expected_file_id = UiccFileId::MailboxDialingNumbers.as_u16();
+    assert!(matches!(
+        err,
+        XmlProfileError::InvalidValue { file_id, ref field, ref value, .. }
+            if file_id == expected_file_id && field == "SIMIO B2 response" && value == "ZZ01"
+    ));
+}
+
+#[test]
+fn test_inconsistent_record_len_between_read_and_update_fails() {
+    let xml = r#"<IccProfile>
+        <MF>
+            <EF id="6FC7" structure="linear fixed">
+                <SIMIO cmd="DC" p1="02" p2="04" p3="08">144,0</SIMIO>
+                <SIMIO cmd="B2" p1="01" p2="04" p3="04">90,00,01020304</SIMIO>
+            </EF>
+        </MF>
+    </IccProfile>"#;
+    assert_eq!(
+        parse_xml_profile(xml),
+        Err(XmlProfileError::InvalidValue {
+            file_id: UiccFileId::MailboxDialingNumbers.as_u16(),
+            field: "SIMIO p3 (record size)".to_string(),
+            value: "8".to_string(),
+            expected: "consistent record size of 4 bytes".to_string(),
+        })
+    );
+}
+
+#[test]
+fn test_invalid_adf_apdu_mapping_fails() {
+    let xml = r#"<IccProfile>
+        <MF></MF>
+        <ADF aid="A0000000871002FF86FF0389FFFFFFFF">
+            <CGLA cmd="ZZ">9000</CGLA>
+        </ADF>
+    </IccProfile>"#;
+    let err = parse_xml_profile(xml).unwrap_err();
+    assert!(
+        matches!(err, XmlProfileError::InvalidApduCommand { ref command, .. } if command == "ZZ")
+    );
+}
+
+#[test]
 fn test_missing_mf_fails() {
     let xml = r"<IccProfile></IccProfile>";
     let result = parse_xml_profile(xml);
