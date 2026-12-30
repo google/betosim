@@ -63,18 +63,37 @@ rust::Vec<uint8_t> EcP256PointMul(rust::Slice<const uint8_t> point_src,
 rust::Vec<uint8_t> EcP256PointAdd(rust::Slice<const uint8_t> point_a,
                                   rust::Slice<const uint8_t> point_b);
 
-// Returns (a + b) mod m, big-endian byte array
-rust::Vec<uint8_t> BnModAdd(rust::Slice<const uint8_t> a,
-                            rust::Slice<const uint8_t> b,
-                            rust::Slice<const uint8_t> m);
+// Returns (a + b) mod q as a fixed-width 32-byte big-endian scalar, or empty
+// on failure. Requires 32-byte unsigned big-endian inputs a and b (values >= q
+// are reduced mod q). q is the NIST P-256 group order (NIST SP 800-186
+// 3.2.1.3, RFC 5903 3.1), preserving leading zeros for IEEE Std 802.11-2020
+// 12.4.5.3, 12.4.5.4, and 12.4.7.4.
+rust::Vec<uint8_t> EcP256ScalarAdd(rust::Slice<const uint8_t> a,
+                                   rust::Slice<const uint8_t> b);
 
-// Returns (a - b) mod m, big-endian byte array
-rust::Vec<uint8_t> BnModSub(rust::Slice<const uint8_t> a,
-                            rust::Slice<const uint8_t> b,
-                            rust::Slice<const uint8_t> m);
+// Returns (a - b) mod q as a fixed-width 32-byte big-endian scalar, or empty
+// on failure. Requires 32-byte unsigned big-endian inputs a and b (values >= q
+// are reduced mod q). Used to compute (0 - mask) mod q for
+// COMMIT-ELEMENT = inverse(mask * PWE) (IEEE Std 802.11-2020 12.4.5.3).
+rust::Vec<uint8_t> EcP256ScalarSub(rust::Slice<const uint8_t> a,
+                                   rust::Slice<const uint8_t> b);
+
+// Returns true iff scalar is a fixed-width 32-byte big-endian integer in
+// (1, q) for NIST P-256 (IEEE Std 802.11-2020 12.4.5.3 / 12.4.5.4).
+bool EcP256IsValidSaeScalar(rust::Slice<const uint8_t> scalar);
+
+// Samples a uniform NIST P-256 scalar in [2, q) as a fixed-width 32-byte
+// big-endian integer, or empty on failure (IEEE Std 802.11-2020 12.4.5.3,
+// RFC 7664 3.3).
+rust::Vec<uint8_t> EcP256RandomSaeScalar();
 
 // Returns len random bytes or empty on failure
 rust::Vec<uint8_t> RandBytes(size_t len);
+
+// Returns false on length mismatch; compares equal-length contents in constant
+// time via BoringSSL CRYPTO_memcmp (used to verify SAE Confirm digests,
+// IEEE Std 802.11-2020 12.4.5.6).
+bool ConstantTimeEq(rust::Slice<const uint8_t> a, rust::Slice<const uint8_t> b);
 
 }  // namespace hostap
 }  // namespace netsim

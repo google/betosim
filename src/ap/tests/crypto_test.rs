@@ -14,7 +14,11 @@
 
 use ap::{
     SharedKeyStore,
-    ffi::{AesCcmEncrypt, AesUnwrap, AesWrap, DigestType, Hmac, RandBytes, Sha},
+    ffi::{
+        AesCcmEncrypt, AesUnwrap, AesWrap, ConstantTimeEq, DigestType, EcP256IsValidSaeScalar,
+        EcP256ScalarAdd, EcP256ScalarSub, Hmac, P256_SCALAR_LEN, RandBytes, Sha,
+        rand_p256_sae_scalar,
+    },
 };
 use netsim_packets::{
     CcmpHeader, DataFrameHeader, FrameControl, Ieee80211, MacAddress, SequenceControl,
@@ -57,6 +61,141 @@ fn test_rand_bytes_zero_length() {
     let bytes = RandBytes(0);
     // Then an empty buffer is returned
     assert!(bytes.is_empty());
+}
+
+// Scenario: Compare byte slices for equality and length via ConstantTimeEq
+#[test]
+fn test_constant_time_eq() {
+    // Given equal, single-bit-different, mismatched-length, and empty slices
+    let a = [0x12u8, 0x34, 0x56, 0x78];
+    let same = a.to_vec();
+    let mut diff_first = a;
+    diff_first[0] ^= 0x01;
+    let mut diff_last = a;
+    diff_last[3] ^= 0x80;
+
+    // When ConstantTimeEq compares each pair
+    // Then equal and both-empty slices match, and mismatches return false
+    assert!(ConstantTimeEq(&a, &same));
+    assert!(ConstantTimeEq(&[], &[]));
+    assert!(!ConstantTimeEq(&a, &diff_first));
+    assert!(!ConstantTimeEq(&a, &diff_last));
+    assert!(!ConstantTimeEq(&a, &a[..3]));
+    assert!(!ConstantTimeEq(&a, &[]));
+    assert!(!ConstantTimeEq(&[], &a));
+}
+
+// NIST P-256 prime group order (q in RFC 7664 / this crate, r in IEEE Std
+// 802.11-2020), NIST SP 800-186 Section 3.2.1.3.
+const P256_ORDER: [u8; P256_SCALAR_LEN] = [
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+];
+
+fn p256_small_scalar(last_byte: u8) -> [u8; P256_SCALAR_LEN] {
+    let mut scalar = [0u8; P256_SCALAR_LEN];
+    scalar[P256_SCALAR_LEN - 1] = last_byte;
+    scalar
+}
+
+// Scenario: Validate P-256 SAE scalars against group order (1 < s < q)
+#[test]
+fn test_ec_p256_is_valid_sae_scalar() {
+    // Given P-256 boundary scalars around 1, order q, and non-32-byte slices
+    let two = p256_small_scalar(2);
+    let mut order_minus_one = P256_ORDER;
+    order_minus_one[P256_SCALAR_LEN - 1] -= 1;
+    let mut order_plus_one = P256_ORDER;
+    order_plus_one[P256_SCALAR_LEN - 1] += 1;
+
+    // When validated via BoringSSL
+    // Then only 32-byte scalars strictly inside (1, q) pass
+    assert!(EcP256IsValidSaeScalar(&two));
+    assert!(EcP256IsValidSaeScalar(&order_minus_one));
+    assert!(!EcP256IsValidSaeScalar(&p256_small_scalar(0)));
+    assert!(!EcP256IsValidSaeScalar(&p256_small_scalar(1)));
+    assert!(!EcP256IsValidSaeScalar(&P256_ORDER));
+    assert!(!EcP256IsValidSaeScalar(&order_plus_one));
+    assert!(!EcP256IsValidSaeScalar(&[0xff; P256_SCALAR_LEN]));
+    assert!(!EcP256IsValidSaeScalar(&[]));
+    assert!(!EcP256IsValidSaeScalar(&two[1..]));
+    assert!(!EcP256IsValidSaeScalar(&[&two[..], &[0u8]].concat()));
+}
+
+// Scenario: P-256 modular scalar addition wraps and emits 32-byte big-endian
+#[test]
+fn test_ec_p256_scalar_add_fixed_width() {
+    // Given NIST P-256 boundary scalars 0, 1, 2, q - 1, and wrong-length slices
+    let zero = [0u8; P256_SCALAR_LEN];
+    let one = p256_small_scalar(1);
+    let two = p256_small_scalar(2);
+    let mut order_minus_one = P256_ORDER;
+    order_minus_one[P256_SCALAR_LEN - 1] -= 1;
+    let too_long = [&one[..], &[0u8]].concat();
+    let cases = [
+        ("wrap past q", order_minus_one.as_slice(), two.as_slice(), Some(one)),
+        ("zero residue (q - 1) + 1", order_minus_one.as_slice(), one.as_slice(), Some(zero)),
+        ("reduce >= 2q", P256_ORDER.as_slice(), P256_ORDER.as_slice(), Some(zero)),
+        ("empty lhs", &[], &one, None),
+        ("empty rhs", &one, &[], None),
+        ("31-byte lhs", &one[1..], &one, None),
+        ("31-byte rhs", &one, &one[1..], None),
+        ("33-byte lhs", too_long.as_slice(), &one, None),
+        ("33-byte rhs", &one, too_long.as_slice(), None),
+    ];
+
+    // When added mod q
+    // Then 32-byte inputs wrap with leading zeros and wrong lengths return None
+    for (label, a, b, expected) in cases {
+        assert_eq!(EcP256ScalarAdd(a, b), expected, "{label}");
+    }
+}
+
+// Scenario: P-256 modular scalar subtraction wraps and keeps leading zeros
+#[test]
+fn test_ec_p256_scalar_sub_fixed_width() {
+    // Given NIST P-256 boundary scalars 0, 1, 2, q - 1, and wrong-length slices
+    let zero = [0u8; P256_SCALAR_LEN];
+    let one = p256_small_scalar(1);
+    let two = p256_small_scalar(2);
+    let mut order_minus_one = P256_ORDER;
+    order_minus_one[P256_SCALAR_LEN - 1] -= 1;
+    let mut order_plus_one = P256_ORDER;
+    order_plus_one[P256_SCALAR_LEN - 1] += 1;
+    let too_long = [&one[..], &[0u8]].concat();
+    let cases = [
+        ("underflow 1 - 2", one.as_slice(), two.as_slice(), Some(order_minus_one)),
+        ("negate 1 from 32-byte zero", &zero, &one, Some(order_minus_one)),
+        ("reduce lhs > q", order_plus_one.as_slice(), &zero, Some(one)),
+        ("reduce rhs > q", &zero, order_plus_one.as_slice(), Some(order_minus_one)),
+        ("zero residue", &two, &two, Some(zero)),
+        ("empty lhs", &[], &one, None),
+        ("empty rhs", &one, &[], None),
+        ("31-byte lhs", &one[1..], &one, None),
+        ("31-byte rhs", &one, &one[1..], None),
+        ("33-byte lhs", too_long.as_slice(), &one, None),
+        ("33-byte rhs", &one, too_long.as_slice(), None),
+    ];
+
+    // When subtracted mod q
+    // Then 32-byte inputs wrap with leading zeros and wrong lengths return None
+    for (label, a, b, expected) in cases {
+        assert_eq!(EcP256ScalarSub(a, b), expected, "{label}");
+    }
+}
+
+// Scenario: Sample distinct valid P-256 SAE scalars in (1, q)
+#[test]
+fn test_ec_p256_random_sae_scalar() {
+    // Given the P-256 SAE scalar sampler
+    // When rand_p256_sae_scalar is called twice
+    let first = rand_p256_sae_scalar("test scalar 1").expect("valid first scalar");
+    let second = rand_p256_sae_scalar("test scalar 2").expect("valid second scalar");
+
+    // Then both outputs are distinct 32-byte scalars strictly inside (1, q)
+    assert!(EcP256IsValidSaeScalar(&first));
+    assert!(EcP256IsValidSaeScalar(&second));
+    assert_ne!(first, second);
 }
 
 // Scenario: Compute HMAC-SHA1 against RFC 2202 test vector

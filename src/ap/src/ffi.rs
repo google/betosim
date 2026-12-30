@@ -72,6 +72,7 @@ mod hostap_ffi {
             tag_len: usize,
         ) -> bool;
         fn RandBytes(len: usize) -> Vec<u8>;
+        fn ConstantTimeEq(a: &[u8], b: &[u8]) -> bool;
         // PBKDF2
         fn Pbkdf2HmacSha1(password: &[u8], salt: &[u8], iterations: u32, key_len: usize)
         -> Vec<u8>;
@@ -79,8 +80,10 @@ mod hostap_ffi {
         fn EcP256CalculatePwe(password: &[u8], address1: &[u8], address2: &[u8]) -> Vec<u8>;
         fn EcP256PointMul(point_src: &[u8], scalar: &[u8]) -> Vec<u8>;
         fn EcP256PointAdd(point_a: &[u8], point_b: &[u8]) -> Vec<u8>;
-        fn BnModAdd(a: &[u8], b: &[u8], m: &[u8]) -> Vec<u8>;
-        fn BnModSub(a: &[u8], b: &[u8], m: &[u8]) -> Vec<u8>;
+        fn EcP256ScalarAdd(a: &[u8], b: &[u8]) -> Vec<u8>;
+        fn EcP256ScalarSub(a: &[u8], b: &[u8]) -> Vec<u8>;
+        fn EcP256IsValidSaeScalar(scalar: &[u8]) -> bool;
+        fn EcP256RandomSaeScalar() -> Vec<u8>;
     }
 }
 
@@ -126,6 +129,10 @@ pub fn RandBytes(len: usize) -> Vec<u8> {
     self::hostap_ffi::RandBytes(len)
 }
 
+pub fn ConstantTimeEq(a: &[u8], b: &[u8]) -> bool {
+    self::hostap_ffi::ConstantTimeEq(a, b)
+}
+
 fn checked_rand_bytes<const N: usize>(bytes: Vec<u8>, purpose: &str) -> Result<[u8; N], ApError> {
     <[u8; N]>::try_from(bytes).map_err(|got| {
         error!(
@@ -140,6 +147,17 @@ fn checked_rand_bytes<const N: usize>(bytes: Vec<u8>, purpose: &str) -> Result<[
 
 pub fn rand_bytes<const N: usize>(purpose: &str) -> Result<[u8; N], ApError> {
     checked_rand_bytes(RandBytes(N), purpose)
+}
+
+/// Fixed-width big-endian length in octets of a NIST P-256 scalar or field
+/// coordinate (256 bits; NIST SP 800-186 3.2.1.3, IEEE Std 802.11-2020
+/// 12.4.7.4).
+pub const P256_SCALAR_LEN: usize = 32;
+
+/// Samples a uniform 32-byte big-endian P-256 SAE scalar in `(1, q)` via
+/// BoringSSL (IEEE Std 802.11-2020 12.4.5.3, RFC 7664 3.3).
+pub fn rand_p256_sae_scalar(purpose: &str) -> Result<[u8; P256_SCALAR_LEN], ApError> {
+    checked_rand_bytes(self::hostap_ffi::EcP256RandomSaeScalar(), purpose)
 }
 
 pub fn Pbkdf2HmacSha1(password: &[u8], salt: &[u8], iterations: u32, key_len: usize) -> Vec<u8> {
@@ -158,12 +176,16 @@ pub fn EcP256PointAdd(point_a: &[u8], point_b: &[u8]) -> Vec<u8> {
     self::hostap_ffi::EcP256PointAdd(point_a, point_b)
 }
 
-pub fn BnModAdd(a: &[u8], b: &[u8], m: &[u8]) -> Vec<u8> {
-    self::hostap_ffi::BnModAdd(a, b, m)
+pub fn EcP256ScalarAdd(a: &[u8], b: &[u8]) -> Option<[u8; P256_SCALAR_LEN]> {
+    self::hostap_ffi::EcP256ScalarAdd(a, b).try_into().ok()
 }
 
-pub fn BnModSub(a: &[u8], b: &[u8], m: &[u8]) -> Vec<u8> {
-    self::hostap_ffi::BnModSub(a, b, m)
+pub fn EcP256ScalarSub(a: &[u8], b: &[u8]) -> Option<[u8; P256_SCALAR_LEN]> {
+    self::hostap_ffi::EcP256ScalarSub(a, b).try_into().ok()
+}
+
+pub fn EcP256IsValidSaeScalar(scalar: &[u8]) -> bool {
+    self::hostap_ffi::EcP256IsValidSaeScalar(scalar)
 }
 
 #[cfg(test)]

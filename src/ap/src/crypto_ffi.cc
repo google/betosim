@@ -20,6 +20,7 @@
 #include <openssl/ec.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <openssl/mem.h>
 #include <openssl/obj_mac.h>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
@@ -233,6 +234,17 @@ Vec<uint8_t> RandBytes(size_t len) {
   out.reserve(len);
   for (uint8_t b : buf) out.push_back(b);
   return out;
+}
+
+bool ConstantTimeEq(rust::Slice<const uint8_t> a,
+                    rust::Slice<const uint8_t> b) {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  if (a.empty()) {
+    return true;
+  }
+  return CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
 }
 
 // KDF-z / IEEE 802.11-2012 11.6.1.7.2
@@ -469,59 +481,106 @@ rust::Vec<uint8_t> EcP256PointAdd(rust::Slice<const uint8_t> point_a,
   return result;
 }
 
-rust::Vec<uint8_t> BnModAdd(rust::Slice<const uint8_t> a,
-                            rust::Slice<const uint8_t> b,
-                            rust::Slice<const uint8_t> m) {
+static Vec<uint8_t> P256ScalarToVec(const BIGNUM *scalar, size_t order_len) {
+  constexpr size_t kP256ScalarLen = 32;
   Vec<uint8_t> result;
-  BIGNUM *bn_a = BN_bin2bn(a.data(), a.size(), nullptr);
-  BIGNUM *bn_b = BN_bin2bn(b.data(), b.size(), nullptr);
-  BIGNUM *bn_m = BN_bin2bn(m.data(), m.size(), nullptr);
-  BIGNUM *res = BN_new();
-  BN_CTX *ctx = BN_CTX_new();
-
-  if (bn_a && bn_b && bn_m && res && ctx &&
-      BN_mod_add(res, bn_a, bn_b, bn_m, ctx)) {
-    int len = BN_num_bytes(res);
-    if (len >= 0) {
-      std::vector<uint8_t> temp_res(len);
-      BN_bn2bin(res, temp_res.data());
-      for (auto b : temp_res) result.push_back(b);
-    }
+  uint8_t buf[kP256ScalarLen] = {};
+  if (order_len != sizeof(buf)) {
+    return result;
   }
-
-  BN_CTX_free(ctx);
-  BN_free(res);
-  BN_free(bn_m);
-  BN_free(bn_b);
-  BN_free(bn_a);
+  // Fixed-width encoding preserves leading zeros (IEEE Std 802.11-2020
+  // 12.4.7.4) and distinguishes a zero residue from an empty error return.
+  if (BN_bn2bin_padded(buf, sizeof(buf), scalar)) {
+    result.reserve(sizeof(buf));
+    for (uint8_t byte : buf) result.push_back(byte);
+  }
+  OPENSSL_cleanse(buf, sizeof(buf));
   return result;
 }
 
-rust::Vec<uint8_t> BnModSub(rust::Slice<const uint8_t> a,
-                            rust::Slice<const uint8_t> b,
-                            rust::Slice<const uint8_t> m) {
+static Vec<uint8_t> EcP256ScalarOp(rust::Slice<const uint8_t> a,
+                                   rust::Slice<const uint8_t> b,
+                                   bool subtract) {
   Vec<uint8_t> result;
+  // NID_X9_62_prime256v1 is NIST P-256 (NIST SP 800-186 3.2.1.3, RFC 5903 3.1).
+  EC_GROUP *group = EC_GROUP_new_by_curve_name(NID_X9_62_prime256v1);
+  const BIGNUM *order = group ? EC_GROUP_get0_order(group) : nullptr;
+  size_t order_len = order ? BN_num_bytes(order) : 0;
+  if (!group || !order || order_len == 0 || a.size() != order_len ||
+      b.size() != order_len) {
+    EC_GROUP_free(group);
+    return result;
+  }
+
   BIGNUM *bn_a = BN_bin2bn(a.data(), a.size(), nullptr);
   BIGNUM *bn_b = BN_bin2bn(b.data(), b.size(), nullptr);
-  BIGNUM *bn_m = BN_bin2bn(m.data(), m.size(), nullptr);
   BIGNUM *res = BN_new();
   BN_CTX *ctx = BN_CTX_new();
 
-  if (bn_a && bn_b && bn_m && res && ctx &&
-      BN_mod_sub(res, bn_a, bn_b, bn_m, ctx)) {
-    int len = BN_num_bytes(res);
-    if (len >= 0) {
-      std::vector<uint8_t> temp_res(len);
-      BN_bn2bin(res, temp_res.data());
-      for (auto b : temp_res) result.push_back(b);
+  if (bn_a && bn_b && res && ctx) {
+    int ok = subtract ? BN_mod_sub(res, bn_a, bn_b, order, ctx)
+                      : BN_mod_add(res, bn_a, bn_b, order, ctx);
+    if (ok) {
+      result = P256ScalarToVec(res, order_len);
     }
   }
 
   BN_CTX_free(ctx);
-  BN_free(res);
-  BN_free(bn_m);
-  BN_free(bn_b);
-  BN_free(bn_a);
+  BN_clear_free(res);
+  BN_clear_free(bn_b);
+  BN_clear_free(bn_a);
+  EC_GROUP_free(group);
+  return result;
+}
+
+rust::Vec<uint8_t> EcP256ScalarAdd(rust::Slice<const uint8_t> a,
+                                   rust::Slice<const uint8_t> b) {
+  return EcP256ScalarOp(a, b, /*subtract=*/false);
+}
+
+rust::Vec<uint8_t> EcP256ScalarSub(rust::Slice<const uint8_t> a,
+                                   rust::Slice<const uint8_t> b) {
+  return EcP256ScalarOp(a, b, /*subtract=*/true);
+}
+
+bool EcP256IsValidSaeScalar(rust::Slice<const uint8_t> scalar) {
+  EC_GROUP *group = EC_GROUP_new_by_curve_name(NID_X9_62_prime256v1);
+  const BIGNUM *order = group ? EC_GROUP_get0_order(group) : nullptr;
+  bool valid = false;
+
+  if (group && order) {
+    size_t order_len = BN_num_bytes(order);
+    if (order_len > 0 && scalar.size() == order_len) {
+      BIGNUM *s = BN_bin2bn(scalar.data(), scalar.size(), nullptr);
+      if (s) {
+        // IEEE Std 802.11-2020 12.4.5.3 / 12.4.5.4: require 1 < s < q.
+        valid = BN_cmp(s, BN_value_one()) > 0 && BN_cmp(s, order) < 0;
+        BN_clear_free(s);
+      }
+    }
+  }
+
+  EC_GROUP_free(group);
+  return valid;
+}
+
+rust::Vec<uint8_t> EcP256RandomSaeScalar() {
+  Vec<uint8_t> result;
+  EC_GROUP *group = EC_GROUP_new_by_curve_name(NID_X9_62_prime256v1);
+  const BIGNUM *order = group ? EC_GROUP_get0_order(group) : nullptr;
+  BIGNUM *s = BN_new();
+
+  if (group && order && s) {
+    size_t order_len = BN_num_bytes(order);
+    // IEEE Std 802.11-2020 12.4.5.3 / RFC 7664 3.3: sample uniformly in [2, q)
+    // (1 < s < q) to avoid modulo bias and invalid endpoints 0, 1, and q.
+    if (order_len > 0 && BN_rand_range_ex(s, /*min_inclusive=*/2, order) == 1) {
+      result = P256ScalarToVec(s, order_len);
+    }
+  }
+
+  BN_clear_free(s);
+  EC_GROUP_free(group);
   return result;
 }
 

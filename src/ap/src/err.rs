@@ -64,6 +64,8 @@ pub enum Code {
     SaeKComputeFailed = 78005,
     CcmpDecryptFailed = 78006,
     RandBytesFailed = 78501,
+    SaeScalarSumFailed = 78502,
+    SaeScalarSampleExhausted = 78503,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -99,6 +101,8 @@ pub const ALL_CODES: &[Code] = &[
     Code::SaeKComputeFailed,
     Code::CcmpDecryptFailed,
     Code::RandBytesFailed,
+    Code::SaeScalarSumFailed,
+    Code::SaeScalarSampleExhausted,
 ];
 
 #[cfg(test)]
@@ -140,7 +144,9 @@ mod tests {
                 | Self::SaePointAddFailed
                 | Self::SaeKComputeFailed
                 | Self::CcmpDecryptFailed => true,
-                Self::RandBytesFailed => false,
+                Self::RandBytesFailed
+                | Self::SaeScalarSumFailed
+                | Self::SaeScalarSampleExhausted => false,
             }
         }
     }
