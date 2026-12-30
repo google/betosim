@@ -231,23 +231,31 @@ pub fn is_daemon_shutdown_client_error(
 }
 
 pub fn is_expected_io_close(io_err: &io::Error) -> bool {
-    use io::ErrorKind::*;
-    matches!(io_err.kind(), BrokenPipe | ConnectionReset | ConnectionAborted | NotConnected)
+    matches!(
+        io_err.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+    )
 }
 
 fn is_expected_read_close(error: &tungstenite::Error) -> bool {
-    use tungstenite::{Error::*, error::ProtocolError::ResetWithoutClosingHandshake};
+    use tungstenite::error::ProtocolError::ResetWithoutClosingHandshake;
     match error {
-        ConnectionClosed | AlreadyClosed | Protocol(ResetWithoutClosingHandshake) => true,
-        Io(e) => e.kind() == io::ErrorKind::UnexpectedEof || is_expected_io_close(e),
+        tungstenite::Error::ConnectionClosed
+        | tungstenite::Error::AlreadyClosed
+        | tungstenite::Error::Protocol(ResetWithoutClosingHandshake) => true,
+        tungstenite::Error::Io(e) => {
+            e.kind() == io::ErrorKind::UnexpectedEof || is_expected_io_close(e)
+        }
         _ => false,
     }
 }
 
 pub fn is_expected_write_close(error: &tungstenite::Error) -> bool {
-    use tungstenite::Error::*;
-    matches!(error, ConnectionClosed | AlreadyClosed)
-        || matches!(error, Io(e) if is_expected_io_close(e))
+    matches!(error, tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed)
+        || matches!(error, tungstenite::Error::Io(e) if is_expected_io_close(e))
 }
 
 pub fn is_read_poll_timeout(error: &tungstenite::Error) -> bool {

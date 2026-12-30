@@ -48,19 +48,19 @@ impl NfcMode {
     pub(crate) fn from_rf_technology_and_mode(
         tech_mode: casimir::packets::nci::RfTechnologyAndMode,
     ) -> Self {
-        use casimir::packets::nci::RfTechnologyAndMode::*;
+        use casimir::packets::nci::RfTechnologyAndMode;
         match tech_mode {
-            NfcAPassiveListenMode
-            | NfcBPassiveListenMode
-            | NfcFPassiveListenMode
-            | NfcActiveListenMode
-            | ProprietaryListenMode(_) => Self::Listen,
-            NfcAPassivePollMode
-            | NfcBPassivePollMode
-            | NfcFPassivePollMode
-            | NfcActivePollMode
-            | NfcVPassivePollMode
-            | ProprietaryPollMode(_) => Self::Poll,
+            RfTechnologyAndMode::NfcAPassiveListenMode
+            | RfTechnologyAndMode::NfcBPassiveListenMode
+            | RfTechnologyAndMode::NfcFPassiveListenMode
+            | RfTechnologyAndMode::NfcActiveListenMode
+            | RfTechnologyAndMode::ProprietaryListenMode(_) => Self::Listen,
+            RfTechnologyAndMode::NfcAPassivePollMode
+            | RfTechnologyAndMode::NfcBPassivePollMode
+            | RfTechnologyAndMode::NfcFPassivePollMode
+            | RfTechnologyAndMode::NfcActivePollMode
+            | RfTechnologyAndMode::NfcVPassivePollMode
+            | RfTechnologyAndMode::ProprietaryPollMode(_) => Self::Poll,
         }
     }
 }

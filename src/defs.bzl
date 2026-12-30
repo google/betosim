@@ -78,7 +78,6 @@ NETSIM_CLIPPY_LINTS = {
     "cast_sign_loss": "allow",
     "default_trait_access": "allow",
     "doc_markdown": "allow",
-    "enum_glob_use": "allow",
     "ip_constant": "allow",
     "items_after_statements": "allow",
     "manual_assert": "allow",
