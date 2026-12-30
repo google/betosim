@@ -16,7 +16,7 @@
 
 /// Version library.
 
-const VERSION: &str = "1.0.38";
+const VERSION: &str = "1.0.39";
 
 pub fn get_version() -> String {
     format_version(VERSION, option_env!("NETSIM_VERSION_SUFFIX"))
